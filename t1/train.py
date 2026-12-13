@@ -1,0 +1,198 @@
+"""Train ANYmal-style TGI on MuJoCo-Warp transitions from the QYRO T1."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import torch
+
+from .course import FINISH, START
+from .learner import Learner
+from .sim import Simulator
+from .task import Task
+
+
+def source_hash():
+    root = Path(__file__).resolve().parents[1]
+    h = hashlib.sha256()
+    for f in [root / "assets/t1.xml", *sorted((root / "t1").rglob("*.py"))]:
+        h.update(str(f.relative_to(root)).encode() + b"\0" + f.read_bytes())
+    return h.hexdigest()
+
+
+def stack(rows):
+    return {
+        k: (
+            tuple(torch.stack(xs) for xs in zip(*values))
+            if isinstance(values[0], tuple)
+            else torch.stack(values)
+        )
+        for k in rows[0]
+        for values in [[r[k] for r in rows]]
+    }
+
+
+def statistics(task, batch, info):
+    td = info["touchdown"]
+    fp = task.feet(batch["next_s"])
+    field = (fp[..., 0] >= START) & (fp[..., 0] <= FINISH)
+    landed = td & field
+    good = landed & info["target_valid"] & ~info["foot_toy"] & ~info["unsafe"] & (info["error"] <= 0.05)
+
+    def rate(x, mask):
+        return x[mask].float().mean().item() if mask.any().item() else None
+
+    return dict(
+        reward=batch["reward"].mean().item(),
+        touchdown_count=int(td.sum()),
+        per_foot=td.sum((0, 1)).tolist(),
+        field_landings=int(landed.sum()),
+        field_target_error_cm=rate(100 * info["error"], landed & info["target_valid"]),
+        target_guard_stops=int(info["target_blocked"].sum()) if "target_blocked" in info else 0,
+        field_precise_rate=rate(good, landed),
+        field_toy_rate=rate(info["foot_toy"], landed),
+        toy_contact_steps=int(info["toy_hit"].sum()),
+        falls=int(info["fall"].sum()),
+        goals=int(info["goal"].sum()),
+        outside=int(info["outside"].sum()),
+        gait_agreement=info["sync"].mean().item(),
+        forward_mps=batch["next_s"][2][..., 0].mean().item(),
+    )
+
+
+def save(out, state):
+    # Never expose a partially written checkpoint to a concurrent download.
+    tmp = out / (".tmp-%s.pt" % os.getpid())
+    try:
+        torch.save(state, tmp)
+        tmp.replace(out / "latest.pt")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def options():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--num-envs", type=int, default=32)
+    p.add_argument("--iters", "--iterations", type=int, default=10, help="additional updates")
+    p.add_argument("--rollout", type=int, default=40)
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--toys", type=int, default=112)
+    p.add_argument("--frequency", type=float, default=1.65)
+    p.add_argument("--duty", type=float, default=0.60)
+    p.add_argument("--speed", type=float, default=0.20)
+    p.add_argument("--lift", type=float, default=0.079)
+    p.add_argument("--wheel-kd", type=float, default=0.5)
+    p.add_argument("--hidden", type=int, default=128)
+    p.add_argument("--horizon", type=int, default=4)
+    p.add_argument("--noise", type=float, default=0.075)
+    p.add_argument("--save-every", type=int, default=5)
+    p.add_argument("--out", type=Path, default=Path("runs"))
+    p.add_argument("--resume", type=Path)
+    p.add_argument("--start-line-only", action="store_true")
+    args = p.parse_args()
+    if min(args.num_envs, args.iters, args.rollout, args.save_every, args.horizon, args.hidden) < 1:
+        p.error("counts and intervals must be positive")
+    return args
+
+
+def load(path):
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    if ck.get("format") != "qyro_t1_tgi_v1":
+        raise ValueError("Unexpected checkpoint format")
+    if ck["source"] != source_hash():
+        print("Source files changed since checkpoint. Check model compatibility.", flush=True)
+    return ck
+
+
+def main():
+    args = options()
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable. Select a GPU runtime.")
+    torch.set_num_threads(2)
+    torch.manual_seed(args.seed)
+    args.out.mkdir(parents=True, exist_ok=True)
+    ck = load(args.resume) if args.resume else None
+    if (args.out / "latest.pt").exists() and not ck:
+        # Preserve the last checkpoint and log from a prior independent run.
+        archive = args.out / f"previous-{time.time_ns()}"
+        archive.mkdir()
+        for filename in ("latest.pt", "metrics.jsonl"):
+            f = args.out / filename
+            if f.exists():
+                f.rename(archive / filename)
+    cfg = {k: getattr(args, k) for k in ("seed", "toys", "frequency", "duty", "speed", "lift")}
+    start = 0
+    if ck:
+        cfg = ck["task"]
+        args.hidden, args.wheel_kd = ck["hidden"], ck["wheel_kd"]
+        start = ck["iteration"]
+        torch.set_rng_state(ck["rng"])
+        if args.device.startswith("cuda") and ck.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state(ck["cuda_rng"], args.device)
+    print(
+        f"mjlab {args.device}  n={args.num_envs}  task={cfg}  wheel_kd={args.wheel_kd}  resume_iter={start}",
+        flush=True,
+    )
+    task = Task(args.device, **cfg)
+    env = Simulator(
+        task, args.num_envs, args.device, args.wheel_kd, mixed_start=not args.start_line_only
+    )
+    agent = Learner(task, args.device, args.hidden, args.horizon)
+    if ck:
+        agent.load_state_dict(ck["learner"])
+    digest = source_hash()
+    for it in range(start + 1, start + args.iters + 1):
+        begin = time.monotonic()
+        rows, infos = [], []
+        for _ in range(args.rollout):
+            a = agent.act(env.state(), env.prev, env.phase)
+            row, info = env.step(a + args.noise * torch.randn_like(a))
+            rows.append(row)
+            infos.append(info)
+        batch = stack(rows)
+        metrics = statistics(task, batch, stack(infos))
+        losses = agent.update(batch)
+        if not all(math.isfinite(v) for v in losses.values()):
+            raise FloatingPointError(f"nonfinite training metrics: {losses}")
+        record = dict(
+            iteration=it,
+            elapsed_s=round(time.monotonic() - begin, 3),
+            steps=args.rollout * args.num_envs,
+            source=digest,
+            **metrics,
+            **losses,
+        )
+        line = json.dumps(record, allow_nan=False)
+        print(line, flush=True)
+        with (args.out / "metrics.jsonl").open("a") as f:
+            f.write(line + "\n")
+        if it % args.save_every == 0 or it == start + args.iters:
+            save(
+                args.out,
+                dict(
+                    format="qyro_t1_tgi_v1",
+                    task=cfg,
+                    learner=agent.state_dict(),
+                    hidden=args.hidden,
+                    iteration=it,
+                    wheel_kd=args.wheel_kd,
+                    rng=torch.get_rng_state(),
+                    cuda_rng=torch.cuda.get_rng_state(args.device)
+                    if args.device.startswith("cuda")
+                    else None,
+                    source=digest,
+                    record=record,
+                ),
+            )
+    print(f"Saved {args.out / 'latest.pt'} at iteration {it}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

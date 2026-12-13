@@ -1,0 +1,409 @@
+"""Live T1 simulation. mjlab advances physics, MuJoCo displays the resulting state."""
+
+import argparse
+from collections import deque
+from contextlib import contextmanager, nullcontext
+import json
+from pathlib import Path
+import time
+import threading
+
+import mujoco
+import numpy as np
+import torch
+
+from t1.course import START, FINISH
+from t1.learner import Learner
+from t1.robot import LEGS
+from t1.sim import DT
+from tools.probes import BODIES, PlaySimulator, PlayTask, predict
+from tools.overlay import Layers, scene_layers
+from t1.train import load, stack, statistics
+from t1.visual import display_model
+
+CAMERAS = ("full", "follow", "top")
+VIEWS = {"full": (2.9, 68.0, -37.0), "follow": (1.52, 115.0, -23.0), "top": (2.9, 90.0, -89.9)}
+HELP = (
+    "Space run/pause   Right step   R reset   V camera   M targets   I HUD\n"
+    "1 FPM   2 scan   3 bodies   4 forces   5 solo   [ ] select   O obs   P panel"
+)
+
+
+def options(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--limit-n", type=float, help="Terminate on toy contact above this force in N")
+    p.add_argument("--checkpoint", type=Path, help="Default is the latest received Colab weights")
+    p.add_argument(
+        "--training-scene", action="store_true", help="Use the terrain saved in the checkpoint"
+    )
+    p.add_argument("--toys", type=int, help="Override toy count, 0..128 (default 112)")
+    p.add_argument("--seed", type=int, help="Override layout seed (default 7)")
+    p.add_argument(
+        "--phase", type=float, choices=[0.0, 0.5], help="Initial diagonal phase, in cycles"
+    )
+    p.add_argument(
+        "--mixed-start", action="store_true", help="Allow collision-free starts inside the field"
+    )
+    p.add_argument("--viewer", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--reference", action="store_true", help="Use clock + IK only")
+    p.add_argument("--camera", choices=CAMERAS, default="follow")
+    p.add_argument("--body", choices=BODIES, default=BODIES[0], help="Selected contact body")
+    p.add_argument(
+        "--solo", action="store_true", help="Focus on one contact body and associated foot"
+    )
+    p.add_argument("--clean", action="store_true", help="Start with the diagnostic layers hidden")
+    p.add_argument("--force-scale", type=float, default=0.002, help="Arrow length in meters per N")
+    p.add_argument(
+        "--diagnostics",
+        type=int,
+        metavar="N",
+        default=0,
+        help="Print FPM, 54 observations, 4x5x5 scans and model vs solver every N steps",
+    )
+    p.add_argument("--steps", type=int, default=900, help="Maximum control steps per episode")
+    p.add_argument("--paused", action="store_true", help="Start paused to inspect the scene")
+    p.add_argument("--marks", action="store_true", help="Show nominal targets and latest landings")
+    p.add_argument("--once", action="store_true", help="Exit after one episode instead of looping")
+    p.add_argument(
+        "--speed", type=float, default=1.0, help="Playback rate, e.g. 0.5 for slow motion"
+    )
+    p.add_argument(
+        "--commands", type=int, metavar="N", default=0, help="Log 12 target angles every N steps"
+    )
+    p.add_argument(
+        "--headless", action="store_true", help="No GUI, one episode at full compute speed"
+    )
+    args = p.parse_args(argv)
+    if not 0 < args.speed <= 10 or not 1 <= args.steps <= 900 or args.commands < 0:
+        p.error("speed must be in (0, 10], steps in 1..900 and commands nonnegative")
+    if not 0 < args.force_scale <= 0.1 or args.diagnostics < 0:
+        p.error("force scale must be in (0, .1] and diagnostic interval nonnegative")
+    if args.toys is not None and not 0 <= args.toys <= 128:
+        p.error("toys must be in 0..128")
+    if args.headless and args.paused:
+        p.error("cannot pause a headless run")
+    return args
+
+
+def configuration(args):
+    path = args.checkpoint or next(
+        (
+            p
+            for p in (
+                Path("runs/strict-current/latest.pt"),
+                Path("runs/current/latest.pt"),
+                Path("runs/latest.pt"),
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if not path and not args.reference:
+        raise SystemExit("No downloaded weights yet. Use ./play.sh --reference for the gait alone.")
+    ck = load(path) if path else None
+    cfg = ck["task"].copy() if ck else {}
+    if not args.training_scene:
+        cfg.update(toys=112, seed=7)
+    for k in ("toys", "seed"):
+        if getattr(args, k) is not None:
+            cfg[k] = getattr(args, k)
+    cfg.setdefault("toys", 112)
+    cfg.setdefault("seed", 7)
+    return ck, cfg
+
+
+def set_camera(cam, name, pos):
+    cam.distance, cam.azimuth, cam.elevation = VIEWS[name]
+    cam.lookat[:] = pos + np.array([0.20, 0.0, -0.13]) if name == "follow" else (1.15, 0.0, 0.09)
+
+
+def dot(scene, pos, radius, color):
+    if scene.ngeom >= scene.maxgeom:
+        return
+    mujoco.mjv_initGeom(
+        scene.geoms[scene.ngeom],
+        mujoco.mjtGeom.mjGEOM_CYLINDER,
+        np.array([radius, 0.002, 0.0]),
+        np.array(pos, dtype=float),
+        np.eye(3).ravel(),
+        np.array(color, dtype=np.float32),
+    )
+    scene.ngeom += 1
+
+
+def markers(scene, task, state, last):
+    targets, valid = task.safe_target(state[0], state[1])
+    targets = targets[0, valid[0]]
+    # Legal targets stand on the flat ground, not the blurred raster edge.
+    for xy in targets.tolist():
+        dot(scene, [*xy, 0.004], 0.018, [1.0, 1.0, 1.0, 0.92])
+    for position, accurate, hit in last.values():
+        color = (
+            [1.0, 0.08, 0.08, 1.0]
+            if hit
+            else ([0.2, 1.0, 0.22, 1.0] if accurate else [1.0, 0.68, 0.06, 1.0])
+        )
+        dot(scene, position, 0.012, color)
+
+
+def commands(step, target, contact, stance):
+    return dict(
+        step=step,
+        time_s=round(step * DT, 3),
+        joint_order=["hip_roll", "hip_pitch", "knee"],
+        leg_targets_rad={leg: [round(x, 5) for x in row] for leg, row in zip(LEGS, target)},
+        expected_stance=stance,
+        measured_contact=contact,
+        wheel_commands=[],
+    )
+
+
+def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, marks, layers):
+    text = (
+        f"{title}     {t * DT:5.2f} s   {'PAUSED' if paused else 'RUN'}\n"
+        f"Forward command {task.gait.speed:.2f} m/s    x {pos[0]:+.2f} m\n"
+        f"Rear wheels passive    kd {kd:g}    trot {task.gait.hz:g} Hz\n"
+        f"Field landings {landings}    precise {good}    toy hits {hits}"
+    )
+    if marks:
+        text += "\nWhite target    green precise    red toy hit    amber miss"
+    right = ["Leg targets (rad)     roll     pitch     knee", "Clock / contact"]
+    for i, leg in enumerate(LEGS):
+        angles = control["leg_targets_rad"][leg]
+        a, b = (
+            "S" if control["expected_stance"][i] else "-",
+            ("C" if control["measured_contact"][i] else "-") if t else "?",
+        )
+        right.append(f"{leg}    {a}/{b}        " + "     ".join(f"{val:+.2f}" for val in angles))
+    text += "\n" + "\n".join(right)
+    if (layers.fpm or layers.grid) and "TGI" in title:
+        text += "\nPink FPM    navy / yellow scan"
+    if layers.bodies or layers.forces:
+        text += "\nLime body    cyan WM    orange mjlab"
+    grid = mujoco.mjtGridPos
+    font = int(mujoco.mjtFont.mjFONT_SHADOW)
+    window.set_texts(
+        [(font, int(grid.mjGRID_TOPLEFT), text, ""), (font, int(grid.mjGRID_BOTTOMLEFT), HELP, "")]
+    )
+
+
+@contextmanager
+def open_viewer(model, data, callback):
+    from mujoco import viewer
+
+    old = set(threading.enumerate())
+    window = viewer.launch_passive(
+        model, data, key_callback=callback, show_left_ui=False, show_right_ui=False
+    )
+    # launch_passive closes asynchronously. Let the GLFW thread destroy its
+    # context before Python runs the global glfw.terminate exit handler.
+    renderers = [t for t in threading.enumerate() if t not in old and "_launch_internal" in t.name]
+    try:
+        with window:
+            yield window
+    finally:
+        for thread in renderers:
+            thread.join(timeout=3.0)
+
+
+def run(args):
+    torch.set_num_threads(2)
+    ck, cfg = configuration(args)
+    torch.manual_seed(cfg["seed"])
+    task = PlayTask("cpu", **cfg)
+    kd = ck["wheel_kd"] if ck else 0.5
+    limit_n = args.limit_n
+    if limit_n is None and ck:
+        limit_n = ck.get("toy_limit_n")
+    env = PlaySimulator(task, kd, args.mixed_start, limit_n)
+    layers = Layers(args)
+    learner = None
+    tag = "Clock + IK"
+    if not args.reference:
+        learner = Learner(task, "cpu", ck["hidden"])
+        learner.load_state_dict(ck["learner"])
+        tag = f"TGI iter {ck['iteration']}"
+    title = f"T1   {tag}    {cfg['toys']} toys   seed {cfg['seed']}"
+    if limit_n is not None:
+        title += f"   toy stop > {limit_n:g} N"
+    print(title, flush=True)
+    events = deque()
+    display = nullcontext()
+    if not args.headless:
+        shown = display_model(task.toys, kd)
+        data = mujoco.MjData(shown)
+        mujoco.mj_resetDataKeyframe(shown, data, 0)
+        mujoco.mj_forward(shown, data)
+        display = open_viewer(shown, data, events.append)
+        print(HELP, flush=True)
+    camera, paused, marks = args.camera, args.paused, args.marks
+    phase = env.phase.item() if args.phase is None else args.phase
+    show_hud = True
+    with display as window:
+        if window:
+            set_camera(window.cam, camera, data.qpos[:3])
+        first = True
+        while not window or window.is_running():
+            if not first:
+                env.reset()
+            first = False
+            env.phase.fill_(phase)
+            env.ctrl[:] = task.gait.reference(env.phase)
+            rows, infos, last = [], [], {}
+            t = hits = good = landings = 0
+            state = env.state()
+            layers.history.clear()
+            layers.next_refresh = 0.0
+            action, frame = predict(env, learner, state)
+            pos = env.qpos[0].numpy().copy()
+            target = env.ctrl[0].numpy().copy()
+            control = commands(
+                t,
+                target.reshape(4, 3).tolist(),
+                [True] * 4,
+                task.gait.clock(env.phase)[0][0].tolist(),
+            )
+            restart = ended = False
+            while not window or window.is_running():
+                tic = time.monotonic()
+                advance_one = False
+                while events:
+                    key = events.popleft()
+                    layers.key(key)
+                    if not layers.show:
+                        window.clear_images()
+                    if key == 32:
+                        paused = not paused
+                    elif key == 262:  # GLFW_KEY_RIGHT
+                        paused = advance_one = True
+                        layers.next_refresh = 0.0
+                    elif key == ord("R"):
+                        restart = True
+                    elif key == ord("M"):
+                        marks = not marks
+                    elif key == ord("I"):
+                        show_hud = not show_hud
+                        if not show_hud:
+                            window.clear_texts()
+                            window.clear_images()
+                    elif key == ord("V"):
+                        camera = CAMERAS[(CAMERAS.index(camera) + 1) % len(CAMERAS)]
+                        set_camera(window.cam, camera, pos[:3])
+                if restart:
+                    break
+                if not paused or advance_one:
+                    if t > 0:
+                        action, frame = predict(env, learner, state)
+                    a = action
+                    p1 = task.advance(env.phase)
+                    target = (
+                        task.targets(p1, a.clamp(-1.0, 1.0))
+                        .clamp(env.ctrl_lo, env.ctrl_hi)[0]
+                        .numpy()
+                    )
+                    row, info = env.step(a)
+                    frame.finish(env, row)
+                    layers.sample(frame)
+                    if args.diagnostics and t % args.diagnostics == 0:
+                        print(
+                            json.dumps(dict(step=t + 1, **frame.report()), allow_nan=False),
+                            flush=True,
+                        )
+                    rows.append(row)
+                    infos.append(info)
+                    t += 1
+                    state = row["next_s"]
+                    pos = info["qpos"][0].numpy()
+                    control = commands(
+                        t,
+                        target.reshape(4, 3).tolist(),
+                        row["next_contact"][0].bool().tolist(),
+                        task.gait.clock(p1)[0][0].tolist(),
+                    )
+                    if args.commands and (t - 1) % args.commands == 0:
+                        print(json.dumps(control), flush=True)
+                    if info["touchdown"].any():
+                        feet = task.feet(state)[0]
+                        for j in info["touchdown"][0].nonzero().flatten().tolist():
+                            x, y, z = feet[j].tolist()
+                            hit = bool(info["foot_toy"][0, j])
+                            ok = (
+                                not hit
+                                and not info["unsafe"][0, j]
+                                and info["target_valid"][0, j]
+                                and float(info["error"][0, j]) <= 0.05
+                            )
+                            last[j] = ([x, y, max(0.005, z + 0.005)], ok, hit)
+                            if START <= x <= FINISH:
+                                landings += 1
+                                hits += int(hit)
+                                good += int(ok)
+                    ended = t >= args.steps or bool(row["done"][0])
+                if window:
+                    with window.lock():
+                        data.qpos[:] = pos
+                        data.ctrl[:] = target
+                        data.time = t * DT
+                        mujoco.mj_forward(shown, data)
+                        if camera == "follow":
+                            window.cam.lookat[:] = pos[:3] + [0.2, 0.0, -0.13]
+                        window.user_scn.ngeom = 0
+                        scene_layers(window.user_scn, frame, layers)
+                        if marks:
+                            markers(window.user_scn, task, state, last)
+                    if show_hud:
+                        hud(
+                            window,
+                            title,
+                            task,
+                            kd,
+                            t,
+                            paused,
+                            pos,
+                            control,
+                            hits,
+                            good,
+                            landings,
+                            marks,
+                            layers,
+                        )
+                        layers.panel(window, frame)
+                    window.sync()
+                    time.sleep(
+                        max(0.0, (0.04 if paused else DT / args.speed) - (time.monotonic() - tic))
+                    )
+                if ended:
+                    break
+            if rows:
+                stats = statistics(task, stack(rows), stack(infos))
+                if limit_n is not None:
+                    j = int(info["first_toy_body"][0])
+                    stats.update(
+                        toy_limit_n=limit_n,
+                        toy_termination=bool(info["toy_termination"][0]),
+                        first_body=BODIES[j] if j >= 0 else None,
+                        first_force_n=float(info["first_toy_force_n"][0]),
+                        first_substep=int(info["first_toy_substep"][0]) or None,
+                    )
+                print(
+                    json.dumps(
+                        dict(
+                            controller=tag,
+                            steps=t,
+                            x_m=float(pos[0]),
+                            toys=cfg["toys"],
+                            seed=cfg["seed"],
+                            **stats,
+                        ),
+                        allow_nan=False,
+                    ),
+                    flush=True,
+                )
+            if not window or (args.once and ended) or not window.is_running():
+                return
+            if ended:
+                time.sleep(0.6)
+
+
+if __name__ == "__main__":
+    run(options())

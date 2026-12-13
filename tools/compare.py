@@ -1,0 +1,78 @@
+"""Compare the reference trot and residual policy on identical held-out courses."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from t1.learner import Learner
+from t1.sim import Simulator
+from t1.task import Task
+from t1.train import load, stack, statistics
+
+
+def compare(ck, seed, steps):
+    torch.manual_seed(seed)
+    task = Task("cpu", **dict(ck["task"], seed=seed))
+    # One pair per initial diagonal. Only the first episode counts for each.
+    env = Simulator(task, 4, "cpu", ck["wheel_kd"])
+    env.phase[:] = torch.tensor([0.0, 0.0, 0.5, 0.5])
+    learner = Learner(task, "cpu", ck["hidden"])
+    learner.load_state_dict(ck["learner"])
+    rows, infos = [], []
+    for _ in range(steps):
+        action = learner.act(env.state(), env.prev, env.phase)
+        action[::2] = 0
+        transition, info = env.step(action)
+        rows.append(transition)
+        infos.append(info)
+    batch = stack(rows)
+    info = stack(infos)
+    for i in range(4):
+        done = batch["done"][:, i].nonzero()
+        end = int(done[0, 0]) + 1 if len(done) else steps
+
+        def select(x):
+            return x[:end, i : i + 1]
+
+        b = {
+            k: tuple(map(select, v)) if isinstance(v, tuple) else select(v)
+            for k, v in batch.items()
+        }
+        metrics = statistics(task, b, {k: select(v) for k, v in info.items()})
+        yield dict(
+            seed=seed,
+            phase=0 if i < 2 else 0.5,
+            controller="policy" if i % 2 else "reference",
+            iteration=ck["iteration"],
+            steps=end,
+            x_m=b["next_s"][0][-1, 0, 0].item(),
+            **metrics,
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--checkpoint", default="runs/latest.pt")
+    p.add_argument("--seeds", nargs="+", type=int, default=[101, 102, 103])
+    p.add_argument("--steps", type=int, default=900)
+    p.add_argument("--toys", type=int, help="Override checkpoint density for matched comparisons")
+    opts = p.parse_args()
+    if not 1 <= opts.steps <= 900:
+        p.error("steps must be between 1 and 900")
+    torch.set_num_threads(2)
+    ck = load(opts.checkpoint)
+    if opts.toys is not None:
+        if not 0 <= opts.toys <= 128:
+            p.error("toys must be between 0 and 128")
+        ck["task"] = dict(ck["task"], toys=opts.toys)
+    for seed in opts.seeds:
+        for row in compare(ck, seed, opts.steps):
+            print(json.dumps(dict(row, toys=ck["task"]["toys"]), allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

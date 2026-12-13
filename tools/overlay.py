@@ -1,0 +1,286 @@
+"""Display-only MuJoCo primitives and live telemetry for the T1 play window."""
+
+from collections import deque
+from functools import lru_cache
+from pathlib import Path
+import time
+
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from t1.robot import BODY_RADII, LEGS, RADII
+from tools.probes import BODIES
+
+G = mujoco.mjtGeom
+IDENTITY = np.eye(3).ravel()
+ZERO = np.zeros(3)
+DIMS = np.array([0.001, 0.001, 0.001])
+MAGENTA = (1.0, 0.13, 0.72, 1.0)
+CYAN = (0.0, 0.90, 1.0, 1.0)
+GOLD = (1.0, 0.62, 0.04, 1.0)
+LIME = (0.52, 1.0, 0.22, 1.0)
+GROUND, HIGH = (0.12, 0.27, 0.52, 0.92), (1.0, 0.93, 0.28, 1.0)
+RAD = (*RADII, *BODY_RADII)
+
+
+def shape(scene, kind, size, point, rgba):
+    if scene.ngeom >= scene.maxgeom:
+        return None
+    geom = scene.geoms[scene.ngeom]
+    mujoco.mjv_initGeom(
+        geom,
+        kind,
+        np.asarray(size, float),
+        np.asarray(point, float),
+        IDENTITY,
+        np.asarray(rgba, np.float32),
+    )
+    geom.emission = 0.50
+    geom.specular = 0
+    scene.ngeom += 1
+    return geom
+
+
+def link(scene, kind, start, end, width, color):
+    geom = shape(scene, kind, DIMS, ZERO, color)
+    if geom is not None:
+        mujoco.mjv_connector(geom, kind, width, np.asarray(start, float), np.asarray(end, float))
+
+
+def scene_layers(scene, frame, layers):
+    selected = layers.body
+    if frame.xyz is not None:
+        for foot, points in enumerate(frame.xyz):
+            if layers.solo and selected != 12 and foot != selected % 4:
+                continue
+            if layers.grid:
+                for point in points:
+                    shape(
+                        scene,
+                        G.mjGEOM_SPHERE,
+                        (0.005,) * 3,
+                        point + [0, 0, 0.005],
+                        HIGH if point[2] > 0.006 else GROUND,
+                    )
+            if layers.fpm:
+                center = points[12]
+                # FPM estimates horizontal displacement. Only the ground height is queried.
+                p = center + [0, 0, 0.009]
+                shape(scene, G.mjGEOM_CYLINDER, (0.019, 0.003, 0), p, MAGENTA)
+                shape(
+                    scene,
+                    G.mjGEOM_CYLINDER,
+                    (0.007, 0.003, 0),
+                    p + [0, 0, 0.003],
+                    (1.0, 1.0, 1.0, 1.0),
+                )
+                link(scene, G.mjGEOM_LINE, frame.centers[foot], p, 2.0, MAGENTA)
+                link(scene, G.mjGEOM_LINE, p, p + [0, 0, 0.042], 2.0, MAGENTA)
+    for j, center in enumerate(frame.centers):
+        focus = j == selected
+        if layers.solo and not focus:
+            continue
+        if layers.bodies:
+            color = (*LIME[:3], 0.36 if focus else 0.15)
+            if j in (2, 3):
+                axis = frame.axes[j - 2] * 0.015
+                link(scene, G.mjGEOM_CYLINDER, center - axis, center + axis, RAD[j] + 0.002, color)
+            else:
+                shape(scene, G.mjGEOM_SPHERE, (RAD[j] + 0.002,) * 3, center, color)
+            point = frame.point[j]
+            shape(scene, G.mjGEOM_SPHERE, (0.010 if focus else 0.0055,) * 3, point, LIME)
+            if focus:
+                end = center + [0, 0, RAD[j] + 0.064]
+                link(scene, G.mjGEOM_LINE, center, end, 2.0, LIME)
+                label = shape(scene, G.mjGEOM_SPHERE, (0.005,) * 3, end, LIME)
+                if label is not None:
+                    label.label = BODIES[j]
+        if layers.forces:
+            # Arrow tails are shifted by 9 mm so coincident forces remain distinguishable.
+            for forces, origins, sign, color in (
+                (frame.predicted, frame.point, -1.0, CYAN),
+                (frame.measured, frame.measured_point, 1.0, GOLD),
+            ):
+                if forces is None:
+                    continue
+                vector = forces[j]
+                norm = np.linalg.norm(vector)
+                if not np.isfinite(norm) or norm < 0.5:
+                    continue
+                origin = origins[j] + [0, sign * 0.009, 0.005]
+                end = origin + vector * min(layers.scale, 0.45 / norm)
+                link(scene, G.mjGEOM_ARROW, origin, end, 0.008 if focus else 0.005, color)
+
+
+class Layers:
+    def __init__(self, args):
+        self.body = BODIES.index(args.body)
+        self.solo = args.solo
+        self.scale = args.force_scale
+        self.fpm = self.grid = self.bodies = self.forces = not args.clean
+        self.obs = False
+        self.show = not args.clean
+        self.history = deque(maxlen=100)
+        self.next_refresh = 0.0
+
+    def key(self, key):
+        self.next_refresh = 0.0
+        for digit, attr in enumerate(("fpm", "grid", "bodies", "forces", "solo"), 1):
+            if key == ord(str(digit)):
+                setattr(self, attr, not getattr(self, attr))
+        if key in (ord("["), ord("]")):
+            self.body = (self.body + (1 if key == ord("]") else -1)) % len(BODIES)
+        if key == ord("O"):
+            if self.show:
+                self.obs = not self.obs
+            self.show = True
+        if key == ord("P"):
+            self.show = not self.show
+
+    def sample(self, frame):
+        if frame.measured is not None:
+            wm = np.full(len(BODIES), np.nan) if frame.predicted is None else frame.predicted[:, 2]
+            self.history.append(np.stack([wm, frame.measured[:, 2]]))
+
+    def panel(self, window, frame):
+        if not self.show or time.monotonic() < self.next_refresh:
+            return
+        self.next_refresh = time.monotonic() + 0.08
+        view = window.viewport
+        if not view or view.width < 360 or view.height < 210:
+            return
+        canvas = proprio_panel(frame) if self.obs else physics_panel(frame, self)
+        scale = min(1.2, 0.37 * view.width / canvas.width, (view.height - 30) / canvas.height)
+        width, height = int(canvas.width * scale) // 4 * 4, int(canvas.height * scale)
+        if (width, height) != canvas.size:
+            canvas = canvas.resize((width, height), Image.Resampling.BILINEAR)
+        rect = mujoco.MjrRect(view.width - width - 12, view.height - height - 12, width, height)
+        window.set_images((rect, np.array(canvas)))
+
+
+INK, MUTED, TRACK, SURFACE = "#f2f7ff", "#a3b6ce", "#30435b", "#112035"
+AQUA, AMBER, PINK, GREEN = "#24e4fa", "#ffb744", "#ff71c8", "#a4ef72"
+W = 350
+
+
+@lru_cache(maxsize=12)
+def font(size=14, bold=False):
+    variant = "-Bold" if bold else ""
+    path = Path(f"/usr/share/fonts/truetype/dejavu/DejaVuSansMono{variant}.ttf")
+    return (
+        ImageFont.truetype(str(path), size) if path.exists() else ImageFont.load_default(size=size)
+    )
+
+
+def label(d, xy, text, color=INK, size=14, bold=False):
+    d.text(xy, text, font=font(size, bold), fill=color)
+
+
+def trace(d, history, body, top):
+    d.rounded_rectangle((14, top, W - 14, top + 80), 5, fill="#0b1627")
+    if not history:
+        label(d, (24, top + 30), "Step to compare with mjlab", MUTED)
+        return
+    samples = np.asarray(history)[:, :, body]
+    peak, low = max(60.0, np.nanmax(samples)), min(-5.0, np.nanmin(samples))
+
+    def y(v):
+        return top + 6 + 68 * (peak - v) / (peak - low)
+
+    d.line((18, y(0), W - 18, y(0)), fill=TRACK)
+    for j, color in enumerate((AQUA, AMBER)):
+        line = [
+            (W - 18 - (len(samples) - i - 1) * 3.12, y(v))
+            for i, v in enumerate(samples[:, j])
+            if np.isfinite(v)
+        ]
+        if len(line) > 1:
+            d.line(line, fill=color, width=2)
+    label(d, (19, top + 2), f"{peak:.0f} N", MUTED, 11)
+
+
+def physics_panel(f, layers):
+    j = layers.body
+    img = Image.new("RGB", (W, 490), SURFACE)
+    d = ImageDraw.Draw(img)
+    label(d, (14, 10), f"{j + 1:02d}/13  {BODIES[j]}", GREEN, 17, True)
+    label(d, (228, 13), "[ ]  select", MUTED)
+    label(d, (14, 39), f"Gap {1000 * f.gap[j]:+6.1f} mm", MUTED)
+    if f.load is not None:
+        label(d, (182, 39), f"WM load {f.load[j]:.1%}", MUTED)
+    d.line((14, 65, W - 14, 65), fill=TRACK)
+    label(d, (14, 75), "Force / N      X       Y       Z", INK, 15, True)
+    for k, (name, forces, color) in enumerate(
+        (("WM", f.predicted, AQUA), ("mjlab", f.measured, AMBER))
+    ):
+        line = (
+            "   --      --      --" if forces is None else "".join(f"{v:8.1f}" for v in forces[j])
+        )
+        label(d, (14, 99 + k * 21), f"{name:<8}{line}", color, 15, True)
+    if f.predicted is not None and f.measured is not None:
+        err = np.linalg.norm(f.predicted - f.measured, axis=-1)
+        label(d, (14, 148), f"Error {err[j]:.1f} N    Mean/13 {err.mean():.1f} N")
+    label(d, (14, 173), "Fz   /   2 s history", MUTED)
+    label(d, (246, 173), "20 ms", MUTED)
+    trace(d, layers.history, j, 197)
+    label(d, (14, 286), "Next-state error", MUTED)
+    if f.errors is not None:
+        dp, dv, dw = f.errors
+        label(d, (14, 306), f"{dp * 1000:.2f}mm   {dv:.3f}m/s   {dw:.3f}rad/s")
+    d.line((14, 337, W - 14, 337), fill=TRACK)
+    label(d, (14, 346), "FPM  /  5x5  /  5 cm pitch", PINK, 15, True)
+    if f.xyz is not None:
+        for leg, pts in enumerate(f.xyz):
+            x = 18 + 82 * leg
+            label(d, (x + 17, 369), LEGS[leg], INK, 13, True)
+            for n, z in enumerate(pts[:, 2]):
+                ix, iy = divmod(n, 5)
+                # Robot forward is up, robot left is left.
+                left, top = x + (4 - iy) * 12, 390 + (4 - ix) * 12
+                fill = tuple(
+                    int(v)
+                    for v in (
+                        np.array([46, 87, 129])
+                        + np.clip(float(z) / 0.070, 0.0, 1.0) * np.array([209, 140, -42])
+                    )
+                )
+                d.rectangle(
+                    (left, top, left + 10, top + 10),
+                    fill=fill,
+                    outline=PINK if n == 12 else None,
+                    width=2,
+                )
+        label(d, (14, 460), "Height  0 - 7 cm     Forward up", MUTED)
+    else:
+        label(d, (14, 393), "Reference gait. FPM / WM disabled.", MUTED)
+    return img
+
+
+def proprio_panel(f):
+    img = Image.new("RGB", (W, 490), SURFACE)
+    d = ImageDraw.Draw(img)
+    label(d, (14, 10), "Actor inputs    54 + 100", AQUA, 17, True)
+    label(d, (14, 37), "Before running normalization", MUTED)
+    obs = f.obs
+
+    def values(index, length):
+        return " ".join(f"{x:+.3f}" for x in obs[index : index + length])
+
+    for i, name in enumerate(("Body v", "w x .20", "Gravity")):
+        label(d, (14, 69 + i * 23), f"{name:<10}{values(i * 3, 3)}")
+    for i, (name, base) in enumerate(
+        (
+            ("sin(q-home)   roll / pitch / knee / wheel", 9),
+            ("qd x .05", 23),
+            ("Previous residual", 37),
+        )
+    ):
+        y = 144 + i * 96
+        label(d, (14, y), name, GREEN if i < 2 else PINK, 12, True)
+        for k, start in enumerate((0, 3, 6, 10) if i < 2 else (0, 3, 6, 9)):
+            n = 4 if k >= 2 and i < 2 else 3
+            label(d, (14, y + 18 + 18 * k), f"{LEGS[k]}   {values(base + start, n)}", INK, 13)
+    label(d, (14, 440), f"Phase     {values(49, 2)}")
+    label(d, (14, 461), f"Tracking  {values(51, 3)}")
+    return img

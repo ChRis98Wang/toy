@@ -1,0 +1,216 @@
+"""Shared simulator and imagined T1 objective. Sole order is FL FR RL RR."""
+
+import math
+
+import torch
+
+from . import robot
+from .course import FINISH, HALF_WIDTH, fields, layout
+from .eth.rotations import yaw_mat
+from .eth.terrain import TerrainFeatures
+from .gait import Trot
+from .sim import DT
+
+
+class ToyFootprint:
+    """Exact XY projections of the same axis-aligned collision geoms used by MJCF."""
+
+    def __init__(self, toys, device):
+        self.center = torch.tensor([(t.x, t.y) for t in toys], device=device).reshape(-1, 2)
+        self.size = torch.tensor([(t.a, t.b) for t in toys], device=device).reshape(-1, 2)
+        self.box = torch.tensor([t.kind == "box" for t in toys], device=device, dtype=torch.bool)
+
+    def contains(self, xy):
+        occupied = ~torch.isfinite(xy).all(-1)
+        # One micrometre avoids misclassifying a boundary after float32 transforms.
+        # This is only numerical tolerance, not a foot-radius buffer.
+        tolerance = 1e-6
+        for start in range(0, len(self.center), 16):
+            i = slice(start, start + 16)
+            delta = (xy.unsqueeze(-2) - self.center[i]).abs()
+            box = (delta <= self.size[i] + tolerance).all(-1)
+            circle = delta.square().sum(-1) <= (self.size[i, 0] + tolerance).square()
+            occupied = occupied | torch.where(self.box[i], box, circle).any(-1)
+        return occupied
+
+
+class Task:
+    def __init__(
+        self, device="cpu", seed=7, toys=112, frequency=1.65, duty=0.60, speed=0.20, lift=0.079,
+        *, dr_profile="off"
+    ):
+        self.toys = layout(seed, toys, dr_profile)
+        self.toy_footprint = ToyFootprint(self.toys, device)
+        self.gait = Trot(device, frequency, duty, speed, lift)
+        self.hm, self.field = fields(self.toys, device)
+        self.features = TerrainFeatures(self.hm, device)
+        names = [leg + "_" + kind for kind in ("shank", "thigh") for leg in ("LF", "RF", "LH", "RH")]
+        self.features.add_contacts(
+            self.field,
+            torch.tensor(robot.BODY_RADII, device=device),
+            names + ["base"],
+            "shank:tolerated,thigh:forbidden",
+        )
+        self.wm_dim = self.features.wm_dim
+        self.joint_mask = torch.zeros(13, 14, device=device)
+        for i, j in enumerate((0, 3, 6, 10)):
+            self.joint_mask[i, j : j + (3 if i < 2 else 4)] = 1
+            self.joint_mask[i + 4, j : j + 3] = 1
+            self.joint_mask[i + 8, j : j + 2] = 1
+        self.home = torch.tensor(robot.QPOS0[7:], device=device, dtype=torch.float32)
+        self.scale = torch.tensor([0.20, 0.28, 0.32] * 4, device=device)
+        self.patch = self.features._rect((-0.1, 0.1, 5), (-0.1, 0.1, 5), device)
+        self.nominal = torch.tensor(
+            [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
+        )
+        self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
+        self.footprint = self.features.foot_grid[None].expand(4, -1, -1).clone()
+        self.footprint[:2] *= 0.72
+        self.footprint[2:, :, 0] *= 1.8
+        self.footprint[2:, :, 1] *= 0.6
+        # Candidate safety is precomputed once for this static heightmap.
+        self.candidates = self.features._rect((-0.09, 0.09, 7), (-0.075, 0.075, 7), device)
+
+    def advance(self, phase):
+        return (phase + DT * self.gait.hz) % 1.0
+
+    def targets(self, phase, action):
+        return self.gait.reference(phase) + self.scale * action
+
+    def feet(self, S):
+        return robot.feet(S[0], S[1], S[4])
+
+    def wm_inputs(self, S):
+        p, R, _, _, q, _ = S
+        fp, cp, org, ax = robot.kinematics(p, R, q)
+        tf, _, _, _, _, geo = self.features.wm_features(p, R, fp, cp)
+        # Replace the two spherical rear proxies with finite-width cylinder
+        # support points in the direction returned by ETH's terrain field.
+        axis = ax[..., [9, 13], :]
+        normal = geo["n"][..., 2:4, :]
+        along = (axis * normal).sum(-1, keepdim=True)
+        radial = normal - along * axis
+        ray = 0.07 * torch.nn.functional.normalize(radial, dim=-1) + 0.015 * along.sign() * axis
+        centers = fp[..., 2:, :] + fp.new_tensor([0.0, 0.0, 0.07])
+        extent = (ray * normal).sum(-1)
+        phi = geo["phi"]
+        x = geo["x"]
+        return tf, dict(
+            geo,
+            org=org,
+            ax=ax,
+            phi=torch.cat((phi[..., :2], phi[..., 2:4] + 0.07 - extent, phi[..., 4:]), -1),
+            x=torch.cat((x[..., :2, :], centers - ray, x[..., 4:, :]), -2),
+        )
+
+    def terrain(self, S):
+        return self.wm_inputs(S)[0]
+
+    def critic_scan(self, S):
+        return self.features.critic_scan(S[0], S[1])
+
+    def proprio(self, S, prev, phase):
+        p, R, v, w, q, qd = S
+        Rt = R.transpose(-1, -2)
+        angle = phase * (2 * math.pi)
+        cmd = torch.stack((self.gait.speed - v[..., 0], -p[..., 1], -R[..., 1, 0]), -1)
+        # No commands to the wheels. Wrap absolute travel angles for proprioception.
+        dq = q - self.home
+        return torch.cat(
+            (
+                (Rt @ v[..., None]).squeeze(-1),
+                0.2 * (Rt @ w[..., None]).squeeze(-1),
+                -R[..., 2, :],
+                dq.sin(),
+                0.05 * qd,
+                prev,
+                angle.sin()[..., None],
+                angle.cos()[..., None],
+                cmd,
+            ),
+            -1,
+        )
+
+    def scan(self, S, offsets):
+        # 4 x 5 x 5 yaw-aligned FPM scans, as in tgi_anymal/mdp/interface.py.
+        p, R = S[:2]
+        xy = self.feet(S)[..., :2] + offsets
+        pts = xy.unsqueeze(-2) + (self.patch @ yaw_mat(R)[..., :2, :2].transpose(-1, -2)).unsqueeze(-3)
+        h = self.hm.query(pts)
+        return (p[..., 2, None, None] - h - 0.4).clamp(-1.0, 1.0).flatten(-2)
+
+    @torch.no_grad()
+    def safe_target(self, p, R):
+        rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
+        nominal = p[..., None, :2] + self.nominal @ rot
+        candidates = nominal.unsqueeze(-2) + (self.candidates @ rot).unsqueeze(-3)
+        # Choose near the nominal reach, strongly preferring flat free space.
+        score = self.hm.query_support(candidates) - 28 * self.candidates.square().sum(-1)
+        legal = ~self.toy_footprint.contains(candidates)
+        valid = legal.any(-1)
+        i = score.masked_fill(~legal, -torch.inf).argmax(-1, keepdim=True)
+        selected = candidates.gather(-2, i[..., None].expand(*i.shape, 2)).squeeze(-2)
+        # NaN is deliberately invalid, not an arbitrary candidate or world origin.
+        return selected.masked_fill(~valid[..., None], float("nan")), valid
+
+    def reward(self, S, S1, action, prev, phase, contact, next_contact):
+        p, R, v, w, q, qd = S1
+        fp = self.feet(S1)
+        foot_xy = fp[..., :2]
+        rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
+        footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
+        support = self.hm.query_support(footprint).mean(-1)
+        maxh = self.hm.query(footprint).amax(-1)
+        safe_xy, target_valid = self.safe_target(p, R)
+        safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
+        error = (foot_xy - safe_xy).norm(dim=-1)
+        stance, wave, _ = self.gait.clock(self.advance(phase))
+        c = next_contact.float()
+        rising = (1 - contact.float()) * c
+        td = (contact < 0.5) & (c >= 0.5)
+        hit = maxh > 0.006
+        bad = (td & (hit | (support < 0.35))).any(-1)
+        # The event gates BPTT. The soft losses also apply between discrete events.
+        sync = 1.0 - (c - stance.float()).abs().mean(-1)
+        step_clearance = (fp[..., 2] - wave * (self.gait.lift + maxh * 0.55)).abs().mean(-1)
+        touchdown = (rising * (1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0)).sum(-1)
+        risk = (c * (1.0 - support)).mean(-1)
+        motion = torch.exp(
+            -((v[..., 0] - self.gait.speed) / 0.23).square() - (v[..., 1] / 0.25).square()
+        )
+        posture = (1.0 - R[..., 2, 2]).clamp_min(0.0) + 6.0 * (p[..., 2] - 0.37).square()
+        reward = (
+            1.4 * motion
+            + 0.9 * sync
+            + 1.6 * touchdown
+            - 2.8 * risk
+            - 7.0 * step_clearance
+            - 2.5 * posture
+            - 0.035 * w.square().sum(-1)
+            - 0.1 * action.square().mean(-1)
+            - 0.08 * (action - prev).square().mean(-1)
+            - 1.5 * p[..., 1].square()
+            + 0.35 * R[..., 0, 0]
+            + 2.0 * (p[..., 0] - S[0][..., 0])
+        )
+        fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
+        outside = (p[..., 1].abs() > HALF_WIDTH - 0.14) | (p[..., 0] < -0.3)
+        goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
+        done = fall | outside | goal
+        reward = reward - 8.0 * (fall | outside).float() + 10.0 * goal.float()
+        return (
+            reward,
+            done,
+            bad,
+            dict(
+                touchdown=td,
+                error=error,
+                target_valid=target_valid,
+                unsafe=hit,
+                fall=fall,
+                goal=goal,
+                outside=outside,
+                sync=sync,
+                support=support,
+            ),
+        )

@@ -1,0 +1,173 @@
+"""Read-only diagnostics of the actual action and its matching mjlab transition."""
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+import warp as wp
+
+from qyro_t1.contacts import ToyContacts
+from t1 import robot
+from t1.eth.rotations import yaw_mat
+from t1.sim import Simulator
+from t1.task import Task
+
+BODIES = (
+    "FL-foot",
+    "FR-foot",
+    "RL-wheel",
+    "RR-wheel",
+    *(f"{leg}-shank" for leg in robot.LEGS),
+    *(f"{leg}-thigh" for leg in robot.LEGS),
+    "base",
+)
+
+
+class PlayTask(Task):
+    """Tap the actual policy scan call, without running another FPM or choosing a reward target."""
+
+    def proprio(self, state, prev, phase):
+        self.observed = super().proprio(state, prev, phase)
+        return self.observed
+
+    def scan(self, state, offsets):
+        values = super().scan(state, offsets)
+        self.scan_values = values
+        # Offsets have already been rotated from yaw-local to world XY by Learner._scan.
+        xy = self.feet(state)[..., :2] + offsets
+        rotation = yaw_mat(state[1])[..., :2, :2].transpose(-1, -2)
+        points = xy.unsqueeze(-2) + (self.patch @ rotation).unsqueeze(-3)
+        self.scan_xyz = torch.cat((points, self.hm.query(points)[..., None]), -1)
+        return values
+
+
+class PlaySimulator(Simulator):
+    """For display only, locate each group's resultant using force-weighted contact positions."""
+
+    def __init__(self, task, kd, mixed_start=False, limit_n=None):
+        self.limit_n = limit_n
+        self.toy_contacts = None
+        super().__init__(task, 1, "cpu", kd, mixed_start=mixed_start)
+        self.positions = wp.to_torch(self.sim.wp_data.contact.pos)
+        self.weighted = torch.zeros(13, 4)
+
+    def forces(self):
+        result = super().forces()
+        if self.toy_contacts is not None:
+            self.substep += 1
+            pairs = self.groups[self.geom.long().clamp(0, len(self.groups) - 1)]
+            self.toy_contacts.sample(
+                self.substep, pairs, self.world, self.ids < self.count[0], self.wrench[:, :3]
+            )
+        n = int(self.count[0])
+        if n:
+            pair = self.groups[self.geom[:n].long()]
+            use = (pair[:, 0] < 0) ^ (pair[:, 1] < 0)
+            indices = pair[use].amax(-1)
+            f = self.wrench[:n, :3][use].norm(dim=-1, keepdim=True)
+            self.weighted.index_add_(0, indices, torch.cat((self.positions[:n][use] * f, f), -1))
+        return result
+
+    def step(self, action):
+        self.weighted.zero_()
+        self.substep = 0
+        if self.limit_n is not None:
+            self.toy_contacts = ToyContacts(1, self.device, self.limit_n)
+        row, info = super().step(action)
+        if self.toy_contacts is not None:
+            old = row["done"]
+            row["reward"], row["done"] = self.toy_contacts.terminate(row["reward"], old, info)
+            if bool((row["done"] & ~old).any()):
+                self.reset()
+        return row, info
+
+
+def array(tensor):
+    return tensor[0].detach().cpu().numpy().copy()
+
+
+@dataclass
+class Frame:
+    # World coordinates. The FPM output is XY only. Z comes from the height query.
+    obs: np.ndarray
+    scan: np.ndarray | None
+    xyz: np.ndarray | None
+    centers: np.ndarray
+    axes: np.ndarray
+    point: np.ndarray
+    gap: np.ndarray
+    predicted: np.ndarray | None
+    load: np.ndarray | None
+    predicted_state: tuple | None
+    measured: np.ndarray | None = None
+    measured_point: np.ndarray | None = None
+    errors: np.ndarray | None = None
+
+    @property
+    def fpm(self):
+        return None if self.xyz is None else self.xyz[:, 12]
+
+    def finish(self, env, row):
+        # Match s_t,a_t to the *same* training targets as the supervised world model.
+        self.measured = array(row["forces"])
+        mass = env.weighted[:, 3:].numpy()
+        self.measured_point = np.where(
+            mass > 1e-7, env.weighted[:, :3].numpy() / np.maximum(mass, 1e-7), self.point
+        )
+        if self.predicted_state is not None:
+            self.errors = np.array(
+                [(self.predicted_state[k] - row["next_s"][k]).norm().item() for k in (0, 2, 3)]
+            )
+
+    def report(self):
+        return dict(
+            proprio=self.obs.tolist(),
+            fpm_xyz_m=None if self.fpm is None else self.fpm.tolist(),
+            scan_xyz_m=None if self.xyz is None else self.xyz.tolist(),
+            scan_input=None if self.scan is None else self.scan.tolist(),
+            bodies=list(BODIES),
+            wm_force_N=None if self.predicted is None else self.predicted.tolist(),
+            mj_force_N=None if self.measured is None else self.measured.tolist(),
+            wm_contact_xyz_m=self.point.tolist(),
+            mj_force_centroid_m=None
+            if self.measured_point is None
+            else self.measured_point.tolist(),
+            wm_load=None if self.load is None else self.load.tolist(),
+            next_state_errors_m_mps_radps=None if self.errors is None else self.errors.tolist(),
+        )
+
+
+@torch.no_grad()
+def predict(env, model, state):
+    """Make one actual decision and a separate feed-forward physics prediction."""
+    task = env.task
+    xyz = scan = force = load = successor = None
+    if model is None:
+        task.proprio(state, env.prev, env.phase)
+        action = torch.zeros_like(env.prev)
+    else:
+        action = model.act(state, env.prev, env.phase)
+        xyz = array(task.scan_xyz)
+        scan = array(task.scan_values).reshape(4, 5, 5)
+    terrain, geo = task.wm_inputs(state)
+    if model is not None:
+        successor, _, f, prob = model.wm.step_full(
+            state, terrain, action.clamp(-1, 1), env.prev, env.phase, geo
+        )
+        force, load = array(f), array(prob)
+    foot, body, _, axes = robot.kinematics(state[0], state[1], state[4])
+    centers = array(foot)
+    centers[:, 2] += np.array(robot.RADII)
+    frame = Frame(
+        array(task.observed),
+        scan,
+        xyz,
+        np.vstack([centers, array(body)]),
+        array(axes)[[9, 13]],
+        array(geo["x"]),
+        array(geo["phi"]),
+        force,
+        load,
+        successor,
+    )
+    return action, frame

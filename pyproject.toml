@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qyro-t1-foothold"
+version = "0.1.0"
+description = "QYRO T1 quadruped foothold placement with TGI on mjlab"
+requires-python = ">=3.12"
+dependencies = ["mjlab==1.4.0", "scipy", "torch>=2.9"]
+
+[project.entry-points."mjlab.tasks"]
+qyro_t1 = "qyro_t1.registry"
+
+[tool.setuptools]
+packages = ["qyro_t1", "t1", "t1.eth", "assets", "tools"]
+
+[tool.setuptools.package-data]
+assets = ["t1.xml", "README.md"]
+"t1.eth" = ["LICENSE", "PROVENANCE.md"]

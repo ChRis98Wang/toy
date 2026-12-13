@@ -1,0 +1,117 @@
+"""mjlab train/play interface for the four-network TGI learner."""
+
+import json
+from pathlib import Path
+import time
+
+import torch
+
+from t1.domain import pack_checkpoint, write_manifest
+
+
+class TgiRunner:
+    def __init__(self, env, agent_cfg, log_dir=None, device="cpu"):
+        self.env, self.cfg = env, agent_cfg
+        self.legs = env.unwrapped.action_manager.get_term("legs")
+        self.agent = self.legs.agent
+        self.out = Path(log_dir) if log_dir is not None else None
+        self.iteration = 0
+        if torch.device(device).type != self.agent.device.type:
+            raise ValueError("Runner and simulation must share a device")
+
+    def add_git_repo_to_log(self, path):
+        # mjlab calls this even for a source ZIP. Checkpoints use t1.train.source_hash.
+        pass
+
+    def load(self, path, **kwargs):
+        from t1.train import load
+
+        ck = load(path)
+        if ck["wheel_kd"] != self.legs.kd or ck["hidden"] != 128:
+            raise ValueError("Registered task requires kd=0.5 and 128 hidden units")
+        for key in ("frequency", "duty", "speed", "lift"):
+            if ck["task"][key] != self.legs.settings[key]:
+                raise ValueError(f"Incompatible gait setting: {key}")
+        self.agent.load_state_dict(ck["learner"])
+        self.iteration = ck["iteration"]
+        print(
+            f"TGI iteration {self.iteration}, trained with {ck['task']['toys']} toys, "
+            f"active course {self.legs.settings['toys']} toys"
+        )
+
+    def get_inference_policy(self, device=None):
+        from t1.learner import PROPRIO_DIM
+
+        @torch.no_grad()
+        def policy(obs):
+            x = obs["actor"]
+            return self.agent.policy(x[..., :PROPRIO_DIM], x[..., PROPRIO_DIM:])
+
+        return policy
+
+    def learn(self, num_learning_iterations, init_at_random_ep_len=False):
+        from t1.train import save, source_hash, stack, statistics
+
+        if self.out is None:
+            raise ValueError("Training requires a log directory")
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.env.reset()
+        term = self.legs
+        write_manifest(self.out, self.env.unwrapped, term.cfg.dr_profile, term.settings["seed"], term.settings["toys"])
+        digest = source_hash()
+        device = self.agent.device
+        for index in range(num_learning_iterations):
+            begin = time.monotonic()
+            rows, infos = [], []
+            for _ in range(self.cfg["num_steps_per_env"]):
+                action = self.agent.act(term.state(), term.prev, term.phase)
+                self.env.step(action + 0.075 * torch.randn_like(action))
+                rows.append(term.transition)
+                infos.append(term.info)
+            batch = stack(rows)
+            info = stack(infos)
+            metrics = statistics(term.task, batch, info)
+            if term.cfg.limit_n is not None:
+                metrics.update(
+                    toy_limit_n=term.cfg.limit_n,
+                    toy_terminations=int(info["toy_termination"].sum()),
+                    max_toy_force_n=float(info["peak_toy_force_n"].max()),
+                )
+            losses = self.agent.update(batch)
+            self.iteration += 1
+            record = dict(
+                iteration=self.iteration,
+                steps=term.n * len(rows),
+                source=digest,
+                elapsed_s=round(time.monotonic() - begin, 3),
+                runner="mjlab-manager",
+                **metrics,
+                **losses,
+            )
+            line = json.dumps(record, allow_nan=False)
+            print(line, flush=True)
+            with (self.out / "metrics.jsonl").open("a") as f:
+                f.write(line + "\n")
+            if (
+                self.iteration % self.cfg["save_interval"] == 0
+                or index + 1 == num_learning_iterations
+            ):
+                save(
+                    self.out,
+                    dict(
+                        **pack_checkpoint(term.cfg.dr_profile),
+                        format="qyro_t1_tgi_v1",
+                        task=term.settings,
+                        toy_limit_n=term.cfg.limit_n,
+                        learner=self.agent.state_dict(),
+                        hidden=128,
+                        iteration=self.iteration,
+                        wheel_kd=term.kd,
+                        rng=torch.get_rng_state(),
+                        cuda_rng=torch.cuda.get_rng_state(device)
+                        if device.type == "cuda"
+                        else None,
+                        source=digest,
+                        record=record,
+                    ),
+                )
