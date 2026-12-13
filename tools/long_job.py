@@ -120,6 +120,29 @@ def t1_launch():
         tmp.write_text(json.dumps(dict(status=phase, parts=[], start=0, error=error)))
         tmp.replace(status)
     mark("setup")
+    # The notebook should report real work between the larger, immutable snapshots.
+    # Keep the full log on the VM. Only pass short, non-sensitive metrics to the CLI.
+    done = threading.Event()
+    def report_progress():
+        metrics = path / "metrics.jsonl"
+        worker_log = Path("/content/t1-worker.log")
+        while not done.wait(20):
+            try:
+                elapsed = round(remaining - (end - time.monotonic()))
+                if metrics.is_file() and metrics.stat().st_size:
+                    with metrics.open("rb") as stream:
+                        stream.seek(max(0, metrics.stat().st_size - 65536))
+                        row = json.loads(stream.readlines()[-1])
+                    print("T1 progress", elapsed, "s", dict((k, row.get(k)) for k in
+                          ("iteration", "stage", "dr_profile", "reward", "toy_terminations")), flush=True)
+                else:
+                    gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,utilization.gpu",
+                                          "--format=csv,noheader"], capture_output=True, text=True, timeout=5)
+                    print("T1 initialization", elapsed, "s", gpu.stdout.strip(),
+                          "worker log bytes", worker_log.stat().st_size, flush=True)
+            except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+                continue
+    threading.Thread(target=report_progress, daemon=True).start()
     backup = None
     if {bool(drive)!r}:
         import sys
@@ -147,6 +170,7 @@ def t1_launch():
             mark("error", str(exc))
         raise
     finally:
+        done.set()
         if backup is not None and Path("/content/drive/MyDrive").is_dir():
             try:
                 backup.wait(timeout=42)
