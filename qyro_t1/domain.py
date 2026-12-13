@@ -1,11 +1,22 @@
-"""mjlab event for effective Toy contact material variation."""
+"""mjlab reset events for the T1 dynamics and toy contact profiles."""
 
 import random
 
 import torch
-from mjlab.managers.event_manager import EventTermCfg, requires_model_fields
+from mjlab.managers.event_manager import EventTermCfg, RecomputeLevel, requires_model_fields
 
 from t1.domain import PROFILES, sub_seed
+from t1.dynamics import MODEL_FIELDS, EpisodeDynamics
+
+
+@requires_model_fields(*MODEL_FIELDS, recompute=RecomputeLevel.set_const)
+def episode_dynamics(env, env_ids, *, seed, paired):
+    legs = env.action_manager.get_term("legs")
+    if legs.dynamics is None:
+        legs.dynamics = EpisodeDynamics(
+            env.sim, seed=seed, paired=paired, episode_ticks=env.max_episode_length * env.cfg.decimation
+        )
+    legs.dynamics.reset(env_ids)
 
 
 @requires_model_fields("geom_friction")
@@ -32,6 +43,12 @@ def tangential_contact(env, env_ids, *, profile, seed, paired):
 def events(profile, seed, play):
     if profile == "off":
         return {}
+    if profile == "dynamics":
+        return {
+            "t1_dynamics": EventTermCfg(
+                func=episode_dynamics, mode="reset", params={"seed": seed, "paired": play}
+            )
+        }
     return {
         "toy_tangential_contact": EventTermCfg(
             func=tangential_contact,

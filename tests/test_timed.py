@@ -23,6 +23,16 @@ def test_curriculum():
     compile(long_job.remote_code(1800, "0" * 64), "remote", "exec")
 
 
+def test_remote_dynamics_command():
+    code = long_job.remote_code(1800, None, strict=True, dr_profile="dynamics")
+    compile(code, "remote", "exec")
+    assert "tools.strict_timed" in code and '"--dr-profile", \'dynamics\'' in code
+    with pytest.raises(ValueError):
+        long_job.remote_code(1800, None, dr_profile="dynamics")
+    with pytest.raises(ValueError):
+        long_job.remote_code(1800, None, strict=True, dr_profile="holdout")
+
+
 def test_transfer(tmp_path, monkeypatch):
     source, drive, local = (tmp_path / s for s in ("vm", "drive", "local"))
     for path in (source, drive, local):
@@ -40,6 +50,8 @@ def test_transfer(tmp_path, monkeypatch):
         with (source / "metrics.jsonl").open("a") as out:
             out.write(json.dumps(record) + "\n")
         (source / "latest.pt").write_bytes(str(it).encode())
+        if it == 42:
+            (source / "dr_resolved.json").write_text(json.dumps({"profiles": [{"profile": "dynamics"}]}))
         pub.publish(record, final=it == 42)
         if it == 42:
             part = source / "part-0001.zip"
@@ -56,5 +68,5 @@ def test_transfer(tmp_path, monkeypatch):
         assert mirror(source, drive, status) == long_job.sync(local)
         assert status["through"] == it
     for dst in (drive, local):
-        for f in ("latest.pt", "metrics.jsonl"):
+        for f in ("latest.pt", "metrics.jsonl", "dr_resolved.json"):
             assert (dst / f).read_bytes() == (source / f).read_bytes()

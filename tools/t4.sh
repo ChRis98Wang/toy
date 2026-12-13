@@ -5,11 +5,16 @@ cd "$(dirname "$0")/.."
 run=training
 case "${1:-}" in
   --resume) run=resume; shift; test -s runs/latest.pt || { echo 'Missing runs/latest.pt' >&2; exit 2; } ;;
-  --help|-h) echo "bash tools/t4.sh [--resume] [--num-envs 64 --rollout 40 --iters 32]"; exit 0 ;;
+  --help|-h) echo "bash tools/t4.sh [--resume] [--include-mjcf] [--num-envs 64 --rollout 40 --iters 32]"; exit 0 ;;
 esac
+snapshot=()
+if [[ ${1:-} == --include-mjcf ]]; then snapshot=(--include-mjcf); shift; fi
 if ! command -v colab >/dev/null; then echo 'Install with uv tool install google-colab-cli' >&2; exit 2; fi
 flow() { python3 tools/colab.py "$@"; }
-flow pack >/dev/null
+if ! flow pack "${snapshot[@]}" | grep -Fx 'assets/t1.xml' >/dev/null; then
+  echo 'Missing training XML. Use --include-mjcf for an authorized Colab run.' >&2
+  exit 2
+fi
 flow start --gpu T4
 cleanup() {
   local status=$?
@@ -21,7 +26,7 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-flow push
+flow push "${snapshot[@]}"
 flow setup
 if [[ $run == resume ]]; then
   flow resume "$@"

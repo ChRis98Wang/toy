@@ -19,14 +19,15 @@ PROFILES = {
     "pilot": Profile((0.93, 1.00), (0.97, 1.03), (0.90, 1.10)),
     "holdout": Profile((0.85, 0.92), (1.04, 1.07), (0.80, 0.89)),
 }
-TRAIN_PROFILES = ("off", "pilot")
-EVAL_PROFILES = ("off", *PROFILES)
+TRAIN_PROFILES = ("off", "pilot", "dynamics")
+EVAL_PROFILES = ("off", *PROFILES, "dynamics")
 DR_VERSION = 1
+DYNAMICS_VERSION = 2
 
 
-def sub_seed(seed, domain):
+def sub_seed(seed, domain, *, version=DR_VERSION):
     return int.from_bytes(
-        hashlib.blake2b(f"toy-dr-v{DR_VERSION}:{seed}:{domain}".encode(), digest_size=8).digest(),
+        hashlib.blake2b(f"toy-dr-v{version}:{seed}:{domain}".encode(), digest_size=8).digest(),
         "big",
     ) % (2**63)
 
@@ -41,7 +42,7 @@ def add_option(parser, *, evaluation=False):
 
 
 def compile_robot(root, name, seed):
-    if name == "off":
+    if name in ("off", "dynamics"):
         return
     rng = random.Random(sub_seed(seed, "density"))
     for inertial in root.iter("inertial"):
@@ -52,6 +53,8 @@ def compile_robot(root, name, seed):
 
 
 def checkpoint_config(name):
+    if name == "dynamics":
+        return {"profile": name, "version": DYNAMICS_VERSION}
     return None if name == "off" else {"profile": name, "version": DR_VERSION}
 
 
@@ -68,15 +71,13 @@ def check_checkpoint(checkpoint, name):
 def manifest(env, name, seed, toys, *, evaluation=False, stage=None):
     legs = env.action_manager.get_term("legs")
     native = env.sim.mj_model
-    tangential = env.sim.model.geom_friction[..., 0].detach().cpu()
+    tangential = env.sim.model.geom_friction[:4, :, 0].detach().cpu()
     # The vector can be expanded per lane by the event. Use representative named geoms.
     ids = {
         n: next((i for i in range(native.ngeom) if native.geom(i).name.rsplit("/", 1)[-1] == n), None)
         for n in ("floor", "toy_000", "foot_FL", "foot_RL")
     }
-    profile = PROFILES[name]
-    sample = lambda i: tangential[..., i].reshape(-1).tolist()[:4]
-    return {
+    data = {
         **checkpoint_config(name),
         "task": "Toy T1 strict",
         "asset_sha256": hashlib.sha256(
@@ -90,15 +91,23 @@ def manifest(env, name, seed, toys, *, evaluation=False, stage=None):
         "control_hz": 1 / env.step_dt,
         "physics_hz": 1 / env.physics_dt,
         "ranges_are": "engineering simulation pilot; not calibrated to hardware",
+        "geometry_sha256": hashlib.sha256(repr(legs.task.toys).encode()).hexdigest(),
+        "tangential_friction_readback_first_lanes": {
+            k: tangential[..., i].reshape(-1).tolist() for k, i in ids.items() if i is not None
+        },
+    }
+    if name == "dynamics":
+        return {**data, **legs.dynamics.report()}
+    profile = PROFILES[name]
+    return {
+        **data,
         "domains": {
             "toy_size_scale": {"bounds": profile.toy_scale, "units": "multiplier", "sample": "uniform per toy and compiled course"},
             "link_density_scale": {"bounds": profile.density_scale, "units": "multiplier", "sample": "uniform per link and compiled course; mass and inertia scale together"},
             "tangential_friction_scale": {"bounds": profile.tangential_scale, "units": "multiplier", "sample": "seeded shared at evaluation startup" if evaluation else "uniform per environment reset; common scale for collision geoms"},
         },
-        "geometry_sha256": hashlib.sha256(repr(legs.task.toys).encode()).hexdigest(),
         "body_mass_kg": native.body_mass.tolist(),
         "body_principal_inertia_kg_m2": native.body_inertia.tolist(),
-        "tangential_friction_readback_first_lanes": {k: sample(i) for k, i in ids.items() if i is not None},
         "unmodeled": ["physical depth/ToF", "actuator uncertainty", "restitution", "push disturbances", "additional initial-state noise"],
     }
 

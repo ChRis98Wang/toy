@@ -1,6 +1,6 @@
 # QYRO T1 精准落足实验交接
 
-在 Linux x86_64 上进入此仓库。先按 [AGENTS.md](AGENTS.md) 安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
+在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
 
 ## 1　安装与检查
 
@@ -21,6 +21,8 @@ bash tools/local.sh test
 
 ## 2　选择权重及回放
 
+如有单独提供的 strict 基线，可用 `./play.sh --checkpoint runs/strict-current/latest.pt --training-scene --once`。在原命令后加 `--dr-profile dynamics` 即可用动力学扰动测试旧策略。
+
 ```bash
 ./play.sh --checkpoint runs/current/latest.pt --limit-n 0.5 --seed 101 --paused --body FL-shank
 ./play.sh --checkpoint runs/latest.pt --limit-n 0.5 --seed 101 --once
@@ -32,7 +34,7 @@ bash tools/local.sh test
 
 ## 3　从头训练与评测
 
-先用下面命令在 CPU 上检查流程。每次使用新的输出目录，避免覆盖存档。没有传入 `--resume` 就从随机初始化开始。
+[逐回合动力学随机化](DOMAIN_RANDOMIZATION.md)在 strict 训练、评估和回放时都使用 `--dr-profile dynamics`。省略则保持名义物理参数。先用下面命令在 CPU 上检查流程。每次使用新的输出目录，避免覆盖存档。没有传入 `--resume` 就从随机初始化开始。
 
 ```bash
 .venv/bin/python -m tools.strict train --device cpu --toys 16 --num-envs 4 --rollout 8 --iters 1 --out runs/check-cpu
@@ -59,11 +61,11 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 
 公司 GPU 使用 [AGENTS.md](AGENTS.md) 中的本地命令，不需要 Colab。若另外获批使用 Colab，仍不要提交 `runs/`、本地资产、授权文件或虚拟环境。
 
-下列命令会分配计费 T4，需要 Linux 用户级 systemd。只在确认资源预算后运行。首个终端运行训练和下载管理器，第二个终端在会话创建后挂载自己的 Drive。首次在发行包内启动前，如有随包的严格快照，请先按下方命令保留。
+下列命令会分配计费 T4，需要 Linux 用户级 systemd。`--include-mjcf` 显式将训练必需的本地 `assets/t1.xml` 附加到临时 Colab 传输包。请先确认该模型可用于个人 Colab。只在确认资源预算后运行。首个终端运行训练和下载管理器，第二个终端在会话创建后挂载自己的 Drive。首次在发行包内启动前，如有随包的严格快照，请先按下方命令保留。
 
 ```bash
 if [ -d runs/strict-current ] && [ ! -L runs/strict-current ]; then mv -n runs/strict-current runs/strict-snapshot; fi
-python3 -m tools.long_job --strict --hours 24 --drive-backup
+python3 -m tools.long_job --strict --hours 24 --drive-backup --include-mjcf --dr-profile dynamics
 ```
 
 ```bash

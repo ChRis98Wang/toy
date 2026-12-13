@@ -55,7 +55,7 @@ def layout(seed=7, count=112, dr_profile="off"):
         if kind == "cylinder":
             a = b = rng.uniform(0.023, 0.039)
         toys.append(Toy(kind, x, y, a, b, h, rng.choice(COLORS)))
-    if dr_profile != "off":
+    if dr_profile not in ("off", "dynamics"):
         size_rng = random.Random(sub_seed(seed, "toy-geometry"))
         for i, t in enumerate(toys):
             scale = size_rng.uniform(*PROFILES[dr_profile].toy_scale)
@@ -76,6 +76,8 @@ def scene_xml(robot, toys, *, dr_profile="off", seed=7):
         size="5 3 .1",
         rgba=".68 .73 .78 1",
         friction="1 .005 .0001",
+        # Make the sampled floor friction and solref take precedence over each foot.
+        priority="1" if dr_profile == "dynamics" else "0",
     )
     for i, t in enumerate(toys):
         size = {"box": (t.a, t.b, 0.5 * t.h), "cylinder": (t.a, 0.5 * t.h), "sphere": (t.a,)}[t.kind]

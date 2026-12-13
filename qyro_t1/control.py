@@ -25,6 +25,7 @@ class LegAction(ActionTerm):
         self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile)
         self.agent = Learner(self.task, self.device)
         self.n, self.sim = env.num_envs, env.sim
+        self.dynamics = None
         self.model, _ = create_model(self.task.toys, kd)
         # mjlab prefixes names with 'robot/'. Confirm indices before using the
         # unprefixed model to assign ground, toy and 13 robot contact groups.
@@ -135,6 +136,8 @@ class LegAction(ActionTerm):
         if self.substep:
             self.accum = self.accum + self.sample_forces()
         self.substep += 1
+        if self.dynamics is not None:
+            self.dynamics.apply(self.qpos[:, 3:7])
         self._entity.data.joint_pos_target[:, list(robot.ACTUATED_INDICES)] = self.target
 
     def finish_step(self):

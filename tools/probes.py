@@ -44,10 +44,13 @@ class PlayTask(Task):
 class PlaySimulator(Simulator):
     """For display only, locate each group's resultant using force-weighted contact positions."""
 
-    def __init__(self, task, kd, mixed_start=False, limit_n=None):
+    def __init__(self, task, kd, mixed_start=False, limit_n=None, *, dynamics_seed=None, steps=900):
         self.limit_n = limit_n
         self.toy_contacts = None
-        super().__init__(task, 1, "cpu", kd, mixed_start=mixed_start)
+        super().__init__(
+            task, 1, "cpu", kd, mixed_start=mixed_start, episode_steps=steps,
+            replay_dynamics_seed=dynamics_seed,
+        )
         self.positions = wp.to_torch(self.sim.wp_data.contact.pos)
         self.weighted = torch.zeros(13, 4)
 

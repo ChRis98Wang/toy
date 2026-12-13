@@ -6,10 +6,12 @@ import mujoco
 import mujoco_warp as mjw
 import torch
 import warp as wp
+from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.sim import Simulation, SimulationCfg, MujocoCfg
 
 from . import robot
 from .course import scene_xml
+from .dynamics import EpisodeDynamics
 from .eth.rotations import quat_to_mat
 
 LEGS = ("FL", "FR", "RL", "RR")
@@ -17,8 +19,10 @@ DT = 0.02
 SUBSTEPS = 5
 
 
-def create_model(toys, wheel_kd=0.5):
-    model = mujoco.MjModel.from_xml_string(scene_xml(robot.robot_xml(wheel_kd), toys))
+def create_model(toys, wheel_kd=0.5, *, dynamics=False):
+    model = mujoco.MjModel.from_xml_string(
+        scene_xml(robot.robot_xml(wheel_kd), toys, dr_profile="dynamics" if dynamics else "off")
+    )
     cfg = MujocoCfg(timestep=DT / SUBSTEPS, iterations=12, ls_iterations=8, ccd_iterations=32)
     cfg.apply(model)
     names = tuple(model.joint(int(j)).name for j in model.actuator_trnid[:, 0])
@@ -43,13 +47,23 @@ def contact_groups(m):
 
 
 class Simulator:
-    def __init__(self, task, num_envs, device, wheel_kd=0.5, episode_steps=900, mixed_start=False):
+    def __init__(
+        self, task, num_envs, device, wheel_kd=0.5, episode_steps=900, mixed_start=False,
+        *, replay_dynamics_seed=None,
+    ):
         self.task, self.n, self.device = task, num_envs, device
         self.max_steps = episode_steps
-        self.model, cfg = create_model(task.toys, wheel_kd)
+        self.model, cfg = create_model(task.toys, wheel_kd, dynamics=replay_dynamics_seed is not None)
         self.sim = Simulation(
             num_envs, SimulationCfg(mujoco=cfg, nconmax=64, njmax=256), model=self.model, device=device
         )
+        self.dynamics = None
+        if replay_dynamics_seed is not None:
+            if num_envs != 1:
+                raise ValueError("For batched dynamics use the registered mjlab task")
+            self.dynamics = EpisodeDynamics(
+                self.sim, seed=replay_dynamics_seed, paired=True, episode_ticks=episode_steps * SUBSTEPS
+            )
         self.steps = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.phase = torch.zeros(num_envs, device=device)
         self.prev = torch.zeros(num_envs, 12, device=device)
@@ -89,6 +103,9 @@ class Simulator:
 
     def reset(self, ids=None):
         self.sim.reset(ids)
+        if self.dynamics is not None:
+            self.dynamics.reset(torch.arange(self.n, device=self.device) if ids is None else ids)
+            self.sim.recompute_constants(RecomputeLevel.set_const)
         idx = slice(None) if ids is None else ids
         self.qpos[idx] = self.initial
         self.qvel[idx] = 0
@@ -132,6 +149,8 @@ class Simulator:
         self.ctrl[:] = self.task.targets(phase1, a).clamp(self.ctrl_lo, self.ctrl_hi)
         acc = 0.0
         for _ in range(SUBSTEPS):
+            if self.dynamics is not None:
+                self.dynamics.apply(self.qpos[:, 3:7])
             self.sim.step()
             acc = acc + self.forces()
         force = acc[..., :3] / SUBSTEPS

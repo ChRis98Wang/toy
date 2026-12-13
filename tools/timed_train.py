@@ -60,6 +60,8 @@ class Publisher:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2) as z:
             z.write(self.out / "latest.pt", "latest.pt")
             z.writestr("metrics.jsonl", rows)
+            if (self.out / "dr_resolved.json").is_file():
+                z.write(self.out / "dr_resolved.json", "dr_resolved.json")
         os.replace(tmp, target)
         digest = hashlib.sha256(target.read_bytes()).hexdigest()
         self.parts.append(dict(through=record["iteration"], sha256=digest))

@@ -12,6 +12,7 @@ import tempfile
 import time
 import zipfile
 
+from t1.domain import TRAIN_PROFILES, add_option
 from tools import colab
 from tools.timed_train import atomic_json
 
@@ -83,7 +84,9 @@ def release(endpoint, unit):
     return False
 
 
-def remote_code(seconds, sha, *, strict=False, drive=None, budget=86400):
+def remote_code(seconds, sha, *, strict=False, drive=None, budget=86400, dr_profile="off"):
+    if dr_profile not in TRAIN_PROFILES or (dr_profile != "off" and not strict):
+        raise ValueError("Training DR requires a supported --strict profile")
     # Executed in the normal Colab notebook kernel. Keep the training call in
     # the foreground, and give the machine its own deadline if the PC goes offline.
     return f"""
@@ -135,7 +138,7 @@ def t1_launch():
             if {bool(sha)!r}:
                 command.extend(["--resume", str(checkpoint)])
             if {strict!r}:
-                command.extend(["--budget", str({budget!r})])
+                command.extend(["--budget", str({budget!r}), "--dr-profile", {dr_profile!r}])
             status.unlink(missing_ok=True)
             subprocess.run(command, cwd={colab.PROJECT!r}, stdout=out, stderr=subprocess.STDOUT,
                            timeout=seconds + 45, check=True)
@@ -169,6 +172,7 @@ def install_part(folder, part, expected, previous):
     with zipfile.ZipFile(part) as archive:
         rows = archive.read("metrics.jsonl")
         weights = archive.read("latest.pt")
+        dr = archive.read("dr_resolved.json") if "dr_resolved.json" in archive.namelist() else None
     if not weights or not rows.endswith(b"\n"):
         raise ValueError("Incomplete snapshot")
     for line in rows.splitlines():
@@ -178,6 +182,10 @@ def install_part(folder, part, expected, previous):
         previous += 1
     if previous != expected["through"]:
         raise ValueError("Snapshot iteration mismatch")
+    if dr is not None:
+        manifest = part.parent / "dr_resolved.json"
+        manifest.write_bytes(dr)
+        manifest.replace(folder / manifest.name)
     archive_dir = folder / "checkpoints"
     archive_dir.mkdir(exist_ok=True)
     dest = archive_dir / f"iter-{previous:07d}.pt"
@@ -253,6 +261,9 @@ def watch(folder, process, endpoint, limit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_option(parser)
+    parser.add_argument("--include-mjcf", action="store_true",
+                        help="Include only the local training XML from ignored assets in this Colab transfer")
     parser.add_argument("--hours", type=float, required=True)
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument(
@@ -272,8 +283,14 @@ def main():
         "--deadline", type=float, help="Optional earlier UNIX time limit across retries"
     )
     args = parser.parse_args()
+    if args.dr_profile != "off" and not args.strict:
+        parser.error("--dr-profile requires --strict")
     if not GIT_DIR.is_dir():
         parser.error("Initialize a Git repository first. See START_HERE.md.")
+    if args.include_mjcf:
+        colab.training_xml()
+    elif b"assets/t1.xml" not in colab.git("ls-files", "-z", "--", "assets/t1.xml").split(b"\0"):
+        parser.error("The training XML is outside Git. Use --include-mjcf for an authorized Colab run.")
     maximum = 24 if args.strict else 10
     if not 0.5 <= args.hours <= maximum:
         parser.error(f"Use between 0.5 and {maximum} hours")
@@ -287,7 +304,7 @@ def main():
         raise FileExistsError(f"Preserve or move the previous archive at {link} first")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     folder = ROOT / "runs" / ("colab-" + stamp)
-    folder.mkdir()
+    folder.mkdir(parents=True)
     unit = "t1-release-" + stamp
     initial = folder / "initial.pt"
     sha = None
@@ -315,6 +332,7 @@ def main():
             timer=unit,
             state="setup",
             strict=args.strict,
+            dr_profile=args.dr_profile,
             budget=budget,
             drive=args.drive_backup,
         )
@@ -323,7 +341,7 @@ def main():
         pointer.symlink_to(folder.name)
         pointer.replace(link)
         log("Syncing source and installing GPU environment")
-        colab.push(False)
+        colab.push(False, include_mjcf=args.include_mjcf)
         if sha:
             colab.cli("upload", str(initial), "/content/t1-start.pt")
         seconds = int(limit - time.time())
@@ -334,6 +352,7 @@ def main():
             seconds,
             sha,
             strict=args.strict,
+            dr_profile=args.dr_profile,
             drive=folder.name if args.drive_backup else None,
             budget=budget,
         )

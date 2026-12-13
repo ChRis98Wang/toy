@@ -1,6 +1,8 @@
 # QYRO T1 在密集玩具间精准落足
 
-本地编辑和评测，Colab GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。**先读 [Agent 交接](AGENTS.md)；本仓库不含资产和权重。**
+本地编辑和评测，Colab GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。Git 仓库只含代码和说明。先按[本地资产说明](assets/README.md)放好模型，再按[安装指南](START_HERE.md)检查环境。
+
+逐回合动力学随机化使用 `--dr-profile dynamics`，覆盖训练、配对评估和本地回放。默认关闭。[参数范围与完整命令](DOMAIN_RANDOMIZATION.md)包括质量、惯量、质心、关节增益、地面接触和机身扰动。
 
 ## 本机交互仿真
 
@@ -67,19 +69,19 @@ FPM 使用以上 54 维。策略另接收 100 个相对高度，数值为机身�
 
 严格任务请使用 [交接与运行说明](START_HERE.md) 中的命令。
 
-先用 `git diff` 和 `git colab pack` 检查改动和上传文件。默认上传当前工作区，包括允许目录下尚未提交的新文件。工作区含敏感信息时先移走它们。项目用 [Google Colab CLI](https://github.com/googlecolab/google-colab-cli) 直接同步，本地 Git 独立管理版本，不需要公开代码或在 notebook 中保存 GitHub 令牌。使用 GitHub 私有仓库时仍然不要上传训练产物或授权文件。
+先用 `git diff` 和 `git colab pack --include-mjcf` 在本机检查改动和上传文件。只有在允许将简化训练模型传给个人 Colab 时才使用 `--include-mjcf`。这个选项仅附加本地 `assets/t1.xml`，Git 忽略规则保持不变。默认上传当前工作区，包括允许目录下尚未提交的新文件。工作区含敏感信息时先移走它们。项目用 [Google Colab CLI](https://github.com/googlecolab/google-colab-cli) 直接同步，本地 Git 独立管理版本，不需要公开代码或在 notebook 中保存 GitHub 令牌。使用 GitHub 私有仓库时仍然不要上传训练产物或授权文件。
 
 **下列启动命令会消耗账号算力。** 在本机保留终端运行。已有权重时，下面一条命令会申请独立 T4、上传工作区、安装依赖、从本机恢复并追加 32 轮、取回权重与日志、释放 T4。删除 `--resume` 可从头训练。
 
 ```bash
-./tools/t4.sh --resume --num-envs 64 --rollout 40 --iters 32 --save-every 8
+./tools/t4.sh --resume --include-mjcf --num-envs 64 --rollout 40 --iters 32 --save-every 8
 ```
 
 希望固定到某个 Git 版本，或在同一台 T4 上多次修改时，可以改用分步方式。两个流程选一个即可。
 
 ```bash
 git colab start --gpu T4
-git colab push HEAD
+git colab push HEAD --include-mjcf
 git colab setup
 git colab train --num-envs 64 --iters 32 --rollout 40 --save-every 8
 git colab pull --metrics

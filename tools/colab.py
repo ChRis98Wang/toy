@@ -86,11 +86,27 @@ def sources(head):
             continue  # Deletions in the worktree are reflected in the snapshot.
 
 
-def pack(destination, head=False):
+def training_xml():
+    path = ROOT / 'assets/t1.xml'
+    if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+        raise WorkflowError('Expected a regular local training file at assets/t1.xml')
+    return path.read_bytes()
+
+
+def snapshot_files(head, include_mjcf):
+    # One explicit exception for the transient Colab archive. Keep Git untouched.
+    if include_mjcf:
+        yield 'assets/t1.xml', 0o644, training_xml()
+    for entry in sources(head):
+        if not include_mjcf or entry[0] != 'assets/t1.xml':
+            yield entry
+
+
+def pack(destination, head=False, *, include_mjcf=False):
     names = []
     with destination.open('wb') as output, gzip.GzipFile(filename='', mode='wb', fileobj=output, mtime=0) as zipped:
         with tarfile.open(fileobj=zipped, mode='w') as archive:
-            for name, mode, contents in sources(head):
+            for name, mode, contents in snapshot_files(head, include_mjcf):
                 entry = tarfile.TarInfo(name)
                 entry.mode = 0o755 if mode & 0o111 else 0o644
                 entry.size = len(contents)
@@ -133,10 +149,10 @@ def session_change(command, gpu):
             raise WorkflowError((status.stderr or status.stdout).strip() or 'Colab status failed.')
 
 
-def push(head):
+def push(head, *, include_mjcf=False):
     with tempfile.TemporaryDirectory() as temp:
         archive = Path(temp) / 'source.tar.gz'
-        names = pack(archive, head)
+        names = pack(archive, head, include_mjcf=include_mjcf)
         expected = fingerprint(archive)
         remote = f'/content/{SESSION}-source-{uuid.uuid4().hex}.tar.gz'
         cli('upload', str(archive), remote)
@@ -295,6 +311,8 @@ def main(argv=None):
     pack_parser = commands.add_parser('pack', help='inspect a source snapshot locally')
     pack_parser.add_argument('source', nargs='?', choices=['HEAD'], help='use committed files only')
     pack_parser.add_argument('--output', type=Path, help='save a copy of the source archive')
+    for sub in (push_parser, pack_parser):
+        sub.add_argument('--include-mjcf', action='store_true', help='attach only the local training XML from ignored files')
     commands.add_parser('setup', help='install the remote environment')
     commands.add_parser('train', help='run training with the supplied arguments')
     commands.add_parser('eval', help='evaluate the latest checkpoint')
@@ -315,11 +333,11 @@ def main(argv=None):
     elif args.command == 'status':
         cli('status')
     elif args.command == 'push':
-        push(args.source == 'HEAD')
+        push(args.source == 'HEAD', include_mjcf=args.include_mjcf)
     elif args.command == 'pack':
         with tempfile.TemporaryDirectory() as temp:
             archive = Path(temp) / 'source.tar.gz'
-            print('\n'.join(pack(archive, args.source == 'HEAD')))
+            print('\n'.join(pack(archive, args.source == 'HEAD', include_mjcf=args.include_mjcf)))
             size, digest = fingerprint(archive)
             print(f'{size} bytes, sha256 {digest}')
             if args.output:

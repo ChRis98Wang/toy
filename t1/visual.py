@@ -11,8 +11,9 @@ from .robot import robot_xml
 
 
 def display_model(toys, kd=0.5):
-    # This checkout contains only primitives. Never send the user's mesh directory to Colab.
-    fallback = Path.home() / "supermimic_vibed/data/primebot-t1-urdf/meshes"
+    fallback = Path(__file__).resolve().parents[1] / "robot_source" / "meshes"
+    if not fallback.is_dir():
+        fallback = Path.home() / "supermimic_vibed/data/primebot-t1-urdf/meshes"
     meshes = Path(os.environ.get("T1_MESHDIR", fallback)).expanduser()
     root = ET.fromstring(scene_xml(robot_xml(kd), toys))
     root.find(".//geom[@name='floor']").set("size", "0 0 .1")

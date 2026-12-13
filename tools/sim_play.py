@@ -31,6 +31,8 @@ HELP = (
 
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dr-profile", choices=("off", "dynamics"), default="off",
+                   help="Use the paired dynamics sample from strict eval with the same seed and steps")
     p.add_argument("--limit-n", type=float, help="Terminate on toy contact above this force in N")
     p.add_argument("--checkpoint", type=Path, help="Default is the latest received Colab weights")
     p.add_argument(
@@ -215,7 +217,11 @@ def run(args):
     limit_n = args.limit_n
     if limit_n is None and ck:
         limit_n = ck.get("toy_limit_n")
-    env = PlaySimulator(task, kd, args.mixed_start, limit_n)
+    dynamics_seed = cfg["seed"] if args.dr_profile == "dynamics" else None
+    env = PlaySimulator(
+        task, kd, args.mixed_start, limit_n, dynamics_seed=dynamics_seed,
+        steps=args.steps if dynamics_seed is not None else 900,
+    )
     layers = Layers(args)
     learner = None
     tag = "Clock + IK"
@@ -224,6 +230,10 @@ def run(args):
         learner.load_state_dict(ck["learner"])
         tag = f"TGI iter {ck['iteration']}"
     title = f"T1   {tag}    {cfg['toys']} toys   seed {cfg['seed']}"
+    if env.dynamics is not None:
+        dr = env.dynamics
+        mu = dr.sim.model.geom_friction[0, dr.floor, 0].item()
+        title += f"   dynamics   mu {mu:.3f}   pulse {int(dr.start[0]) * dr.sim.mj_model.opt.timestep:.3f}s"
     if limit_n is not None:
         title += f"   toy stop > {limit_n:g} N"
     print(title, flush=True)

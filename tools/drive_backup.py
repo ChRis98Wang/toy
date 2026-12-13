@@ -39,6 +39,8 @@ def mirror(source, folder, status):
         n = len(parts) - 1
         with zipfile.ZipFile(source / f"part-{n:04d}.zip") as archive:
             weights = archive.read("latest.pt")
+            if "dr_resolved.json" in archive.namelist():
+                put(folder / "dr_resolved.json", archive.read("dr_resolved.json"))
         put(folder / "latest.pt", weights)
         state["latest_sha256"] = digest(weights)
         # Each immutable part includes the incremental log. Consolidate on the hour and at exit.

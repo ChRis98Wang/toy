@@ -11,6 +11,24 @@ import pytest
 from tools import colab
 
 
+def test_training_xml_is_an_explicit_single_file_exception(tmp_path, monkeypatch):
+    monkeypatch.setattr(colab, "ROOT", tmp_path)
+    colab.git("init", "-q")
+    (tmp_path / ".gitignore").write_text("/assets/\n/robot_source/\n/runs/\n")
+    (tmp_path / "README.md").write_text("test")
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets/mesh.STL").write_bytes(b"private")
+    xml = tmp_path / "assets/t1.xml"
+    xml.write_bytes(b"<mujoco/>")
+    paths = ["assets/t1.xml", "README.md"]
+    assert colab.pack(tmp_path / "normal.tgz") == ["README.md"]
+    assert colab.pack(tmp_path / "opt-in.tgz", include_mjcf=True) == paths
+    xml.unlink()
+    xml.symlink_to(tmp_path / "README.md")
+    with pytest.raises(colab.WorkflowError):
+        colab.pack(tmp_path / "link.tgz", include_mjcf=True)
+
+
 def test_pack_worktree_and_head(tmp_path, monkeypatch):
     monkeypatch.setattr(colab, "ROOT", tmp_path)
     colab.git("init", "-q")
@@ -71,6 +89,7 @@ def test_pull_validates_both_files_before_replacing(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("fail, expected, ok", [
     ("", "pack start push setup resume pull stop", True),
+    ("missing-xml", "pack", False),
     ("start", "pack start", False),
     ("setup", "pack start push setup stop", False),
     ("pull", "pack start push setup resume pull pull", False),
@@ -82,10 +101,16 @@ def test_wrapper_release(tmp_path, fail, expected, ok):
     (tmp_path / "runs/latest.pt").write_bytes(b"stub")
     shutil.copyfile(colab.ROOT / "tools/t4.sh", tmp_path / "tools/t4.sh")
     stub = tmp_path / "python3"
-    stub.write_text('#!/bin/bash\necho "$2" >> trace\n[[ "$2" != "$FAIL" ]]\n')
+    stub.write_text(
+        '#!/bin/bash\necho "$2" >> trace\n'
+        'if [[ "$2" == pack || "$2" == push ]]; then\n'
+        '  [[ "$3" == --include-mjcf ]] || exit 1\n'
+        '  [[ "$FAIL" == missing-xml ]] || echo assets/t1.xml\n'
+        'fi\n[[ "$2" != "$FAIL" ]]\n'
+    )
     stub.chmod(0o755)
     (tmp_path / "colab").symlink_to(stub)
-    result = subprocess.run(["bash", "tools/t4.sh", "--resume"], cwd=tmp_path,
+    result = subprocess.run(["bash", "tools/t4.sh", "--resume", "--include-mjcf"], cwd=tmp_path,
                             env=dict(os.environ, PATH=f"{tmp_path}:/usr/bin:/bin", FAIL=fail))
     assert (result.returncode == 0) == ok
     assert (tmp_path / "trace").read_text().split() == expected.split()

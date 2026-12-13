@@ -87,7 +87,7 @@ def train(args, pub, ck, deadline):
         if stage != current:
             if env is not None:
                 env.close()
-                del env, legs, teacher
+                env = legs = teacher = None
                 gc.collect()
             cfg = env_cfg(limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile)
             cfg.scene.num_envs = args.num_envs
@@ -143,6 +143,7 @@ def train(args, pub, ck, deadline):
             elapsed_s=round(now - start, 3),
             run_s=round(base + now - begin, 3),
             teacher_weight=agent.teacher_weight,
+            dr_profile=args.dr_profile,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
             max_toy_force_n=float(info["peak_toy_force_n"].max()),
