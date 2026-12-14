@@ -25,14 +25,34 @@ class Trot:
         self.stride = min(2.0 * speed * duty / frequency, 0.18)
         self.x = torch.tensor([0.0066, 0.0066, -0.0068, -0.0068], device=device) + self.center
 
-    def clock(self, phase):
+    def _leg_phase(self, phase):
         # A brief double support window surrounds each diagonal transfer.
-        u = (phase[..., None] + self.shifts - 0.5 * (self.duty - 0.5)) % 1.0
+        return (phase[..., None] + self.shifts - 0.5 * (self.duty - 0.5)) % 1.0
+
+    def clock(self, phase):
+        u = self._leg_phase(phase)
         t = (u / (1.0 - self.duty)).clamp(0.0, 1.0)
         stance = u >= 1.0 - self.duty
         wave = torch.sin(math.pi * t).square()
         progress = torch.where(stance, (1.0 - u) / self.duty, t * t * (3.0 - 2.0 * t))
         return stance, wave, progress
+
+    def contact_clock(self, phase):
+        """Soft stance and landing scores. The IK and binary clock stay unchanged."""
+        swing = 1.0 - self.duty
+        # Allow for leg tracking lag (~30 ms at nominal cadence). Rear wheels can
+        # touch early and front feet late. Keep both diagonal pairs half a cycle apart.
+        lag = min(0.03 * self.hz, 0.15 * swing)
+        u = self._leg_phase(phase - lag)
+        # Circular signed distance to the swing interval. Smooth both transfers
+        # across the wrap so that a one-step timing error has a small cost.
+        margin = ((u - swing / 2 + 0.5) % 1.0 - 0.5).abs() - swing / 2
+        width = min(0.10, swing / 3)
+        t = (0.5 + margin / (2 * width)).clamp(0.0, 1.0)
+        stance = t.square() * (3.0 - 2.0 * t)
+        error = (u - swing + 0.5) % 1.0 - 0.5
+        landing = torch.exp(-(error / min(0.15, swing / 2)).square())
+        return stance, landing
 
     def reference(self, phase):
         """Sagittal IK for a modest trot; the policy controls 12 residuals."""

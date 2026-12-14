@@ -128,3 +128,28 @@ def kinematics(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor):
     joint_origins = _to_world(origins[..., list(_JOINT_ROWS), :], p, R)
     joint_axes = axes[..., list(_JOINT_ROWS), :] @ R.transpose(-1, -2)
     return foot_points, collision_points, joint_origins, joint_axes.expand_as(joint_origins)
+
+
+def toy_probes(p, R, q):
+    """Spheres for a differentiable proximity cost only, separate from solver contacts."""
+    fp, cp, org, axes = kinematics(p, R, q)
+    up = fp.new_tensor((0.0, 0.0, 1.0))
+    front = fp[..., :2, :] + RADII[0] * up
+    # Sample the distal end as well as the middle of each foreleg cylinder.
+    shank = cp[..., :2, :]
+    distal = shank + 0.05 * torch.nn.functional.normalize(shank - org[..., [2, 5], :], dim=-1)
+    # Wheel width is much smaller than diameter. A single 70 mm sphere would
+    # spuriously close narrow lateral gaps. Sample the lower arc in the wheel plane.
+    axle = axes[..., list(WHEEL_INDICES), :]
+    along = torch.nn.functional.normalize(torch.linalg.cross(axle, up.expand_as(axle)), dim=-1)
+    down = torch.linalg.cross(axle, along)
+    angles = fp.new_tensor((-math.pi / 2, -math.pi / 4, 0, math.pi / 4, math.pi / 2))
+    arc = angles.sin()[:, None] * along.unsqueeze(-2) + angles.cos()[:, None] * down.unsqueeze(-2)
+    centers = fp[..., 2:, :] + RADII[2] * up
+    rim = centers.unsqueeze(-2) + (RADII[2] - 0.015) * arc
+    # The second rear shin collider is inboard of the wheel joint origin.
+    inward = fp.new_tensor([[-_ANKLE_OFFSETS[2][1] - 0.015], [-_ANKLE_OFFSETS[3][1] + 0.015]])
+    hub = org[..., list(WHEEL_INDICES), :] + inward * axle
+    probes = torch.cat((front, shank, distal, hub, rim.flatten(-3, -2)), dim=-2)
+    radii = fp.new_tensor([RADII[0]] * 2 + [0.030] * 4 + [0.040] * 2 + [0.015] * 10)
+    return fp, probes, radii

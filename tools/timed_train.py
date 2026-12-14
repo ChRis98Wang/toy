@@ -102,7 +102,7 @@ def train(args, publisher, ck, deadline):
                 gc.collect()
                 if device.startswith("cuda"):
                     torch.cuda.empty_cache()
-            task = Task(device, **cfg)
+            task = Task(device, **cfg, reward_profile="legacy")
             try:
                 env = Simulator(task, args.num_envs, device, ck["wheel_kd"], mixed_start=bool(toys))
             except RuntimeError as exc:

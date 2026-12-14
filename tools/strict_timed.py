@@ -15,6 +15,7 @@ from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.learner import Learner
+from t1.task import DEFAULT_REWARD
 from t1.train import load, save, source_hash, stack, statistics
 from tools.timed_train import Publisher
 
@@ -72,6 +73,7 @@ def train(args, pub, ck, deadline):
         or ck.get("source") != source
         or ck.get("toy_limit_n") != args.limit_n
         or ck.get("budget_s") != args.budget
+        or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("Only a matching strict curriculum can be continued")
     begin = time.monotonic()
@@ -94,6 +96,7 @@ def train(args, pub, ck, deadline):
             cfg.seed = seed
             env = ManagerBasedRlEnv(cfg, device=device)
             legs = env.action_manager.get_term("legs")
+            legs.task.reward_profile = args.reward_profile
             if agent is None:
                 agent = GuidedLearner(legs.task, device)
                 if ck:
@@ -144,6 +147,7 @@ def train(args, pub, ck, deadline):
             run_s=round(base + now - begin, 3),
             teacher_weight=agent.teacher_weight,
             dr_profile=args.dr_profile,
+            reward_profile=legs.task.reward_profile,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
             max_toy_force_n=float(info["peak_toy_force_n"].max()),
@@ -200,6 +204,7 @@ def main():
     parser.add_argument("--rollout", type=int, default=40)
     parser.add_argument("--block-seconds", type=int, default=600)
     parser.add_argument("--sync-seconds", type=int, default=300)
+    parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
     if (

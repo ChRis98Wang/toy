@@ -63,7 +63,32 @@ def test_guidance_unavailable_holds_ends_lane_and_no_fake_collision():
         assert term.tolist() == [True, False]
         assert leg.info["target_blocked"].tolist() == [True, False]
         assert leg.info["toy_termination"].tolist() == [False, False]
+        assert leg.info["progress_reward"][0] == leg.info["survival_reward"][0] == 0
+        assert leg.info["survival_reward"][1] > 0
         assert not leg.info["goal"].any()
         assert torch.isfinite(leg.transition["reward"]).all()
+    finally:
+        env.close()
+
+
+def test_blocked_goal_loses_the_bonus_and_gets_one_failure_cost():
+    cfg = env_cfg(play=True, limit_n=0.5, toys=0)
+    cfg.scene.num_envs = 1
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        env.reset()
+        leg = env.action_manager.get_term("legs")
+        leg.qpos[:, 0] = 3.2
+        leg.external_block[:] = True
+        env.sim.forward()
+        env.step(torch.zeros(1, 12))
+        b = leg.transition
+        raw, _, _, info = leg.task.reward(
+            b["s"], b["next_s"], b["action"], b["prev_action"], b["phase"],
+            b["contact"], b["next_contact"], external_failure=leg.target_blocked,
+        )
+        assert info["goal"].item() and not leg.info["goal"].item()
+        assert leg.info["target_blocked"].item()
+        torch.testing.assert_close(b["reward"], raw - 10.0 - 8.0)
     finally:
         env.close()

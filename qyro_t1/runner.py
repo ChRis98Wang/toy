@@ -85,6 +85,7 @@ class TgiRunner:
                 source=digest,
                 elapsed_s=round(time.monotonic() - begin, 3),
                 runner="mjlab-manager",
+                reward_profile=term.task.reward_profile,
                 **metrics,
                 **losses,
             )

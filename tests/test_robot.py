@@ -29,6 +29,14 @@ def test_kinematics_matches_mujoco():
         np.testing.assert_allclose(feet.detach(), sites, atol=1e-8)
         np.testing.assert_allclose(origins.detach(), data.xanchor[1:], atol=1e-8)
         np.testing.assert_allclose(axes.detach(), data.xaxis[1:], atol=1e-8)
+        _, probes, _ = robot.toy_probes(p, R, q)
+        for side, leg in enumerate(("L", "R")):
+            shin = data.geom(f"F{leg}_knee_0")
+            tip = shin.xpos - 0.05 * shin.xmat.reshape(3, 3)[:, 2]
+            np.testing.assert_allclose(probes[4 + side].detach(), tip, atol=0.001)
+            np.testing.assert_allclose(
+                probes[6 + side].detach(), data.geom(f"R{leg}_knee_1").xpos, atol=1e-8
+            )
         feet.sum().backward()
         assert torch.isfinite(q.grad).all()
         assert (q.grad[list(robot.WHEEL_INDICES)] == 0).all()

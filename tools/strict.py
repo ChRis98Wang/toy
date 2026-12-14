@@ -1,11 +1,15 @@
 """Train or evaluate TGI with immediate termination for excessive contact with toys."""
 
 import argparse
+from collections import Counter, defaultdict
+from copy import copy
 from dataclasses import asdict
 import json
 from pathlib import Path
+from statistics import fmean
 
 import torch
+import warp as wp
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
@@ -14,24 +18,40 @@ from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg
+from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.learner import Learner
+from t1.task import DEFAULT_REWARD, REWARD_PROFILES
 from t1.train import load
+from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
 
 
+GUIDANCE_MODES = ("clearance", "placement", "both")
+
+
+def _trace_name(toys, seed_index, seed, lane):
+    return f"toy-{toys:03d}-{seed_index:03d}-seed-{seed}-lane-{lane:03d}.npz"
+
+
 def train(args):
+    if args.reward_profile == "launch-stability" and not args.start_line_only:
+        raise ValueError("launch-stability requires --start-line-only; use it for both A and B")
     if any((args.out / n).exists() for n in ("latest.pt", "metrics.jsonl", "dr_resolved.json")):
         raise FileExistsError("Select a new --out directory to preserve previous weights")
     cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile)
     if args.resume:
-        check_checkpoint(load(args.resume), args.dr_profile)
+        ck = load(args.resume)
+        check_checkpoint(ck, args.dr_profile)
+        if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
+            raise ValueError("Resume requires the same --reward-profile as the training run")
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=1.0)
     try:
+        env.unwrapped.action_manager.get_term("legs").task.reward_profile = args.reward_profile
         runner = load_runner_cls(STRICT_ID)(env, opts, args.out, args.device)
         if args.resume:
             runner.load(args.resume)
@@ -41,16 +61,19 @@ def train(args):
 
 
 @torch.no_grad()
-def evaluate(args, seed):
+def evaluate(args, seed, seed_index=0):
     # Pair both diagonals at the same starting line for every controller.
     cfg = env_cfg(play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile)
-    modes = ["clearance", "placement", "both"] if args.guidance else []
+    modes = GUIDANCE_MODES if args.guidance else ()
     cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
     cfg.episode_length_s = args.steps * 0.02
     env = ManagerBasedRlEnv(cfg, device=args.device)
+    physics = None
     try:
         legs = env.action_manager.get_term("legs")
+        legs.task.reward_profile = getattr(args, "reward_profile", DEFAULT_REWARD)
         agents, labels = [], ["reference"]
+        training_profiles = [None]
         for path in args.checkpoint:
             ck = load(path)
             if ck["wheel_kd"] != legs.kd or any(
@@ -61,13 +84,19 @@ def evaluate(args, seed):
             agent.load_state_dict(ck["learner"])
             labels.append(f"{path.name}@{ck['iteration']}")
             agents.append(agent)
+            training_profiles.append(ck.get("record", {}).get("reward_profile"))
         guided = {mode: Guidance(legs.task, 2) for mode in modes}
         labels.extend(modes)
+        controller_modes = ["reference", *(["policy"] * len(agents)), *modes]
         env.reset()
         metadata = {} if args.dr_profile == "off" else {
             "domain": manifest(env, args.dr_profile, seed, args.toys, evaluation=True)
         }
         legs.phase[:] = torch.tensor([0.0, 0.5] * (n // 2), device=args.device)
+        trace_dir = getattr(args, "trace_dir", None)
+        physics = EvalPhysics(env, legs, args.steps, record=trace_dir is not None)
+        for j, agent in enumerate(agents, start=1):
+            physics.capture_policy(agent, 2 * j)
         live = torch.ones(n, dtype=torch.bool, device=args.device)
         landings = torch.zeros(n, dtype=torch.long, device=args.device)
         precise = torch.zeros_like(landings)
@@ -86,8 +115,14 @@ def evaluate(args, seed):
                     clearance=mode != "placement",
                 )
                 legs.external_block[sl] = controller.blocked.any(-1)
-            _, _, terminated, timeout, _ = env.step(action)
+                if trace_dir is not None and mode in ("placement", "both"):
+                    physics.capture_placement(2 * j, controller)
+            physics.begin_step(live, action)
+            # Contact-force kernels run outside sim.step's own device scope.
+            with wp.ScopedDevice(env.sim.wp_device):
+                _, _, terminated, timeout, _ = env.step(action)
             b, info = legs.transition, legs.info
+            physics.finish_step(b, info)
             stop = live & (terminated | timeout)
             x = legs.task.feet(b["next_s"])[..., 0]
             td = info["touchdown"] & (x >= 0.30) & (x <= 2.90)
@@ -104,29 +139,122 @@ def evaluate(args, seed):
                 if 0 <= body < 12:
                     stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
                     support = bool(stance[i, body % 4])
-                yield dict(
+                contact_leg = robot.LEGS[body % 4] if 0 <= body < 12 else "base" if body == 12 else None
+                controller = i // 2
+                mode = controller_modes[controller]
+                event = physics.events.get(i, {})
+                row = dict(
                     **metadata,
                     seed=seed,
                     toys=args.toys,
                     limit_n=args.limit_n,
-                    controller=labels[i // 2],
+                    controller=labels[controller],
+                    controller_index=controller,
+                    controller_mode=mode,
+                    training_reward_profile=training_profiles[controller] if mode == "policy" else None,
+                    reward_profile=legs.task.reward_profile,
+                    explicit_targets=mode in ("placement", "both"),
+                    checkpoint_index=controller - 1 if mode == "policy" else None,
                     phase=0.5 * (i % 2),
                     steps=step,
+                    max_steps=args.steps,
                     reason=reason,
+                    outcome={"toy_termination": "collision", "goal": "clean_goal"}.get(reason, reason),
                     x_m=float(b["next_s"][0][i, 0]),
                     field_landings=int(landings[i]),
                     precise=int(precise[i]),
                     first_body=BODIES[body] if body >= 0 else None,
+                    contact_leg=contact_leg,
                     clock_stance=support,
                     first_substep=substep or None,
+                    first_time_s=event.get("first_time_s"),
+                    first_distance_m=event.get("first_distance_m"),
+                    first_toy=event.get("first_toy"),
                     first_force_n=float(info["first_toy_force_n"][i]),
                     peak_force_n=float(info["peak_toy_force_n"][i]),
                 )
+                if trace_dir is not None:
+                    trace_file = _trace_name(args.toys, seed_index, seed, i)
+                    row["pre_event"] = physics.write(
+                        trace_dir / trace_file, i, step, row["first_time_s"], contact_leg
+                    )
+                    row["trace_file"] = trace_file
+                yield row
             live &= ~stop
             if not live.any():
                 break
     finally:
+        if physics is not None:
+            physics.close()
         env.close()
+
+
+def _summary_groups(rows):
+    # Names alone can coincide, e.g. two different runs' latest.pt at the same iteration.
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["toys"], row["controller_index"]].append(row)
+    for (toys, index), episodes in sorted(grouped.items()):
+        first = episodes[0]
+        for phase in ("all", 0.0, 0.5):
+            group = episodes if phase == "all" else [r for r in episodes if r["phase"] == phase]
+            if not group:
+                continue
+            reasons = Counter(r["reason"] for r in group)
+            distances = [r["first_distance_m"] for r in group if r["first_distance_m"] is not None]
+            landings = sum(r["field_landings"] for r in group)
+            precise = sum(r["precise"] for r in group)
+            yield dict(
+                toys=toys,
+                controller_index=index,
+                controller=first["controller"],
+                controller_mode=first["controller_mode"],
+                training_reward_profile=first.get("training_reward_profile"),
+                checkpoint_index=first["checkpoint_index"],
+                phase=phase,
+                episodes=len(group),
+                clean_goals=reasons["goal"],
+                clean_goal_rate=reasons["goal"] / len(group),
+                mean_x_m=fmean(r["x_m"] for r in group),
+                first_distance_count=len(distances),
+                mean_first_distance_m=fmean(distances) if distances else None,
+                reason_counts=reasons,
+                first_body_counts=Counter(r["first_body"] for r in group if r["first_body"] is not None),
+                field_landings=landings,
+                precise=precise,
+                precision_rate=precise / landings if landings else None,
+            )
+
+
+def _prepare_outputs(args, parser):
+    """Preflight the whole sweep before starting physics or writing a partial set."""
+    files = []
+    summary = None
+    if args.output:
+        summary = args.output.with_name(args.output.stem + "-summary.json")
+        files.extend((args.output, summary))
+        if args.trace_dir is None and not args.no_trace:
+            args.trace_dir = args.output.with_name(args.output.stem + "-traces")
+    if args.trace_dir:
+        modes = len(GUIDANCE_MODES) if args.guidance else 0
+        lanes = 2 * (1 + len(args.checkpoint) + modes)
+        files.extend(
+            args.trace_dir / _trace_name(toys, i, seed, lane)
+            for toys in args.toys
+            for i, seed in enumerate(args.seeds)
+            for lane in range(lanes)
+        )
+    targets = {path.resolve() for path in files}
+    if len(targets) != len(files) or any(targets.intersection(path.parents) for path in targets):
+        parser.error("Conflicting paths for --output, summary or --trace-dir")
+    for path in files:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Evaluation output already exists: {path}")
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.trace_dir:
+        args.trace_dir.mkdir(parents=True, exist_ok=True)
+    return summary
 
 
 def main():
@@ -135,9 +263,10 @@ def main():
     training = modes.add_parser("train")
     testing = modes.add_parser("eval")
     for mode in (training, testing):
-        mode.add_argument("--toys", type=int, default=112)
+        mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=DEFAULT_REWARD)
         mode.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
         mode.add_argument("--device", default="cpu" if mode is testing else "cuda:0")
+    training.add_argument("--toys", type=int, default=112)
     training.add_argument("--resume", type=Path)
     training.add_argument("--iters", type=int, default=10)
     training.add_argument("--num-envs", type=int, default=64)
@@ -145,10 +274,20 @@ def main():
     training.add_argument("--seed", type=int, default=7)
     training.add_argument("--start-line-only", action="store_true")
     training.add_argument("--out", type=Path, required=True)
+    testing.add_argument(
+        "--toys", type=int, nargs="+", default=[112],
+        help="One or more toy counts for the same seeds and controllers (e.g. 16 32 64 96 112)",
+    )
     testing.add_argument("--checkpoint", nargs="*", type=Path, default=[])
     testing.add_argument("--seeds", nargs="+", type=int, default=[101, 102, 103])
     testing.add_argument("--steps", type=int, default=900)
-    testing.add_argument("--output", type=Path)
+    testing.add_argument("--output", type=Path, help="Episode JSONL plus a sibling <stem>-summary.json")
+    trace = testing.add_mutually_exclusive_group()
+    trace.add_argument(
+        "--trace-dir", type=Path,
+        help="4 ms solver and 20 ms controller traces (default with --output: <stem>-traces/)",
+    )
+    trace.add_argument("--no-trace", action="store_true", help="Skip NPZ traces and keep the episode and summary results")
     testing.add_argument(
         "--guidance", action="store_true", help="Compare clearance and terrain-guided placement"
     )
@@ -162,14 +301,33 @@ def main():
         return train(args)
     if not 1 <= args.steps <= 900:
         parser.error("steps must be between 1 and 900")
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-    rows = [r for seed in args.seeds for r in evaluate(args, seed)]
+    if len(set(args.toys)) != len(args.toys) or any(not 0 <= n <= 128 for n in args.toys):
+        parser.error("--toys must contain distinct counts between 0 and 128")
+    summary_path = _prepare_outputs(args, parser)
+    rows = []
+    for toys in args.toys:
+        scene = copy(args)
+        scene.toys = toys
+        for i, seed in enumerate(args.seeds):
+            rows.extend(evaluate(scene, seed, i))
     result = "".join(json.dumps(r, allow_nan=False) + "\n" for r in rows)
     print(result, end="")
     if args.output:
+        summary = dict(
+            schema_version=1,
+            toys=args.toys,
+            seeds=args.seeds,
+            max_steps=args.steps,
+            limit_n=args.limit_n,
+            reward_profile=args.reward_profile,
+            dr_profile=args.dr_profile,
+            groups=list(_summary_groups(rows)),
+        )
+        report = json.dumps(summary, indent=2, allow_nan=False) + "\n"
         with args.output.open("x") as f:
             f.write(result)
+        with summary_path.open("x") as f:
+            f.write(report)
 
 
 if __name__ == "__main__":

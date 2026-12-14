@@ -53,6 +53,7 @@ class Simulator:
     ):
         self.task, self.n, self.device = task, num_envs, device
         self.max_steps = episode_steps
+        self.toy_contacts = None  # Optional strict guard used during interactive replay.
         self.model, cfg = create_model(task.toys, wheel_kd, dynamics=replay_dynamics_seed is not None)
         self.sim = Simulation(
             num_envs, SimulationCfg(mujoco=cfg, nconmax=64, njmax=256), model=self.model, device=device
@@ -157,7 +158,10 @@ class Simulator:
         toy = acc[..., 3] > 0
         s1 = self.state()
         c1 = (force[:, :4, 2] > 2.0).float()
-        reward, done, bad, info = self.task.reward(s, s1, a, prev, phase, contact, c1)
+        reward, done, bad, info = self.task.reward(
+            s, s1, a, prev, phase, contact, c1,
+            external_failure=self.toy_contacts.first > 0 if self.toy_contacts is not None else None,
+        )
         info["qpos"] = self.qpos.clone()
         self.steps += 1
         done = done | (self.steps >= self.max_steps)

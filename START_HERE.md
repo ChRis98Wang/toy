@@ -57,6 +57,54 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 
 固定场地训练可加 `--resume <权重路径>`，场地由本次命令指定。计时课程只接受同一版本、相同阈值和总预算的课程存档，接续时设置原 `--budget`、剩余 `--seconds` 和新目录。恢复网络与优化器，重新创建并行仿真。历史 `python -m t1.train` 和 `tools.timed_train` 保留早期奖励和终止规则。
 
+### 起步、步态和密集场
+
+`tools.strict train` 和 `tools.strict_timed` 新实验默认用 `stable-progress`。使用新目录从头训练，旧权重可以直接做评估。仅重新评估不会改变已有策略的动作。训练日志和存档的 `record.reward_profile` 记录训练目标，固定场地续训要求奖励版本相同。计时课程还检查源码、runner、随机化版本、阈值和原预算。
+
+| 训练参数 | 用途 |
+| --- | --- |
+| `--reward-profile legacy` | 原始目标，前进项为每步世界系 x 位移乘 2 |
+| `--reward-profile launch-stability --start-line-only` | 固定起点消融。只在原奖励上增加起步倾斜、掉高和翻转速度惩罚，从 x 为 0.35 m 到 0.55 m 逐渐退出 |
+| `--reward-profile stable-progress` | 保留起步约束，同时奖励稳定前进、按相位接触和安全摆腿。可用混合起点和计时课程 |
+
+默认目标速度 0.20 m/s，每个控制步 20 ms。机身直立、高 0.38 m 且横滚俯仰角速为零时，每步存活最多加 0.5 分，前进 4 mm 最多再加 1.5 分。超速不多得分，后退按位移扣分。偏离稳定姿态会衰减两项正奖励。跌倒、出界、超限碰撞或无可行目标的失败步，两项都为零。世界模型用同一可导目标，实际碰撞由仿真求解器判定。
+
+参考动作和两种起步相位保持兼容。1.65 Hz 对角小跑和 60% 支撑占空比不变。接触奖励允许约 30 ms 的跟踪延迟，在支撑交接时平滑过渡，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。玩具附近的摆腿目标在抬腿和下降时更高。用前足、前小腿、后轮下缘和后腿轮轴附近的采样球，在一步的中点与终点估计玩具间隙。该近似仅用于训练提示，落足目标仍按真实 XY 占地硬筛，碰撞仍逐个 4 ms 子步检查。
+
+同协议小样本对照可在 CPU 上执行。三组都从相同起点、初始化和布局开始，每组 16 × 40 × 16 个控制步。正式训练按实际预算设置。先检查空场两相位，再看 16 个玩具和更密集场地。
+
+```bash
+set -e
+OUT="runs/toy-ab-$(date +%Y%m%d-%H%M%S)"
+for profile in legacy launch-stability stable-progress; do
+  .venv/bin/python -m tools.strict train --device cpu --seed 7 --toys 16 \
+    --dr-profile off --limit-n 0.5 --start-line-only --num-envs 16 --rollout 40 \
+    --iters 16 --reward-profile "$profile" --out "$OUT/$profile"
+done
+
+weights=("$OUT/legacy/latest.pt" "$OUT/launch-stability/latest.pt" "$OUT/stable-progress/latest.pt")
+.venv/bin/python -m tools.strict eval --device cpu --checkpoint "${weights[@]}" \
+  --toys 0 --seeds 101 --limit-n 0.5 --steps 900 --output "$OUT/flat.jsonl"
+.venv/bin/python -m tools.strict eval --device cpu --checkpoint "${weights[@]}" \
+  --toys 16 32 64 96 112 --seeds 101 102 103 --limit-n 0.5 --steps 900 --output "$OUT/field.jsonl"
+```
+
+### 评估输出
+
+只评一个权重时把 `--checkpoint` 后的列表换为该文件路径。每个密度、种子和控制器都跑 0 和 0.5 两个相位。不同密度用各自的布局。同一密度、种子内的控制器共享场景。默认不启用随机化。
+
+- `field.jsonl` 每回合一行。碰撞时 `first_time_s` 和 `first_distance_m` 取首次超限的物理子步起点，`x_m` 取终止控制步末。开启轨迹时，`pre_event` 汇总首碰前的姿态、机高、横滚俯仰角速和关节跟踪 RMS。无碰撞时统计整个记录段。`first_tilt20_s` 仅用于定位首次倾角达到 20° 的时间，不参与终止。
+- `field-summary.json` 的 `groups` 按密度、控制器和相位分组。`phase="all"` 合计两种相位。`checkpoint_index` 从 0 起按传入顺序编号，`training_reward_profile` 来自存档，缺失时为 null。评估的 `reward_profile` 统一用于重算奖励。看无碰撞到达率和终止原因，再看首碰距离和部位。首碰均值仅统计碰撞回合，精准率以场内落足总数为分母。没有对应样本时为 null。
+- `field-traces/` 每回合一个压缩 NPZ，按 JSONL 的 `trace_file` 定位。用 `--trace-dir` 指定目录或 `--no-trace` 仅写两份汇总。仅打印到终端时，需显式传 `--trace-dir` 才记录轨迹。使用新输出名，避免覆盖旧数据。
+
+| 时间轴 | 主要字段 |
+| --- | --- |
+| 4 ms，物理步起点 | `imu_t`、`rpy`、`gyro`、`accel`、`projected_gravity`、`q`、`qd`、`q_cmd`、`torque`、`wheel_q_rad`、`wheel_qd_rad_s`、`contact_force_world_n` |
+| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (100)、`actor_input_normalized` (154)、`fpm_offset_local_m` |
+| 同一控制步的指令与结果 | `command_phase`、`clock_stance`、`clock_soft_stance`、`clock_landing`、`action_requested`、`action_applied`、`contact_after`、`survival_reward`、`progress_reward`、`clock_reward`、`touchdown_reward`、`proximity_cost`、`reward` |
+
+IMU 为模拟机身原点真值。角速度为机身系 rad/s，加速度为去重力后的机身系 m/s²，关节角为 rad。参考控制器和引导器没有策略输入，读文件时检查 `policy_obs_present`。关节和接触组顺序见 NPZ 内的名称数组。记录截止在自动复位前。原始轨迹和模型保存在本地，勿提交到仓库。
+
 ## 4　可选的 Git 与 Colab 工作流
 
 公司 GPU 使用 [AGENTS.md](AGENTS.md) 中的本地命令，不需要 Colab。若另外获批使用 Colab，仍不要提交 `runs/`、本地资产、授权文件或虚拟环境。

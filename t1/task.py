@@ -6,10 +6,48 @@ import torch
 
 from . import robot
 from .course import FINISH, HALF_WIDTH, fields, layout
+from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
 from .gait import Trot
 from .sim import DT
+
+
+DEFAULT_REWARD = "stable-progress"
+REWARD_PROFILES = ("legacy", "launch-stability", DEFAULT_REWARD)
+
+
+def launch_stability_delta(p0, p, R, w, motion):
+    """Penalize unstable launch and discount only forward reward on poor posture.
+
+    Uses pose/velocity already present in real and imagined state; no new policy
+    inputs, termination gates, clocks, or collision semantics. The initial
+    course segment is spatial, not an episode-age proxy for mixed resets.
+    """
+    launch = ((0.55 - p0[..., 0]) / 0.20).clamp(0.0, 1.0)
+    tilt = ((math.cos(math.radians(12)) - R[..., 2, 2]) / 0.18).clamp(0.0, 1.0)
+    low = ((0.30 - p[..., 2]) / 0.09).clamp(0.0, 1.0)
+    tumble = ((w[..., :2].norm(dim=-1) - 1.2) / 3.0).clamp(0.0, 1.0)
+    forward_reward = 1.4 * motion + 2.0 * (p[..., 0] - p0[..., 0]).clamp_min(0.0)
+    return -launch * (
+        2.4 * tilt + 2.0 * low + 0.5 * tumble + torch.maximum(tilt, low) * forward_reward
+    )
+
+
+def stable_progress(dx, p, R, w, speed, failed):
+    """Reward upright survival and signed course progress in real and imagined steps."""
+    # A binary survival bonus alone has no direct gradient through imagination.
+    stability = torch.exp(
+        -(1.0 - R[..., 2, 2]).clamp_min(0.0) / 0.08
+        - ((p[..., 2] - 0.38) / 0.085).square()
+        - w[..., :2].square().sum(-1) / 2.5**2
+    )
+    survival = 0.5 * stability
+    # At 0.20 m/s one control step is 4 mm. There is no extra credit for
+    # lunging. Do not attenuate reverse travel with tilt (rocking exploit).
+    fraction = (dx / (speed * DT)).clamp_max(1.0) if speed > 0 else torch.zeros_like(dx)
+    progress = 1.5 * torch.where(fraction > 0, stability * fraction, fraction)
+    return survival.masked_fill(failed, 0.0), progress.masked_fill(failed, 0.0)
 
 
 class ToyFootprint:
@@ -37,12 +75,20 @@ class ToyFootprint:
 class Task:
     def __init__(
         self, device="cpu", seed=7, toys=112, frequency=1.65, duty=0.60, speed=0.20, lift=0.079,
-        *, dr_profile="off"
+        *, dr_profile="off", reward_profile=DEFAULT_REWARD
     ):
+        if reward_profile not in REWARD_PROFILES:
+            raise ValueError(f"Unknown reward profile: {reward_profile}")
+        self.reward_profile = reward_profile
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
         self.gait = Trot(device, frequency, duty, speed, lift)
         self.hm, self.field = fields(self.toys, device)
+        # Keep normal ground support out of the swing-path proximity cost.
+        # Height samples are a proxy only. Strict termination still uses MuJoCo forces.
+        self.toy_field = GeometryField(
+            self.hm.h.masked_fill(self.hm.h == 0, -1.0), (self.hm.ox, self.hm.oy), self.hm.res, window=5
+        ) if self.toys else None
         self.features = TerrainFeatures(self.hm, device)
         names = [leg + "_" + kind for kind in ("shank", "thigh") for leg in ("LF", "RF", "LH", "RH")]
         self.features.add_contacts(
@@ -153,9 +199,26 @@ class Task:
         # NaN is deliberately invalid, not an arbitrary candidate or world origin.
         return selected.masked_fill(~valid[..., None], float("nan")), valid
 
-    def reward(self, S, S1, action, prev, phase, contact, next_contact):
+    def path_clearance(self, S, S1):
+        """Minimum approximate toy clearance over the midpoint and end of one step."""
+        _, start, _ = robot.toy_probes(S[0], S[1], S[4])
+        fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4])
+        samples = torch.stack(((start + end) * 0.5, end), dim=-3)
+        gap = self.toy_field.query(samples) - radii
+        return fp, gap.amin(dim=(-2, -1))
+
+    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None):
         p, R, v, w, q, qd = S1
-        fp = self.feet(S1)
+        stable = self.reward_profile == DEFAULT_REWARD
+        if stable and self.toy_field is not None:
+            fp, gap = self.path_clearance(S, S1)
+            # One grid cell of warning before a likely contact, including swing.
+            # Bound the slope at 5 reward units/m so a single close probe
+            # cannot overwhelm the other feet's clearance gradients.
+            proximity = 0.24 * torch.sigmoid((self.hm.res - gap) / 0.012)
+        else:
+            fp = self.feet(S1)
+            proximity = torch.zeros_like(p[..., 0])
         foot_xy = fp[..., :2]
         rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
@@ -164,16 +227,42 @@ class Task:
         safe_xy, target_valid = self.safe_target(p, R)
         safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
         error = (foot_xy - safe_xy).norm(dim=-1)
-        stance, wave, _ = self.gait.clock(self.advance(phase))
+        next_phase = self.advance(phase)
+        stance, wave, _ = self.gait.clock(next_phase)
         c = next_contact.float()
-        rising = (1 - contact.float()) * c
         td = (contact < 0.5) & (c >= 0.5)
         hit = maxh > 0.006
         bad = (td & (hit | (support < 0.35))).any(-1)
         # The event gates BPTT. The soft losses also apply between discrete events.
         sync = 1.0 - (c - stance.float()).abs().mean(-1)
-        step_clearance = (fp[..., 2] - wave * (self.gait.lift + maxh * 0.55)).abs().mean(-1)
-        touchdown = (rising * (1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0)).sum(-1)
+        height = wave * (self.gait.lift + maxh * 0.55)
+        if stable:
+            # A broader swing near obstacles asks for clearance before the apex
+            # and keeps it on descent. Leave stance and open ground unchanged.
+            arc = (wave + 1e-12).sqrt() - 1e-6
+            height = (height + 0.020 * arc * (1.0 - support)).clamp_max(0.13)
+        step_clearance = (fp[..., 2] - height).abs().mean(-1)
+        quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
+        fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
+        outside = (p[..., 1].abs() > HALF_WIDTH - 0.14) | (p[..., 0] < -0.3)
+        dx = p[..., 0] - S[0][..., 0]
+        if not stable:
+            survival = torch.zeros_like(dx)
+            progress = 2.0 * dx
+            clock_reward = 0.9 * sync
+            rising = (1 - contact.float()) * c
+        else:
+            failed = fall | outside
+            if external_failure is not None:
+                failed = failed | external_failure
+            survival, progress = stable_progress(dx, p, R, w, self.gait.speed, failed)
+            expected, landing = self.gait.contact_clock(next_phase)
+            # Expected agreement for binary contacts or WM contact probabilities.
+            clock_reward = 1.2 * (expected * c + (1 - expected) * (1 - c)).mean(-1)
+            # Constant partial load in the WM is not a series of new touchdowns.
+            rising = (c - contact.float()).relu()
+            quality = torch.where(quality > 0, quality * landing, quality)
+        touchdown = (rising * quality).sum(-1)
         risk = (c * (1.0 - support)).mean(-1)
         motion = torch.exp(
             -((v[..., 0] - self.gait.speed) / 0.23).square() - (v[..., 1] / 0.25).square()
@@ -181,7 +270,7 @@ class Task:
         posture = (1.0 - R[..., 2, 2]).clamp_min(0.0) + 6.0 * (p[..., 2] - 0.37).square()
         reward = (
             1.4 * motion
-            + 0.9 * sync
+            + clock_reward
             + 1.6 * touchdown
             - 2.8 * risk
             - 7.0 * step_clearance
@@ -191,10 +280,12 @@ class Task:
             - 0.08 * (action - prev).square().mean(-1)
             - 1.5 * p[..., 1].square()
             + 0.35 * R[..., 0, 0]
-            + 2.0 * (p[..., 0] - S[0][..., 0])
+            - proximity
+            + survival
+            + progress
         )
-        fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
-        outside = (p[..., 1].abs() > HALF_WIDTH - 0.14) | (p[..., 0] < -0.3)
+        if self.reward_profile != "legacy":
+            reward = reward + launch_stability_delta(S[0], p, R, w, motion)
         goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
         done = fall | outside | goal
         reward = reward - 8.0 * (fall | outside).float() + 10.0 * goal.float()
@@ -211,6 +302,11 @@ class Task:
                 goal=goal,
                 outside=outside,
                 sync=sync,
+                proximity_cost=proximity,
+                clock_reward=clock_reward,
+                touchdown_reward=1.6 * touchdown,
+                survival_reward=survival,
+                progress_reward=progress,
                 support=support,
             ),
         )

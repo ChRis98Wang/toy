@@ -50,6 +50,11 @@ def statistics(task, batch, info):
 
     return dict(
         reward=batch["reward"].mean().item(),
+        proximity_cost=info["proximity_cost"].mean().item(),
+        survival_reward=info["survival_reward"].mean().item(),
+        progress_reward=info["progress_reward"].mean().item(),
+        clock_reward=info["clock_reward"].mean().item(),
+        touchdown_reward=info["touchdown_reward"].mean().item(),
         touchdown_count=int(td.sum()),
         per_foot=td.sum((0, 1)).tolist(),
         field_landings=int(landed.sum()),
@@ -140,7 +145,7 @@ def main():
         f"mjlab {args.device}  n={args.num_envs}  task={cfg}  wheel_kd={args.wheel_kd}  resume_iter={start}",
         flush=True,
     )
-    task = Task(args.device, **cfg)
+    task = Task(args.device, **cfg, reward_profile="legacy")
     env = Simulator(
         task, args.num_envs, args.device, args.wheel_kd, mixed_start=not args.start_line_only
     )

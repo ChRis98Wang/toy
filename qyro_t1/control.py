@@ -145,10 +145,18 @@ class LegAction(ActionTerm):
         force, toy = acc[..., :3] / SUBSTEPS, acc[..., 3] > 0
         after = self.state()
         contact = (force[:, :4, 2] > 2.0).float()
+        # The solver has now sampled all five substeps. Suppress the two new
+        # bonuses even on a simultaneous goal without changing failure priority.
+        collision = self.toy_contacts.first > 0 if self.toy_contacts is not None else False
+        failed = self.target_blocked | collision
         reward, done, _, self.info = self.task.reward(
-            self.before, after, self.action, self.prev, self.phase, self.contact, contact
+            self.before, after, self.action, self.prev, self.phase, self.contact, contact,
+            external_failure=failed,
         )
-        reward = reward - 8.0 * (self.target_blocked & ~done).float()
+        # Charge a failure once even if a blocked target, goal and impact coincide.
+        already_failed = self.info["fall"] | self.info["outside"] | collision
+        reward = reward - 8.0 * (self.target_blocked & ~already_failed).float()
+        reward = reward - 10.0 * (self.target_blocked & self.info["goal"]).float()
         done = done | self.target_blocked
         self.info["target_blocked"] = self.target_blocked
         self.info["goal"] = self.info["goal"] & ~self.target_blocked

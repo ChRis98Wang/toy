@@ -53,6 +53,8 @@ def test_real_collision_resets_only_failed_world():
         assert env.episode_length_buf.tolist() == [0, 1]
         assert torch.equal(leg.qpos[0], leg.initial)
         assert leg.transition["next_s"][0][0, 0].abs() > 0.04
+        assert leg.info["progress_reward"][0] == leg.info["survival_reward"][0] == 0
+        assert leg.info["survival_reward"][1] > 0
         assert not leg.info["goal"].any()
     finally:
         env.close()
