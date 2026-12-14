@@ -17,9 +17,10 @@ from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
 from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.guidance import Guidance
-from qyro_t1.registry import env_cfg
+from qyro_t1.registry import env_cfg, resolve_gait
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
+from t1.gait import GAITS
 from t1.learner import Learner
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES
 from t1.train import load
@@ -39,12 +40,13 @@ def train(args):
         raise ValueError("launch-stability requires --start-line-only; use it for both A and B")
     if any((args.out / n).exists() for n in ("latest.pt", "metrics.jsonl", "dr_resolved.json")):
         raise FileExistsError("Select a new --out directory to preserve previous weights")
-    cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile)
-    if args.resume:
-        ck = load(args.resume)
+    ck = load(args.resume) if args.resume else None
+    if ck:
         check_checkpoint(ck, args.dr_profile)
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
+    gait = resolve_gait(args.gait, [ck] if ck else [])
+    cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile, gait=gait)
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
@@ -62,8 +64,12 @@ def train(args):
 
 @torch.no_grad()
 def evaluate(args, seed, seed_index=0):
-    # Pair both diagonals at the same starting line for every controller.
-    cfg = env_cfg(play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile)
+    # Pair both start phases at the same starting line for every controller.
+    checkpoints = [load(path) for path in args.checkpoint]
+    gait = resolve_gait(getattr(args, "gait", None), checkpoints)
+    cfg = env_cfg(
+        play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile, gait=gait
+    )
     modes = GUIDANCE_MODES if args.guidance else ()
     cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
     cfg.episode_length_s = args.steps * 0.02
@@ -74,12 +80,7 @@ def evaluate(args, seed, seed_index=0):
         legs.task.reward_profile = getattr(args, "reward_profile", DEFAULT_REWARD)
         agents, labels = [], ["reference"]
         training_profiles = [None]
-        for path in args.checkpoint:
-            ck = load(path)
-            if ck["wheel_kd"] != legs.kd or any(
-                ck["task"][k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty")
-            ):
-                raise ValueError(f"Gait or damping mismatch for {path}")
+        for path, ck in zip(args.checkpoint, checkpoints):
             agent = Learner(legs.task, args.device, ck["hidden"])
             agent.load_state_dict(ck["learner"])
             labels.append(f"{path.name}@{ck['iteration']}")
@@ -100,6 +101,10 @@ def evaluate(args, seed, seed_index=0):
         live = torch.ones(n, dtype=torch.bool, device=args.device)
         landings = torch.zeros(n, dtype=torch.long, device=args.device)
         precise = torch.zeros_like(landings)
+        # Count loaded legs from solver forces, independently of the commanded clock.
+        support_steps = landings.new_zeros((n, 5))
+        swing_samples = torch.zeros_like(landings)
+        unloaded = torch.zeros_like(landings)
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
@@ -123,7 +128,15 @@ def evaluate(args, seed, seed_index=0):
                 _, _, terminated, timeout, _ = env.step(action)
             b, info = legs.transition, legs.info
             physics.finish_step(b, info)
-            stop = live & (terminated | timeout)
+            # mjlab rounds durations up. E.g. (14 * 0.02) / 0.02 can exceed 14,
+            # so close every remaining lane at the requested integer step count.
+            stop = live.clone() if step == args.steps else live & (terminated | timeout)
+            stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
+            loaded = b["next_contact"].bool()
+            support_steps.scatter_add_(1, loaded.sum(1, keepdim=True), live.long()[:, None])
+            swing = ~stance & live[:, None]
+            swing_samples += swing.sum(1)
+            unloaded += (swing & ~loaded).sum(1)
             x = legs.task.feet(b["next_s"])[..., 0]
             td = info["touchdown"] & (x >= 0.30) & (x <= 2.90)
             landings += td.sum(-1)
@@ -137,7 +150,6 @@ def evaluate(args, seed, seed_index=0):
                 )
                 support = None
                 if 0 <= body < 12:
-                    stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
                     support = bool(stance[i, body % 4])
                 contact_leg = robot.LEGS[body % 4] if 0 <= body < 12 else "base" if body == 12 else None
                 controller = i // 2
@@ -153,6 +165,12 @@ def evaluate(args, seed, seed_index=0):
                     controller_mode=mode,
                     training_reward_profile=training_profiles[controller] if mode == "policy" else None,
                     reward_profile=legs.task.reward_profile,
+                    gait=gait,
+                    gait_hz=legs.task.gait.hz,
+                    stance_duty=legs.task.gait.duty,
+                    support_steps=support_steps[i].tolist(),
+                    swing_samples=int(swing_samples[i]),
+                    swing_unloaded=int(unloaded[i]),
                     explicit_targets=mode in ("placement", "both"),
                     checkpoint_index=controller - 1 if mode == "policy" else None,
                     phase=0.5 * (i % 2),
@@ -204,6 +222,8 @@ def _summary_groups(rows):
             distances = [r["first_distance_m"] for r in group if r["first_distance_m"] is not None]
             landings = sum(r["field_landings"] for r in group)
             precise = sum(r["precise"] for r in group)
+            support = [sum(col) for col in zip(*(r.get("support_steps", []) for r in group))]
+            swings = sum(r.get("swing_samples", 0) for r in group)
             yield dict(
                 toys=toys,
                 controller_index=index,
@@ -213,6 +233,9 @@ def _summary_groups(rows):
                 checkpoint_index=first["checkpoint_index"],
                 phase=phase,
                 episodes=len(group),
+                support_steps=support,
+                three_plus_rate=sum(support[3:]) / sum(support) if sum(support) else None,
+                swing_unloaded_rate=sum(r["swing_unloaded"] for r in group) / swings if swings else None,
                 clean_goals=reasons["goal"],
                 clean_goal_rate=reasons["goal"] / len(group),
                 mean_x_m=fmean(r["x_m"] for r in group),
@@ -263,6 +286,7 @@ def main():
     training = modes.add_parser("train")
     testing = modes.add_parser("eval")
     for mode in (training, testing):
+        mode.add_argument("--gait", choices=GAITS, help="Default to the checkpoint gait, otherwise trot")
         mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=DEFAULT_REWARD)
         mode.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
         mode.add_argument("--device", default="cpu" if mode is testing else "cuda:0")
@@ -319,6 +343,7 @@ def main():
             seeds=args.seeds,
             max_steps=args.steps,
             limit_n=args.limit_n,
+            gait=rows[0]["gait"] if rows else args.gait or "trot",
             reward_profile=args.reward_profile,
             dr_profile=args.dr_profile,
             groups=list(_summary_groups(rows)),

@@ -9,7 +9,7 @@ from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
-from .gait import Trot
+from .gait import Cat, Trot
 from .sim import DT
 
 
@@ -74,15 +74,17 @@ class ToyFootprint:
 
 class Task:
     def __init__(
-        self, device="cpu", seed=7, toys=112, frequency=1.65, duty=0.60, speed=0.20, lift=0.079,
-        *, dr_profile="off", reward_profile=DEFAULT_REWARD
+        self, device="cpu", seed=7, toys=112, frequency=None, duty=None, speed=None, lift=None,
+        *, dr_profile="off", reward_profile=DEFAULT_REWARD, gait="trot"
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
         self.reward_profile = reward_profile
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
-        self.gait = Trot(device, frequency, duty, speed, lift)
+        if gait not in ("trot", "cat"):
+            raise ValueError(f"Unknown gait: {gait}")
+        self.gait = (Cat if gait == "cat" else Trot)(device, frequency, duty, speed, lift)
         self.hm, self.field = fields(self.toys, device)
         # Keep normal ground support out of the swing-path proximity cost.
         # Height samples are a proxy only. Strict termination still uses MuJoCo forces.
@@ -110,6 +112,15 @@ class Task:
             [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
         )
         self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
+        if gait == "cat":
+            # Each leg lands at a different point in the lateral weight shift.
+            # Use that leg's FK once so guidance and reward share the same origin.
+            phase = self.gait.touchdown_phases()
+            q = self.home.repeat(4, 1)
+            q[:, robot.ACTUATED_INDICES] = self.gait.reference(phase)
+            soles = robot.feet(q.new_zeros(3), torch.eye(3, device=device), q)
+            idx = torch.arange(4, device=device)
+            self.nominal = soles[idx, idx, :2]
         self.footprint = self.features.foot_grid[None].expand(4, -1, -1).clone()
         self.footprint[:2] *= 0.72
         self.footprint[2:, :, 0] *= 1.8

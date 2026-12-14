@@ -1,11 +1,41 @@
-"""Diagonal trot in FL, FR, RL, RR order. Phase is measured in cycles."""
+"""T1 reference gaits in FL, FR, RL, RR order. Phase is measured in cycles."""
 
 import math
 import torch
 
 
+_PRESETS = {
+    "trot": dict(frequency=1.65, duty=0.60, speed=0.20, lift=0.079),
+    "cat": dict(frequency=0.80, duty=0.8075, speed=0.20, lift=0.125),
+}
+GAITS = tuple(_PRESETS)
+
+
+def gait_settings(name):
+    if name not in _PRESETS:
+        raise ValueError(f"Unknown gait: {name}")
+    # Preserve the task dictionary used by checkpoints predating gait selection.
+    return dict(_PRESETS[name]) if name == "trot" else dict(_PRESETS[name], gait=name)
+
+
+def gait_key(task):
+    return (task.get("gait", "trot"), *(task[k] for k in ("frequency", "duty", "speed", "lift")))
+
+
 class Trot:
-    def __init__(self, device, frequency=1.65, duty=0.60, speed=0.20, lift=0.079):
+    name = "trot"
+    offsets = (0.0, 0.5, 0.5, 0.0)
+    beat = 0.5
+    center_at_speed = -0.055
+    max_stride = 0.18
+    extra_lift = 0.035
+
+    def __init__(self, device, frequency=None, duty=None, speed=None, lift=None):
+        defaults = _PRESETS[self.name]
+        frequency = defaults["frequency"] if frequency is None else frequency
+        duty = defaults["duty"] if duty is None else duty
+        speed = defaults["speed"] if speed is None else speed
+        lift = defaults["lift"] if lift is None else lift
         if not (
             0.5 <= duty < 0.85 and 0.5 <= frequency <= 4 and 0 <= speed <= 0.5 and 0 <= lift <= 0.13
         ):
@@ -13,7 +43,7 @@ class Trot:
                 "Expected duty [0.5,0.85), frequency [0.5,4], speed [0,0.5], lift [0,0.13]"
             )
         self.hz, self.duty, self.speed, self.lift = frequency, duty, speed, lift
-        self.shifts = torch.tensor([0.0, 0.5, 0.5, 0.0], device=device)
+        self.shifts = torch.tensor(self.offsets, device=device)
         self.l1 = torch.tensor([0.215, 0.215, 0.235, 0.235], device=device)
         shank = math.hypot(0.021555, 0.21228)
         self.l2 = torch.tensor([shank, shank, 0.245, 0.245], device=device)
@@ -21,19 +51,27 @@ class Trot:
         self.z = torch.tensor([0.378, 0.378, 0.330, 0.330], device=device)
         # Calibration for the T1 passive rear wheels, kp=80 and kv=4. Limit
         # the stride for unusually low cadence, avoid an offset at rest.
-        self.center = -0.055 * min(speed / 0.2, 1.0)
-        self.stride = min(2.0 * speed * duty / frequency, 0.18)
+        self.center = self.center_at_speed * min(speed / 0.2, 1.0)
+        self.stride = min(2.0 * speed * duty / frequency, self.max_stride)
         self.x = torch.tensor([0.0066, 0.0066, -0.0068, -0.0068], device=device) + self.center
 
+    def touchdown_phases(self):
+        """Cycle phase at the end of each leg's swing, in FL FR RL RR order."""
+        return ((self.beat + 1.0 - self.duty) * 0.5 - self.shifts) % 1.0
+
     def _leg_phase(self, phase):
-        # A brief double support window surrounds each diagonal transfer.
-        return (phase[..., None] + self.shifts - 0.5 * (self.duty - 0.5)) % 1.0
+        # Center the all-feet-down interval on each beat, including both starts.
+        return (phase[..., None] + self.shifts - 0.5 * (self.duty - (1.0 - self.beat))) % 1.0
+
+    def _reach_time(self, t):
+        return t
 
     def clock(self, phase):
         u = self._leg_phase(phase)
         t = (u / (1.0 - self.duty)).clamp(0.0, 1.0)
         stance = u >= 1.0 - self.duty
         wave = torch.sin(math.pi * t).square()
+        t = self._reach_time(t)
         progress = torch.where(stance, (1.0 - u) / self.duty, t * t * (3.0 - 2.0 * t))
         return stance, wave, progress
 
@@ -41,7 +79,7 @@ class Trot:
         """Soft stance and landing scores. The IK and binary clock stay unchanged."""
         swing = 1.0 - self.duty
         # Allow for leg tracking lag (~30 ms at nominal cadence). Rear wheels can
-        # touch early and front feet late. Keep both diagonal pairs half a cycle apart.
+        # touch early and front feet late. Use the same lag for each leg.
         lag = min(0.03 * self.hz, 0.15 * swing)
         u = self._leg_phase(phase - lag)
         # Circular signed distance to the swing interval. Smooth both transfers
@@ -55,13 +93,58 @@ class Trot:
         return stance, landing
 
     def reference(self, phase):
-        """Sagittal IK for a modest trot; the policy controls 12 residuals."""
+        """The policy controls 12 residuals around the same IK used by the teacher."""
         _, wave, progress = self.clock(phase)
+        return self.joint_targets(phase, wave, progress)
+
+    def _lateral(self, phase, dz):
+        return torch.zeros_like(dz)
+
+    def joint_targets(self, phase, wave, progress, delta=None, clearance=False):
         dx = self.x + (progress - 0.5) * self.stride
-        dz = self.z - self.lift * wave
+        # The cat preset already includes most of the clearance in its reference.
+        extra = self.extra_lift * wave.sqrt() if clearance else 0.0
+        dz = self.z - self.lift * wave - extra
+        dy = self._lateral(phase, dz)
+        if delta is not None:
+            dx = dx + delta[..., 0]
+            dy = dy + delta[..., 1]
+        roll = torch.atan2(dy, dz)
         a, b = self.l1, self.l2
         knee = -torch.acos(
             ((dx.square() + dz.square() - a * a - b * b) / (2 * a * b)).clamp(-0.999, 0.999)
         )
         pitch = torch.atan2(-dx, dz) - torch.atan2(b * knee.sin(), a + b * knee.cos())
-        return torch.stack((torch.zeros_like(knee), pitch, knee - self.bias), -1).flatten(-2)
+        return torch.stack((roll, pitch, knee - self.bias), -1).flatten(-2)
+
+
+class Cat(Trot):
+    """Four beats per cycle. Swing RL, FL, RR, FR with a short transfer between legs."""
+
+    name = "cat"
+    offsets = (0.75, 0.25, 0.0, 0.5)
+    beat = 0.25
+    center_at_speed = -0.085
+    max_stride = 0.19
+    extra_lift = 0.005
+
+    def __init__(self, device, frequency=None, duty=None, speed=None, lift=None):
+        super().__init__(device, frequency, duty, speed, lift)
+        if self.duty < 0.75:
+            raise ValueError("Cat duty must be at least 0.75 to avoid overlapping swings")
+
+        # A loaded foreleg trails its target at touchdown. Finish reaching
+        # during swing, then lower the foot without sliding its target forward.
+        self.reach_rate = torch.tensor([1.65, 1.65, 1.0, 1.0], device=device)
+
+    def _reach_time(self, t):
+        return (t * self.reach_rate).clamp_max(1.0)
+
+    def clock(self, phase):
+        stance, wave, progress = super().clock(phase)
+        # Broaden the arc while preserving its peak and zero endpoint slopes.
+        return stance, wave * (1.0 + 0.85 * (1.0 - wave)), progress
+
+    def _lateral(self, phase, dz):
+        # Shift load away from the lifting side. Half a cycle mirrors the roll.
+        return 0.030 * torch.sin(2 * math.pi * phase[..., None])

@@ -12,8 +12,9 @@ from mjlab.envs import ManagerBasedRlEnv
 
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.guidance import Guidance
-from qyro_t1.registry import env_cfg
+from qyro_t1.registry import env_cfg, resolve_gait
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
+from t1.gait import GAITS
 from t1.learner import Learner
 from t1.task import DEFAULT_REWARD
 from t1.train import load, save, source_hash, stack, statistics
@@ -63,6 +64,7 @@ def digest():
 def train(args, pub, ck, deadline):
     device = args.device
     check_checkpoint(ck, args.dr_profile)
+    gait = resolve_gait(args.gait, [ck] if ck else [])
     torch.set_num_threads(2)
     torch.manual_seed(7)
     source, runner = source_hash(), digest()
@@ -91,7 +93,7 @@ def train(args, pub, ck, deadline):
                 env.close()
                 env = legs = teacher = None
                 gc.collect()
-            cfg = env_cfg(limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile)
+            cfg = env_cfg(limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, gait=gait)
             cfg.scene.num_envs = args.num_envs
             cfg.seed = seed
             env = ManagerBasedRlEnv(cfg, device=device)
@@ -147,6 +149,7 @@ def train(args, pub, ck, deadline):
             run_s=round(base + now - begin, 3),
             teacher_weight=agent.teacher_weight,
             dr_profile=args.dr_profile,
+            gait=gait,
             reward_profile=legs.task.reward_profile,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
@@ -204,6 +207,7 @@ def main():
     parser.add_argument("--rollout", type=int, default=40)
     parser.add_argument("--block-seconds", type=int, default=600)
     parser.add_argument("--sync-seconds", type=int, default=300)
+    parser.add_argument("--gait", choices=GAITS, help="Default to the checkpoint gait, otherwise trot")
     parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()

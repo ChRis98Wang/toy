@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from t1.course import START, FINISH
+from t1.gait import GAITS, gait_settings
 from t1.learner import Learner
 from t1.robot import LEGS
 from t1.sim import DT
@@ -35,13 +36,14 @@ def options(argv=None):
                    help="Use the paired dynamics sample from strict eval with the same seed and steps")
     p.add_argument("--limit-n", type=float, help="Terminate on toy contact above this force in N")
     p.add_argument("--checkpoint", type=Path, help="Default is the latest received Colab weights")
+    p.add_argument("--gait", choices=GAITS, help="Use a reference gait or verify the checkpoint gait")
     p.add_argument(
         "--training-scene", action="store_true", help="Use the terrain saved in the checkpoint"
     )
     p.add_argument("--toys", type=int, help="Override toy count, 0..128 (default 112)")
     p.add_argument("--seed", type=int, help="Override layout seed (default 7)")
     p.add_argument(
-        "--phase", type=float, choices=[0.0, 0.5], help="Initial diagonal phase, in cycles"
+        "--phase", type=float, choices=[0.0, 0.5], help="Initial gait phase, in cycles"
     )
     p.add_argument(
         "--mixed-start", action="store_true", help="Allow collision-free starts inside the field"
@@ -104,6 +106,11 @@ def configuration(args):
         raise SystemExit("No downloaded weights yet. Use ./play.sh --reference for the gait alone.")
     ck = load(path) if path else None
     cfg = ck["task"].copy() if ck else {}
+    if args.gait and args.reference:
+        cfg.pop("gait", None)
+        cfg.update(gait_settings(args.gait))
+    elif args.gait and args.gait != cfg.get("gait", "trot"):
+        raise SystemExit("The checkpoint gait differs from --gait. Use --reference for clock + IK alone.")
     if not args.training_scene:
         cfg.update(toys=112, seed=7)
     for k in ("toys", "seed"):
@@ -164,7 +171,7 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
     text = (
         f"{title}     {t * DT:5.2f} s   {'PAUSED' if paused else 'RUN'}\n"
         f"Forward command {task.gait.speed:.2f} m/s    x {pos[0]:+.2f} m\n"
-        f"Rear wheels passive    kd {kd:g}    trot {task.gait.hz:g} Hz\n"
+        f"Rear wheels passive    kd {kd:g}    {task.gait.hz:g} Hz\n"
         f"Field landings {landings}    precise {good}    toy hits {hits}"
     )
     if marks:
@@ -229,7 +236,7 @@ def run(args):
         learner = Learner(task, "cpu", ck["hidden"])
         learner.load_state_dict(ck["learner"])
         tag = f"TGI iter {ck['iteration']}"
-    title = f"T1   {tag}    {cfg['toys']} toys   seed {cfg['seed']}"
+    title = f"T1   {tag}    {cfg.get('gait', 'trot')}    {cfg['toys']} toys   seed {cfg['seed']}"
     if env.dynamics is not None:
         dr = env.dynamics
         mu = dr.sim.model.geom_friction[0, dr.floor, 0].item()
@@ -399,6 +406,7 @@ def run(args):
                     json.dumps(
                         dict(
                             controller=tag,
+                            gait=cfg.get("gait", "trot"),
                             steps=t,
                             x_m=float(pos[0]),
                             toys=cfg["toys"],

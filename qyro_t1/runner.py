@@ -7,6 +7,7 @@ import time
 import torch
 
 from t1.domain import pack_checkpoint, write_manifest
+from t1.gait import gait_key
 
 
 class TgiRunner:
@@ -29,9 +30,8 @@ class TgiRunner:
         ck = load(path)
         if ck["wheel_kd"] != self.legs.kd or ck["hidden"] != 128:
             raise ValueError("Registered task requires kd=0.5 and 128 hidden units")
-        for key in ("frequency", "duty", "speed", "lift"):
-            if ck["task"][key] != self.legs.settings[key]:
-                raise ValueError(f"Incompatible gait setting: {key}")
+        if gait_key(ck["task"]) != gait_key(self.legs.settings):
+            raise ValueError("Incompatible checkpoint gait settings")
         self.agent.load_state_dict(ck["learner"])
         self.iteration = ck["iteration"]
         print(
@@ -85,6 +85,7 @@ class TgiRunner:
                 source=digest,
                 elapsed_s=round(time.monotonic() - begin, 3),
                 runner="mjlab-manager",
+                gait=term.settings.get("gait", "trot"),
                 reward_profile=term.task.reward_profile,
                 **metrics,
                 **losses,
