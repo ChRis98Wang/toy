@@ -130,7 +130,7 @@ def kinematics(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor):
     return foot_points, collision_points, joint_origins, joint_axes.expand_as(joint_origins)
 
 
-def toy_probes(p, R, q):
+def toy_probes(p, R, q, *, whole_body=False):
     """Spheres for a differentiable proximity cost only, separate from solver contacts."""
     fp, cp, org, axes = kinematics(p, R, q)
     up = fp.new_tensor((0.0, 0.0, 1.0))
@@ -152,4 +152,8 @@ def toy_probes(p, R, q):
     hub = org[..., list(WHEEL_INDICES), :] + inward * axle
     probes = torch.cat((front, shank, distal, hub, rim.flatten(-3, -2)), dim=-2)
     radii = fp.new_tensor([RADII[0]] * 2 + [0.030] * 4 + [0.040] * 2 + [0.015] * 10)
+    if whole_body:
+        # Forefeet, front shanks, then wheels and remaining collision groups.
+        probes = torch.cat((probes, cp[..., 2:, :]), dim=-2)
+        radii = torch.cat((radii, fp.new_tensor(BODY_RADII[2:])))
     return fp, probes, radii

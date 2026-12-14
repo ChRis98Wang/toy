@@ -94,6 +94,11 @@ def test_trace_matches_physics_and_stops_before_autoreset(monkeypatch, tmp_path)
         with np.load(tmp_path / row["trace_file"], allow_pickle=False) as z:
             assert not z["policy_obs_present"] and "actor_proprio" not in z
             assert z["control_t"].shape == (row["steps"],)
+            assert z["toy_gap_m"].shape == (row["steps"], 3)
+            assert z["toy_gap_groups"].tolist() == ["front_feet", "front_shanks", "other"]
+            assert np.isfinite(z["toy_gap_m"]).all()
+            if row == collision:
+                assert z["toy_gap_m"][0, 0] < 0.02
             assert z["next_root_pos_world_m"][-1, 0] == row["x_m"]
             assert bool(z["toy_termination"][-1]) == (row["reason"] == "toy_termination")
             np.testing.assert_array_equal(z["control_t"], z["joint_t"][::5])

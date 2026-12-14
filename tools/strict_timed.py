@@ -16,7 +16,7 @@ from qyro_t1.registry import env_cfg, resolve_gait
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.gait import GAITS
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD
+from t1.task import DEFAULT_REWARD, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
 from tools.timed_train import Publisher
 
@@ -65,6 +65,8 @@ def train(args, pub, ck, deadline):
     device = args.device
     check_checkpoint(ck, args.dr_profile)
     gait = resolve_gait(args.gait, [ck] if ck else [])
+    if args.reward_profile == TROT_CLEARANCE and gait != "trot":
+        raise ValueError(f"--reward-profile {TROT_CLEARANCE} requires --gait trot")
     torch.set_num_threads(2)
     torch.manual_seed(7)
     source, runner = source_hash(), digest()
@@ -129,6 +131,7 @@ def train(args, pub, ck, deadline):
             teacher.start.masked_fill_(reset[..., None], 0)
             teacher.offset.masked_fill_(reset[..., None], 0)
             teacher.last.masked_fill_(reset, True)
+            teacher.swing_height.masked_fill_(reset, 0)
             teacher.blocked.masked_fill_(reset, False)
             teacher.target_xy.masked_fill_(reset[..., None], float("nan"))
         batch, info = stack(rows), stack(infos)
@@ -208,7 +211,7 @@ def main():
     parser.add_argument("--block-seconds", type=int, default=600)
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--gait", choices=GAITS, help="Default to the checkpoint gait, otherwise trot")
-    parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD), default=DEFAULT_REWARD)
+    parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD, TROT_CLEARANCE), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
     if (

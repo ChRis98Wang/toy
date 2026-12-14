@@ -22,7 +22,8 @@ from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.gait import GAITS
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD, REWARD_PROFILES
+from t1.sim import DT
+from t1.task import DEFAULT_REWARD, REWARD_PROFILES, TROT_CLEARANCE
 from t1.train import load
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
@@ -35,6 +36,13 @@ def _trace_name(toys, seed_index, seed, lane):
     return f"toy-{toys:03d}-{seed_index:03d}-seed-{seed}-lane-{lane:03d}.npz"
 
 
+def _strict_gait(args, checkpoints):
+    gait = resolve_gait(getattr(args, "gait", None), checkpoints)
+    if gait != "trot" and getattr(args, "reward_profile", DEFAULT_REWARD) == TROT_CLEARANCE:
+        raise ValueError(f"--reward-profile {TROT_CLEARANCE} requires --gait trot")
+    return gait
+
+
 def train(args):
     if args.reward_profile == "launch-stability" and not args.start_line_only:
         raise ValueError("launch-stability requires --start-line-only; use it for both A and B")
@@ -45,7 +53,7 @@ def train(args):
         check_checkpoint(ck, args.dr_profile)
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
-    gait = resolve_gait(args.gait, [ck] if ck else [])
+    gait = _strict_gait(args, [ck] if ck else [])
     cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile, gait=gait)
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
@@ -66,13 +74,13 @@ def train(args):
 def evaluate(args, seed, seed_index=0):
     # Pair both start phases at the same starting line for every controller.
     checkpoints = [load(path) for path in args.checkpoint]
-    gait = resolve_gait(getattr(args, "gait", None), checkpoints)
+    gait = _strict_gait(args, checkpoints)
     cfg = env_cfg(
         play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile, gait=gait
     )
     modes = GUIDANCE_MODES if args.guidance else ()
     cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
-    cfg.episode_length_s = args.steps * 0.02
+    cfg.episode_length_s = args.steps * DT
     env = ManagerBasedRlEnv(cfg, device=args.device)
     physics = None
     try:
@@ -207,6 +215,26 @@ def evaluate(args, seed, seed_index=0):
         env.close()
 
 
+def _first_contacts(group):
+    hits = [r for r in group if r["first_body"] is not None]
+    times = [r["first_time_s"] for r in hits if r.get("first_time_s") is not None]
+    feet = [r for r in hits if r["first_body"] in ("FL-foot", "FR-foot")]
+    # At the first over-limit substep the clock describes the commanded phase,
+    # independent of the measured load averaged over the five solver ticks.
+    swing = Counter(r["first_body"][:2] for r in feet if r.get("clock_stance") is False)
+    return dict(
+        first_body_counts=Counter(r["first_body"] for r in hits),
+        first_leg_counts=Counter(r["first_body"].split("-")[0] for r in hits),
+        first_time_count=len(times),
+        mean_first_time_s=fmean(times) if times else None,
+        front_foot_first_count=len(feet),
+        front_shank_first_count=sum(r["first_body"] in ("FL-shank", "FR-shank") for r in hits),
+        front_foot_clock_known_count=sum(r.get("clock_stance") is not None for r in feet),
+        front_foot_clock_swing_by_leg=swing,
+        front_foot_clock_swing_count=sum(swing.values()),
+    )
+
+
 def _summary_groups(rows):
     # Names alone can coincide, e.g. two different runs' latest.pt at the same iteration.
     grouped = defaultdict(list)
@@ -224,6 +252,9 @@ def _summary_groups(rows):
             precise = sum(r["precise"] for r in group)
             support = [sum(col) for col in zip(*(r.get("support_steps", []) for r in group))]
             swings = sum(r.get("swing_samples", 0) for r in group)
+            # Strict evaluation starts every base at X=0. Pool all terminal X
+            # displacements over total time rather than averaging episode speeds.
+            elapsed = DT * sum(r["steps"] for r in group) if all("steps" in r for r in group) else None
             yield dict(
                 toys=toys,
                 controller_index=index,
@@ -239,10 +270,12 @@ def _summary_groups(rows):
                 clean_goals=reasons["goal"],
                 clean_goal_rate=reasons["goal"] / len(group),
                 mean_x_m=fmean(r["x_m"] for r in group),
+                total_time_s=elapsed,
+                forward_mps=sum(r["x_m"] for r in group) / elapsed if elapsed else None,
                 first_distance_count=len(distances),
                 mean_first_distance_m=fmean(distances) if distances else None,
                 reason_counts=reasons,
-                first_body_counts=Counter(r["first_body"] for r in group if r["first_body"] is not None),
+                **_first_contacts(group),
                 field_landings=landings,
                 precise=precise,
                 precision_rate=precise / landings if landings else None,

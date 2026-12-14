@@ -14,7 +14,8 @@ from .sim import DT
 
 
 DEFAULT_REWARD = "stable-progress"
-REWARD_PROFILES = ("legacy", "launch-stability", DEFAULT_REWARD)
+TROT_CLEARANCE = "trot-clearance"
+REWARD_PROFILES = ("legacy", "launch-stability", DEFAULT_REWARD, TROT_CLEARANCE)
 
 
 def launch_stability_delta(p0, p, R, w, motion):
@@ -79,6 +80,8 @@ class Task:
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
+        if reward_profile == TROT_CLEARANCE and gait != "trot":
+            raise ValueError("trot-clearance requires the trot gait")
         self.reward_profile = reward_profile
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
@@ -203,6 +206,11 @@ class Task:
         candidates = nominal.unsqueeze(-2) + (self.candidates @ rot).unsqueeze(-3)
         # Choose near the nominal reach, strongly preferring flat free space.
         score = self.hm.query_support(candidates) - 28 * self.candidates.square().sum(-1)
+        if self.reward_profile == TROT_CLEARANCE and self.toys:
+            # Prefer room behind the descending forefoot as well as at touchdown.
+            # This is a ranking only. Keep the exact footprint mask and fallbacks.
+            approach = candidates[..., :2, :, :] - 0.035 * rot[..., None, None, 0, :]
+            score[..., :2, :] += 0.45 * self.hm.query_support(approach)
         legal = ~self.toy_footprint.contains(candidates)
         valid = legal.any(-1)
         i = score.masked_fill(~legal, -torch.inf).argmax(-1, keepdim=True)
@@ -210,19 +218,32 @@ class Task:
         # NaN is deliberately invalid, not an arbitrary candidate or world origin.
         return selected.masked_fill(~valid[..., None], float("nan")), valid
 
-    def path_clearance(self, S, S1):
-        """Minimum approximate toy clearance over the midpoint and end of one step."""
-        _, start, _ = robot.toy_probes(S[0], S[1], S[4])
-        fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4])
+    def path_clearance(self, S, S1, *, grouped=False):
+        """Differentiable sweep proxy, independent of the five solver force samples."""
+        _, start, _ = robot.toy_probes(S[0], S[1], S[4], whole_body=grouped)
+        fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4], whole_body=grouped)
         samples = torch.stack(((start + end) * 0.5, end), dim=-3)
         gap = self.toy_field.query(samples) - radii
-        return fp, gap.amin(dim=(-2, -1))
+        if not grouped:
+            return fp, gap.amin(dim=(-2, -1))
+        # The fastest-moving probes can cross a toy between the two samples.
+        a, b = start[..., :6, :], end[..., :6, :]
+        extra = torch.stack((torch.lerp(a, b, 0.25), torch.lerp(a, b, 0.75)), dim=-3)
+        front = torch.minimum(gap[..., :6], self.toy_field.query(extra) - radii[:6])
+        return fp, torch.stack((
+            front[..., :2].amin(dim=(-2, -1)), front[..., 2:].amin(dim=(-2, -1)),
+            gap[..., 6:].amin(dim=(-2, -1)),
+        ), dim=-1)
 
     def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None):
         p, R, v, w, q, qd = S1
-        stable = self.reward_profile == DEFAULT_REWARD
+        clearance = self.reward_profile == TROT_CLEARANCE
+        stable = clearance or self.reward_profile == DEFAULT_REWARD
         if stable and self.toy_field is not None:
-            fp, gap = self.path_clearance(S, S1)
+            fp, gap = self.path_clearance(S, S1, grouped=clearance)
+            if clearance:
+                gaps = gap
+                gap = gaps.amin(-1)
             # One grid cell of warning before a likely contact, including swing.
             # Bound the slope at 5 reward units/m so a single close probe
             # cannot overwhelm the other feet's clearance gradients.
@@ -230,6 +251,8 @@ class Task:
         else:
             fp = self.feet(S1)
             proximity = torch.zeros_like(p[..., 0])
+            if clearance:
+                gaps = p.new_full((*p.shape[:-1], 3), 0.6)
         foot_xy = fp[..., :2]
         rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
@@ -252,6 +275,11 @@ class Task:
             # and keeps it on descent. Leave stance and open ground unchanged.
             arc = (wave + 1e-12).sqrt() - 1e-6
             height = (height + 0.020 * arc * (1.0 - support)).clamp_max(0.13)
+        if clearance and self.toy_field is not None:
+            # Keep a gradient for the front legs even if a rear wheel is closer.
+            # Include stance: a descending foot can be late relative to the clock.
+            front_gap = gaps[..., :2].amin(-1)
+            proximity = proximity + 0.48 * torch.sigmoid((0.020 - front_gap) / 0.012)
         step_clearance = (fp[..., 2] - height).abs().mean(-1)
         quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
         fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
@@ -270,6 +298,16 @@ class Task:
             expected, landing = self.gait.contact_clock(next_phase)
             # Expected agreement for binary contacts or WM contact probabilities.
             clock_reward = 1.2 * (expected * c + (1 - expected) * (1 - c)).mean(-1)
+            if clearance and self.gait.speed > 0:
+                # Half credit at rest, full at the commanded speed. Signed so
+                # alternating small forward/backward motions do not farm credit.
+                pace = (dx / (self.gait.speed * DT)).clamp(-1.0, 1.0)
+                factor = 0.5 * (1.0 + pace)
+                survival = survival * factor
+                clock_reward = clock_reward * factor
+                progress = 1.25 * progress
+            if clearance:
+                clock_reward = clock_reward.masked_fill(failed, 0.0)
             # Constant partial load in the WM is not a series of new touchdowns.
             rising = (c - contact.float()).relu()
             quality = torch.where(quality > 0, quality * landing, quality)
@@ -314,6 +352,7 @@ class Task:
                 outside=outside,
                 sync=sync,
                 proximity_cost=proximity,
+                **({"toy_gaps": gaps} if clearance else {}),
                 clock_reward=clock_reward,
                 touchdown_reward=1.6 * touchdown,
                 survival_reward=survival,

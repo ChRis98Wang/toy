@@ -132,8 +132,17 @@ class EvalPhysics:
         stance, wave, progress = task.gait.clock(command_phase)
         expected, landing = task.gait.contact_clock(command_phase)
         state = transition["s"]
+        # Compare policies with the same diagnostic even if their reward
+        # profiles differ. Never feed this post-step estimate to the actor.
+        gaps = info.get("toy_gaps")
+        if gaps is None:
+            if task.toy_field is None:
+                gaps = phase.new_full((*phase.shape, 3), 0.6)
+            else:
+                _, gaps = task.path_clearance(state, transition["next_s"], grouped=True)
         self._record(
             self.controls,
+            toy_gap_m=gaps,
             control_phase=phase,
             command_phase=command_phase,
             clock_stance=stance,
@@ -278,6 +287,11 @@ class EvalPhysics:
                 leg_names=robot.LEGS,
                 wheel_joint_names=tuple(robot.JOINT_NAMES[j] for j in robot.WHEEL_INDICES),
                 contact_body_names=BODIES,
+                toy_gap_groups=("front_feet", "front_shanks", "other"),
+                toy_gap_description=(
+                    "Min swept probe gap to rasterized toys over this interval, m. "
+                    "Approximation only. Empty scene uses 0.6. Not a force or an observation."
+                ),
                 control_time=(
                     "control_t at observation. clock_* and q_cmd use command_phase. "
                     "contact_after, reward, next_* and termination flags follow five solver steps."
