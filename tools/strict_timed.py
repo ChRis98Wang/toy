@@ -15,7 +15,7 @@ from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD
+from t1.task import DEFAULT_REWARD, STABLE_PROGRESS
 from t1.train import load, save, source_hash, stack, statistics
 from tools.timed_train import Publisher
 
@@ -204,7 +204,7 @@ def main():
     parser.add_argument("--rollout", type=int, default=40)
     parser.add_argument("--block-seconds", type=int, default=600)
     parser.add_argument("--sync-seconds", type=int, default=300)
-    parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD), default=DEFAULT_REWARD)
+    parser.add_argument("--reward-profile", choices=("legacy", STABLE_PROGRESS, DEFAULT_REWARD), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
     if (

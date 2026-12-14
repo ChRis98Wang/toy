@@ -21,7 +21,7 @@ from qyro_t1.registry import env_cfg
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD, REWARD_PROFILES
+from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS
 from t1.train import load
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
@@ -71,7 +71,7 @@ def evaluate(args, seed, seed_index=0):
     physics = None
     try:
         legs = env.action_manager.get_term("legs")
-        legs.task.reward_profile = getattr(args, "reward_profile", DEFAULT_REWARD)
+        legs.task.reward_profile = getattr(args, "reward_profile", STABLE_PROGRESS)
         agents, labels = [], ["reference"]
         training_profiles = [None]
         for path in args.checkpoint:
@@ -263,7 +263,9 @@ def main():
     training = modes.add_parser("train")
     testing = modes.add_parser("eval")
     for mode in (training, testing):
-        mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=DEFAULT_REWARD)
+        # Keep evaluation scores comparable with previous runs.
+        default_reward = DEFAULT_REWARD if mode is training else STABLE_PROGRESS
+        mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=default_reward)
         mode.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
         mode.add_argument("--device", default="cpu" if mode is testing else "cuda:0")
     training.add_argument("--toys", type=int, default=112)

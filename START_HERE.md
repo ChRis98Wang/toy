@@ -59,30 +59,31 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 
 ### 起步、步态和密集场
 
-`tools.strict train` 和 `tools.strict_timed` 新实验默认用 `stable-progress`。使用新目录从头训练，旧权重可以直接做评估。仅重新评估不会改变已有策略的动作。训练日志和存档的 `record.reward_profile` 记录训练目标，固定场地续训要求奖励版本相同。计时课程还检查源码、runner、随机化版本、阈值和原预算。
+`tools.strict train` 和 `tools.strict_timed` 新实验默认用 `trot-clearance`。若原命令显式指定了 `--reward-profile stable-progress`，去掉该参数即可使用新奖励。评估仍默认按 `stable-progress` 计分。使用新目录从头训练，旧权重可以直接做评估。仅重新评估不会改变已有策略的动作。训练日志和存档的 `record.reward_profile` 记录训练目标，固定场地续训要求奖励版本相同。计时课程还检查源码、runner、随机化版本、阈值和原预算。
 
 | 训练参数 | 用途 |
 | --- | --- |
 | `--reward-profile legacy` | 原始目标，前进项为每步世界系 x 位移乘 2 |
 | `--reward-profile launch-stability --start-line-only` | 固定起点消融。只在原奖励上增加起步倾斜、掉高和翻转速度惩罚，从 x 为 0.35 m 到 0.55 m 逐渐退出 |
 | `--reward-profile stable-progress` | 保留起步约束，同时奖励稳定前进、按相位接触和安全摆腿。可用混合起点和计时课程 |
+| `--reward-profile trot-clearance` | 默认训练奖励。加大前进和前肢避障的权重，按实际前进量调整存活和步态时钟奖励 |
 
-默认目标速度 0.20 m/s，每个控制步 20 ms。机身直立、高 0.38 m 且横滚俯仰角速为零时，每步存活最多加 0.5 分，前进 4 mm 最多再加 1.5 分。超速不多得分，后退按位移扣分。偏离稳定姿态会衰减两项正奖励。跌倒、出界、超限碰撞或无可行目标的失败步，两项都为零。世界模型用同一可导目标，实际碰撞由仿真求解器判定。
+目标速度为 0.20 m/s，每个控制步 20 ms。机身直立、高 0.38 m 且横滚俯仰角速为零时，前进 4 mm 的奖励上限从 1.5 提至 1.875，存活最多加 0.5 分。超速不多得分，后退按位移扣分。新奖励按有符号位移调整存活和步态时钟两项，前进 4 mm 拿满，静止拿一半，后退 4 mm 降为零。跌倒、出界、超限碰撞或无可行目标时，前进、存活和时钟三项清零。
 
-参考动作和两种起步相位保持兼容。1.65 Hz 对角小跑和 60% 支撑占空比不变。接触奖励允许约 30 ms 的跟踪延迟，在支撑交接时平滑过渡，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。玩具附近的摆腿目标在抬腿和下降时更高。用前足、前小腿、后轮下缘和后腿轮轴附近的采样球，在一步的中点与终点估计玩具间隙。该近似仅用于训练提示，落足目标仍按真实 XY 占地硬筛，碰撞仍逐个 4 ms 子步检查。
+新奖励在每步的 25%、50%、75% 和 100% 处估计前脚与前小腿到玩具的间隙。最小间隙为 20 mm 时额外扣 0.24 分，上限 0.48 分。其余部位在中点和终点采样。仿真和世界模型共用该奖励。对角小跑仍为 1.65 Hz、支撑占比 60%，教师动作和落足筛选不变。接触奖励允许约 30 ms 的跟踪延迟，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。实际碰撞仍在每个 4 ms 物理子步检查，默认超过 0.5 N 即终止。
 
-同协议小样本对照可在 CPU 上执行。三组都从相同起点、初始化和布局开始，每组 16 × 40 × 16 个控制步。正式训练按实际预算设置。先检查空场两相位，再看 16 个玩具和更密集场地。
+同协议小样本对照可在 CPU 上执行。两组都从相同起点、初始化和布局开始，每组 16 × 40 × 16 个控制步。正式训练按实际预算设置。先检查空场两相位，再看 16 个玩具和更密集场地。
 
 ```bash
 set -e
 OUT="runs/toy-ab-$(date +%Y%m%d-%H%M%S)"
-for profile in legacy launch-stability stable-progress; do
+for profile in stable-progress trot-clearance; do
   .venv/bin/python -m tools.strict train --device cpu --seed 7 --toys 16 \
     --dr-profile off --limit-n 0.5 --start-line-only --num-envs 16 --rollout 40 \
     --iters 16 --reward-profile "$profile" --out "$OUT/$profile"
 done
 
-weights=("$OUT/legacy/latest.pt" "$OUT/launch-stability/latest.pt" "$OUT/stable-progress/latest.pt")
+weights=("$OUT/stable-progress/latest.pt" "$OUT/trot-clearance/latest.pt")
 .venv/bin/python -m tools.strict eval --device cpu --checkpoint "${weights[@]}" \
   --toys 0 --seeds 101 --limit-n 0.5 --steps 900 --output "$OUT/flat.jsonl"
 .venv/bin/python -m tools.strict eval --device cpu --checkpoint "${weights[@]}" \
