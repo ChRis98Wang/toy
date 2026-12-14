@@ -70,3 +70,50 @@ def test_viewer_matches_actor_and_warp():
     assert scene.ngeom == 0
     a, f = predict(env, None, env.state())
     assert a.count_nonzero() == 0 and f.predicted is None and f.xyz is None
+
+
+def test_waypoint_matches_task_gate_and_strict_collision_priority():
+    from qyro_t1.contacts import ToyContacts
+    from tools.overlay import GOAL_HALF_WIDTH as w, GOAL_X as x, waypoint_status
+
+    task = Task(toys=0)
+    p = torch.tensor([[x, 0, 0.4], [x + .01, w, .4], [x + .01, -w - .01, .4], [x + .01, 0, .4]])
+    q = task.home.expand(4, -1)
+    s = (p, torch.eye(3).expand(4, -1, -1), torch.zeros_like(p), torch.zeros_like(p), q, torch.zeros_like(q))
+    a, c = torch.zeros(4, 12), torch.ones(4, 4)
+    reward, done, _, info = task.reward(s, s, a, a, torch.zeros(4), c, c)
+    assert info["goal"].tolist() == [False, True, False, True]
+    contacts = ToyContacts(4, "cpu", 0.5)
+    contacts.first[3] = 1
+    contacts.terminate(reward, done, info)
+    status = [waypoint_status(pos, goal) for pos, goal in zip(p, info["goal"])]
+    assert [wp["reached"] for wp in status] == [False, True, False, False]
+    assert status[3]["remaining_x_m"] == 0
+    assert np.isclose(waypoint_status([1.0, 0.3])["remaining_x_m"], 2.12)
+    json.dumps(status, allow_nan=False)
+
+
+def test_waypoint_overlay_toggle_and_capacity():
+    from tools.overlay import GOAL_HALF_WIDTH, GOAL_X, draw_waypoint
+
+    layers = Layers(options(["--clean"]))
+    assert layers.waypoint and not layers.fpm
+    layers.key(ord("W"))
+    assert not layers.waypoint
+    assert not Layers(options(["--no-waypoint"])).waypoint
+    model = mujoco.MjModel.from_xml_string("<mujoco/>")
+    scene = mujoco.MjvScene(model, maxgeom=32)
+    pos = np.array([0.3, 0.1, 0.4])
+    draw_waypoint(scene, pos)
+    np.testing.assert_allclose(scene.geoms[0].pos[:2], [GOAL_X, 0])
+    assert np.isclose(scene.geoms[0].size[1], GOAL_HALF_WIDTH)
+    assert "GOAL" in [g.label for g in scene.geoms[:scene.ngeom]]
+    arrow = scene.geoms[scene.ngeom - 1]
+    assert arrow.type == mujoco.mjtGeom.mjGEOM_ARROW
+    assert arrow.mat.reshape(3, 3)[1, 2] < 0
+    scene.ngeom = 0
+    draw_waypoint(scene, [GOAL_X + 0.01, 0, 0.4], reached=True)
+    assert "REACHED" in [g.label for g in scene.geoms[:scene.ngeom]]
+    tiny = mujoco.MjvScene(model, maxgeom=1)
+    draw_waypoint(tiny, pos)
+    assert tiny.ngeom == 1

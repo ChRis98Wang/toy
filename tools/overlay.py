@@ -9,6 +9,7 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from t1.course import FINISH, HALF_WIDTH
 from t1.robot import BODY_RADII, LEGS, RADII
 from tools.probes import BODIES
 
@@ -46,6 +47,51 @@ def link(scene, kind, start, end, width, color):
     geom = shape(scene, kind, DIMS, ZERO, color)
     if geom is not None:
         mujoco.mjv_connector(geom, kind, width, np.asarray(start, float), np.asarray(end, float))
+
+
+# Mirror the crossing plane in Task.reward. FINISH alone is the last toy row.
+# The gate exists only in the viewer, outside the training source hash.
+GOAL_X = FINISH + 0.22
+GOAL_HALF_WIDTH = HALF_WIDTH - 0.14
+MINT = (0.04, 0.90, 0.59, 1.0)
+NAVY = (0.02, 0.10, 0.18, 1.0)
+WHITE = (0.96, 1.0, 1.0, 1.0)
+
+
+def waypoint_status(pos, reached=False):
+    """The gate center is a visual bearing. Only the simulator awards a goal."""
+    return dict(
+        center_xy_m=[GOAL_X, 0.0],
+        half_width_m=GOAL_HALF_WIDTH,
+        remaining_x_m=max(0.0, GOAL_X - float(pos[0])),
+        reached=bool(reached),
+    )
+
+
+def draw_waypoint(scene, pos, reached=False):
+    """Mark the finish gate, plus a short bearing arrow for close follow shots."""
+    x, w = GOAL_X, GOAL_HALF_WIDTH
+    shape(scene, G.mjGEOM_BOX, (0.028, w, 0.002), (x, 0, 0.003), NAVY)
+    shape(scene, G.mjGEOM_BOX, (0.014, w, 0.002), (x, 0, 0.006), MINT)
+    for y in (-w, w):
+        link(scene, G.mjGEOM_CYLINDER, (x, y, 0), (x, y, 0.22), 0.012, NAVY)
+        link(scene, G.mjGEOM_CYLINDER, (x, y, 0.15), (x, y, 0.22), 0.014, MINT)
+        shape(scene, G.mjGEOM_SPHERE, (0.019,) * 3, (x, y, 0.22), WHITE)
+    for i, (radius, color) in enumerate(((0.088, NAVY), (0.068, WHITE), (0.048, MINT))):
+        shape(scene, G.mjGEOM_CYLINDER, (radius, 0.001, 0), (x, 0, 0.010 + i * 0.003), color)
+    pin = shape(scene, G.mjGEOM_SPHERE, (0.033,) * 3, (x, 0, 0.29), MINT)
+    if pin is not None:
+        pin.label = "REACHED" if reached else "GOAL"
+    link(scene, G.mjGEOM_ARROW, (x, 0, 0.27), (x, 0, 0.035), 0.016, MINT)
+
+    # Keep the bearing short so it never depicts a planned path.
+    if not reached and pos[0] < x:
+        direction = np.array([x - pos[0], -pos[1], 0.0])
+        distance = np.linalg.norm(direction)
+        if distance > 0.08:
+            start = np.asarray(pos[:3]) + [0.0, 0.0, 0.16]
+            end = start + direction * min(1.0, 0.24 / distance)
+            link(scene, G.mjGEOM_ARROW, start, end, 0.014, MINT)
 
 
 def scene_layers(scene, frame, layers):
@@ -116,6 +162,7 @@ def scene_layers(scene, frame, layers):
 class Layers:
     def __init__(self, args):
         self.body = BODIES.index(args.body)
+        self.waypoint = args.waypoint
         self.solo = args.solo
         self.scale = args.force_scale
         self.fpm = self.grid = self.bodies = self.forces = not args.clean
@@ -131,6 +178,8 @@ class Layers:
                 setattr(self, attr, not getattr(self, attr))
         if key in (ord("["), ord("]")):
             self.body = (self.body + (1 if key == ord("]") else -1)) % len(BODIES)
+        if key == ord("W"):
+            self.waypoint = not self.waypoint
         if key == ord("O"):
             if self.show:
                 self.obs = not self.obs
