@@ -218,9 +218,14 @@ class Task:
             gap[..., 6:].amin(dim=(-2, -1)),
         ), dim=-1)
 
-    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None):
+    def reward(
+        self, S, S1, action, prev, phase, contact, next_contact, *,
+        external_failure=None, return_toy_gaps=False,
+    ):
         p, R, v, w, q, qd = S1
         clearance = self.reward_profile == TROT_CLEARANCE
+        if return_toy_gaps and not clearance:
+            raise ValueError("Toy risk requires trot-clearance")
         stable = clearance or self.reward_profile == STABLE_PROGRESS
         if stable and self.toy_field is not None:
             fp, gaps = self.path_clearance(S, S1, grouped=clearance)
@@ -236,6 +241,8 @@ class Task:
         else:
             fp = self.feet(S1)
             proximity = torch.zeros_like(p[..., 0])
+            if return_toy_gaps:
+                gaps = p.new_full((*p.shape[:-1], 3), 0.6)
         foot_xy = fp[..., :2]
         rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
@@ -330,6 +337,7 @@ class Task:
                 outside=outside,
                 sync=sync,
                 proximity_cost=proximity,
+                **({"toy_gaps": gaps} if return_toy_gaps else {}),
                 clock_reward=clock_reward,
                 touchdown_reward=1.6 * touchdown,
                 survival_reward=survival,

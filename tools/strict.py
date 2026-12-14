@@ -18,6 +18,7 @@ from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg
+from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.learner import Learner
@@ -39,22 +40,25 @@ def train(args):
         raise ValueError("launch-stability requires --start-line-only; use it for both A and B")
     if any((args.out / n).exists() for n in ("latest.pt", "metrics.jsonl", "dr_resolved.json")):
         raise FileExistsError("Select a new --out directory to preserve previous weights")
-    cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile)
-    if args.resume:
-        ck = load(args.resume)
+    ck = load(args.resume) if args.resume else None
+    check_toy_risk(args.toy_risk, args.reward_profile, args.limit_n, ck)
+    if ck is not None:
         check_checkpoint(ck, args.dr_profile)
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
+    cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile)
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=1.0)
     try:
-        env.unwrapped.action_manager.get_term("legs").task.reward_profile = args.reward_profile
+        legs = env.unwrapped.action_manager.get_term("legs")
+        legs.task.reward_profile = args.reward_profile
+        legs.agent.configure_toy_risk(args.toy_risk)
         runner = load_runner_cls(STRICT_ID)(env, opts, args.out, args.device)
-        if args.resume:
-            runner.load(args.resume)
+        if ck is not None:
+            runner.load_checkpoint(ck)
         runner.learn(args.iters)
     finally:
         env.close()
@@ -275,6 +279,7 @@ def main():
     training.add_argument("--rollout", type=int, default=40)
     training.add_argument("--seed", type=int, default=7)
     training.add_argument("--start-line-only", action="store_true")
+    add_toy_risk_option(training)
     training.add_argument("--out", type=Path, required=True)
     testing.add_argument(
         "--toys", type=int, nargs="+", default=[112],

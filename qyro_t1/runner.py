@@ -1,4 +1,4 @@
-"""mjlab train/play interface for the four-network TGI learner."""
+"""mjlab train/play interface for TGI and the optional toy collision model."""
 
 import json
 from pathlib import Path
@@ -9,6 +9,32 @@ import torch
 from t1.domain import pack_checkpoint, write_manifest
 
 
+def add_toy_risk_option(parser):
+    from t1.toy_risk import RISK_MODES
+
+    parser.add_argument(
+        "--toy-risk", choices=RISK_MODES, default="off",
+        help="With trot-clearance, shadow fits collision risk only and expected also adjusts imagined returns.",
+    )
+
+
+def check_toy_risk(mode, reward_profile, limit_n, checkpoint):
+    """Validate the training experiment without restricting inference checkpoints."""
+    from t1.task import TROT_CLEARANCE
+
+    active = mode != "off"
+    if active and reward_profile != TROT_CLEARANCE:
+        raise ValueError(f"--toy-risk {mode} requires --reward-profile {TROT_CLEARANCE}")
+    if checkpoint is None:
+        return
+    if checkpoint.get("record", {}).get("toy_risk", "off") != mode:
+        raise ValueError("Resume requires the original --toy-risk mode")
+    if ("toy_risk" in checkpoint["learner"]) != active:
+        raise ValueError("Checkpoint risk head does not match --toy-risk")
+    if active and checkpoint.get("toy_limit_n") != limit_n:
+        raise ValueError("The risk model requires the original --limit-n for its collision labels")
+
+
 class TgiRunner:
     def __init__(self, env, agent_cfg, log_dir=None, device="cpu"):
         self.env, self.cfg = env, agent_cfg
@@ -16,6 +42,7 @@ class TgiRunner:
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
         self.iteration = 0
+        self._pending_resume = None
         if torch.device(device).type != self.agent.device.type:
             raise ValueError("Runner and simulation must share a device")
 
@@ -27,12 +54,22 @@ class TgiRunner:
         from t1.train import load
 
         ck = load(path)
+        self.load_checkpoint(ck)
+        # mjlab uses load() for inference too. Defer training-only checks and
+        # retain metadata only, not the full model and optimizer tensors.
+        self._pending_resume = dict(
+            record=ck.get("record", {}), learner=set(ck["learner"]), toy_limit_n=ck.get("toy_limit_n")
+        )
+
+    def load_checkpoint(self, ck):
+        """Reuse the exact snapshot validated by the fixed-course trainer."""
         if ck["wheel_kd"] != self.legs.kd or ck["hidden"] != 128:
             raise ValueError("Registered task requires kd=0.5 and 128 hidden units")
         for key in ("frequency", "duty", "speed", "lift"):
             if ck["task"][key] != self.legs.settings[key]:
                 raise ValueError(f"Incompatible gait setting: {key}")
         self.agent.load_state_dict(ck["learner"])
+        self._pending_resume = None
         self.iteration = ck["iteration"]
         print(
             f"TGI iteration {self.iteration}, trained with {ck['task']['toys']} toys, "
@@ -54,9 +91,11 @@ class TgiRunner:
 
         if self.out is None:
             raise ValueError("Training requires a log directory")
+        term = self.legs
+        if self._pending_resume is not None:
+            check_toy_risk(self.agent.toy_risk_mode, term.task.reward_profile, term.cfg.limit_n, self._pending_resume)
         self.out.mkdir(parents=True, exist_ok=True)
         self.env.reset()
-        term = self.legs
         write_manifest(self.out, self.env.unwrapped, term.cfg.dr_profile, term.settings["seed"], term.settings["toys"])
         digest = source_hash()
         device = self.agent.device
@@ -86,6 +125,7 @@ class TgiRunner:
                 elapsed_s=round(time.monotonic() - begin, 3),
                 runner="mjlab-manager",
                 reward_profile=term.task.reward_profile,
+                toy_risk=self.agent.toy_risk_mode,
                 **metrics,
                 **losses,
             )

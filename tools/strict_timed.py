@@ -13,6 +13,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg
+from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.learner import Learner
 from t1.task import DEFAULT_REWARD, STABLE_PROGRESS
@@ -63,6 +64,7 @@ def digest():
 def train(args, pub, ck, deadline):
     device = args.device
     check_checkpoint(ck, args.dr_profile)
+    check_toy_risk(args.toy_risk, args.reward_profile, args.limit_n, ck)
     torch.set_num_threads(2)
     torch.manual_seed(7)
     source, runner = source_hash(), digest()
@@ -99,6 +101,7 @@ def train(args, pub, ck, deadline):
             legs.task.reward_profile = args.reward_profile
             if agent is None:
                 agent = GuidedLearner(legs.task, device)
+                agent.configure_toy_risk(args.toy_risk)
                 if ck:
                     agent.load_state_dict(ck["learner"])
                     torch.set_rng_state(ck["rng"])
@@ -148,6 +151,7 @@ def train(args, pub, ck, deadline):
             teacher_weight=agent.teacher_weight,
             dr_profile=args.dr_profile,
             reward_profile=legs.task.reward_profile,
+            toy_risk=agent.toy_risk_mode,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
             max_toy_force_n=float(info["peak_toy_force_n"].max()),
@@ -205,6 +209,7 @@ def main():
     parser.add_argument("--block-seconds", type=int, default=600)
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--reward-profile", choices=("legacy", STABLE_PROGRESS, DEFAULT_REWARD), default=DEFAULT_REWARD)
+    add_toy_risk_option(parser)
     add_option(parser)
     args = parser.parse_args()
     if (

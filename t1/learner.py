@@ -10,6 +10,8 @@ from .eth.foothold import FootholdPredictor, foothold_labels
 from .eth.networks import NUM_FEET, NUM_JOINTS, Critic, ImpulseWorldModel, Policy
 from .eth.returns import event_return, lambda_returns
 from .eth.rotations import yaw_mat
+from .task import TROT_CLEARANCE
+from .toy_risk import RISK_MODES, ToyRisk, expected_reward
 
 
 PROPRIO_DIM = 54
@@ -38,6 +40,26 @@ class Learner:
         self.models = {"wm": self.wm, "fpm": self.fpm, "policy": self.policy, "critic": self.critic}
         self.optimizers = {name: torch.optim.Adam(model.parameters(), lr=lr) for name, model in self.models.items()}
         self.error_floor = torch.tensor(ERR_FLOOR, device=self.device)
+
+        self.toy_risk_mode = "off"
+
+    def _add_risk_head(self):
+        if "toy_risk" not in self.models:
+            head = ToyRisk().to(self.device)
+            self.models["toy_risk"] = head
+            self.optimizers["toy_risk"] = torch.optim.Adam(head.parameters(), lr=0.01)
+
+    def configure_toy_risk(self, mode):
+        if mode not in RISK_MODES:
+            raise ValueError(f"Unknown toy risk mode: {mode}")
+        if mode != "off":
+            if self.task.reward_profile != TROT_CLEARANCE:
+                raise ValueError("Toy risk requires trot-clearance")
+            self._add_risk_head()
+        else:
+            self.models.pop("toy_risk", None)
+            self.optimizers.pop("toy_risk", None)
+        self.toy_risk_mode = mode
 
     def _step(self, name, loss):
         opt = self.optimizers[name]
@@ -124,6 +146,33 @@ class Learner:
         return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * valid).sum() / valid.sum(),
                     fpm_label_share=valid.sum() / label[..., 0].numel())
 
+    def _fit_risk(self, batch):
+        if "toy_gaps" not in batch or "toy_termination" not in batch:
+            raise ValueError("Toy risk requires strict contact labels and swept gaps")
+        head = self.models["toy_risk"]
+        labels = batch["toy_termination"]
+        gaps = batch["toy_gaps"]
+        if labels.shape != batch["done"].shape or gaps.shape != (*labels.shape, 3):
+            raise ValueError("Expected one contact label and three gaps per transition")
+        # Report pre-update probabilities on the natural, unbalanced sample.
+        # Empty scenes have exactly zero hazard and provide no fit data.
+        if self.task.toys:
+            logits = head(gaps)
+            loss = F.binary_cross_entropy_with_logits(logits, labels.float())
+            predicted = logits.detach().sigmoid()
+            self._step("toy_risk", loss)
+            hits = labels.long().sum()
+            head.positives.add_(hits)
+            head.negatives.add_(labels.numel() - hits)
+        else:
+            predicted = torch.zeros_like(labels, dtype=torch.float32)
+            loss = predicted.new_zeros(())
+        return dict(
+            risk_bce=loss.detach(), risk_brier=(predicted - labels.float()).square().mean(),
+            real_toy_rate=labels.float().mean(), predicted_toy_rate=predicted.mean(),
+            risk_positives=head.positives.float(), risk_negatives=head.negatives.float(),
+        )
+
     def _imagine(self, batch):
         T, N = batch["done"].shape
         idx = torch.randperm(T * N, device=self.device)[:self.policy_batch]
@@ -131,14 +180,25 @@ class Learner:
         S = tuple(x[time, env] for x in batch["s"])
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
         features = [self._critic_features(S, prev, phase, contact)]
-        rewards, dones, events = [], [], []
+        rewards, dones, events, hazards = [], [], [], []
+        use_risk = self.toy_risk_mode == "expected" and bool(self.task.toys)
+        if use_risk:
+            head = self.models["toy_risk"]
+            mix = head.mix()
         for _ in range(self.horizon):
             obs = self.task.proprio(S, prev, phase)
             action = self.policy(obs, self._scan(S, obs))
             terrain, geo = self.task.wm_inputs(S)
             S1, logits, _, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
             next_contact = logits.sigmoid()
-            reward, done, event, _ = self.task.reward(S, S1, action, prev, phase, contact, next_contact)
+            reward, done, event, info = self.task.reward(
+                S, S1, action, prev, phase, contact, next_contact, return_toy_gaps=use_risk,
+            )
+            if use_risk:
+                # Freeze head weights, not the path through geometry to the action.
+                h = mix * head(info["toy_gaps"]).sigmoid()
+                reward = expected_reward(reward, info, h)
+                hazards.append(h)
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
             features.append(self._critic_features(S, prev, phase, contact))
             rewards.append(reward)
@@ -147,13 +207,21 @@ class Learner:
         X = torch.stack(features)
         rewards, dones, events = torch.stack(rewards), torch.stack(dones), torch.stack(events)
         values = self.critic(X[1:])
-        objective = event_return(rewards, dones, events, values, self.gamma)
-        target = lambda_returns(rewards, dones, values, self.gamma, self.lam)
+        hazard = torch.stack(hazards) if use_risk else None
+        objective = event_return(rewards, dones, events, values, self.gamma, hazard=hazard)
+        target = lambda_returns(rewards, dones, values, self.gamma, self.lam, hazard=hazard)
         alive = torch.cat((torch.ones_like(dones[:1]), (~dones[:-1]).cumprod(0).bool()), dim=0)
         metrics = dict(imagined_return=objective.mean().detach(),
                        imagined_reward=(rewards.detach() * alive).sum() / alive.sum(),
                        imagined_done_share=(dones & alive).sum() / alive.sum(),
                        imagined_event_share=(events & alive).sum() / alive.sum())
+        if hazard is not None:
+            # Weight the imagined critic by survival to the START of each step.
+            h = hazard.detach()
+            alive = alive * torch.cat((torch.ones_like(h[:1]), (1.0 - h[:-1]).cumprod(0)))
+            metrics.update(risk_mix=mix, imagined_hazard=(h * alive).sum() / alive.sum())
+        elif self.toy_risk_mode == "expected":
+            metrics.update(risk_mix=rewards.new_zeros(()), imagined_hazard=rewards.new_zeros(()))
         return -objective.mean(), X[:-1].detach(), target, alive, metrics
 
     def _update_policy_and_critic(self, batch):
@@ -165,6 +233,8 @@ class Learner:
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
         frozen = (self.wm, critic, self.fpm)
+        if self.toy_risk_mode == "expected":
+            frozen += (self.models["toy_risk"],)
         for module in frozen:
             module.requires_grad_(False)
         try:
@@ -183,6 +253,9 @@ class Learner:
 
     def update(self, batch) -> dict[str, float]:
         """Update from time-major real transitions whose successors precede simulator resets."""
+        if self.toy_risk_mode == "off" and "toy_risk" in self.models:
+            # A risk checkpoint may have been loaded for inference by a legacy runner.
+            raise ValueError("Resume a toy-risk checkpoint with its original strict --toy-risk mode")
         if batch["done"].numel() == 0:
             raise ValueError("The learner requires at least one transition")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
@@ -190,7 +263,8 @@ class Learner:
         # Contacts arrive either as boolean flags or floating-point indicators.
         batch["contact"] = batch["contact"].float()
         batch["next_contact"] = batch["next_contact"].float()
-        stats = self._update_world_model(batch)
+        stats = self._fit_risk(batch) if self.toy_risk_mode != "off" else {}
+        stats.update(self._update_world_model(batch))
         with torch.no_grad():
             obs = self.task.proprio(batch["s"], batch["prev_action"], batch["phase"])
         stats.update(self._update_footholds(batch, obs))
@@ -206,6 +280,13 @@ class Learner:
         return state
 
     def load_state_dict(self, state):
+        # Evaluation can inspect a trained head without turning on training logic.
+        if "toy_risk" in state:
+            self._add_risk_head()
+        elif self.toy_risk_mode != "off":
+            raise ValueError("Active toy risk requires a matching risk checkpoint")
+        else:
+            self.configure_toy_risk("off")
         for name, model in self.models.items():
             model.load_state_dict(state[name])
             self.optimizers[name].load_state_dict(state["optimizers"][name])

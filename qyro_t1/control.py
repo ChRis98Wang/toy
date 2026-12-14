@@ -151,7 +151,7 @@ class LegAction(ActionTerm):
         failed = self.target_blocked | collision
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
-            external_failure=failed,
+            external_failure=failed, return_toy_gaps=self.agent.toy_risk_mode != "off",
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -179,5 +179,12 @@ class LegAction(ActionTerm):
             reward=reward,
             done=done | timeout,
         )
+        if "toy_gaps" in self.info:
+            if self.toy_contacts is None:
+                raise ValueError("Toy risk requires strict solver contact labels")
+            # Latch before automatic reset. A timeout or blocked target is not a hit.
+            self.transition.update(
+                toy_gaps=self.info["toy_gaps"], toy_termination=self.info["toy_termination"]
+            )
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()
         return end
