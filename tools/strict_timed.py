@@ -5,6 +5,7 @@ import gc
 import hashlib
 import json
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
@@ -18,23 +19,8 @@ from t1.gait import GAITS
 from t1.learner import Learner
 from t1.task import DEFAULT_REWARD, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
+from tools.strict_course import StrictCourse
 from tools.timed_train import Publisher
-
-
-def course(elapsed, budget, block=600):
-    """Keep evaluation seeds out of the training stream. Never start on flat ground."""
-    i = int(elapsed / block)
-    for edge, count in (
-        (0.05, 16),
-        (0.20, 32),
-        (0.40, 64),
-        (0.55, 96),
-        (0.95, 112),
-        (1.01, (96, 112, 128, 112)[i % 4]),
-    ):
-        if elapsed < edge * budget:
-            return f"strict-{count}", count, 2000 + i
-    raise ValueError("Curriculum budget exceeded")
 
 
 class GuidedLearner(Learner):
@@ -53,11 +39,13 @@ class GuidedLearner(Learner):
         return loss + self.teacher_weight * mse, features, target, alive, stats
 
 
-def digest():
+def digest(continuing=False):
     root = Path(__file__).resolve().parents[1]
     h = hashlib.sha256()
     for file in [Path(__file__), *sorted((root / "qyro_t1").glob("*.py"))]:
         h.update(file.name.encode() + b"\0" + file.read_bytes())
+    if not continuing:
+        h.update((root / "tools/strict_course.py").read_bytes())
     return h.hexdigest()
 
 
@@ -80,6 +68,7 @@ def train(args, pub, ck, deadline):
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("Only a matching strict curriculum can be continued")
+    success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
     begin = time.monotonic()
     publish_at = begin
     env = agent = current = None
@@ -88,7 +77,7 @@ def train(args, pub, ck, deadline):
         elapsed = base + start - begin
         if elapsed >= args.budget:
             break
-        stage = course(elapsed, args.budget, args.block_seconds)
+        stage = success.stage()
         name, toys, seed = stage
         if stage != current:
             if env is not None:
@@ -115,8 +104,7 @@ def train(args, pub, ck, deadline):
             env.reset()
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = stage
-        agent.teacher_weight = 16.0 if elapsed < args.budget * 0.2 else 8.0
-        actor_lr = 3e-5 if elapsed < 0.55 * args.budget else 1e-5
+        agent.teacher_weight, actor_lr = success.training_params()
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
@@ -136,6 +124,7 @@ def train(args, pub, ck, deadline):
             teacher.target_xy.masked_fill_(reset[..., None], float("nan"))
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
+        metrics.update(success.observe(batch, info))
         losses = agent.update(batch)
         iteration += 1
         now = time.monotonic()
@@ -178,6 +167,7 @@ def train(args, pub, ck, deadline):
                     wheel_kd=legs.kd,
                     rng=torch.get_rng_state(),
                     budget_s=args.budget,
+                    strict_course=asdict(success),
                     cuda_rng=torch.cuda.get_rng_state(device)
                     if device.startswith("cuda")
                     else None,
@@ -189,6 +179,8 @@ def train(args, pub, ck, deadline):
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
+        elif metrics.get("strict_decision", "collect") != "collect":
+            print(line, flush=True)
         if final:
             env.close()
             return
@@ -208,12 +200,17 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--rollout", type=int, default=40)
-    parser.add_argument("--block-seconds", type=int, default=600)
+    parser.add_argument("--block-seconds", type=int, default=600,
+                        help="Ignored for strict training, retained for compatibility")
+    parser.add_argument("--success-episodes", type=int,
+                        help="Start-line episodes per strict layout (default: max(128, 2 * num_envs))")
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--gait", choices=GAITS, help="Default to the checkpoint gait, otherwise trot")
     parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD, TROT_CLEARANCE), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
+    if args.success_episodes is not None and args.success_episodes < 1:
+        parser.error("--success-episodes must be positive")
     if (
         not 0 < args.seconds <= args.budget <= 86400
         or min(args.num_envs, args.rollout, args.block_seconds, args.sync_seconds) < 1
