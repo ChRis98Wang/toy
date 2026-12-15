@@ -2,6 +2,12 @@
 
 在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
 
+## TGI 32 步训练
+
+新策略请用新目录从头训练。旧 154 维策略只用于评估。每轮日志核对 `bptt_steps=32`、`wm_window=8`、`imagination_batch=2048`。真实 rollout 默认 40 步，BPTT 固定 32 步（640 ms）。终止和坏触地仍按事件截断。世界模型用最多 8 步连续真实样本监督，遇到重置或采样边界就截断。真实起点不足 2048 时有放回抽样。
+
+世界模型默认 1024×3，Actor 512/256/128，Critic 512/256，FPM 128/128。折扣 0.99，λ 为 0.95。Actor 的 170 维依次为本体 54、相对高度 100、预测落足 XY 8、安全点减预测点 8。坐标按机身航向排列，单位米，无候选时该腿偏移归零。显式老师仍沿用无解保护。更大的网络和展开长度会增加显存用量，先用 16 件玩具做一次更新。
+
 ## 1　安装与检查
 
 ```bash
@@ -48,7 +54,7 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 .venv/bin/train Mjlab-QYRO-T1-Foothold-TGI-Strict --env.scene.num-envs 2 --agent.num-steps-per-env 5 --agent.max-iterations 1 --gpu-ids None
 ```
 
-以下两种 GPU 训练可独立运行。第一条固定密度。第二条使用与新 T4 实验相同的渐进课程，按 16、32、64、96、112 个玩具和混合密度切换，每 10 分钟更换种子。课程额外使用地形引导的摆腿和落点作为策略训练的辅助监督，推理仍只需 54 维本体状态和 100 个高度值。只在控制器消融试验 `--guidance` 中单独使用引导器。
+以下两种 GPU 训练可独立运行。第一条固定密度。第二条使用与新 T4 实验相同的渐进课程，按 16、32、64、96、112 个玩具和混合密度切换，每 10 分钟更换种子。课程额外使用地形引导的摆腿和落点作为策略训练的辅助监督，仿真推理还需要由已知玩具几何算出的安全落足偏移。只在控制器消融试验 `--guidance` 中单独使用引导器。
 
 ```bash
 .venv/bin/python -m tools.strict train --device cuda:0 --toys 32 --iters 200 --out runs/fixed32
@@ -100,7 +106,7 @@ weights=("$OUT/legacy/latest.pt" "$OUT/launch-stability/latest.pt" "$OUT/stable-
 | 时间轴 | 主要字段 |
 | --- | --- |
 | 4 ms，物理步起点 | `imu_t`、`rpy`、`gyro`、`accel`、`projected_gravity`、`q`、`qd`、`q_cmd`、`torque`、`wheel_q_rad`、`wheel_qd_rad_s`、`contact_force_world_n` |
-| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (100)、`actor_input_normalized` (154)、`fpm_offset_local_m` |
+| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (100)、`actor_foothold_xy_m` (8)、`actor_safe_delta_m` (8)、`actor_input_normalized` (170)、`fpm_offset_local_m` |
 | 同一控制步的指令与结果 | `command_phase`、`clock_stance`、`clock_soft_stance`、`clock_landing`、`action_requested`、`action_applied`、`contact_after`、`survival_reward`、`progress_reward`、`clock_reward`、`touchdown_reward`、`proximity_cost`、`reward` |
 
 IMU 为模拟机身原点真值。角速度为机身系 rad/s，加速度为去重力后的机身系 m/s²，关节角为 rad。参考控制器和引导器没有策略输入，读文件时检查 `policy_obs_present`。关节和接触组顺序见 NPZ 内的名称数组。记录截止在自动复位前。原始轨迹和模型保存在本地，勿提交到仓库。

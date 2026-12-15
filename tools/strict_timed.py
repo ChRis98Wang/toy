@@ -168,7 +168,7 @@ def train(args, pub, ck, deadline):
                     **pack_checkpoint(args.dr_profile),
                     format="qyro_t1_tgi_v1",
                     task=legs.settings,
-                    hidden=128,
+                    hidden=1024,
                     toy_limit_n=args.limit_n,
                     learner=agent.state_dict(),
                     iteration=iteration,

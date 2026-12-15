@@ -54,7 +54,7 @@ class TestTask(unittest.TestCase):
     def test_physics_update(self):
         torch.manual_seed(7)
         env = Simulator(self.task, 4, "cpu", mixed_start=True)
-        learner = Learner(self.task, "cpu", hidden=32, horizon=2)
+        learner = Learner(self.task, "cpu", hidden=32)
         before = {k: [p.detach().clone() for p in v.parameters()] for k, v in learner.models.items()}
         rows, infos = [], []
         for _ in range(40):
@@ -70,6 +70,9 @@ class TestTask(unittest.TestCase):
         fz = b["forces"][..., 2].sum(-1).mean().item()
         self.assertAlmostEqual(fz, env.model.body_mass.sum() * 9.81, delta=40.0)
         losses = learner.update(b)
+        self.assertEqual(losses["bptt_steps"], 32)
+        self.assertEqual(losses["imagination_batch"], 2048)
+        self.assertEqual(losses["wm_window"], 8)
         self.assertTrue(all(math.isfinite(v) for v in losses.values()))
         self.assertGreater(losses["fpm_label_share"], 0)
         for name, model in learner.models.items():

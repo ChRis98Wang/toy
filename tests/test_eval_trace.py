@@ -180,6 +180,9 @@ def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypa
             np.testing.assert_array_equal(z["actor_proprio"][:, 37:49], z["action_previous"])
             np.testing.assert_allclose(z["fpm_offset_local_m"], 0.01 * (j + 1))
             pro, scan = map(torch.from_numpy, (z["actor_proprio"], z["actor_terrain"]))
+            scan = torch.cat((scan, torch.from_numpy(z["actor_foothold_xy_m"]),
+                              torch.from_numpy(z["actor_safe_delta_m"])), -1)
+            assert scan.shape == (3, 116)
             normalized = torch.cat((policy.obs_norm(pro), policy.extra_norm(scan)), -1)
             np.testing.assert_array_equal(z["actor_input_normalized"], normalized.numpy())
             np.testing.assert_allclose(z["action_requested"], policy(pro, scan).numpy(), atol=1e-6)
