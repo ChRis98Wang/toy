@@ -57,6 +57,7 @@ def make_spec(seed=7, count=112, dr_profile="off"):
 @dataclass(kw_only=True)
 class LegActionCfg(ActionTermCfg):
     mixed_start: bool = True
+    continue_on_contact: bool = False
     limit_n: float | None = None
     layout_seed: int = 7
     toy_count: int = 112
@@ -91,10 +92,12 @@ def toy_contact(env):
     return env.action_manager.get_term("legs").info["toy_termination"]
 
 
-def env_cfg(play=False, *, limit_n=None, seed=7, toys=112, dr_profile="off", gait="trot"):
+def env_cfg(play=False, *, limit_n=None, seed=7, toys=112, dr_profile="off", gait="trot", continue_on_contact=False):
+    if continue_on_contact and limit_n is None:
+        raise ValueError("Continuing through toy contacts requires a force threshold")
     strict = limit_n is not None
     terminations = {"end": TerminationTermCfg(func=finish_step)}
-    if strict:
+    if strict and not continue_on_contact:
         terminations["toy_contact"] = TerminationTermCfg(func=toy_contact)
     terminations["time_out"] = TerminationTermCfg(func=mdp.time_out, time_out=True)
     entity = EntityCfg(
@@ -125,6 +128,7 @@ def env_cfg(play=False, *, limit_n=None, seed=7, toys=112, dr_profile="off", gai
             "legs": LegActionCfg(
                 entity_name="robot",
                 mixed_start=not play,
+                continue_on_contact=continue_on_contact,
                 limit_n=limit_n,
                 layout_seed=seed,
                 toy_count=toys,

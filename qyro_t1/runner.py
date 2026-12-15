@@ -28,6 +28,8 @@ class TgiRunner:
         from t1.train import load
 
         ck = load(path)
+        if ck.get("continue_on_contact", False) != self.legs.cfg.continue_on_contact:
+            raise ValueError("Checkpoint contact mode differs from the training task")
         if ck["wheel_kd"] != self.legs.kd or ck["hidden"] not in (128, 1024):
             raise ValueError("Registered task requires kd=0.5 and a supported WM width")
         if gait_key(ck["task"]) != gait_key(self.legs.settings):
@@ -77,6 +79,14 @@ class TgiRunner:
                     toy_terminations=int(info["toy_termination"].sum()),
                     max_toy_force_n=float(info["peak_toy_force_n"].max()),
                 )
+            if term.cfg.continue_on_contact:
+                from .episode_log import record_episodes
+
+                summary, _ = record_episodes(
+                    self.out, batch, info, iteration=self.iteration + 1, seed=term.settings["seed"],
+                    toys=term.settings["toys"], stage="fixed", limit_n=term.cfg.limit_n, gait=term.task.gait.name,
+                )
+                metrics.update(summary, continue_on_contact=True, contact_cost_scale=term.task.contact_cost_scale)
             losses = self.agent.update(batch)
             self.iteration += 1
             record = dict(
@@ -105,6 +115,7 @@ class TgiRunner:
                         format="qyro_t1_tgi_v1",
                         task=term.settings,
                         toy_limit_n=term.cfg.limit_n,
+                        continue_on_contact=term.cfg.continue_on_contact,
                         learner=self.agent.state_dict(),
                         hidden=1024,
                         iteration=self.iteration,

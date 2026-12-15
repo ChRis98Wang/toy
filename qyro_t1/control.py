@@ -9,7 +9,8 @@ from t1 import robot
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import Task
-from .contacts import ToyContacts
+from .contacts import ToyContacts, ToyEpisodes
+from t1.contact_cost import collision_cost
 
 
 class LegAction(ActionTerm):
@@ -48,6 +49,15 @@ class LegAction(ActionTerm):
         if env.cfg.decimation != SUBSTEPS or not np.isclose(env.step_dt, DT):
             raise ValueError("T1 checkpoints require five 4 ms substeps")
         self.groups = torch.tensor(contact_groups(self.model), device=self.device)
+        self.episodes = None
+        if cfg.continue_on_contact:
+            self.task.contact_cost_scale = 1.0
+            self.episodes = ToyEpisodes(self.n, self.device, len(self.task.toys), DT / SUBSTEPS)
+            # Geometry order was checked above. The floor and robot map to -1.
+            ids = np.full(self.model.ngeom, -1, dtype=np.int64)
+            for index in range(len(self.task.toys)):
+                ids[self.model.geom(f"toy_{index:03d}").id] = index
+            self.toy_indices = torch.as_tensor(ids, device=self.device)
         self.lo, self.hi = torch.tensor(
             self.model.actuator_ctrlrange.T, device=self.device, dtype=torch.float32
         )
@@ -76,6 +86,8 @@ class LegAction(ActionTerm):
         ids = torch.arange(self.n, device=self.device) if env_ids is None else env_ids
         if isinstance(ids, slice):
             ids = torch.arange(self.n, device=self.device)[ids]
+        if self.episodes is not None:
+            self.episodes.reset(ids)
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
         self.prev[ids] = self.action[ids] = 0
@@ -113,6 +125,8 @@ class LegAction(ActionTerm):
         self.target = torch.where(
             self.target_blocked[:, None], self.before[4][:, list(robot.ACTUATED_INDICES)], target
         )
+        if self.episodes is not None:
+            self.episodes.begin_step()
         self.substep = 0
         self.accum = 0.0
         self.toy_contacts = (
@@ -125,9 +139,14 @@ class LegAction(ActionTerm):
         result = self.forces()
         if self.toy_contacts is not None:
             # Simulator.forces populated the solver wrench buffer for this substep.
-            pairs = self.groups[self.geom.long().clamp(0, len(self.groups) - 1)]
+            geom = self.geom.long().clamp(0, len(self.groups) - 1)
+            pairs = self.groups[geom]
+            toy_ids = None
+            if self.episodes is not None:
+                toy_ids = self.toy_indices[geom].amax(-1)
             self.toy_contacts.sample(
-                self.substep, pairs, self.world, self.ids < self.count[0], self.wrench[:, :3]
+                self.substep, pairs, self.world, self.ids < self.count[0], self.wrench[:, :3],
+                episodes=self.episodes, toy_ids=toy_ids,
             )
         return result
 
@@ -147,7 +166,8 @@ class LegAction(ActionTerm):
         contact = (force[:, :4, 2] > 2.0).float()
         # The solver has now sampled all five substeps. Suppress the two new
         # bonuses even on a simultaneous goal without changing failure priority.
-        collision = self.toy_contacts.first > 0 if self.toy_contacts is not None else False
+        strict = self.toy_contacts is not None and self.episodes is None
+        collision = self.toy_contacts.first > 0 if strict else False
         failed = self.target_blocked | collision
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
@@ -161,11 +181,29 @@ class LegAction(ActionTerm):
         self.info["target_blocked"] = self.target_blocked
         self.info["goal"] = self.info["goal"] & ~self.target_blocked
         end = done
-        if self.toy_contacts is not None:
+        if self.episodes is not None:
+            guard = self.toy_contacts
+            episode = self.episodes.finish_step(after[0][:, 0] - self.before[0][:, 0])
+            cost = self.task.contact_cost_scale * collision_cost(
+                episode["toy_events"], episode["toy_event_severity_delta"],
+                episode["toy_contact_s"], episode["toy_impulse_ns"],
+            )
+            # Keep progress, the goal and the transition to the next control
+            # step. A fall, an exit or a blocked target still ends the episode.
+            reward = reward - cost
+            self.info.update(
+                **episode, toy_collision_cost=cost,
+                toy_termination=torch.zeros_like(done),
+                first_toy_substep=guard.first, first_toy_body=guard.body,
+                first_toy_force_n=guard.first_force, peak_toy_force_n=guard.peak,
+            )
+        elif strict:
             reward, done = self.toy_contacts.terminate(reward, done, self.info)
             end = done & ~self.info["toy_termination"]
         timeout = self._env.episode_length_buf >= self._env.max_episode_length
         self.info.update(toy_hit=toy.any(-1), foot_toy=toy[:, :4], timeout=timeout)
+        if self.episodes is not None:
+            self.info.update(toy_hit=guard.first > 0, foot_toy=guard.foot_hits)
         # Preserve terminal data before mjlab resets any subset of the batch.
         self.transition = dict(
             s=self.before,

@@ -1,5 +1,7 @@
 # QYRO T1 精准落足实验交接
 
+[猫步碰撞后继续行走课程](CONTACT_COURSE.md) 由 `bash tools/contact_course.sh 预算秒数` 启动。脚本选择四拍猫步，按整回合的到达率、碰撞次数和峰值力升降难度。下文的原有 strict 命令仍会在首次超限接触时结束回合。
+
 在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
 
 ## TGI 32 步训练

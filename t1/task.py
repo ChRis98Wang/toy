@@ -80,6 +80,7 @@ class Task:
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
         self.reward_profile = reward_profile
+        self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
         if gait not in ("trot", "cat"):
@@ -210,19 +211,32 @@ class Task:
         # NaN is deliberately invalid, not an arbitrary candidate or world origin.
         return selected.masked_fill(~valid[..., None], float("nan")), valid
 
-    def path_clearance(self, S, S1):
+    def path_clearance(self, S, S1, *, sweep=False):
         """Minimum approximate toy clearance over the midpoint and end of one step."""
-        _, start, _ = robot.toy_probes(S[0], S[1], S[4])
-        fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4])
+        _, start, _ = robot.toy_probes(S[0], S[1], S[4], whole_body=sweep)
+        fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4], whole_body=sweep)
         samples = torch.stack(((start + end) * 0.5, end), dim=-3)
         gap = self.toy_field.query(samples) - radii
+        if sweep:
+            # Keep stable-progress on its original 18 probes at the midpoint and
+            # endpoint. Only the collision cost uses all bodies and extra samples.
+            a, b = start[..., :6, :], end[..., :6, :]
+            extra = torch.stack((torch.lerp(a, b, 0.25), torch.lerp(a, b, 0.75)), dim=-3)
+            front = torch.minimum(gap[..., :6], self.toy_field.query(extra) - radii[:6])
+            probes = torch.cat((front.amin(-2), gap[..., 6:].amin(-2)), dim=-1)
+            return fp, gap[..., :18].amin(dim=(-2, -1)), probes
         return fp, gap.amin(dim=(-2, -1))
 
-    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None):
+    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None, sweep=False):
         p, R, v, w, q, qd = S1
         stable = self.reward_profile == DEFAULT_REWARD
+        if sweep and (not stable or self.toy_field is None):
+            raise ValueError("Swept contact costs need stable-progress and a nonempty toy field")
         if stable and self.toy_field is not None:
-            fp, gap = self.path_clearance(S, S1)
+            if sweep:
+                fp, gap, probes = self.path_clearance(S, S1, sweep=True)
+            else:
+                fp, gap = self.path_clearance(S, S1)
             # One grid cell of warning before a likely contact, including swing.
             # Bound the slope at 5 reward units/m so a single close probe
             # cannot overwhelm the other feet's clearance gradients.
@@ -319,5 +333,6 @@ class Task:
                 survival_reward=survival,
                 progress_reward=progress,
                 support=support,
+                **({"probe_gaps": probes} if sweep else {}),
             ),
         )

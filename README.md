@@ -1,6 +1,8 @@
 # QYRO T1 在密集玩具间精准落足
 
-[四拍猫步分支的服务器训练与配对评估](CAT_GAIT.md) 使用 `--gait cat`。默认仍为对角小跑。
+[猫步碰撞后继续行走课程](CONTACT_COURSE.md) 由 `bash tools/contact_course.sh 预算秒数` 启动。脚本选择四拍猫步，按整回合的到达率、碰撞次数和峰值力升降难度。下文的原有 strict 命令仍会在首次超限接触时结束回合。
+
+[四拍猫步分支的服务器训练与配对评估](CAT_GAIT.md) 使用 `--gait cat`。原有 strict 训练入口未指定步态时仍默认对角小跑。
 
 本地编辑和评测，GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。Git 仓库只含代码和说明。先按[本地资产说明](assets/README.md)放好模型，再按[安装指南](START_HERE.md)检查环境。
 

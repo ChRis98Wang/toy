@@ -41,6 +41,7 @@ class Publisher:
     def __init__(self, out, start):
         self.out, self.start = out, start
         self.offset = 0
+        self.episode_offset = 0
         self.parts = []
         self.progress("starting")
 
@@ -60,6 +61,12 @@ class Publisher:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2) as z:
             z.write(self.out / "latest.pt", "latest.pt")
             z.writestr("metrics.jsonl", rows)
+            episodes = self.out / "episodes.jsonl"
+            if episodes.is_file():
+                with episodes.open("rb") as stream:
+                    stream.seek(self.episode_offset)
+                    z.writestr("episodes.jsonl", stream.read())
+                    self.episode_offset = stream.tell()
             if (self.out / "dr_resolved.json").is_file():
                 z.write(self.out / "dr_resolved.json", "dr_resolved.json")
         os.replace(tmp, target)
