@@ -56,24 +56,36 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 .venv/bin/train Mjlab-QYRO-T1-Foothold-TGI-Strict --env.scene.num-envs 2 --agent.num-steps-per-env 5 --agent.max-iterations 1 --gpu-ids None
 ```
 
-以下两种 GPU 训练可独立运行。第一条固定密度。第二条使用与新 T4 实验相同的渐进课程，按 16、32、64、96、112 个玩具和混合密度切换，每 10 分钟更换种子。课程额外使用地形引导的摆腿和落点作为策略训练的辅助监督，仿真推理还需要由已知玩具几何算出的安全落足偏移。只在控制器消融试验 `--guidance` 中单独使用引导器。
+以下两种 GPU 训练可独立运行。第一条固定密度。第二条按起跑线回合的无碰撞到达率调整玩具数量。课程额外使用地形引导的摆腿和落点作为策略训练的辅助监督，仿真推理还需要由已知玩具几何算出的安全落足偏移。只在控制器消融试验 `--guidance` 中单独使用引导器。
 
 ```bash
 .venv/bin/python -m tools.strict train --device cuda:0 --toys 32 --iters 200 --out runs/fixed32
 .venv/bin/python -m tools.strict_timed --device cuda:0 --seconds 86400 --budget 86400 --out runs/curriculum24
 ```
 
-固定场地训练可加 `--resume <权重路径>`，场地由本次命令指定。计时课程只接受同一版本、相同阈值和总预算的课程存档，接续时设置原 `--budget`、剩余 `--seconds` 和新目录。恢复网络与优化器，重新创建并行仿真。历史 `python -m t1.train` 和 `tools.timed_train` 保留早期奖励和终止规则。
+固定场地训练可加 `--resume <权重路径>`，场地由本次命令指定。首碰终止课程只接受同一版本、相同阈值和总预算的课程存档，接续时设置原 `--budget`、剩余 `--seconds` 和新目录。恢复网络与优化器，重新创建并行仿真。历史 `python -m t1.train` 和 `tools.timed_train` 保留早期奖励和终止规则。
+
+### 首碰终止课程如何升降级
+
+`tools.strict_timed` 默认从 16 个玩具开始，保留混合起点和首次超限接触终止。仅统计从起跑线出发的回合。成功指在回合结束时到达终点且未发生超限碰撞。同一步过线和碰撞记失败。摔倒、出界、目标无解、未过线超时都计入分母。
+
+- 每个布局按出发顺序选取 `max(128, 2 × 并行环境数)` 个起跑线回合，512 环境默认 1024 个。可用 `--success-episodes` 指定数量。等所有选中回合结束再换布局，避免优先统计早撞停的回合。中段起步的样本继续用于学习。
+- 连续两个不同布局无碰撞到达率均 ≥ 65% 升一级，连续两个均 < 25% 降一级。中间区间清空连续次数。每次结算都更换布局，训练种子从 2000 递增。
+- 从易到难依次为 4、8、16、32、64、96、112 和混合密度。混合档按布局循环使用 96、112、128、112 个玩具。64 档起教师权重从 16 降到 8，112 档起 Actor 学习率从 `3e-5` 降到 `1e-5`。降档时相应恢复。
+- `--seconds` 和 `--budget` 只限定运行时长，`--block-seconds` 不影响首碰终止课程。查看 `metrics.jsonl` 的 `strict_episodes`、`strict_pending`、`strict_window` 和 `strict_success_rate`。未完成回合时成功率为 `null`。以 `strict_decision` 的 `hold`、`promote`、`demote` 行读取本布局最终结果和 `strict_next_toys`，`collect` 表示仍在采样。
+- 原按时间升级的 strict 存档请在原版本续训。切换成功率课程时使用新目录从头训练。同版续训保留档位、布局、连续次数和已完成回合的统计，未结束的回合在新仿真中补采。省略 `--success-episodes` 会沿用存档值。
+
+以上规则仅用于默认的首碰终止课程。使用 `tools/contact_course.sh` 时仍按原有的[碰撞后继续行走课程](CONTACT_COURSE.md)训练。
 
 ### 起步、步态和密集场
 
-`tools.strict train` 和 `tools.strict_timed` 新实验默认用 `trot-clearance`。若原命令显式指定了 `--reward-profile stable-progress`，去掉该参数即可使用新奖励。评估仍默认按 `stable-progress` 计分。使用新目录从头训练，旧权重可以直接做评估。仅重新评估不会改变已有策略的动作。训练日志和存档的 `record.reward_profile` 记录训练目标，固定场地续训要求奖励版本相同。计时课程还检查源码、runner、随机化版本、阈值和原预算。
+`tools.strict train` 和 `tools.strict_timed` 新实验默认用 `trot-clearance`。若原命令显式指定了 `--reward-profile stable-progress`，去掉该参数即可使用新奖励。评估仍默认按 `stable-progress` 计分。使用新目录从头训练，旧权重可以直接做评估。仅重新评估不会改变已有策略的动作。训练日志和存档的 `record.reward_profile` 记录训练目标，固定场地续训要求奖励版本相同。首碰终止课程还检查源码、runner、随机化版本、阈值和原预算。
 
 | 训练参数 | 用途 |
 | --- | --- |
 | `--reward-profile legacy` | 原始目标，前进项为每步世界系 x 位移乘 2 |
 | `--reward-profile launch-stability --start-line-only` | 固定起点消融。只在原奖励上增加起步倾斜、掉高和翻转速度惩罚，从 x 为 0.35 m 到 0.55 m 逐渐退出 |
-| `--reward-profile stable-progress` | 保留起步约束，同时奖励稳定前进、按相位接触和安全摆腿。可用混合起点和计时课程 |
+| `--reward-profile stable-progress` | 保留起步约束，同时奖励稳定前进、按相位接触和安全摆腿。可用混合起点和首碰终止课程 |
 | `--reward-profile trot-clearance` | 默认训练奖励。加大前进和前肢避障的权重，按实际前进量调整存活和步态时钟奖励 |
 
 目标速度为 0.20 m/s，每个控制步 20 ms。机身直立、高 0.38 m 且横滚俯仰角速为零时，前进 4 mm 的奖励上限从 1.5 提至 1.875，存活最多加 0.5 分。超速不多得分，后退按位移扣分。新奖励按有符号位移调整存活和步态时钟两项，前进 4 mm 拿满，静止拿一半，后退 4 mm 降为零。跌倒、出界、超限碰撞或无可行目标时，前进、存活和时钟三项清零。
