@@ -56,7 +56,7 @@ G[t] = r_bar + gamma * (1 - done) * (1 - h) * (V[next] if event else G[t+1])
 
 ## 单独试跑与检查
 
-以下命令沿用固定场地配置。训练可用 `tools.strict train` 或手动定预算的 `tools.strict_timed`。两种入口都支持上表选项。模式、阈值及奖励版本必须与续训存档匹配，计时课程另检查源码、runner 和预算。跨组比较请新开输出目录。
+以下命令沿用固定场地配置。训练可用 `tools.strict train` 或[按无碰撞到达率升降级](START_HERE.md#首碰终止课程如何升降级)的 `tools.strict_timed`。两种入口都支持上表选项。模式、阈值及奖励版本必须与续训存档匹配，成功率课程另检查源码、runner 和预算。跨组比较请新开输出目录。
 
 ```bash
 OUT="runs/expected-$(date +%Y%m%d-%H%M%S)"
