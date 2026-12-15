@@ -1,10 +1,11 @@
-"""Time-bounded strict TGI curriculum. The first segment never imports a checkpoint."""
+"""Time-bounded TGI curricula with strict or continuing toy contacts."""
 
 import argparse
 import gc
 import hashlib
 import json
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
@@ -12,10 +13,12 @@ from mjlab.envs import ManagerBasedRlEnv
 
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.guidance import Guidance
+from qyro_t1.curriculum import ContactCurriculum, penalty_scale
+from qyro_t1.episode_log import record_episodes
 from qyro_t1.registry import env_cfg
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD, STABLE_PROGRESS
+from t1.task import DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
 from tools.timed_train import Publisher
 
@@ -60,6 +63,20 @@ def digest():
     return h.hexdigest()
 
 
+def init_from(agent, legs, ck):
+    """Transfer only the three shared networks. A new return needs a fresh critic."""
+    task = ck["task"]
+    if (
+        ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
+        or task.get("gait", "trot") != "trot"
+        or any(task[k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty"))
+        or ck["learner"]["policy"]["extra_norm.mean"].numel() != 116
+    ):
+        raise ValueError("--init-from requires the 170D T1 trot policy and matching gait and damping")
+    for key in ("policy", "wm", "fpm"):
+        agent.models[key].load_state_dict(ck["learner"][key])
+
+
 def train(args, pub, ck, deadline):
     device = args.device
     check_checkpoint(ck, args.dr_profile)
@@ -71,11 +88,21 @@ def train(args, pub, ck, deadline):
     if ck and (
         ck.get("runner") != runner
         or ck.get("source") != source
+        or ck.get("continue_on_contact", False) != args.continue_on_contact
+        or (args.continue_on_contact and ck.get("block_seconds") != args.block_seconds)
         or ck.get("toy_limit_n") != args.limit_n
         or ck.get("budget_s") != args.budget
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("Only a matching strict curriculum can be continued")
+    curriculum = None
+    initial = None
+    if args.continue_on_contact:
+        curriculum = ContactCurriculum(**ck["contact_curriculum"]) if ck else ContactCurriculum()
+        if args.init_from:
+            initial = load(args.init_from)
+            check_checkpoint(initial, args.dr_profile)
+    init_iteration = initial["iteration"] if initial else (ck or {}).get("init_iteration")
     begin = time.monotonic()
     publish_at = begin
     env = agent = current = None
@@ -84,14 +111,20 @@ def train(args, pub, ck, deadline):
         elapsed = base + start - begin
         if elapsed >= args.budget:
             break
-        stage = course(elapsed, args.budget, args.block_seconds)
+        stage = (curriculum.stage(elapsed, args.block_seconds) if curriculum
+                 else course(elapsed, args.budget, args.block_seconds))
         name, toys, seed = stage
         if stage != current:
             if env is not None:
                 env.close()
                 env = legs = teacher = None
                 gc.collect()
-            cfg = env_cfg(limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile)
+            cfg = env_cfg(
+                limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile,
+                continue_on_contact=args.continue_on_contact,
+            )
+            if curriculum:
+                cfg.actions["legs"].mixed_start = False
             cfg.scene.num_envs = args.num_envs
             cfg.seed = seed
             env = ManagerBasedRlEnv(cfg, device=device)
@@ -99,6 +132,9 @@ def train(args, pub, ck, deadline):
             legs.task.reward_profile = args.reward_profile
             if agent is None:
                 agent = GuidedLearner(legs.task, device)
+                if initial:
+                    init_from(agent, legs, initial)
+                    initial = None
                 if ck:
                     agent.load_state_dict(ck["learner"])
                     torch.set_rng_state(ck["rng"])
@@ -111,6 +147,8 @@ def train(args, pub, ck, deadline):
             env.reset()
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = stage
+        if curriculum:
+            legs.task.contact_cost_scale = penalty_scale(elapsed, args.budget)
         agent.teacher_weight = 16.0 if elapsed < args.budget * 0.2 else 8.0
         actor_lr = 3e-5 if elapsed < 0.55 * args.budget else 1e-5
         for group in agent.optimizers["policy"].param_groups:
@@ -131,6 +169,16 @@ def train(args, pub, ck, deadline):
             teacher.target_xy.masked_fill_(reset[..., None], float("nan"))
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
+        if curriculum:
+            summary, episodes = record_episodes(
+                args.out, batch, info, iteration=iteration + 1, seed=seed, toys=toys,
+                stage=name, limit_n=args.limit_n,
+            )
+            curriculum.observe(episodes)
+            metrics.update(
+                **summary, **curriculum.metrics(), continue_on_contact=True,
+                contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
+            )
         losses = agent.update(batch)
         iteration += 1
         now = time.monotonic()
@@ -172,6 +220,10 @@ def train(args, pub, ck, deadline):
                     wheel_kd=legs.kd,
                     rng=torch.get_rng_state(),
                     budget_s=args.budget,
+                    continue_on_contact=args.continue_on_contact,
+                    block_seconds=args.block_seconds,
+                    contact_curriculum=asdict(curriculum) if curriculum else None,
+                    init_iteration=init_iteration,
                     cuda_rng=torch.cuda.get_rng_state(device)
                     if device.startswith("cuda")
                     else None,
@@ -197,7 +249,11 @@ def main():
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--budget", type=float, default=86400)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--resume", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", type=Path)
+    source.add_argument("--init-from", type=Path, help="Start a new continuing course with TGI32 actor, WM and FPM")
+    parser.add_argument("--continue-on-contact", action="store_true",
+                        help="Measure contacts without terminating and promote using whole episodes")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-envs", type=int, default=64)
@@ -207,13 +263,17 @@ def main():
     parser.add_argument("--reward-profile", choices=("legacy", STABLE_PROGRESS, DEFAULT_REWARD), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
+    if args.init_from and not args.continue_on_contact:
+        parser.error("--init-from requires --continue-on-contact")
+    if args.continue_on_contact and args.reward_profile != TROT_CLEARANCE:
+        parser.error("--continue-on-contact training requires --reward-profile trot-clearance")
     if (
         not 0 < args.seconds <= args.budget <= 86400
         or min(args.num_envs, args.rollout, args.block_seconds, args.sync_seconds) < 1
     ):
         parser.error("Use positive counts and 0 < seconds <= budget <= 86400")
     args.out.mkdir(parents=True, exist_ok=True)
-    if any((args.out / name).exists() for name in ("progress.json", "metrics.jsonl", "latest.pt", "dr_resolved.json")):
+    if any((args.out / name).exists() for name in ("progress.json", "metrics.jsonl", "episodes.jsonl", "latest.pt", "dr_resolved.json")):
         raise FileExistsError("Use a fresh output directory")
     ck = load(args.resume) if args.resume else None
     pub = Publisher(args.out, ck["iteration"] if ck else 0)

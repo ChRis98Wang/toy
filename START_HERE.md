@@ -1,5 +1,7 @@
 # QYRO T1 精准落足实验交接
 
+[碰撞后继续行走课程](CONTACT_COURSE.md) 可从已有 main 小跑权重启动。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
+
 在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
 
 ## TGI 32 步训练

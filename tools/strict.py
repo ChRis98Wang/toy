@@ -1,4 +1,4 @@
-"""Train or evaluate TGI with immediate termination for excessive contact with toys."""
+"""Train or evaluate TGI with strict toy contact limits or continuous contact scoring."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -21,7 +21,7 @@ from qyro_t1.registry import env_cfg
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS
+from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.train import load
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
@@ -37,12 +37,22 @@ def _trace_name(toys, seed_index, seed, lane):
 def train(args):
     if args.reward_profile == "launch-stability" and not args.start_line_only:
         raise ValueError("launch-stability requires --start-line-only; use it for both A and B")
-    if any((args.out / n).exists() for n in ("latest.pt", "metrics.jsonl", "dr_resolved.json")):
+    if any((args.out / n).exists() for n in ("latest.pt", "metrics.jsonl", "episodes.jsonl", "dr_resolved.json")):
         raise FileExistsError("Select a new --out directory to preserve previous weights")
-    cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile)
+    continuing = getattr(args, "continue_on_contact", False)
+    if continuing and args.reward_profile != TROT_CLEARANCE:
+        raise ValueError("--continue-on-contact training requires --reward-profile trot-clearance")
+    cfg = env_cfg(
+        limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile,
+        continue_on_contact=continuing,
+    )
     if args.resume:
         ck = load(args.resume)
         check_checkpoint(ck, args.dr_profile)
+        if ck.get("continue_on_contact", False) != continuing:
+            raise ValueError("Resume requires the same --continue-on-contact setting")
+        if continuing and ck.get("toy_limit_n") != args.limit_n:
+            raise ValueError("Resume requires the same --limit-n for contact scoring")
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
     cfg.scene.num_envs = args.num_envs
@@ -63,7 +73,11 @@ def train(args):
 @torch.no_grad()
 def evaluate(args, seed, seed_index=0):
     # Pair both diagonals at the same starting line for every controller.
-    cfg = env_cfg(play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile)
+    continuing = getattr(args, "continue_on_contact", False)
+    cfg = env_cfg(
+        play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile,
+        continue_on_contact=continuing,
+    )
     modes = GUIDANCE_MODES if args.guidance else ()
     cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
     cfg.episode_length_s = args.steps * 0.02
@@ -129,20 +143,16 @@ def evaluate(args, seed, seed_index=0):
             landings += td.sum(-1)
             precise += (td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"] & (info["error"] <= 0.05)).sum(-1)
             for i in stop.nonzero(as_tuple=True)[0].tolist():
-                body = int(info["first_toy_body"][i])
-                substep = int(info["first_toy_substep"][i])
+                # The last control interval need not contain the first impact.
+                event = physics.events.get(i, {})
+                body = event.get("body", -1)
                 reason = next(
                     (k for k in ("toy_termination", "target_blocked", "fall", "outside", "goal") if bool(info[k][i])),
                     "timeout",
                 )
-                support = None
-                if 0 <= body < 12:
-                    stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
-                    support = bool(stance[i, body % 4])
                 contact_leg = robot.LEGS[body % 4] if 0 <= body < 12 else "base" if body == 12 else None
                 controller = i // 2
                 mode = controller_modes[controller]
-                event = physics.events.get(i, {})
                 row = dict(
                     **metadata,
                     seed=seed,
@@ -165,14 +175,34 @@ def evaluate(args, seed, seed_index=0):
                     precise=int(precise[i]),
                     first_body=BODIES[body] if body >= 0 else None,
                     contact_leg=contact_leg,
-                    clock_stance=support,
-                    first_substep=substep or None,
+                    clock_stance=event.get("clock_stance"),
+                    first_substep=event.get("first_substep"),
                     first_time_s=event.get("first_time_s"),
                     first_distance_m=event.get("first_distance_m"),
                     first_toy=event.get("first_toy"),
-                    first_force_n=float(info["first_toy_force_n"][i]),
+                    first_force_n=event.get("first_force_n", 0.0),
                     peak_force_n=float(info["peak_toy_force_n"][i]),
                 )
+                if continuing:
+                    count = int(info["episode_toy_events"][i])
+                    row.update(
+                        continue_on_contact=True,
+                        toy_events=count,
+                        unique_toys=int(info["episode_unique_toys"][i]),
+                        toy_ids=[
+                            f"toy_{index:03d}" for index in info["episode_toy_mask"][i].nonzero(as_tuple=True)[0].tolist()
+                        ],
+                        toy_contact_s=float(info["episode_toy_contact_s"][i]),
+                        peak_force_n=float(info["episode_peak_toy_force_n"][i]),
+                        mean_event_peak_n=float(info["episode_mean_event_peak_n"][i]) if count else None,
+                        toy_impulse_ns=float(info["episode_toy_impulse_ns"][i]),
+                        dx_m=float(info["episode_dx_m"][i]),
+                        goal=reason == "goal",
+                        clean_goal=reason == "goal" and count == 0,
+                        contact_goal=reason == "goal" and count > 0,
+                    )
+                    if row["contact_goal"]:
+                        row["outcome"] = "contact_goal"
                 if trace_dir is not None:
                     trace_file = _trace_name(args.toys, seed_index, seed, i)
                     row["pre_event"] = physics.write(
@@ -189,6 +219,35 @@ def evaluate(args, seed, seed_index=0):
         env.close()
 
 
+def _contact_summary(group):
+    """Aggregate all episodes, weighting mean event peaks by event count."""
+    count = sum(r["toy_events"] for r in group)
+    goals = sum(r["reason"] == "goal" for r in group)
+    net_m = sum(r["dx_m"] for r in group)
+    touched_goals = sum(r["contact_goal"] for r in group)
+    return dict(
+        continue_on_contact=True,
+        goals=goals,
+        goal_rate=goals / len(group),
+        contact_goals=touched_goals,
+        contact_goal_rate=touched_goals / len(group),
+        episodes_with_contact=sum(r["toy_events"] > 0 for r in group),
+        toy_events=count,
+        mean_toy_events=count / len(group),
+        mean_unique_toys=fmean(r["unique_toys"] for r in group),
+        mean_toy_contact_s=fmean(r["toy_contact_s"] for r in group),
+        mean_peak_force_n=fmean(r["peak_force_n"] for r in group),
+        max_peak_force_n=max(r["peak_force_n"] for r in group),
+        mean_event_peak_n=(
+            sum(r["mean_event_peak_n"] * r["toy_events"] for r in group if r["toy_events"]) / count
+            if count else None
+        ),
+        mean_toy_impulse_ns=fmean(r["toy_impulse_ns"] for r in group),
+        mean_dx_m=net_m / len(group),
+        events_per_net_m=count / net_m if net_m > 0 else None,
+    )
+
+
 def _summary_groups(rows):
     # Names alone can coincide, e.g. two different runs' latest.pt at the same iteration.
     grouped = defaultdict(list)
@@ -201,6 +260,8 @@ def _summary_groups(rows):
             if not group:
                 continue
             reasons = Counter(r["reason"] for r in group)
+            contacts = _contact_summary(group) if first.get("continue_on_contact") else {}
+            clean_goals = reasons["goal"] - contacts.get("contact_goals", 0)
             distances = [r["first_distance_m"] for r in group if r["first_distance_m"] is not None]
             landings = sum(r["field_landings"] for r in group)
             precise = sum(r["precise"] for r in group)
@@ -213,8 +274,9 @@ def _summary_groups(rows):
                 checkpoint_index=first["checkpoint_index"],
                 phase=phase,
                 episodes=len(group),
-                clean_goals=reasons["goal"],
-                clean_goal_rate=reasons["goal"] / len(group),
+                clean_goals=clean_goals,
+                clean_goal_rate=clean_goals / len(group),
+                **contacts,
                 mean_x_m=fmean(r["x_m"] for r in group),
                 first_distance_count=len(distances),
                 mean_first_distance_m=fmean(distances) if distances else None,
@@ -267,6 +329,10 @@ def main():
         default_reward = DEFAULT_REWARD if mode is training else STABLE_PROGRESS
         mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=default_reward)
         mode.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
+        mode.add_argument(
+            "--continue-on-contact", action="store_true",
+            help="Score over-limit toy contacts throughout the episode instead of ending on first contact",
+        )
         mode.add_argument("--device", default="cpu" if mode is testing else "cuda:0")
     training.add_argument("--toys", type=int, default=112)
     training.add_argument("--resume", type=Path)
@@ -316,7 +382,8 @@ def main():
     print(result, end="")
     if args.output:
         summary = dict(
-            schema_version=1,
+            schema_version=2 if args.continue_on_contact else 1,
+            continue_on_contact=args.continue_on_contact,
             toys=args.toys,
             seeds=args.seeds,
             max_steps=args.steps,

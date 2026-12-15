@@ -7,6 +7,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import robot
+from .contact_cost import body_gaps, imagined_cost
+from .sim import DT
 from .eth.foothold import FootholdPredictor, foothold_labels
 from .eth.networks import NUM_FEET, NUM_JOINTS, Critic, ImpulseWorldModel, Policy
 from .eth.returns import event_return, lambda_returns
@@ -182,13 +184,25 @@ class Learner:
         scan = self._scan(S, self.task.proprio(S, prev, phase))
         features = [self._critic_features(S, prev, phase, contact, scan)]
         rewards, dones, events = [], [], []
+        use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
+        previous_occupancy = 0.0
+        costs = []
         for _ in range(self.horizon):
             obs = self.task.proprio(S, prev, phase)
             action = self.policy(obs, scan)
             terrain, geo = self.task.wm_inputs(S)
-            S1, logits, _, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
+            S1, logits, force, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
             next_contact = logits.sigmoid()
-            reward, done, event, _ = self.task.reward(S, S1, action, prev, phase, contact, next_contact)
+            reward, done, event, info = self.task.reward(
+                S, S1, action, prev, phase, contact, next_contact, sweep=use_cost,
+            )
+            if use_cost:
+                cost, previous_occupancy = imagined_cost(
+                    body_gaps(info["probe_gaps"]), force, previous_occupancy, DT,
+                )
+                cost = self.task.contact_cost_scale * cost
+                reward = reward - cost
+                costs.append(cost.detach())
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
             scan = self._scan(S, self.task.proprio(S, prev, phase))
             features.append(self._critic_features(S, prev, phase, contact, scan))
@@ -208,6 +222,10 @@ class Learner:
                        imagined_reward=(rewards.detach() * alive).sum() / alive.sum(),
                        imagined_done_share=(dones & alive).sum() / alive.sum(),
                        imagined_event_share=(events & alive).sum() / alive.sum())
+        if self.task.contact_cost_scale > 0:
+            metrics["imagined_toy_cost"] = (
+                (torch.stack(costs) * alive).sum() / alive.sum() if costs else rewards.new_zeros(())
+            )
         return -objective.mean(), X[:-1].detach(), target, alive, metrics
 
     def _update_policy_and_critic(self, batch):

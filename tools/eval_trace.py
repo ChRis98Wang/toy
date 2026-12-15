@@ -31,6 +31,7 @@ class EvalPhysics:
         self.model = env.sim.mj_model
         self.start_x = legs.qpos[:, 0].clone()
         self.events = {}
+        self.seen_contact = torch.zeros_like(self.start_x, dtype=torch.bool)
         self.tick = -1
         self.frames = None
         self.max_steps = max_steps
@@ -164,6 +165,15 @@ class EvalPhysics:
             survival_reward=info["survival_reward"],
             progress_reward=info["progress_reward"],
         )
+        if "toy_events" in info:
+            self._record(
+                self.controls,
+                toy_events=info["toy_events"],
+                toy_collision_cost=info["toy_collision_cost"],
+                toy_contact_s=info["toy_contact_s"],
+                toy_impulse_ns=info["toy_impulse_ns"],
+                toy_event_peak_delta_n=info["toy_event_peak_delta_n"],
+            )
         self.control_index += 1
 
     def step(self):
@@ -196,7 +206,10 @@ class EvalPhysics:
         guard = legs.toy_contacts
         if guard is None:
             return result
-        first = self.live & (guard.first == legs.substep)
+        # The guard is re-created every control step. Preserve the first hit
+        # across the full episode even if a lane keeps walking or auto-resets.
+        first = self.live & ~self.seen_contact & (guard.first == legs.substep)
+        self.seen_contact |= first
         lanes = first.nonzero(as_tuple=True)[0].tolist()
         if not lanes:
             return result
@@ -208,11 +221,17 @@ class EvalPhysics:
         toy_geom = torch.where(a == -2, geom[:, 0], geom[:, 1])
         valid = (legs.ids < legs.count[0]) & (torch.minimum(a, b) == -2)
         norm = legs.wrench[:, :3].norm(dim=-1)
+        stance = legs.task.gait.clock(legs.next_phase)[0]
         for i in lanes:
             match = valid & (legs.world == i) & (torch.maximum(a, b) == guard.body[i])
             strongest = toy_geom[match & (norm == guard.first_force[i])]
             toy = self.model.geom(int(strongest.min())).name.rsplit("/", 1)[-1]
+            body = int(guard.body[i])
             self.events[i] = dict(
+                body=body,
+                clock_stance=bool(stance[i, body % 4]) if 0 <= body < 12 else None,
+                first_substep=int(guard.first[i]),
+                first_force_n=float(guard.first_force[i]),
                 first_distance_m=float(self.x[i] - self.start_x[i]),
                 first_time_s=self.tick * self.env.physics_dt,
                 first_toy=toy,

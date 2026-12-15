@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+[碰撞后继续行走课程](CONTACT_COURSE.md) 可从已有 main 小跑权重启动。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
+
 本地编辑和评测，Colab GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。Git 仓库只含代码和说明。先按[本地资产说明](assets/README.md)放好模型，再按[安装指南](START_HERE.md)检查环境。
 
 逐回合动力学随机化使用 `--dr-profile dynamics`，覆盖训练、配对评估和本地回放。默认关闭。[参数范围与完整命令](DOMAIN_RANDOMIZATION.md)包括质量、惯量、质心、关节增益、地面接触和机身扰动。
