@@ -5,7 +5,6 @@ from mjlab.tasks.registry import load_env_cfg
 from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import ToyContacts
 from tools.long_job import remote_code
-from tools.strict_timed import course
 
 
 def test_boundary_nonfoot_ground_and_transient():
@@ -60,8 +59,7 @@ def test_real_collision_resets_only_failed_world():
         env.close()
 
 
-def test_scratch_schedule_and_24h_job():
-    assert [course(i, 86400)[1] for i in (0, 4320, 17280, 34560, 47521)] == [16, 32, 64, 96, 112]
+def test_strict_24h_job():
     s = remote_code(86399, None, strict=True, drive="colab-20261213-131732")
     compile(s, "strict-remote", "exec")
     assert "tools.strict_timed" in s and "tools.drive_backup" in s

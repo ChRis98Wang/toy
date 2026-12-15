@@ -21,23 +21,8 @@ from t1.gait import GAITS, gait_key
 from t1.learner import Learner
 from t1.task import DEFAULT_REWARD
 from t1.train import load, save, source_hash, stack, statistics
+from tools.strict_course import CONTACT_MIGRATION, StrictCourse
 from tools.timed_train import Publisher
-
-
-def course(elapsed, budget, block=600):
-    """Keep evaluation seeds out of the training stream. Never start on flat ground."""
-    i = int(elapsed / block)
-    for edge, count in (
-        (0.05, 16),
-        (0.20, 32),
-        (0.40, 64),
-        (0.55, 96),
-        (0.95, 112),
-        (1.01, (96, 112, 128, 112)[i % 4]),
-    ):
-        if elapsed < edge * budget:
-            return f"strict-{count}", count, 2000 + i
-    raise ValueError("Curriculum budget exceeded")
 
 
 class GuidedLearner(Learner):
@@ -56,11 +41,13 @@ class GuidedLearner(Learner):
         return loss + self.teacher_weight * mse, features, target, alive, stats
 
 
-def digest():
+def digest(continuing=False):
     root = Path(__file__).resolve().parents[1]
     h = hashlib.sha256()
     for file in [Path(__file__), *sorted((root / "qyro_t1").glob("*.py"))]:
         h.update(file.name.encode() + b"\0" + file.read_bytes())
+    if not continuing:
+        h.update((root / "tools/strict_course.py").read_bytes())
     return h.hexdigest()
 
 
@@ -86,11 +73,13 @@ def train(args, pub, ck, deadline):
         raise ValueError("Continuing training on this branch requires --gait cat")
     torch.set_num_threads(2)
     torch.manual_seed(7)
-    source, runner = source_hash(), digest()
+    source, runner = source_hash(), digest(args.continue_on_contact)
     base = ck["record"]["run_s"] if ck else 0
     iteration = ck["iteration"] if ck else 0
     if ck and (
-        ck.get("runner") != runner
+        (ck.get("runner") != runner and not (
+            args.continue_on_contact and (ck.get("runner"), runner) == CONTACT_MIGRATION
+        ))
         or ck.get("source") != source
         or ck.get("continue_on_contact", False) != args.continue_on_contact
         or (args.continue_on_contact and ck.get("block_seconds") != args.block_seconds)
@@ -99,7 +88,7 @@ def train(args, pub, ck, deadline):
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("Resume requires matching source, curriculum, budget, limit and reward settings")
-    curriculum = None
+    curriculum = success = None
     initial = None
     if args.continue_on_contact:
         curriculum = ContactCurriculum(**ck["contact_curriculum"]) if ck else ContactCurriculum()
@@ -107,6 +96,8 @@ def train(args, pub, ck, deadline):
             initial = load(args.init_from)
             check_checkpoint(initial, args.dr_profile)
             resolve_gait(gait, [initial])
+    else:
+        success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
     init_iteration = initial["iteration"] if initial else (ck or {}).get("init_iteration")
     begin = time.monotonic()
     publish_at = begin
@@ -117,7 +108,7 @@ def train(args, pub, ck, deadline):
         if elapsed >= args.budget:
             break
         stage = (curriculum.stage(elapsed, args.block_seconds) if curriculum
-                 else course(elapsed, args.budget, args.block_seconds))
+                 else success.stage())
         name, toys, seed = stage
         if stage != current:
             if env is not None:
@@ -154,8 +145,10 @@ def train(args, pub, ck, deadline):
             current = stage
         if curriculum:
             legs.task.contact_cost_scale = penalty_scale(elapsed, args.budget)
-        agent.teacher_weight = 16.0 if elapsed < args.budget * 0.2 else 8.0
-        actor_lr = 3e-5 if elapsed < 0.55 * args.budget else 1e-5
+            agent.teacher_weight = 16.0 if elapsed < args.budget * 0.2 else 8.0
+            actor_lr = 3e-5 if elapsed < 0.55 * args.budget else 1e-5
+        else:
+            agent.teacher_weight, actor_lr = success.training_params()
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
@@ -184,6 +177,8 @@ def train(args, pub, ck, deadline):
                 **summary, **curriculum.metrics(), continue_on_contact=True,
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
             )
+        else:
+            metrics.update(success.observe(batch, info))
         losses = agent.update(batch)
         iteration += 1
         now = time.monotonic()
@@ -226,6 +221,7 @@ def train(args, pub, ck, deadline):
                     wheel_kd=legs.kd,
                     rng=torch.get_rng_state(),
                     budget_s=args.budget,
+                    **({"strict_course": asdict(success)} if success else {}),
                     continue_on_contact=args.continue_on_contact,
                     block_seconds=args.block_seconds,
                     contact_curriculum=asdict(curriculum) if curriculum else None,
@@ -241,6 +237,8 @@ def train(args, pub, ck, deadline):
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
+        elif metrics.get("strict_decision", "collect") != "collect":
+            print(line, flush=True)
         if final:
             env.close()
             return
@@ -264,12 +262,19 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--rollout", type=int, default=40)
-    parser.add_argument("--block-seconds", type=int, default=600)
+    parser.add_argument("--block-seconds", type=int, default=600,
+                        help="Minimum seconds per continuing layout, ignored for strict training")
+    parser.add_argument("--success-episodes", type=int,
+                        help="Start-line episodes per strict layout (default: max(128, 2 * num_envs))")
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--gait", choices=GAITS, help="Use cat for continuing training, otherwise infer on resume or default to trot")
     parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
+    if args.success_episodes is not None and args.success_episodes < 1:
+        parser.error("--success-episodes must be positive")
+    if args.continue_on_contact and args.success_episodes is not None:
+        parser.error("--success-episodes applies only to strict training")
     if args.init_from and not args.continue_on_contact:
         parser.error("--init-from requires --continue-on-contact")
     if args.continue_on_contact:
