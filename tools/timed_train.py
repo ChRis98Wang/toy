@@ -174,7 +174,7 @@ def main():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--num-envs", type=int, default=64)
     p.add_argument("--rollout", type=int, default=40)
-    p.add_argument("--horizon", type=int, default=4)
+    p.add_argument("--horizon", type=int, choices=(32,), default=32)
     p.add_argument("--sync-seconds", type=int, default=300)
     p.add_argument("--block-seconds", type=int, default=600)
     args = p.parse_args()

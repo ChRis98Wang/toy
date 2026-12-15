@@ -260,7 +260,7 @@ def physics_panel(f, layers):
 def proprio_panel(f):
     img = Image.new("RGB", (W, 490), SURFACE)
     d = ImageDraw.Draw(img)
-    label(d, (14, 10), "Actor inputs    54 + 100", AQUA, 17, True)
+    label(d, (14, 10), "Actor inputs    54 + 100 + 8 + 8", AQUA, 17, True)
     label(d, (14, 37), "Before running normalization", MUTED)
     obs = f.obs
 

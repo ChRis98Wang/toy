@@ -39,3 +39,41 @@ def test_event_bootstraps_once_and_terminal_cuts_gradient():
     targets = lambda_returns(reward, done, value, gamma=0.5, lam=1.)
     assert not targets.requires_grad
     torch.testing.assert_close(targets, torch.tensor([[3., 1.5], [4., 1.], [6., 6.]]))
+
+
+def test_fixed_horizon_and_full_return_gradient():
+    import pytest
+    from t1.learner import Learner
+
+    with pytest.raises(ValueError, match="32"):
+        Learner(None, "cpu", horizon=4)
+    r = torch.zeros(32, 1, requires_grad=True)
+    mask = torch.zeros_like(r, dtype=torch.bool)
+    value = torch.zeros_like(r, requires_grad=True)
+    event_return(r, mask, mask, value, 0.99).sum().backward()
+    torch.testing.assert_close(r.grad[-1], torch.tensor([0.99**31]))
+    torch.testing.assert_close(value.grad[-1], torch.tensor([0.99**32]))
+
+
+def test_blocked_scan_and_legacy_evaluation(monkeypatch):
+    from t1.learner import Learner
+    from t1.task import Task
+
+    task = Task("cpu", toys=0)
+    agent = Learner(task, "cpu", hidden=32)
+    pos = torch.tensor([[0., 0., 0.38]])
+    rot = torch.eye(3)[None]
+    state = (pos, rot, pos * 0, pos * 0, task.home[None], task.home[None] * 0)
+    prev, phase = torch.zeros(1, 12), torch.zeros(1)
+    obs = task.proprio(state, prev, phase)
+    monkeypatch.setattr(task.toy_footprint, "contains", lambda x: torch.ones_like(x[..., 0], dtype=torch.bool))
+    scan = agent._scan(state, obs)
+    assert scan.shape == (1, 116) and torch.isfinite(scan).all()
+    assert not scan[:, -8:].any()
+    assert torch.isfinite(agent._critic_features(state, prev, phase, torch.ones(1, 4))).all()
+    agent._build(32, 3e-4, legacy=True)
+    old = agent.state_dict()
+    clone = Learner(task, "cpu", hidden=32)
+    clone.load_state_dict(old)
+    assert clone._scan(state, obs).shape == (1, 100)
+    torch.testing.assert_close(agent.act(state, prev, phase), clone.act(state, prev, phase))

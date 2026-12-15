@@ -96,7 +96,10 @@ class EvalPhysics:
         pair = self.by_pair[first_lane] = {}
 
         def actor(_module, inputs):
-            self._record(pair, actor_proprio=inputs[0], actor_terrain=inputs[1])
+            extra = inputs[1]
+            self._record(pair, actor_proprio=inputs[0], actor_terrain=extra[..., :100])
+            if extra.shape[-1] == 116:
+                self._record(pair, actor_foothold_xy_m=extra[..., 100:108], actor_safe_delta_m=extra[..., 108:])
 
         def mlp(_module, inputs):
             self._record(pair, actor_input_normalized=inputs[0])
@@ -266,7 +269,7 @@ class EvalPhysics:
             np.savez_compressed(
                 file,
                 **data,
-                schema_version=2,
+                schema_version=3,
                 policy_obs_present="actor_proprio" in pair,
                 reward_profile=self.legs.task.reward_profile,
                 control_t=times[::self.env.cfg.decimation],
