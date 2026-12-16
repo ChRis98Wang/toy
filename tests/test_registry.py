@@ -21,12 +21,12 @@ def test_registered_physics_and_reset():
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         obs, _ = env.reset()
-        assert obs["actor"].shape == (2, 396)
+        assert obs["actor"].shape == (2, 388)
         assert obs["critic"].shape == (2, 453)
         legs = env.action_manager.get_term("legs")
         direct = Simulator(legs.task, 2, "cpu", episode_steps=6)
         direct.phase.copy_(legs.phase)
-        direct.ctrl[:] = direct.task.gait.reference(direct.phase)
+        torch.testing.assert_close(direct.ctrl, direct.task.action_home.expand_as(direct.ctrl))
         for i in range(6):
             actions = torch.linspace(-0.10, 0.10, 24).view(2, 12)
             row, _ = direct.step(actions)

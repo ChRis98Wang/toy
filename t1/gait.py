@@ -58,7 +58,7 @@ class Trot:
         return stance, landing
 
     def reference(self, phase):
-        """Sagittal IK for a modest trot; the policy controls 12 residuals."""
+        """Sagittal IK for the explicit trot baseline."""
         _, wave, progress = self.clock(phase)
         return self.joint_targets(phase, wave, progress)
 

@@ -86,7 +86,7 @@ def test_quarter_sweep_finds_forefoot_and_shank_and_retains_gradients():
     assert old["proximity_cost"] < info["proximity_cost"]
 
 
-def test_reward_switch_preserves_targets_teacher_and_termination():
+def test_reward_switch_preserves_scoring_targets_guidance_baseline_and_termination():
     from qyro_t1.guidance import Guidance
 
     task = Task(seed=7, toys=16)
@@ -125,7 +125,7 @@ def test_strict_collision_and_blocked_reset_keep_gaps_out_of_actor():
         assert info["toy_termination"].tolist() == [True, False, False]
         assert torch.equal(info["toy_termination"], info["first_toy_force_n"] > .5)
         assert info["target_blocked"].tolist() == [False, True, False]
-        assert obs["actor"].shape == (3, 396)
+        assert obs["actor"].shape == (3, 388)
         for key in ("survival_reward", "progress_reward", "clock_reward"):
             assert not info[key][:2].any()
     finally:
@@ -153,6 +153,6 @@ def test_strict_training_defaults_and_fixed_eval_profile(monkeypatch, tmp_path):
             "strict_timed", "--out", str(tmp_path / name / "timed"), "--seconds", "1", *flags,
         ])
         strict_timed.main()
-    monkeypatch.setattr(sys, "argv", ["strict", "eval", "--seeds", "101"])
+    monkeypatch.setattr(sys, "argv", ["strict", "eval", "--reference", "--seeds", "101"])
     strict.main()
     assert seen == [TROT_CLEARANCE, TROT_CLEARANCE, STABLE_PROGRESS, STABLE_PROGRESS, STABLE_PROGRESS]

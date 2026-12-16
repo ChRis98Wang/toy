@@ -1,38 +1,89 @@
-# QYRO T1 在密集玩具间精准落足
+# QYRO T1 玩具避障 · 无 Teacher 策略
 
-[碰撞后继续行走课程](CONTACT_COURSE.md) 默认训练 396 维的 9×9 精准落地小跑。首次使用请从头训练，旧版 154、170 或 394 维权重仍可评估。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
+`experiment/tgi-no-teacher` 是 toy 原生 TGI 的小跑仿真实验。**最终策略只需 FPM、Actor 和观测处理。** 它根据本体、五维 waypoint 和高度图直接给出 12 个关节目标。几何落点用于训练奖励、Critic 和评测，策略不接收安全点偏移，也不调用规划器、IK 或名义步态生成器。此版本没有 Teacher 动作模仿损失。
 
-本地编辑和评测，Colab GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。Git 仓库只含代码和说明。先按[本地资产说明](assets/README.md)放好模型，再按[安装指南](START_HERE.md)检查环境。
+本分支使用 `learner.action_contract = direct_joint_v1`。首次训练用新目录从头开始。旧权重请留在对应版本回放、评估或续训。模型效果与真机适用性尚未验证。
 
-逐回合动力学随机化使用 `--dr-profile dynamics`，覆盖训练、配对评估和本地回放。默认关闭。[参数范围与完整命令](DOMAIN_RANDOMIZATION.md)包括质量、惯量、质心、关节增益、地面接触和机身扰动。
+1. 按[本地资产说明](assets/README.md)准备受许可的 `assets/t1.xml`，按[安装指南](START_HERE.md)检查环境。
+2. 用[碰撞后继续行走课程](CONTACT_COURSE.md)训练，或用 [strict](START_HERE.md) 做首碰终止实验。[域随机化](DOMAIN_RANDOMIZATION.md)默认关闭。
+3. 评估从起点出发的无碰撞到达率、碰撞次数和峰值力，再[导出策略](#导出策略)。
 
-## 世界坐标落足与五维终点指令
+仿真使用 mjlab 和 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。只做仿真，GPU 任务由操作者手动启动。
+
+## 五维终点指令与动作
 
 新策略每 20 ms 读取一次终点指令 `[x^h, y^h, sin(ψ_goal − yaw), cos(ψ_goal − yaw), T_remaining]`。任务只有一个世界坐标目标，默认 `(x, y, ψ_goal) = (3.12 m, 0 m, 0 rad)`，朝向世界 +X。前两项是从机身指向终点的水平向量，转到当前航向坐标系后按向量长度限幅至 5 m。最后一项是本回合还剩多少秒，默认时限 18 s。想象轨迹从采样时刻继承倒计时，每步扣除 0.02 s。步态和速度奖励仍使用 0.20 m/s 的前进目标。
 
-1. 每腿在 7×7 个候选中排除轮廓碰到玩具或 IK 不可达的点。前足按半径 22 mm 的圆盘、后轮按沿航向的 140 × 30 mm 矩形检查，额外预留 2 mm。FPM 预测点用于地形扫描。
-2. 起摆时记录世界坐标下的实际足端、目标点及沿途所需额外抬脚高度。用贝塞尔曲线生成摆动轨迹，每步按当前机身位置和完整姿态重新求解三维 IK，检查关节和执行器限位，并用正运动学复核，几何误差阈值为 0.1 mm。此阈值只检查解算结果，实际触地精度由仿真测量。计划触地后用 80 ms 平滑切回原步态的支撑动作。后轮保持被动。
-3. Actor 输出 12 维补偿，每维限制在 `[-1, 1]`。每腿的缩放 `scale = [0.20, 0.28, 0.32]` rad。将补偿叠加到 IK 参考后按物理限位得到 `q_cmd`。某腿无解时，仅该腿回退到名义步态参考加补偿。单独评估显式 Guidance 时，无解会触发 `target_blocked`。
-4. 仿真和世界模型使用相同的动作编码 `(q_cmd − q_nom) / scale`，其中 `q_nom` 为同一相位的名义关节角。编码包含 IK 对名义步态的修正，可能超出 ±1。策略学习依靠想象回报和对补偿幅度、变化量的惩罚。训练不再采集 Teacher 动作标签，也不再做动作 MSE 模仿。
+Actor 输出 12 维归一化动作。训练采样可在限幅前加探索噪声。无噪声时，`Task.targets` 和导出模型使用以下换算。
 
-**权重兼容性**　首次训练请新建目录。续训或从已有权重初始化要求 `learner.action_contract = world_ik_v1` 且本体与指令共 56 维，步态和网络配置也须匹配。旧版 54 维本体与指令的存档仅用于回放和评估。
+```text
+action   = clamp(tanh(logits), action_low, action_high)
+q_target = q_home + scale × action
+```
+
+`q_home` 来自本地模型固定的 `home` 姿态。关节按左前、右前、左后、右后排列，每条腿依次是髋外展、髋屈伸、膝。每腿的 `scale = [0.40, 0.90, 1.20]` rad。动作上下限为关节和执行器限位折算后的共同范围，再约束到 ±1。后轮被动。相位的正弦与余弦仍进入观测，时钟用于训练奖励，动作换算与相位无关。
+
+## 网络与每轮训练
+
+| 网络 | 默认维度 | 用途 |
+| --- | --- | --- |
+| FPM | 56 → 128 → 128 → 8 | 预测各足下次触地位移，确定高程扫描中心 |
+| Actor | 388 → 512 → 256 → 128 → 12 | 输出四条腿的归一化动作 |
+| Critic | 453 → 512 → 256 → 1 | 只在训练中估计状态价值 |
+| Impulse WM | 188 → 1024 → 1024 → 1024 → 892 | 只在训练与诊断中预测状态变化和接触力 |
+
+1. `tools/contact_course.sh` 默认 512 个环境各采样 40 步，共 20,480 条转移。每个 20 ms 控制周期包含 5 个 4 ms 物理子步。
+2. 用仿真的下一状态、接触力和承重标签更新 WM，批量最多 256，窗口最多 8 步。随后用同一回合内观测到的下一次落地位置更新 FPM。
+3. 从本批采样中抽取 2,048 个起点，继承相位、上一动作、倒计时和奖励用落足目标。冻结 WM、FPM、Critic 参数，循环执行 Actor、WM 和奖励计算，展开 32 步（0.64 s）。用 Critic 估计后续价值，按事件截断回传，通过 BPTT 更新 Actor。
+4. 用仿真和想象的 λ 回报更新 Critic。折扣为 0.99，λ 为 0.95。回到采样步骤。
+
+## 导出策略
+
+用本分支训练出的完整存档导出独立 TorchScript 文件。导出时需有训练用的 `assets/t1.xml`，加载独立文件时无需该模型或训练仓库。把 `RUN` 换成本次训练目录，输出文件须为新路径。
+
+```bash
+RUN=runs/check-cpu
+.venv/bin/python -m tools.export_policy --checkpoint "$RUN/latest.pt" --output "$RUN/policy.ts"
+```
+
+下例展示调用方式。先按下表准备输入，所有张量均为同设备的 `float32`。
+
+```python
+import torch
+
+policy = torch.jit.load("runs/check-cpu/policy.ts", map_location="cpu").eval()
+with torch.inference_mode():
+    action, q_target = policy(proprio, feet_xy, base_xyz, rotation, heights, origin_xy, resolution)
+```
+
+| 参数 | 形状 | 含义 |
+| --- | --- | --- |
+| `proprio` | `[N,56]` | 按下方[观测表](#策略实际输入)构造，含相位与五维 waypoint，模型内置归一化 |
+| `feet_xy` | `[N,4,2]` | 世界系当前足端 XY，米，按左前、右前、左后、右后排列 |
+| `base_xyz` | `[N,3]` | 世界系机身位置，米 |
+| `rotation` | `[N,3,3]` | 从机身系到世界系的旋转矩阵 |
+| `heights` | `[Nx,Ny]` | 同批共用的世界系高度图，至少 2×2，米，第一维为 X |
+| `origin_xy` | `[2]` | 高度图原点在世界系的 XY，米 |
+| `resolution` | `float` | 正的网格间距，米 |
+
+返回 `action[N,12]` 和 `q_target[N,12]`。前者已经限幅，写入下个周期的上一动作。后者直接作为关节目标角，单位 rad。调用方仍需提供实测或估计的状态、指令和对齐的高度图。导出不包含传感器处理、状态估计或真机控制接口。
 
 ## 本机交互仿真
 
 ```bash
 bash install.sh cpu
-./play.sh --paused --body FL-foot
+./play.sh --checkpoint runs/check-cpu/latest.pt --paused --body FL-foot
 ```
 
-优先使用 `runs/strict-current/latest.pt`，再依次检查 `runs/current/latest.pt` 和 `runs/latest.pt`。可用 `--checkpoint` 明确选择。严格存档自动启用玩具接触力终止。旧存档可加 `--limit-n 0.5`。窗口左上角显示实际加载的迭代号。启动时固定模型，想换到更新的权重请重开窗口。默认强制使用布局 7 和 112 个固定玩具，所以训练处于平地阶段也可以检查密集场地。
+未指定权重时，优先使用 `runs/strict-current/latest.pt`，再依次检查 `runs/current/latest.pt` 和 `runs/latest.pt`。可用 `--checkpoint` 明确选择。严格存档自动启用玩具接触力终止。请确认所选权重为本分支的 `direct_joint_v1` 存档。窗口左上角显示实际加载的迭代号。启动时固定模型，想换到更新的权重请重开窗口。默认强制使用布局 7 和 112 个固定玩具，所以训练处于平地阶段也可以检查密集场地。
 
 ```bash
-./play.sh --training-scene                     # 使用存档当时的玩具数量和布局
-./play.sh --checkpoint runs/latest.pt --seed 7  # 指定最初的短训权重
-./play.sh --reference --seed 7                 # 只使用名义步态参考，关闭策略补偿
-./play.sh --body RL-wheel --solo --speed 0.5   # 半速观察左后轮
-./play.sh --camera top --seed 101 --toys 64    # 俯视另一个布局
-./play.sh --headless --steps 50 --commands 5 --diagnostics 5
+PT=runs/check-cpu/latest.pt
+./play.sh --checkpoint "$PT" --training-scene
+./play.sh --checkpoint "$PT" --body RL-wheel --solo --speed 0.5
+./play.sh --checkpoint "$PT" --camera top --seed 101 --toys 64
+./play.sh --checkpoint "$PT" --headless --steps 50 --commands 5 --diagnostics 5
+./play.sh --reference --seed 7  # 单独观察名义步态对照
 ./tools/local.sh test
 ```
 
@@ -60,28 +111,28 @@ bash install.sh cpu
 
 ### 策略实际输入
 
-下表是新版策略归一化前的观测顺序，索引从 0 开始。旧存档本体观测的最后三项仍为速度、侧向位置和航向误差。
+下表是策略归一化前的 56 维观测顺序，索引从 0 开始。
 
 | 索引 | 维数 | 物理量或计算 |
 | --- | ---: | --- |
 | 0–2 | 3 | 机身坐标系线速度 |
 | 3–5 | 3 | 机身坐标系角速度乘 0.2 |
 | 6–8 | 3 | 重力单位向量投影到机身坐标系 |
-| 9–22 | 14 | 所有关节相对零位的 sin(q − q_home)，含后轮 |
+| 9–22 | 14 | 所有关节相对 home 的 sin(q − q_home)，含后轮 |
 | 23–36 | 14 | 关节速度乘 0.05，含后轮 |
-| 37–48 | 12 | 上一控制周期的组合动作编码，可能超出 ±1 |
-| 49–50 | 2 | 全局步态相位的正弦和余弦 |
+| 37–48 | 12 | 上一控制周期的归一化动作，复位时为 0 |
+| 49–50 | 2 | 全局相位 sin(2πφ)、cos(2πφ)，默认每 20 ms 增加 0.033 周期 |
 | 51–52 | 2 | 终点在机身航向坐标系中的相对 XY，向量长度最多 5 m |
 | 53–54 | 2 | 目标偏航角减当前偏航角的正弦和余弦 |
 | 55 | 1 | 本回合剩余秒数 |
 
-FPM 读取以上 56 维，输出四足各自的二维落点预测。9×9 扫描的 Actor 输入共 396 维，依次为上述 56 维、324 个相对高度、8 维航向坐标系下的预测落点和 8 维安全目标相对预测点的偏移。相对高度为机身高度减地形高度再减 0.4 m，裁剪到 ±1。Critic 额外读取 50 个大范围高度点、4 个接触标志及前足、前小腿和其他部位的 3 个最小净空，共 453 维。
+FPM 读取以上 56 维，输出四足各自的二维落点预测。Actor 输入共 388 维，依次为上述 56 维、324 个相对高度和 8 维航向系下相对机身的预测落点 XY。相对高度为机身高度减地形高度再减 0.4 m，裁剪到 ±1。Critic 共 453 维，按本体与指令 56、大范围高度 50、接触标志 4、局部高度 324、预测落点 8、安全目标相对预测点的偏移 8、前足与前小腿及其他部位最小净空 3 拼接。无合法目标时对应腿的偏移置零。
 
-世界模型输入仍为 188 维，包括 40 维机体和关节状态、122 维地形特征、当前与上一步各 12 维组合动作、2 维时钟。仿真提供已知地形和状态，实测接触力用于监督与评测。
+世界模型输入仍为 188 维，包括 40 维机体和关节状态、122 维地形特征、当前与上一步各 12 维归一化动作、2 维时钟。仿真提供已知地形和状态，实测接触力用于监督与评测。
 
 ## 训练输出
 
-运行产物保存在本地 `runs/`，不随源码发放。每次使用独立输出目录。匹配任务和版本后才恢复权重；详细续训约束见 [Agent 交接](AGENTS.md)。
+运行产物保存在本地 `runs/`，不随源码发放。每次使用独立输出目录。匹配任务和版本后才恢复权重。详细续训约束见 [Agent 交接](AGENTS.md)。
 
 ## 修改后上传和训练（原始模式）
 
@@ -121,21 +172,22 @@ colab usage
 | 文件 | 内容 |
 | --- | --- |
 | [资产说明](assets/README.md) 与 [robot.py](t1/robot.py) | T1-V2 原始型号，12 个腿部动作，两个无驱动后轮，默认被动阻尼 0.5 |
-| [gait.py](t1/gait.py) | 左前与右后同相，右前与左后同相，两对相差半周期。频率 1.65 Hz、支撑占比 60%、目标速度 0.20 m/s、抬脚 79 mm |
-| [world_reference.py](t1/world_reference.py)、[leg_ik.py](t1/leg_ik.py) 与 [foothold_safety.py](t1/foothold_safety.py) | 跨步保存落足计划、生成 IK 参考与组合动作、检查落足轮廓和运动学可达性 |
+| [gait.py](t1/gait.py) | 左前与右后同相，右前与左后同相，两对相差半周期。频率 1.65 Hz、支撑占比 60%、奖励目标速度 0.20 m/s、名义抬脚高度 79 mm |
+| [leg_ik.py](t1/leg_ik.py) 与 [foothold_safety.py](t1/foothold_safety.py) | 训练与诊断使用的几何目标、轮廓与运动学可达性检查 |
+| [deploy.py](t1/deploy.py) 与 [export_policy.py](tools/export_policy.py) | 独立策略的扫描、推理和动作换算，及 TorchScript 导出入口 |
 | [course.py](t1/course.py) | 默认种子 7，2.6 m × 1.1 m 平地区域放 112 个固定方块、圆柱和球。相同几何产生碰撞体、1.5 cm 高度网格与三维距离查询 |
-| [task.py](t1/task.py) 与 [sim.py](t1/sim.py) | 时钟进入观测、参考动作和奖励。腿部策略输出逆运动学参考的残差。物理步长 4 ms，每 5 步控制一次。用求解器接触力提取落足 |
+| [task.py](t1/task.py) 与 [sim.py](t1/sim.py) | 时钟进入观测和奖励。固定 home 加归一化动作换算关节目标。物理步长 4 ms，每 5 步控制一次。用求解器接触力提取落足 |
 | [ETH 模块对应关系](t1/eth/PROVENANCE.md) 与 [learner.py](t1/learner.py) | 复用 ANYmal 地形查询，适配接触冲量世界模型、四足落点预测、策略、价值网络及事件截断回报。预测落足点周围每足查询 9×9 网格 |
 
 这是可训练的最小移植。训练从当前采样批次学习，世界模型训练窗口为 8 步，每批 2048 条想象轨迹，BPTT 固定 32 步。未复现完整经验回放。固定场地训练使用单个布局，历史入口 `tools.timed_train` 按时间分段切换场地。[首碰终止课程](START_HERE.md#首碰终止课程如何升降级)按起跑线回合的无碰撞到达率升降级，约 65% 的重置从无初始玩具碰撞的场内位置出发。可用 `--start-line-only` 强制从起点出发。玩具不滚动，地形来自仿真真值，轮缘与地形法向接触为近似。权重仅供仿真实验。
 
 ## 怎样判断是否进步
 
-训练日志中的 `ik_valid_rate` 按腿和控制步取平均，正常使用名义支撑动作的腿也算有效。它不能直接表示落地成功率。`residual_rms` 记录实际补偿相对参考动作的均方根。
+`action_rms` 表示归一化动作的均方根。`plan_valid_rate` 衡量几何目标的有效比例。两者都不能替代实测落地精度或通关率。
 
 评测从起点出发。以足端纵向位置在 0.30 到 2.90 m 内且由离地转为接触的事件计数。接触按该控制周期平均竖直力大于 2 N 判定。`field_toy_rate` 为落地周期内该足与玩具产生大于 0.5 N 接触的比例。`field_precise_rate` 还要求该足没有上述接触、足底采样最高点不超过 6 mm、有有效目标且距参考落点不超过 5 cm。新版 9×9 配置另报告 1 cm 精度和落地轮廓重叠率。无有效落地时显示 null。训练中从场内起步达到终点不能证明从起点走完全程。
 
-请使用固定的留出种子、起点和两种对角相位，分别报告首碰、前进距离、跌倒和无碰撞到达。相同后端和场地上进行配对评估；本仓库不含历史评估记录。
+请使用固定的留出种子、起点和两种对角相位，分别报告首碰、前进距离、跌倒和无碰撞到达。相同后端和场地上进行配对评估。本仓库不含历史评估记录。
 
 ## 换电脑
 

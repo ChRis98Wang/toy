@@ -12,10 +12,6 @@ from t1.domain import pack_checkpoint, write_manifest
 class TgiRunner:
     def __init__(self, env, agent_cfg, log_dir=None, device="cpu"):
         self.env, self.cfg = env, agent_cfg
-        # A caller may have constructed an RSL wrapper with a legacy unit clip.
-        # LegAction applies the physical limits after IK and residual composition.
-        if getattr(env, "clip_actions", None) is not None:
-            env.clip_actions = None
         self.legs = env.unwrapped.action_manager.get_term("legs")
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
@@ -46,11 +42,19 @@ class TgiRunner:
         )
 
     def get_inference_policy(self, device=None):
+        # Retain only the actor and static bounds, never the environment or critic.
+        actor = self.agent.policy
+        size = self.agent.proprio_dim
+        expected = size + actor.extra_norm.mean.numel()
+        low, high = self.agent.task.action_low, self.agent.task.action_high
+
         @torch.no_grad()
         def policy(obs):
-            # World IK needs the current pose and the committed swing snapshot.
-            term = self.legs
-            return self.agent.act(term.state(), term.prev, term.phase, term.held, remaining=term.remaining)
+            if not isinstance(obs, torch.Tensor):
+                obs = obs["actor"] if "actor" in obs else obs["policy"]
+            if obs.shape[-1] != expected:
+                raise ValueError(f"Expected {expected} actor features")
+            return actor(obs[..., :size], obs[..., size:]).clamp(low, high)
 
         return policy
 
@@ -70,7 +74,7 @@ class TgiRunner:
             rows, infos = [], []
             for _ in range(self.cfg["num_steps_per_env"]):
                 action = self.agent.act(
-                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=0.075,
+                    term.state(), term.prev, term.phase, remaining=term.remaining, noise_std=0.075,
                 )
                 self.env.step(action)
                 rows.append(term.transition)

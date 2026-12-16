@@ -1,9 +1,7 @@
-"""Functional, world-frame swing reference shared by the solver and TGI.
+"""Geometric scoring helpers and a separate diagnostic IK baseline.
 
-Snapshot per leg: [goal world x,y, flag, lift-off world x,y,z, extra height].
-The flag is 0 before initialization, +1 for a legal goal and -1 when blocked.
-No mutable controller state lives in the learner. A mid-swing imagination
-starts from the same snapshot as its source transition.
+The seven-value swing snapshot belongs solely to the diagnostic controller.
+Training stores just [goal world x, goal world y, validity flag] for scoring.
 """
 
 import torch
@@ -11,7 +9,6 @@ import torch
 from . import leg_ik
 from .eth.rotations import yaw_mat
 
-CONTRACT = "world_ik_v1"
 WIDTH = 7
 DT = 0.020
 
@@ -76,20 +73,8 @@ def prepare(task, S, phase, held=None, *, placement=True, clearance=True):
     return plan
 
 
-def limit_action(task, next_phase, encoded_action):
-    """Only bound the combined command by physical joint and actuator limits."""
-    lo, hi = leg_ik.limits(encoded_action)
-    nominal = task.gait.reference(next_phase)
-    return encoded_action.clamp((lo.flatten() - nominal) / task.scale,
-                                (hi.flatten() - nominal) / task.scale)
-
-
-def compose(task, S, phase, plan, residual, *, return_base=False):
-    """World IK + bounded policy correction, encoded for the existing 12-D WM.
-
-    Never clip the IK component to the policy's unit box. Only the correction
-    uses this box. On an invalid leg the policy retains its nominal gait base.
-    """
+def compose(task, S, phase, plan):
+    """Encode the diagnostic IK baseline in the same normalized space as the simulator."""
     g = task.gait
     p, R = S[:2]
     next_phase = task.advance(phase)
@@ -120,9 +105,4 @@ def compose(task, S, phase, plan, residual, *, return_base=False):
     valid = (weight == 0.) | ((plan[..., 2] > 0) & feasible)
     mix = torch.where(valid, weight, 0.)[..., None]
     base = torch.lerp(nominal.unflatten(-1, (4, 3)), ik, mix).flatten(-2)
-    lo, hi = leg_ik.limits(nominal)
-    target = (base + task.scale * residual.clamp(-1., 1.)).clamp(lo.flatten(), hi.flatten())
-    result = (target - nominal) / task.scale, valid
-    if return_base:
-        return *result, (base - nominal) / task.scale
-    return result
+    return task.encode_targets(base), valid

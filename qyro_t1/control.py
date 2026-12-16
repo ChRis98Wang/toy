@@ -9,7 +9,6 @@ from t1 import robot
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import Task
-from t1.world_reference import WIDTH, limit_action
 from .contacts import ToyContacts, ToyEpisodes
 from t1.contact_cost import collision_cost
 
@@ -74,11 +73,10 @@ class LegAction(ActionTerm):
         self.spawns = self.find_spawns() if cfg.mixed_start and self.task.toys else None
         self.initial = torch.tensor(robot.QPOS0, device=self.device, dtype=torch.float32)
         self.prev = torch.zeros(self.n, self.action_dim, device=self.device)
-        self.prev_residual = self.prev.clone()
         self.action = self.prev.clone()
         self.contact = torch.ones(self.n, 4, device=self.device)
         self.phase = torch.zeros(self.n, device=self.device)
-        self.held = self.phase.new_zeros(self.n, 4, WIDTH)
+        self.held = self.phase.new_zeros(self.n, 4, 3)  # training-only world XY and validity
         self.external_block = torch.zeros(self.n, dtype=torch.bool, device=self.device)
 
     @property
@@ -99,7 +97,7 @@ class LegAction(ActionTerm):
         self.held[ids] = 0.
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
-        self.prev[ids] = self.prev_residual[ids] = self.action[ids] = 0
+        self.prev[ids] = self.action[ids] = 0
         self.contact[ids] = 1
         n = len(ids)
         if self.spawns is not None:
@@ -108,15 +106,13 @@ class LegAction(ActionTerm):
             self.qpos[ids, :2] = torch.where(inside, starts, 0.0)
         self.phase[ids] = torch.randint(0, 2, (n,), device=self.device).float() * 0.5
         targets = self._entity.data.joint_pos_target
-        targets[ids[:, None], list(robot.ACTUATED_INDICES)] = self.task.gait.reference(
-            self.phase[ids]
-        )
+        targets[ids[:, None], list(robot.ACTUATED_INDICES)] = self.task.action_home
 
     @torch.no_grad()
     def actor_obs(self):
         state = self.state()
         obs = self.agent.proprio(state, self.prev, self.phase, remaining=self.remaining)
-        return torch.cat((obs, self.agent._scan(state, obs, self.held, phase=self.phase)), -1)
+        return torch.cat((obs, self.agent._scan(state, obs)), -1)
 
     @torch.no_grad()
     def critic_obs(self):
@@ -129,8 +125,7 @@ class LegAction(ActionTerm):
         # mjlab increments episode_length_buf before finish_step.
         self.before_remaining = self.remaining
         self.next_phase = self.task.advance(self.phase)
-        # The action contains the IK displacement as well as the policy correction.
-        self.action = limit_action(self.task, self.next_phase, actions)
+        self.action = self.task.clip_action(actions)
         target = self.task.targets(self.next_phase, self.action).clamp(self.lo, self.hi)
         # An explicit guidance failure requests a short hold before termination.
         self.target_blocked = self.external_block.clone()
@@ -184,7 +179,7 @@ class LegAction(ActionTerm):
         failed = self.target_blocked | collision
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
-            prev_residual=self.prev_residual, remaining=self.before_remaining,
+            remaining=self.before_remaining,
             external_failure=failed, held=self.held,
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
@@ -224,7 +219,6 @@ class LegAction(ActionTerm):
             next_s=after,
             action=self.action.clone(),
             prev_action=self.prev,
-            prev_residual=self.prev_residual,
             phase=self.phase,
             remaining=self.before_remaining,
             contact=self.contact,
@@ -235,6 +229,5 @@ class LegAction(ActionTerm):
         )
         self.transition.update(held=self.held, next_held=self.info["landing_plan"])
         self.held = self.info["landing_plan"].clone()
-        self.prev_residual = self.info["residual"].clone()
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()
         return end

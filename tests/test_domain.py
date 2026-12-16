@@ -86,7 +86,7 @@ def test_reset_world_isolation_reproducibility_and_contact():
 def test_real_strict_eval_entrypoint_paired_holdout(tmp_path):
     report = tmp_path / "out.jsonl"
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "tools.strict", "eval", "--device", "cpu", "--toys", "16",
+        [sys.executable, "-B", "-m", "tools.strict", "eval", "--reference", "--device", "cpu", "--toys", "16",
          "--seeds", "321", "--steps", "1", "--dr-profile", "holdout", "--output", str(report)],
         capture_output=True, text=True, timeout=180,
     )

@@ -16,14 +16,14 @@ from tools.probes import BODIES, PlaySimulator, PlayTask, predict
 from tools.sim_play import options
 
 
-@pytest.mark.parametrize("side", [5, 9])
-def test_viewer_matches_actor_and_warp(side):
+def test_viewer_matches_actor_and_warp(monkeypatch):
     torch.set_num_threads(2)
     torch.manual_seed(24)
-    task = PlayTask(precision=side == 9)
+    task = PlayTask()
+    side = 9
     n = 4 * side**2
     env = PlaySimulator(task, 0.5)
-    plain = Simulator(Task(precision=side == 9), 1, "cpu")
+    plain = Simulator(Task(), 1, "cpu")
     plain.phase.copy_(env.phase)
     agent = Learner(task, "cpu", 32)
     # Stress the conversion from yaw-local offsets to world XY.
@@ -36,19 +36,20 @@ def test_viewer_matches_actor_and_warp(side):
     hook = agent.policy.register_forward_pre_hook(lambda m, args: inputs.append(args))
     for i in range(8):
         s = env.state()
-        a, f = predict(env, agent, s)
+        with monkeypatch.context() as blocked:
+            blocked.setattr(task, "aim", lambda *a, **kw: pytest.fail("Scoring targets leaked into playback"))
+            blocked.setattr(task, "reference_action", lambda *a: pytest.fail("Reference used during playback"))
+            a, f = predict(env, agent, s)
         assert f.obs.shape == (56,) and f.scan.shape == (4, side, side)
         np.testing.assert_array_equal(f.obs, inputs[i][0][0].numpy())
         np.testing.assert_array_equal(f.scan.ravel(), inputs[i][1][0, :n].numpy())
         expected = task.feet(s)[0, :, :2] + torch.tensor([0.02, -0.03]) @ yaw_mat(s[1])[0, :2, :2].T
         np.testing.assert_allclose(f.fpm[:, :2], expected.numpy(), atol=1e-6)
         heading = yaw_mat(s[1])[0, :2, :2]
-        xy = inputs[i][1][0, n:n+8].reshape(4, 2)
-        delta = inputs[i][1][0, n+8:].reshape(4, 2)
+        assert inputs[i][1].shape == (1, n + 8)
+        xy = inputs[i][1][0, n:].reshape(4, 2)
         torch.testing.assert_close(xy, (expected - s[0][0, :2]) @ heading)
-        plan = task.aim(s[0], s[1], env.phase, env.held)
-        target, valid = plan[..., :2], plan[..., 2] > 0
-        torch.testing.assert_close((xy + delta)[valid[0]], ((target[0] - s[0][0, :2]) @ heading)[valid[0]])
+        np.testing.assert_array_equal(f.report()["actor_foothold_xy_m"], xy.numpy())
         h = s[0][0, 2].item() - 0.4 - f.xyz[:, :, 2]
         np.testing.assert_allclose(h, f.scan.reshape(4, side**2), atol=1e-6)
         assert np.isclose(np.linalg.norm(f.xyz[0, 0, :2] - f.xyz[0, 1, :2]), .2 / (side - 1))
@@ -79,4 +80,6 @@ def test_viewer_matches_actor_and_warp(side):
     scene_layers(scene, f, layers)
     assert scene.ngeom == 0
     a, f = predict(env, None, env.state())
-    assert a.count_nonzero() == 0 and f.predicted is None and f.xyz is None
+    torch.testing.assert_close(a, task.reference_action(task.advance(env.phase)))
+    assert a.count_nonzero() and f.predicted is None and f.xyz is None
+    assert f.report()["actor_foothold_xy_m"] is None and f.report()["actor_command"] is None

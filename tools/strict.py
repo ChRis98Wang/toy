@@ -17,19 +17,27 @@ from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
 
 from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import DEFAULT_LIMIT_N
-from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.learner import Learner
 from t1.sim import DT
-from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE, Task
+from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.train import load
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
 
 
 GUIDANCE_MODES = ("clearance", "placement", "both")
+
+
+def _controller_modes(args):
+    # An ordinary checkpoint evaluation has no reference or guided lanes.
+    modes = ["reference"] if args.reference else []
+    modes.extend(["policy"] * len(args.checkpoint))
+    if args.guidance:
+        modes.extend(GUIDANCE_MODES)
+    return modes
 
 
 def _trace_name(toys, seed_index, seed, lane):
@@ -80,8 +88,9 @@ def evaluate(args, seed, seed_index=0):
         play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile,
         continue_on_contact=continuing,
     )
-    modes = GUIDANCE_MODES if args.guidance else ()
-    cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
+    controller_modes = _controller_modes(args)
+    first_policy = int(args.reference)
+    cfg.scene.num_envs = n = 2 * len(controller_modes)
     # mjlab takes ceil(duration / dt). Avoid an extra tick from float rounding.
     cfg.episode_length_s = math.nextafter(args.steps * DT, 0.)
     env = ManagerBasedRlEnv(cfg, device=args.device)
@@ -89,27 +98,24 @@ def evaluate(args, seed, seed_index=0):
     try:
         legs = env.action_manager.get_term("legs")
         legs.task.reward_profile = getattr(args, "reward_profile", STABLE_PROGRESS)
-        agents, labels = [], ["reference"]
-        training_profiles = [None]
+        agents, labels = [], controller_modes.copy()
+        training_profiles = []
         for path in args.checkpoint:
             ck = load(path)
             if ck["wheel_kd"] != legs.kd or any(
                 ck["task"][k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty")
             ):
                 raise ValueError(f"Gait or damping mismatch for {path}")
-            # Keep evaluation criteria identical across mixed old/new pairs.
-            # Only the old policy's own terrain lookup and target selection use 5x5.
-            actor_task = legs.task
-            if ck["learner"]["policy"]["extra_norm.mean"].numel() in (100, 116):
-                actor_task = Task(args.device, **dict(legs.settings, precision=False), dr_profile=args.dr_profile)
-            agent = Learner(actor_task, args.device, ck["hidden"])
+            agent = Learner(legs.task, args.device, ck["hidden"])
             agent.load_state_dict(ck["learner"])
-            labels.append(f"{path.name}@{ck['iteration']}")
+            labels[first_policy + len(agents)] = f"{path.name}@{ck['iteration']}"
             agents.append(agent)
             training_profiles.append(ck.get("record", {}).get("reward_profile"))
-        guided = {mode: Guidance(legs.task, 2) for mode in modes}
-        labels.extend(modes)
-        controller_modes = ["reference", *(["policy"] * len(agents)), *modes]
+        guided = {}
+        if args.guidance:
+            from qyro_t1.guidance import Guidance
+
+            guided = {mode: Guidance(legs.task, 2) for mode in GUIDANCE_MODES}
         env.reset()
         metadata = {} if args.dr_profile == "off" else {
             "domain": manifest(env, args.dr_profile, seed, args.toys, evaluation=True)
@@ -117,7 +123,7 @@ def evaluate(args, seed, seed_index=0):
         legs.phase[:] = torch.tensor([0.0, 0.5] * (n // 2), device=args.device)
         trace_dir = getattr(args, "trace_dir", None)
         physics = EvalPhysics(env, legs, args.steps, record=trace_dir is not None)
-        for j, agent in enumerate(agents, start=1):
+        for j, agent in enumerate(agents, start=first_policy):
             physics.capture_policy(agent, 2 * j)
         live = torch.ones(n, dtype=torch.bool, device=args.device)
         landings = torch.zeros(n, dtype=torch.long, device=args.device)
@@ -128,13 +134,15 @@ def evaluate(args, seed, seed_index=0):
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
-            for j, agent in enumerate(agents, start=1):
+            if args.reference:
+                action[:2] = legs.task.reference_action(legs.task.advance(legs.phase[:2]))
+            for j, agent in enumerate(agents, start=first_policy):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = agent.act(
-                    tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl], legs.held[sl],
+                    tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl],
                     remaining=legs.remaining[sl],
                 )
-            for j, (mode, controller) in enumerate(guided.items(), start=1 + len(agents)):
+            for j, (mode, controller) in enumerate(guided.items(), start=first_policy + len(agents)):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = controller.act(
                     tuple(x[sl] for x in state),
@@ -172,6 +180,7 @@ def evaluate(args, seed, seed_index=0):
                 contact_leg = robot.LEGS[body % 4] if 0 <= body < 12 else "base" if body == 12 else None
                 controller = i // 2
                 mode = controller_modes[controller]
+                checkpoint = controller - first_policy if mode == "policy" else None
                 row = dict(
                     **metadata,
                     seed=seed,
@@ -180,10 +189,10 @@ def evaluate(args, seed, seed_index=0):
                     controller=labels[controller],
                     controller_index=controller,
                     controller_mode=mode,
-                    training_reward_profile=training_profiles[controller] if mode == "policy" else None,
+                    training_reward_profile=training_profiles[checkpoint] if checkpoint is not None else None,
                     reward_profile=legs.task.reward_profile,
                     explicit_targets=mode in ("placement", "both"),
-                    checkpoint_index=controller - 1 if mode == "policy" else None,
+                    checkpoint_index=checkpoint,
                     phase=0.5 * (i % 2),
                     steps=step,
                     max_steps=args.steps,
@@ -328,8 +337,7 @@ def _prepare_outputs(args, parser):
         if args.trace_dir is None and not args.no_trace:
             args.trace_dir = args.output.with_name(args.output.stem + "-traces")
     if args.trace_dir:
-        modes = len(GUIDANCE_MODES) if args.guidance else 0
-        lanes = 2 * (1 + len(args.checkpoint) + modes)
+        lanes = 2 * len(_controller_modes(args))
         files.extend(
             args.trace_dir / _trace_name(toys, i, seed, lane)
             for toys in args.toys
@@ -376,7 +384,10 @@ def main():
         "--toys", type=int, nargs="+", default=[112],
         help="One or more toy counts for the same seeds and controllers (e.g. 16 32 64 96 112)",
     )
-    testing.add_argument("--checkpoint", nargs="*", type=Path, default=[])
+    testing.add_argument("--checkpoint", nargs="+", type=Path, default=[])
+    testing.add_argument(
+        "--reference", action="store_true", help="Include a separate open-loop gait baseline"
+    )
     testing.add_argument("--seeds", nargs="+", type=int, default=[101, 102, 103])
     testing.add_argument("--steps", type=int, default=900)
     testing.add_argument("--output", type=Path, help="Episode JSONL plus a sibling <stem>-summary.json")
@@ -387,7 +398,7 @@ def main():
     )
     trace.add_argument("--no-trace", action="store_true", help="Skip NPZ traces and keep the episode and summary results")
     testing.add_argument(
-        "--guidance", action="store_true", help="Compare clearance and terrain-guided placement"
+        "--guidance", action="store_true", help="Include three separate IK comparison baselines"
     )
     add_option(training)
     add_option(testing, evaluation=True)
@@ -399,6 +410,8 @@ def main():
         return train(args)
     if not 1 <= args.steps <= 900:
         parser.error("steps must be between 1 and 900")
+    if not _controller_modes(args):
+        parser.error("eval requires --checkpoint PATH, --reference or --guidance")
     if len(set(args.toys)) != len(args.toys) or any(not 0 <= n <= 128 for n in args.toys):
         parser.error("--toys must contain distinct counts between 0 and 128")
     summary_path = _prepare_outputs(args, parser)

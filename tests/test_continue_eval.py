@@ -38,7 +38,7 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
 
     monkeypatch.setattr(strict, "ManagerBasedRlEnv", TwoHitsThenFinish)
     args = SimpleNamespace(
-        device="cpu", toys=2, limit_n=0.5, checkpoint=[], dr_profile="off", guidance=False, steps=4,
+        device="cpu", toys=2, limit_n=0.5, checkpoint=[], dr_profile="off", guidance=False, reference=True, steps=4,
     )
     original, _ = list(strict.evaluate(args, seed=101))
     assert original["reason"] == "toy_termination" and original["steps"] == 1
@@ -87,7 +87,7 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
 def test_contact_eval_cli_empty_course(monkeypatch, tmp_path):
     output = tmp_path / "empty.jsonl"
     monkeypatch.setattr(sys, "argv", [
-        "strict", "eval", "--continue-on-contact", "--toys", "0", "--steps", "2",
+        "strict", "eval", "--reference", "--continue-on-contact", "--toys", "0", "--steps", "2",
         "--seeds", "101", "--output", str(output), "--no-trace",
     ])
     strict.main()

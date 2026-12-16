@@ -11,7 +11,6 @@ from qyro_t1.contacts import ToyContacts
 from t1 import robot
 from t1.eth.rotations import yaw_mat
 from t1.sim import Simulator
-from t1.world_reference import limit_action
 from t1.task import Task
 
 BODIES = (
@@ -28,8 +27,8 @@ BODIES = (
 class PlayTask(Task):
     """Tap the actual policy scan call, without running another FPM or choosing a reward target."""
 
-    def proprio(self, state, prev, phase, remaining=None, *, legacy=False):
-        self.observed = super().proprio(state, prev, phase, remaining=remaining, legacy=legacy)
+    def proprio(self, state, prev, phase, remaining=None):
+        self.observed = super().proprio(state, prev, phase, remaining=remaining)
         return self.observed
 
     def scan(self, state, offsets):
@@ -38,6 +37,7 @@ class PlayTask(Task):
         # Offsets have already been rotated from yaw-local to world XY by Learner._scan.
         xy = self.feet(state)[..., :2] + offsets
         rotation = yaw_mat(state[1])[..., :2, :2].transpose(-1, -2)
+        self.foothold_xy = (xy - state[0][..., None, :2]) @ rotation.transpose(-1, -2)
         points = xy.unsqueeze(-2) + (self.patch @ rotation).unsqueeze(-3)
         self.scan_xyz = torch.cat((points, self.hm.query(points)[..., None]), -1)
         return values
@@ -107,7 +107,7 @@ class Frame:
     measured: np.ndarray | None = None
     measured_point: np.ndarray | None = None
     errors: np.ndarray | None = None
-    legacy: bool = False
+    foothold_xy: np.ndarray | None = None
     remaining_s: float = 0.
 
     @property
@@ -129,7 +129,8 @@ class Frame:
     def report(self):
         return dict(
             proprio=self.obs.tolist(),
-            actor_command=self.obs[51:].tolist(),
+            actor_command=None if self.scan is None else self.obs[51:].tolist(),
+            actor_foothold_xy_m=None if self.foothold_xy is None else self.foothold_xy.tolist(),
             remaining_s=self.remaining_s,
             fpm_xyz_m=None if self.fpm is None else self.fpm.tolist(),
             scan_xyz_m=None if self.xyz is None else self.xyz.tolist(),
@@ -153,13 +154,13 @@ def predict(env, model, state):
     xyz = scan = force = load = successor = None
     if model is None:
         task.proprio(state, env.prev, env.phase, remaining=env.remaining)
-        action = torch.zeros_like(env.prev)
+        action = task.reference_action(task.advance(env.phase))
     else:
-        action = model.act(state, env.prev, env.phase, env.held, remaining=env.remaining)
+        action = model.act(state, env.prev, env.phase, remaining=env.remaining)
         xyz = array(task.scan_xyz)
         side = isqrt(len(task.patch))
         scan = array(task.scan_values).reshape(4, side, side)
-    action = limit_action(task, task.advance(env.phase), action)
+    action = task.clip_action(action)
     terrain, geo = task.wm_inputs(state)
     if model is not None:
         successor, _, f, prob = model.wm.step_full(
@@ -180,7 +181,7 @@ def predict(env, model, state):
         force,
         load,
         successor,
-        legacy=model is not None and model.legacy,
+        foothold_xy=array(task.foothold_xy) if model is not None else None,
         remaining_s=float(env.remaining[0]),
     )
     return action, frame

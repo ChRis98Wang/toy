@@ -314,7 +314,7 @@ def proprio_panel(f):
     d = ImageDraw.Draw(img)
     title = "Reference proprioception"
     if f.scan is not None:
-        title = f"Actor inputs   {f.obs.size} + {f.scan.size}" + ("" if f.legacy else " + 8 + 8")
+        title = f"Actor inputs   {f.obs.size} + {f.scan.size} + {f.foothold_xy.size}"
     label(d, (14, 10), title, AQUA, 16, True)
     label(d, (14, 37), "Before running normalization", MUTED)
     obs = f.obs
@@ -328,7 +328,7 @@ def proprio_panel(f):
         (
             ("sin(q-home)   roll / pitch / knee / wheel", 9),
             ("qd x .05", 23),
-            ("Previous encoded action", 37),
+            ("Previous normalized action", 37),
         )
     ):
         y = 144 + i * 96
@@ -337,9 +337,6 @@ def proprio_panel(f):
             n = 4 if k >= 2 and i < 2 else 3
             label(d, (14, y + 18 + 18 * k), f"{LEGS[k]}   {values(base + start, n)}", INK, 13)
     label(d, (14, 428), f"Phase      {values(49, 2)}")
-    if obs.size == 56:
-        label(d, (14, 448), f"Goal XY m  {values(51, 2)}   {obs[55]:.2f} s", AQUA, 13)
-        label(d, (14, 467), f"Yaw error  sin {obs[53]:+.3f}  cos {obs[54]:+.3f}", AQUA, 13)
-    else:
-        label(d, (14, 452), f"Tracking   {values(51, 3)}")
+    label(d, (14, 448), f"Goal XY m  {values(51, 2)}   {obs[55]:.2f} s", AQUA, 13)
+    label(d, (14, 467), f"Yaw error  sin {obs[53]:+.3f}  cos {obs[54]:+.3f}", AQUA, 13)
     return img

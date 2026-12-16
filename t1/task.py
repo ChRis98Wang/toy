@@ -15,6 +15,7 @@ from .sim import DT
 from .precision import LandingClearance
 
 
+ACTION_CONTRACT = "direct_joint_v1"
 STABLE_PROGRESS = "stable-progress"
 TROT_CLEARANCE = "trot-clearance"
 DEFAULT_REWARD = TROT_CLEARANCE
@@ -110,7 +111,13 @@ class Task:
             self.joint_mask[i + 4, j : j + 3] = 1
             self.joint_mask[i + 8, j : j + 2] = 1
         self.home = torch.tensor(robot.QPOS0[7:], device=device, dtype=torch.float32)
-        self.scale = torch.tensor([0.20, 0.28, 0.32] * 4, device=device)
+        self.action_home = self.home[list(robot.ACTUATED_INDICES)]
+        self.scale = torch.tensor([0.40, 0.90, 1.20] * 4, device=device)
+        lo, hi = robot.action_limits(self.action_home)
+        self.action_low = ((lo.flatten() - self.action_home) / self.scale).clamp_min(-1.)
+        self.action_high = ((hi.flatten() - self.action_home) / self.scale).clamp_max(1.)
+        if (self.action_low > 0).any() or (self.action_high < 0).any():
+            raise ValueError("T1 home pose must be inside every joint and actuator limit")
         side = 9 if precision else 5
         self.patch = self.features._rect((-0.1, 0.1, side), (-0.1, 0.1, side), device)
         self.nominal = torch.tensor(
@@ -129,8 +136,20 @@ class Task:
     def advance(self, phase):
         return (phase + DT * self.gait.hz) % 1.0
 
+    def clip_action(self, action):
+        """Normalized command used by the simulator, WM and previous-action input."""
+        return action.clamp(self.action_low, self.action_high)
+
     def targets(self, phase, action):
-        return self.gait.reference(phase) + self.scale * action
+        """Phase is an observation only. Zero action always commands the fixed home pose."""
+        return self.action_home + self.scale * self.clip_action(action)
+
+    def encode_targets(self, target):
+        return self.clip_action((target - self.action_home) / self.scale)
+
+    def reference_action(self, next_phase):
+        """Explicit evaluation baseline only."""
+        return self.encode_targets(self.gait.reference(next_phase))
 
     def feet(self, S):
         return robot.feet(S[0], S[1], S[4])
@@ -177,14 +196,11 @@ class Task:
         return torch.stack(((dx * c + dy * s) * gain, (dy * c - dx * s) * gain,
                             -s, c, remaining.clamp_min(0.).expand_as(yaw)), -1)
 
-    def proprio(self, S, prev, phase, remaining=None, *, legacy=False):
+    def proprio(self, S, prev, phase, remaining=None):
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
         angle = phase * (2 * math.pi)
-        if legacy:
-            cmd = torch.stack((self.gait.speed - v[..., 0], -p[..., 1], -R[..., 1, 0]), -1)
-        else:
-            cmd = self.waypoint(S, remaining)
+        cmd = self.waypoint(S, remaining)
         # No commands to the wheels. Wrap absolute travel angles for proprioception.
         dq = q - self.home
         return torch.cat(
@@ -282,7 +298,7 @@ class Task:
     def reward(
         self, S, S1, action, prev, phase, contact, next_contact, *,
         external_failure=None, sweep=False, held=None,
-        remaining=None, prev_residual=None, decision=None, reference_action=None, ik_valid=None,
+        remaining=None, decision=None,
     ):
         p, R, v, w, q, qd = S1
         clearance = self.reward_profile == TROT_CLEARANCE
@@ -311,15 +327,8 @@ class Task:
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
         support = self.hm.query_support(footprint).mean(-1)
         maxh = self.hm.query(footprint).amax(-1)
-        # When replaying an actual transition, recover the applied correction
-        # from its command. In imagination reuse the exact differentiable base.
-        plan = decision if decision is not None else world_reference.prepare(self, S, phase, held)
-        if reference_action is None:
-            reference_action, ik_valid = world_reference.compose(
-                self, S, phase, plan, torch.zeros_like(action)
-            )
-        residual = action - reference_action
-        previous = prev_residual if prev_residual is not None else prev
+        # The locked world XY is privileged supervision for landing quality only.
+        plan = decision if decision is not None else self.aim(S[0], S[1], phase, held)
         safe_xy, target_valid = plan[..., :2], plan[..., 2] > 0
         safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
         error = (foot_xy - safe_xy).norm(dim=-1)
@@ -391,8 +400,8 @@ class Task:
             - 7.0 * step_clearance
             - 2.5 * posture
             - 0.035 * w.square().sum(-1)
-            - 0.1 * residual.square().mean(-1)
-            - 0.08 * (residual - previous).square().mean(-1)
+            - 0.1 * action.square().mean(-1)
+            - 0.08 * (action - prev).square().mean(-1)
             - 1.5 * p[..., 1].square()
             + 0.35 * R[..., 0, 0]
             - proximity
@@ -415,7 +424,7 @@ class Task:
             placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
             impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
             reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
-            reward = reward - 0.15 * (residual - previous).square().mean(-1)
+            reward = reward - 0.15 * (action - prev).square().mean(-1)
             diagnostics = dict(
                 landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
                 landing_overlap=overlap & td,
@@ -434,8 +443,6 @@ class Task:
                 error=error,
                 target_valid=target_valid,
                 landing_plan=plan,
-                residual=residual,
-                ik_valid=ik_valid,
                 unsafe=hit,
                 fall=fall,
                 goal=goal,

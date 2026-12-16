@@ -4,7 +4,9 @@ import pytest
 import torch
 
 from qyro_t1.guidance import Guidance
-from t1 import robot, world_reference as ref
+from t1 import robot, world_reference
+from t1.eth.foothold import FootholdPredictor
+from t1.eth.networks import Critic, Policy
 from t1.eth.rotations import so3_exp
 from t1.learner import Learner
 from t1.task import Task
@@ -31,8 +33,8 @@ def test_waypoint_yaw_clip_and_network_dimensions():
     assert cmd[0, -1] == 0.
     agent = Learner(t, "cpu", hidden=16)
     assert agent.fpm.net[0].in_features == 56
-    assert agent.policy.net[0].in_features == 56 + 4 * len(t.patch) + 16
-    assert agent.critic.net[0].in_features == agent.policy.net[0].in_features + 57
+    assert agent.policy.net[0].in_features == 56 + 4 * len(t.patch) + 8 == 388
+    assert agent.critic.net[0].in_features == 388 + 50 + 4 + 8 + 3 == 453
     assert agent.wm.in_dim == 188 and agent.wm.net[-1].out_features == 892
 
 
@@ -64,20 +66,29 @@ def test_real_and_imagined_commands_share_snapshot_and_clock(monkeypatch):
     agent = Learner(task, "cpu", hidden=16)
     agent.policy_batch = 1
     S = state(task)
-    plan = ref.prepare(task, S, torch.tensor([.035]))
+    plan = task.aim(*S[:2], torch.tensor([.035]))
     S[0][0, 1] += .01
     phase = torch.tensor([.18])
-    prev, left = torch.zeros(1, 12), torch.tensor([.06])
+    prev, left = torch.linspace(-.2, .2, 12)[None], torch.tensor([.06])
+    # The critic may score a planned landing. No IK actions in the WM loop.
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Imagination must execute the same direct policy as rollout")
+
+    monkeypatch.setattr(world_reference, "prepare", forbidden)
+    monkeypatch.setattr(world_reference, "compose", forbidden)
+    monkeypatch.setattr(task.gait, "reference", forbidden)
     actual = agent.act(S, prev, phase, plan, remaining=left)
+    expected = agent._critic_features(S, prev, phase, torch.ones(1, 4), held=plan, remaining=left)
     args = dict(s=tuple(x[None] for x in S), phase=phase[None], prev_action=prev[None],
                 held=plan[None], remaining=left[None], contact=torch.ones(1, 1, 4),
                 done=torch.zeros(1, 1, dtype=torch.bool))
-    times, actions = [], []
-    hook = agent.policy.register_forward_pre_hook(lambda m, xs: times.append(xs[0][0, -1]))
+    observations, actions, previous = [], [], []
+    hook = agent.policy.register_forward_pre_hook(lambda m, xs: observations.append(xs[0]))
     step = agent.wm.step_full
 
     def observe(*xs):
         actions.append(xs[2])
+        previous.append(xs[3])
         return step(*xs)
 
     monkeypatch.setattr(agent.wm, "step_full", observe)
@@ -87,31 +98,50 @@ def test_real_and_imagined_commands_share_snapshot_and_clock(monkeypatch):
         hook.remove()
     assert len(actions) == 32 and alive[:, 0].sum() == 3
     torch.testing.assert_close(actions[0], actual)
-    torch.testing.assert_close(torch.stack(times[:4]), torch.tensor([.06, .04, .02, 0.]))
-    torch.testing.assert_close(features[:, 0, 55], torch.stack(times))
+    torch.testing.assert_close(features[0], expected)
+    torch.testing.assert_close(torch.stack(previous), torch.stack([prev, *actions[:-1]]))
+    obs = torch.stack(observations)
+    torch.testing.assert_close(obs[..., 37:49], torch.stack(previous))
+    torch.testing.assert_close(obs[:4, 0, 55], torch.tensor([.06, .04, .02, 0.]))
+    torch.testing.assert_close(features[..., :56], obs)
     loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in agent.policy.parameters())
 
 
-def test_old_models_use_old_command_for_evaluation_only():
-    t = Task(toys=0)
-    old = Learner(t, "cpu", hidden=16)
-    old._build(16, .0003, legacy=False, old_command=True)
-    clone = Learner(t, "cpu", hidden=16)
-    clone.load_state_dict(old.state_dict())
-    assert clone.proprio_dim == 54 and not clone.world_ik
-    S = state(t)
-    obs = clone.proprio(S, torch.zeros(1, 12), torch.zeros(1))
-    torch.testing.assert_close(obs[:, -3:], torch.tensor([[.20, 0., 0.]]))
-    with pytest.raises(ValueError, match="evaluation-only"):
-        clone.update({})
-    with pytest.raises(ValueError, match="evaluation-only"):
-        clone._imagine({})
+@pytest.mark.parametrize("proprio,extra,contract", [
+    (54, 100, None),                  # legacy 5x5 patches
+    (54, 340, None),                  # old three-value command
+    (56, 340, "world_ik_v1"),         # IK residuals and planned deltas
+    (56, 332, None),                  # untagged even with the right shapes
+    (56, 332, "world_ik_v1"),         # wrong meaning even with the right shapes
+    (56, 340, "direct_joint_v1"),     # relabelled residual policy
+    (54, 332, "direct_joint_v1"),     # wrong command despite matching scan
+])
+def test_incompatible_policy_archives_are_rejected(proprio, extra, contract):
+    agent = Learner(Task(toys=0, precision=extra != 100), "cpu", hidden=16)
+    archive = agent.state_dict()
+    legacy = extra == 100
+    hidden = (16, 16) if legacy else (512, 256, 128)
+    archive["policy"] = Policy(proprio, extra, hidden).state_dict()
+    archive["fpm"] = FootholdPredictor(proprio, (16, 16) if legacy else (128, 128)).state_dict()
+    if extra != 332:
+        critic_dim = proprio + 50 + 4 + (0 if legacy else extra + 3)
+        archive["critic"] = Critic(critic_dim, hidden[:2]).state_dict()
+    if contract is None:
+        archive.pop("action_contract")
+    else:
+        archive["action_contract"] = contract
+    with pytest.raises(ValueError):
+        agent.load_state_dict(archive)
 
 
 def test_clearance_ablation_without_toys_preserves_nominal_motion():
     t = Task(toys=0)
     guide = Guidance(t, 1)
     for phase in (.035, .17, .31, .42, .75):
-        a = guide.act(state(t), torch.tensor([phase]), placement=False)
-        assert torch.count_nonzero(a) == 0 and not guide.blocked.any()
+        clock = torch.tensor([phase])
+        a = guide.act(state(t), clock, placement=False)
+        assert not guide.blocked.any()
+        next_phase = t.advance(clock)
+        torch.testing.assert_close(a, t.reference_action(next_phase))
+        torch.testing.assert_close(t.targets(next_phase, a), t.gait.reference(next_phase))

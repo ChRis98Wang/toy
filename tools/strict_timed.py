@@ -17,9 +17,8 @@ from qyro_t1.episode_log import record_episodes
 from qyro_t1.registry import env_cfg
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
+from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
-from t1.world_reference import CONTRACT
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
 from tools.timed_train import Publisher
 
@@ -36,8 +35,8 @@ def digest(continuing=False):
 
 def init_from(agent, legs, ck):
     """Transfer only the three shared networks. A new return needs a fresh critic."""
-    if ck["learner"].get("action_contract") != CONTRACT:
-        raise ValueError("--init-from needs an existing world IK waypoint checkpoint")
+    if ck["learner"].get("action_contract") != ACTION_CONTRACT:
+        raise ValueError("--init-from needs an existing direct_joint_v1 waypoint checkpoint")
     task = ck["task"]
     if (
         ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
@@ -45,7 +44,7 @@ def init_from(agent, legs, ck):
         or any(task[k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty"))
         or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
-        raise ValueError("--init-from requires a matching 396D T1 trot policy and matching gait and damping")
+        raise ValueError("--init-from requires a matching 388D T1 trot policy and matching gait and damping")
     for key in ("policy", "wm", "fpm"):
         agent.models[key].load_state_dict(ck["learner"][key])
 
@@ -133,7 +132,7 @@ def train(args, pub, ck, deadline):
         rows, infos = [], []
         for _ in range(args.rollout):
             state = legs.state()
-            action = agent.act(state, legs.prev, legs.phase, legs.held,
+            action = agent.act(state, legs.prev, legs.phase,
                                remaining=legs.remaining, noise_std=.05)
             env.step(action)
             rows.append(legs.transition)
@@ -166,11 +165,9 @@ def train(args, pub, ck, deadline):
             runner=runner,
             elapsed_s=round(now - start, 3),
             run_s=round(base + now - begin, 3),
-            action_contract=CONTRACT,
             dr_profile=args.dr_profile,
             reward_profile=legs.task.reward_profile,
             gait="trot",
-            actor_input_dim=agent.policy.net[0].in_features,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
             max_toy_force_n=float(info["peak_toy_force_n"].max()),
@@ -229,7 +226,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", type=Path)
-    source.add_argument("--init-from", type=Path, help="Start a new continuing course with TGI32 actor, WM and FPM")
+    source.add_argument("--init-from", type=Path, help="Start a new continuing course with direct_joint_v1 actor, WM and FPM")
     parser.add_argument("--continue-on-contact", action="store_true",
                         help="Measure contacts without terminating and promote using whole episodes")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)

@@ -34,7 +34,7 @@ def options(argv=None):
     p.add_argument("--dr-profile", choices=("off", "dynamics"), default="off",
                    help="Use the paired dynamics sample from strict eval with the same seed and steps")
     p.add_argument("--limit-n", type=float, help="Terminate on toy contact above this force in N")
-    p.add_argument("--checkpoint", type=Path, help="Default is the latest received Colab weights")
+    p.add_argument("--checkpoint", type=Path, help="TGI policy checkpoint (default: latest local run)")
     p.add_argument(
         "--training-scene", action="store_true", help="Use the terrain saved in the checkpoint"
     )
@@ -47,7 +47,7 @@ def options(argv=None):
         "--mixed-start", action="store_true", help="Allow collision-free starts inside the field"
     )
     p.add_argument("--viewer", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--reference", action="store_true", help="Use clock + IK only")
+    p.add_argument("--reference", action="store_true", help="Run the open-loop gait baseline without a policy")
     p.add_argument("--camera", choices=CAMERAS, default="follow")
     p.add_argument("--body", choices=BODIES, default=BODIES[0], help="Selected contact body")
     p.add_argument(
@@ -68,7 +68,7 @@ def options(argv=None):
         "--waypoint", action=argparse.BooleanOptionalAction, default=True,
         help="Show the goal gate, bearing and remaining distance (W toggles)",
     )
-    p.add_argument("--marks", action="store_true", help="Show nominal targets and latest landings")
+    p.add_argument("--marks", action="store_true", help="Show scoring targets and latest landings")
     p.add_argument("--once", action="store_true", help="Exit after one episode instead of looping")
     p.add_argument(
         "--speed", type=float, default=1.0, help="Playback rate, e.g. 0.5 for slow motion"
@@ -92,20 +92,16 @@ def options(argv=None):
 
 
 def configuration(args):
-    path = args.checkpoint or next(
-        (
-            p
-            for p in (
-                Path("runs/strict-current/latest.pt"),
-                Path("runs/current/latest.pt"),
-                Path("runs/latest.pt"),
-            )
-            if p.is_file()
-        ),
-        None,
-    )
-    if not path and not args.reference:
-        raise SystemExit("No downloaded weights yet. Use ./play.sh --reference for the gait alone.")
+    path = args.checkpoint
+    if path is None and not args.reference:
+        candidates = (
+            Path("runs/strict-current/latest.pt"),
+            Path("runs/current/latest.pt"),
+            Path("runs/latest.pt"),
+        )
+        path = next((p for p in candidates if p.is_file()), None)
+        if path is None:
+            raise SystemExit("No local policy found. Use ./play.sh --reference for the gait alone.")
     ck = load(path) if path else None
     cfg = ck["task"].copy() if ck else {}
     if not args.training_scene:
@@ -182,7 +178,7 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
         status = "REACHED" if waypoint["reached"] else f"{waypoint['remaining_x_m']:.2f} m left in X"
         text += f"\nWaypoint  ({GOAL_X:.2f}, 0.00) m    {status}"
     if marks:
-        text += "\nWhite target    green precise    red toy hit    amber miss"
+        text += "\nWhite scoring target    green precise    red toy hit    amber miss"
     right = ["Leg targets (rad)     roll     pitch     knee", "Clock / contact"]
     for i, leg in enumerate(LEGS):
         angles = control["leg_targets_rad"][leg]
@@ -238,7 +234,7 @@ def run(args):
     )
     layers = Layers(args)
     learner = None
-    tag = "Clock + IK"
+    tag = "Reference gait"
     if not args.reference:
         learner = Learner(task, "cpu", ck["hidden"])
         learner.load_state_dict(ck["learner"])
@@ -271,7 +267,7 @@ def run(args):
                 env.reset()
             first = False
             env.phase.fill_(phase)
-            env.ctrl[:] = task.gait.reference(env.phase)
+            env.ctrl[:] = task.action_home
             rows, infos, last = [], [], {}
             t = hits = good = landings = 0
             state = env.state()
@@ -382,9 +378,8 @@ def run(args):
                         if layers.waypoint:
                             draw_waypoint(window.user_scn, pos, waypoint["reached"])
                         scene_layers(window.user_scn, frame, layers)
-                        if marks:
-                            plan = infos[-1]["landing_plan"] if infos else task.aim(state[0], state[1], env.phase)
-                            markers(window.user_scn, plan, last)
+                        if marks and infos:
+                            markers(window.user_scn, infos[-1]["landing_plan"], last)
                     if show_hud:
                         hud(
                             window,

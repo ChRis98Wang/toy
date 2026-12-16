@@ -88,7 +88,7 @@ def test_locked_aim_matches_teacher_at_liftoff_and_releases_per_leg():
     assert not torch.equal(released[:, 0], plan[:, 0])
 
 
-def test_new_actor_does_not_duplicate_the_ik_swing_lift():
+def test_direct_actor_has_no_external_swing_lift():
     task = Task(toys=0)
     agent = Learner(task, "cpu", hidden=8)
     with torch.no_grad():
@@ -99,11 +99,11 @@ def test_new_actor_does_not_duplicate_the_ik_swing_lift():
     q, R = task.home[None], torch.eye(3)[None]
     state = p, R, p * 0., p * 0., q, q * 0.
     obs = task.proprio(state, torch.zeros(1, 12), phase)
-    flat = torch.zeros(1, 340)
+    flat = torch.zeros(1, 332)
     high = flat.clone()
     high[0, 3 * 81 + 40] = -.065
     assert agent.policy(obs, flat).abs().max() == 0
-    # New policies must not lift twice. The world reference owns the arc.
+    # Even a high toy patch cannot inject a scripted lift into a zero policy.
     assert not agent.policy(obs, high).any()
     old = Learner(Task(precision=False, toys=0), "cpu", hidden=8)
     with pytest.raises(ValueError, match="scan size"):

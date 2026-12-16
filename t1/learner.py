@@ -6,7 +6,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import robot, world_reference
+from . import robot
+from .task import ACTION_CONTRACT
 from .contact_cost import body_gaps, imagined_cost
 from .sim import DT
 from .eth.foothold import FootholdPredictor, foothold_labels
@@ -16,45 +17,21 @@ from .eth.rotations import yaw_mat
 
 
 PROPRIO_DIM = 56
-OLD_PROPRIO_DIM = 54
 HORIZON = 32
-LEGACY_HEIGHT_DIM = 100
 CRITIC_SCAN_DIM = 50
 ERR_FLOOR = (0.003,) * 3 + (0.005,) * 3 + (0.02,) * 3 + (0.05,) * 3 + (0.003,) * NUM_JOINTS + (0.05,) * NUM_JOINTS
 
 
-class PrecisionPolicy(Policy):
-    """Old policies applied their own extra lift. New ones only predict corrections."""
-
-    def __init__(self, task, obs_dim, extra_dim, hidden):
-        super().__init__(obs_dim, extra_dim, hidden)
-        self.gait = task.gait
-        self.register_buffer("scale", task.scale.clone(), persistent=False)
-        self.register_buffer("patch", task.patch.clone(), persistent=False)
-
-    def forward(self, obs, extra):
-        residual = super().forward(obs, extra)
-        if obs.shape[-1] == PROPRIO_DIM:
-            return residual
-        phase = torch.atan2(obs[..., -5], obs[..., -4]) / (2 * torch.pi)
-        phase = (phase + DT * self.gait.hz) % 1.0
-        _, wave, progress = self.gait.clock(phase)
-        # Heights share the same base-z offset. Subtract the local ground
-        # baseline and inspect only the corridor leading to the selected XY.
-        heights = extra[..., :-16].unflatten(-1, (4, len(self.patch)))
-        above = heights.amax(dim=(-2, -1), keepdim=True) - heights
-        dy = extra[..., -8:].unflatten(-1, (4, 2))[..., 1]
-        lateral = (self.patch[:, 1] - dy[..., None]).abs()
-        weight = ((0.06 - lateral) / 0.03).clamp(0., 1.)
-        lift = (above * weight).amax(-1).clamp_max(self.gait.extra_lift)
-        base = self.gait.joint_targets(phase, wave, progress)
-        raised = self.gait.joint_targets(phase, wave, progress, clearance=lift)
-        # Evaluation only for models predating the world-frame reference.
-        return (residual + (raised - base) / self.scale).clamp(-1., 1.)
+def build_actor_fpm(task):
+    """The only learned modules used at deployment."""
+    device = task.action_home.device
+    extra = NUM_FEET * (len(task.patch) + 2)
+    return (Policy(PROPRIO_DIM, extra, (512, 256, 128)).to(device),
+            FootholdPredictor(PROPRIO_DIM, (128, 128)).to(device))
 
 
 class Learner:
-    """Fit the world model, foothold predictor and critic, then update the policy with BPTT."""
+    """Fit WM and FPM, optimize the policy through imagination, then fit the critic."""
 
     def __init__(self, task, device, hidden: int = 1024, horizon: int = HORIZON, lr: float = 3e-4):
         if horizon != HORIZON:
@@ -66,26 +43,13 @@ class Learner:
         self.wm_window = 8
         self.wm_batch = 256
         self.policy_batch = 2048
-        self._build(hidden, lr, legacy=False)
         self.error_floor = torch.tensor(ERR_FLOOR, device=self.device)
-
-    def _build(self, hidden, lr, *, legacy, old_command=False):
-        self.world_ik = not (legacy or old_command)
-        self.proprio_dim = PROPRIO_DIM if self.world_ik else OLD_PROPRIO_DIM
-        self.legacy = legacy
-        task = self.task
+        self.proprio_dim = PROPRIO_DIM
         self.wm = ImpulseWorldModel(task.wm_dim, (hidden,) * 3, task.joint_mask).to(self.device)
-        fpm_hidden = hidden if legacy else 128
-        self.fpm = FootholdPredictor(self.proprio_dim, (fpm_hidden,) * 2).to(self.device)
-        extra = LEGACY_HEIGHT_DIM if legacy else NUM_FEET * len(task.patch) + 16
-        if task.precision:
-            self.policy = PrecisionPolicy(task, self.proprio_dim, extra, (512, 256, 128)).to(self.device)
-        else:
-            self.policy = Policy(self.proprio_dim, extra, (hidden,) * 2 if legacy else (512, 256, 128)).to(self.device)
-        critic_dim = self.proprio_dim + CRITIC_SCAN_DIM + NUM_FEET
-        if not legacy:
-            critic_dim += extra + 3
-        self.critic = Critic(critic_dim, (hidden,) * 2 if legacy else (512, 256)).to(self.device)
+        self.policy, self.fpm = build_actor_fpm(task)
+        extra = self.policy.extra_norm.mean.numel()
+        critic_dim = PROPRIO_DIM + CRITIC_SCAN_DIM + NUM_FEET + extra + 2 * NUM_FEET + 3
+        self.critic = Critic(critic_dim, (512, 256)).to(self.device)
         self.models = {"wm": self.wm, "fpm": self.fpm, "policy": self.policy, "critic": self.critic}
         self.optimizers = {name: torch.optim.Adam(model.parameters(), lr=lr) for name, model in self.models.items()}
 
@@ -99,73 +63,63 @@ class Learner:
         return grad.detach()
 
     def proprio(self, S, prev, phase, remaining=None):
-        return self.task.proprio(S, prev, phase, remaining, legacy=not self.world_ik)
+        return self.task.proprio(S, prev, phase, remaining)
 
-    def _scan(self, S, obs, held=None, *, decision=None, phase=None):
-        if not self.world_ik and obs.shape[-1] == PROPRIO_DIM:
-            obs = self.proprio(S, obs[..., 37:49], torch.atan2(obs[..., 49], obs[..., 50]) / (2 * torch.pi))
+    def _scan(self, S, obs, held=None, *, phase=None):
+        """Terrain patches and predicted landing XY. No privileged targets."""
         # ETH detaches the predicted scan centers while retaining the terrain lookup gradients.
         local = self.fpm(obs).detach()
         heading = yaw_mat(S[1])[..., :2, :2]
         offsets = local @ heading.transpose(-1, -2)
         heights = self.task.scan(S, offsets)
-        if self.legacy:
-            return heights
-        # FPM predicts displacement from each sole. Express both sets of XY
-        # in the same yaw-local base frame, keeping the patch centers unchanged.
-        p, R = S[:2]
+        p = S[0]
         world = self.task.feet(S)[..., :2] + offsets
         predicted = (world - p[..., None, :2]) @ heading
-        if decision is not None:
-            target, valid = decision[..., :2], decision[..., 2] > 0
-        else:
-            # Bound candidate search memory for time-major real rollouts.
+        return torch.cat((heights, predicted.flatten(-2)), -1)
+
+    def _critic_features(self, S, previous, phase, contact, scan=None, held=None, remaining=None, *, decision=None):
+        obs = self.proprio(S, previous, phase, remaining)
+        if scan is None:
+            scan = self._scan(S, obs)
+        p, R = S[:2]
+        if decision is None:
+            # Bound the temporary candidate search for time-major real rollouts.
             positions = p.reshape(-1, 3).split(2048)
             rotations = R.reshape(-1, 3, 3).split(2048)
-            if self.world_ik or self.task.precision:
-                if phase is None:
-                    phase = torch.atan2(obs[..., 49], obs[..., 50]) / (2 * torch.pi)
-                phases = phase.reshape(-1).split(2048)
-                locks = held[..., :3].reshape(-1, 4, 3).split(2048) if held is not None else [None] * len(phases)
-                plans = [self.task.aim(*args) for args in zip(positions, rotations, phases, locks)]
-                plan = torch.cat(plans).reshape(*world.shape[:-1], 3)
-                target, valid = plan[..., :2], plan[..., 2] > 0
-            else:
-                targets, masks = zip(*(self.task.safe_target(pos, rot) for pos, rot in zip(positions, rotations)))
-                target = torch.cat(targets).reshape_as(world)
-                valid = torch.cat(masks).reshape(world.shape[:-1])
-        delta = (torch.where(valid[..., None], target, world) - world) @ heading
-        return torch.cat((heights, predicted.flatten(-2), delta.flatten(-2)), -1)
-
-    def _critic_features(self, S, previous, phase, contact, scan=None, held=None, remaining=None):
-        obs = self.proprio(S, previous, phase, remaining)
-        parts = [obs, self.task.critic_scan(S), contact]
-        if not self.legacy:
-            parts.append(self._scan(S, obs, held, phase=phase) if scan is None else scan)
-            # Closest forefoot, front shank and other body clearances (metres).
-            if self.task.toy_field is None:
-                gaps = obs.new_full((*obs.shape[:-1], 3), 0.2)
-            else:
-                _, probes, radii = robot.toy_probes(S[0], S[1], S[4], whole_body=True)
-                # A query inspects 121 columns per probe. Avoid materializing
-                # every neighbourhood in a 512 x 40 rollout at the same time.
-                chunks = probes.reshape(-1, probes.shape[-2], 3).split(1024)
-                gap = torch.cat([self.task.toy_field.query(x) for x in chunks])
-                gap = gap.reshape(probes.shape[:-1]) - radii
-                gaps = torch.stack([x.amin(-1) for x in (gap[..., :2], gap[..., 2:6], gap[..., 6:])], -1)
-            parts.append(gaps.clamp(-0.2, 0.2))
+            phases = phase.reshape(-1).split(2048)
+            locks = held[..., :3].reshape(-1, 4, 3).split(2048) if held is not None else [None] * len(phases)
+            plans = [self.task.aim(*args) for args in zip(positions, rotations, phases, locks)]
+            decision = torch.cat(plans).reshape(*p.shape[:-1], 4, 3)
+        heading = yaw_mat(R)[..., :2, :2]
+        predicted = scan[..., -8:].unflatten(-1, (4, 2))
+        target = (decision[..., :2] - p[..., None, :2]) @ heading
+        delta = torch.where(decision[..., 2:3] > 0, target - predicted, 0.)
+        parts = [obs, self.task.critic_scan(S), contact, scan, delta.flatten(-2)]
+        # Closest forefoot, front shank and other body clearances (metres).
+        if self.task.toy_field is None:
+            gaps = obs.new_full((*obs.shape[:-1], 3), 0.2)
+        else:
+            _, probes, radii = robot.toy_probes(S[0], S[1], S[4], whole_body=True)
+            # A query inspects 121 columns per probe. Avoid materializing
+            # every neighbourhood in a 512 x 40 rollout at the same time.
+            chunks = probes.reshape(-1, probes.shape[-2], 3).split(1024)
+            gap = torch.cat([self.task.toy_field.query(x) for x in chunks])
+            gap = gap.reshape(probes.shape[:-1]) - radii
+            gaps = torch.stack([x.amin(-1) for x in (gap[..., :2], gap[..., 2:6], gap[..., 6:])], -1)
+        parts.append(gaps.clamp(-0.2, 0.2))
         return torch.cat(parts, dim=-1)
+
+    def _action(self, obs, scan, noise_std=0.):
+        action = self.policy(obs, scan)
+        if noise_std:
+            action = action + noise_std * torch.randn_like(action)
+        return self.task.clip_action(action)
 
     @torch.no_grad()
     def act(self, S, prev_action, phase, held=None, *, remaining=None, noise_std=0.):
+        # Ignore a scorer's snapshot even when supplied by an older caller.
         obs = self.proprio(S, prev_action, phase, remaining)
-        if not self.world_ik:
-            return self.policy(obs, self._scan(S, obs, held))
-        plan = world_reference.prepare(self.task, S, phase, held)
-        residual = self.policy(obs, self._scan(S, obs, decision=plan))
-        if noise_std:
-            residual = residual + noise_std * torch.randn_like(residual)
-        return world_reference.compose(self.task, S, phase, plan, residual)[0]
+        return self._action(obs, self._scan(S, obs), noise_std)
 
     def _update_world_model(self, batch):
         wm = self.wm
@@ -229,8 +183,6 @@ class Learner:
                     fpm_label_share=valid.sum() / label[..., 0].numel())
 
     def _imagine(self, batch):
-        if not self.world_ik:
-            raise ValueError("Old action contracts are evaluation-only. Start a fresh world IK run.")
         T, N = batch["done"].shape
         # Keep the imagination batch fixed even on small pilot rollouts.
         if T * N < self.policy_batch:
@@ -242,26 +194,22 @@ class Learner:
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
         held = batch["held"][time, env] if "held" in batch else None
         remaining = batch["remaining"][time, env] if "remaining" in batch else torch.full_like(phase, 18.)
-        last = batch["prev_residual"][time, env] if "prev_residual" in batch else torch.zeros_like(prev)
-        decision = world_reference.prepare(self.task, S, phase, held)
+        decision = self.task.aim(S[0], S[1], phase, held)
         obs = self.proprio(S, prev, phase, remaining)
-        scan = self._scan(S, obs, decision=decision)
-        features = [self._critic_features(S, prev, phase, contact, scan, remaining=remaining)]
+        scan = self._scan(S, obs)
+        features = [self._critic_features(S, prev, phase, contact, scan, remaining=remaining, decision=decision)]
         rewards, dones, events = [], [], []
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
         previous_occupancy = 0.0
         costs = []
         for _ in range(self.horizon):
-            residual = self.policy(obs, scan)
-            action, valid, base = world_reference.compose(
-                self.task, S, phase, decision, residual, return_base=True,
-            )
+            action = self._action(obs, scan)
             terrain, geo = self.task.wm_inputs(S)
             S1, logits, force, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
             next_contact = logits.sigmoid()
             reward, done, event, info = self.task.reward(
                 S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held,
-                decision=decision, reference_action=base, ik_valid=valid, prev_residual=last, remaining=remaining,
+                decision=decision, remaining=remaining,
             )
             done = done | (remaining <= DT + 1e-6)
             if use_cost:
@@ -272,12 +220,12 @@ class Learner:
                 reward = reward - cost
                 costs.append(cost.detach())
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
-            held, last = decision, info["residual"]
+            held = decision
             remaining = (remaining - DT).clamp_min(0.)
-            decision = world_reference.prepare(self.task, S, phase, held)
+            decision = self.task.aim(S[0], S[1], phase, held)
             obs = self.proprio(S, prev, phase, remaining)
-            scan = self._scan(S, obs, decision=decision)
-            features.append(self._critic_features(S, prev, phase, contact, scan, remaining=remaining))
+            scan = self._scan(S, obs)
+            features.append(self._critic_features(S, prev, phase, contact, scan, remaining=remaining, decision=decision))
             rewards.append(reward)
             dones.append(done)
             events.append(event)
@@ -305,9 +253,10 @@ class Learner:
         with torch.no_grad():
             remaining = batch.get("remaining")
             next_remaining = None if remaining is None else (remaining - DT).clamp_min(0.)
+            # Reuse exactly the current-state target scored by the collector.
             X = self._critic_features(
                 batch["s"], batch["prev_action"], batch["phase"], batch["contact"],
-                held=batch.get("held"), remaining=remaining,
+                held=batch.get("held"), remaining=remaining, decision=batch.get("next_held"),
             )
             X1 = self._critic_features(
                 batch["next_s"], batch["action"], task.advance(batch["phase"]), batch["next_contact"],
@@ -335,8 +284,6 @@ class Learner:
 
     def update(self, batch) -> dict[str, float]:
         """Update from time-major real transitions whose successors precede simulator resets."""
-        if not self.world_ik:
-            raise ValueError("Old action contracts are evaluation-only. Start a fresh world IK run.")
         if batch["done"].numel() == 0:
             raise ValueError("The learner requires at least one transition")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
@@ -350,29 +297,23 @@ class Learner:
         stats.update(self._update_footholds(batch, obs))
         with torch.no_grad():
             self.policy.obs_norm.update(obs)
-            self.policy.extra_norm.update(self._scan(batch["s"], obs, batch.get("held"), phase=batch["phase"]))
+            self.policy.extra_norm.update(self._scan(batch["s"], obs))
         stats.update(self._update_policy_and_critic(batch))
         return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
 
     def state_dict(self):
         state = {name: model.state_dict() for name, model in self.models.items()}
-        if self.world_ik:
-            state["action_contract"] = world_reference.CONTRACT
+        state["action_contract"] = ACTION_CONTRACT
         state["optimizers"] = {name: optimizer.state_dict() for name, optimizer in self.optimizers.items()}
         return state
 
     def load_state_dict(self, state):
-        width = state["policy"]["extra_norm.mean"].numel()
-        legacy = width == LEGACY_HEIGHT_DIM
-        if (legacy and self.task.precision) or (not legacy and width != NUM_FEET * len(self.task.patch) + 16):
-            raise ValueError("Checkpoint scan size differs from this gait. Use a matching checkpoint.")
-        dim = state["policy"]["obs_norm.mean"].numel()
-        contract = state.get("action_contract")
-        if (dim, contract) not in ((OLD_PROPRIO_DIM, None), (PROPRIO_DIM, world_reference.CONTRACT)):
-            raise ValueError("Unrecognized waypoint or action contract")
-        if legacy != self.legacy or dim != self.proprio_dim:
-            self._build(state["wm"]["net.0.weight"].shape[0], 3e-4, legacy=legacy,
-                        old_command=dim == OLD_PROPRIO_DIM)
+        if state.get("action_contract") != ACTION_CONTRACT:
+            raise ValueError(f"Incompatible action contract. Start fresh or load a {ACTION_CONTRACT} checkpoint.")
+        if state["policy"]["obs_norm.mean"].numel() != PROPRIO_DIM:
+            raise ValueError("Checkpoint waypoint observation size differs from this policy")
+        if state["policy"]["extra_norm.mean"].numel() != self.policy.extra_norm.mean.numel():
+            raise ValueError("Checkpoint scan size differs from this policy")
         for name, model in self.models.items():
             model.load_state_dict(state[name])
             self.optimizers[name].load_state_dict(state["optimizers"][name])

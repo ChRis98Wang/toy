@@ -15,7 +15,7 @@ import torch
 from .course import FINISH, START
 from .learner import Learner
 from .sim import Simulator
-from .task import Task
+from .task import ACTION_CONTRACT, Task
 
 
 def source_hash():
@@ -56,9 +56,11 @@ def statistics(task, batch, info):
             field_landing_overlap_rate=rate(info["landing_overlap"], landed),
         )
     return dict(
+        action_contract=ACTION_CONTRACT,
+        actor_input_dim=56 + 4 * (len(task.patch) + 2),
         reward=batch["reward"].mean().item(),
-        ik_valid_rate=info["ik_valid"].float().mean().item(),
-        residual_rms=info["residual"].square().mean().sqrt().item(),
+        plan_valid_rate=info["target_valid"].float().mean().item(),
+        action_rms=batch["action"].square().mean().sqrt().item(),
         proximity_cost=info["proximity_cost"].mean().item(),
         survival_reward=info["survival_reward"].mean().item(),
         progress_reward=info["progress_reward"].mean().item(),
@@ -123,8 +125,8 @@ def load(path):
         raise ValueError("Unexpected checkpoint format")
     if ck["source"] != source_hash():
         print("Source files changed since checkpoint. Check model compatibility.", flush=True)
-    # Old checkpoints predate dense terrain patches and the latched target.
-    ck["task"].setdefault("precision", ck["learner"]["policy"]["extra_norm.mean"].numel() == 340)
+    if ck["learner"].get("action_contract") != ACTION_CONTRACT:
+        raise ValueError(f"Incompatible action contract. This branch requires {ACTION_CONTRACT}.")
     return ck
 
 
@@ -172,7 +174,7 @@ def main():
         begin = time.monotonic()
         rows, infos = [], []
         for _ in range(args.rollout):
-            a = agent.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining, noise_std=args.noise)
+            a = agent.act(env.state(), env.prev, env.phase, remaining=env.remaining, noise_std=args.noise)
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)

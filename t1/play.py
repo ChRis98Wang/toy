@@ -26,7 +26,7 @@ def main():
     p.add_argument("--seed", type=int, help="Override the training layout seed")
     p.add_argument("--mixed-start", action="store_true", help="Probe a collision-free interior start")
     p.add_argument(
-        "--reference", action="store_true", help="Evaluate the clock and IK without the policy"
+        "--reference", action="store_true", help="Evaluate the open-loop gait baseline without the policy"
     )
     opts = p.parse_args()
     if opts.steps < 1:
@@ -39,8 +39,9 @@ def main():
     torch.manual_seed(cfg["seed"])
     task = Task(opts.device, **cfg)
     env = Simulator(task, 1, opts.device, ck["wheel_kd"], mixed_start=opts.mixed_start, episode_steps=opts.steps)
-    learner = Learner(task, opts.device, ck["hidden"])
-    learner.load_state_dict(ck["learner"])
+    if not opts.reference:
+        learner = Learner(task, opts.device, ck["hidden"])
+        learner.load_state_dict(ck["learner"])
     display = nullcontext()
     if opts.viewer:
         from mujoco import viewer
@@ -57,7 +58,10 @@ def main():
             window.cam.elevation = -26
         for _ in range(opts.steps):
             tic = time.monotonic()
-            a = env.prev * 0 if opts.reference else learner.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining)
+            if opts.reference:
+                a = task.reference_action(task.advance(env.phase))
+            else:
+                a = learner.act(env.state(), env.prev, env.phase, remaining=env.remaining)
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)

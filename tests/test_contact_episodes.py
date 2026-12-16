@@ -148,6 +148,8 @@ def test_physics_contact_continues_but_exit_and_fall_still_reset():
         for lane, toy_idx in ((0, 3), (2, 5), (3, 3)):
             toy = legs.task.toys[toy_idx]
             legs.qpos[lane, :3] += torch.tensor([toy.x, toy.y, toy.h - 0.008]) - feet[lane]
+        # Supply forward motion explicitly. A zero direct action holds home.
+        legs.qvel[0, 0] = 0.20
         env.sim.forward()
         actions = torch.zeros(4, 12)
         _, reward, terminated, timeout, _ = env.step(actions)

@@ -1,4 +1,4 @@
-"""Compare the reference trot and residual policy on identical held-out courses."""
+"""Compare the reference gait and standalone policy on identical held-out courses."""
 
 import argparse
 import json
@@ -24,8 +24,12 @@ def compare(ck, seed, steps):
     learner.load_state_dict(ck["learner"])
     rows, infos = [], []
     for _ in range(steps):
-        action = learner.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining)
-        action[::2] = 0
+        action = torch.empty_like(env.prev)
+        action[::2] = task.reference_action(task.advance(env.phase[::2]))
+        action[1::2] = learner.act(
+            tuple(x[1::2] for x in env.state()), env.prev[1::2], env.phase[1::2],
+            remaining=env.remaining[1::2],
+        )
         transition, info = env.step(action)
         rows.append(transition)
         infos.append(info)
