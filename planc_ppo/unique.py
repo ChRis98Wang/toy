@@ -1,9 +1,9 @@
 """Audit two deterministic, mirrored FL landing challenges on the actual planner grid.
 
-The fixture is for phase zero and a 0.20 m/s command. The first FL decision
-occurs after one 20 ms action. Audit both a base advancing by 4 mm at the
-commanded speed and one still stationary at the decision. A single accepted
-grid point does not imply a policy will execute the swing successfully.
+The fixture is for phase zero and a 0.20 m/s command. Commit the FL/RR
+targets on reset so that the first actor input already sees the request.
+For comparison also audit a stationary base committing one tick later.
+A single accepted grid point does not guarantee a successful swing.
 """
 from __future__ import annotations
 
@@ -23,11 +23,11 @@ DUTY = .60
 
 
 def target(side):
-    """FL target [x, y, z] in metres for a stationary base at first commit."""
+    """FL target [x, y, z] in metres at the phase-zero initial observation."""
     if side not in SIDES:
         raise ValueError("Select left or right for the unique FL challenge")
     lift = .5 * (DUTY - .50) / FREQUENCY
-    until = lift + (1. - DUTY) / FREQUENCY - CONTROL_DT
+    until = lift + (1. - DUTY) / FREQUENCY
     x = .18 + SPEED * (until + DUTY / FREQUENCY) - .055
     return x, .16615 + (.05 if side == "left" else -.05), 0.
 
@@ -40,7 +40,7 @@ def layout(side):
         return ((x1+x2)/2, (y1+y2)/2, (x2-x1)/2, (y2-y1)/2, height, 1)
 
     # Low bars leave room for the initial forefoot. The taller flanks delimit
-    # a 66 x 72 mm opening and distinguish the two sides in the 9 x 9 height map.
+    # a 67 x 72 mm opening and distinguish the two sides in the 9 x 9 height map.
     return [box(.110,.148), box(.212,.219), box(.286,.380),
             box(.220,.285, y2=y-.036, height=.021),
             box(.220,.285, y1=y+.036, height=.021)]
@@ -55,18 +55,18 @@ def audit(device="cpu"):
     speed = toys.new_full((n,), SPEED)
     yaw = toys.new_zeros(n)
     # Common upright decision pose for each pair, no state from future ticks.
-    advance = speed * CONTROL_DT
-    advance[2:] = 0.
-    base = torch.stack((advance, yaw, toys.new_full((n,), .40584)), -1)
-    feet = toys.new_tensor([[.182292,.16615,.00256], [.182292,-.16615,.00256],
-                            [-.180,.134065,.00584], [-.180,-.134365,.00584]]).expand(n,-1,-1)
+    elapsed = toys.new_tensor([0., 0., CONTROL_DT, CONTROL_DT])
+    base = toys.new_zeros(n,3)
+    base[:2, 2] = .408
+    base[2:, 2] = .40584
+    feet = toys.new_tensor([[.182292,.16615,.00472], [.182292,-.16615,.00472],
+                            [-.180,.134065,.008], [-.180,-.134365,.008]]).repeat(n,1,1)
+    feet[2:, :, 2] -= .00216
     state = toys.new_zeros(n, 11)
-    state[:, 0] = advance
     state[:, 2] = .32
-    state[:2, 3] = SPEED
-    # Place the clock one decision before the first lift boundary.
     planner = Planner(n, device, frequency=FREQUENCY, duty=DUTY)
-    planner.reset(torch.arange(n, device=device), phase=CONTROL_DT * FREQUENCY)
+    planner.preview_initial_lift = True
+    planner.reset(torch.arange(n, device=device), phase=elapsed * FREQUENCY)
     delay = (.5 * (DUTY - .50) - planner.phase) / FREQUENCY
     until = delay + planner.duration
     _, _, _, grid, reachable, axle, _ = grid_candidates(
@@ -80,12 +80,12 @@ def audit(device="cpu"):
     if planner.blocked.any() or not planner.valid[:, (0,3)].all():
         raise RuntimeError(f"Blocked FL/RR plan, reason codes {planner.reason.tolist()}")
     expected = toys.new_tensor([target(side) for side in sides])
-    expected[:, 0] += advance
+    expected[:, 0] -= elapsed * SPEED
     torch.testing.assert_close(grid[..., 0, :][legal], expected, rtol=0, atol=1.e-6)
     torch.testing.assert_close(planner.goal_w[:, 0], expected, rtol=0, atol=1.e-6)
     rows = []
     for i, side in enumerate(sides):
-        rows.append(dict(side=side, base_x_m=float(advance[i]), candidates=grid.shape[1],
+        rows.append(dict(side=side, commit_s=float(elapsed[i]), candidates=grid.shape[1],
                          clear_unpadded=int(raw[i].sum()), legal=int(legal[i].sum()),
                          index=int(legal[i].long().argmax()), fl_goal_m=planner.goal_w[i,0].tolist(),
                          rr_goal_m=planner.goal_w[i,3].tolist(), arc_m=float(planner.height[i,0])))

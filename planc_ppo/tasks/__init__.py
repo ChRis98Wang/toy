@@ -105,4 +105,5 @@ def _create(*, task, env_cfg_entry_point, cfg=None, asset=None, num_envs=64, dev
                     render_mode=render_mode)
         env.launch = launch.pop_all()
         env.stage, env.student = stage, student
+        env.planc_runtime.planner.preview_initial_lift = unique is not None
     return env

@@ -107,6 +107,7 @@ class Planner:
         self.frequency, self.duty, self.lift = frequency, duty, lift
         self.margin, self.limits = margin, dict(limits or {})
         self.profiler = None
+        self.preview_initial_lift = False
         self.duration = (1.-duty) / frequency
         self.ids = torch.arange(count, device=device)
         self.tick = torch.zeros_like(self.ids)
@@ -170,6 +171,11 @@ class Planner:
             (state[:,:3]+state[:,3:6]*self.dt, state[:,3:6]),-1), self.com[:,1])
         u = (self.phase[:,None] + self.shift) % 1.
         crossed = u + self.frequency*self.dt >= 1.
+        if self.preview_initial_lift:
+            # On the single-opening fixture, commit before the first exploratory
+            # action can move the foot into a barrier. Keep the actual lift and
+            # touchdown clocks unchanged. The valid mask prevents re-commit.
+            crossed |= (self.tick[:, None] == 0) & (u + 2*self.frequency*self.dt >= 1.)
         launch = moving & crossed.any(-1) & ~self.blocked & ~(crossed & self.valid).any(-1)
         ids = launch.nonzero(as_tuple=True)[0]
         if not ids.numel():
