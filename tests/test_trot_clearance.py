@@ -125,7 +125,7 @@ def test_strict_collision_and_blocked_reset_keep_gaps_out_of_actor():
         assert info["toy_termination"].tolist() == [True, False, False]
         assert torch.equal(info["toy_termination"], info["first_toy_force_n"] > .5)
         assert info["target_blocked"].tolist() == [False, True, False]
-        assert obs["actor"].shape == (3, 394)
+        assert obs["actor"].shape == (3, 396)
         for key in ("survival_reward", "progress_reward", "clock_reward"):
             assert not info[key][:2].any()
     finally:

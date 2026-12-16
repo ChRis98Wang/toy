@@ -17,14 +17,14 @@ from t1.learner import Learner
 from t1.robot import LEGS
 from t1.sim import DT
 from tools.probes import BODIES, PlaySimulator, PlayTask, predict
-from tools.overlay import Layers, scene_layers
+from tools.overlay import GOAL_X, Layers, draw_waypoint, scene_layers, waypoint_status
 from t1.train import load, stack, statistics
 from t1.visual import display_model
 
 CAMERAS = ("full", "follow", "top")
 VIEWS = {"full": (2.9, 68.0, -37.0), "follow": (1.52, 115.0, -23.0), "top": (2.9, 90.0, -89.9)}
 HELP = (
-    "Space run/pause   Right step   R reset   V camera   M targets   I HUD\n"
+    "Space run/pause   Right step   R reset   V camera   W waypoint   M feet   I HUD\n"
     "1 FPM   2 scan   3 bodies   4 forces   5 solo   [ ] select   O obs   P panel"
 )
 
@@ -60,10 +60,14 @@ def options(argv=None):
         type=int,
         metavar="N",
         default=0,
-        help="Print FPM, 54 observations, per-foot height scans and model vs solver every N steps",
+        help="Print FPM, observations and the active command, per-foot height scans and model vs solver every N steps",
     )
     p.add_argument("--steps", type=int, default=900, help="Maximum control steps per episode")
     p.add_argument("--paused", action="store_true", help="Start paused to inspect the scene")
+    p.add_argument(
+        "--waypoint", action=argparse.BooleanOptionalAction, default=True,
+        help="Show the goal gate, bearing and remaining distance (W toggles)",
+    )
     p.add_argument("--marks", action="store_true", help="Show nominal targets and latest landings")
     p.add_argument("--once", action="store_true", help="Exit after one episode instead of looping")
     p.add_argument(
@@ -114,9 +118,17 @@ def configuration(args):
     return ck, cfg
 
 
-def set_camera(cam, name, pos):
+def set_camera(cam, name, pos, panel=False, viewport=None):
     cam.distance, cam.azimuth, cam.elevation = VIEWS[name]
-    cam.lookat[:] = pos + np.array([0.20, 0.0, -0.13]) if name == "follow" else (1.15, 0.0, 0.09)
+    if name == "follow":
+        cam.lookat[:] = pos + np.array([0.20, 0.0, -0.13])
+    else:
+        # Leave room for the telemetry panel on the right of the finish gate.
+        width, height = viewport or (1280, 720)
+        covered = min(420, int(0.37 * width)) + 12 if panel and width >= 360 and height >= 210 else 0
+        available = max(1, width - covered)
+        cam.distance = max(3.1, 5.55 * height / available)
+        cam.lookat[:] = (1.34 + 2.25 * covered / available, 0.0, 0.09)
 
 
 def dot(scene, pos, radius, color):
@@ -133,13 +145,8 @@ def dot(scene, pos, radius, color):
     scene.ngeom += 1
 
 
-def markers(scene, task, state, last, phase, held):
-    if task.precision:
-        plan = task.aim(state[0], state[1], phase, held)
-        targets, valid = plan[..., :2], plan[..., 2] > 0
-    else:
-        targets, valid = task.safe_target(state[0], state[1])
-    targets = targets[0, valid[0]]
+def markers(scene, plan, last):
+    targets = plan[0, plan[0, :, 2] > 0., :2]
     # Legal targets stand on the flat ground, not the blurred raster edge.
     for xy in targets.tolist():
         dot(scene, [*xy, 0.004], 0.018, [1.0, 1.0, 1.0, 0.92])
@@ -164,13 +171,16 @@ def commands(step, target, contact, stance):
     )
 
 
-def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, marks, layers):
+def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, marks, layers, waypoint):
     text = (
         f"{title}     {t * DT:5.2f} s   {'PAUSED' if paused else 'RUN'}\n"
-        f"Forward command {task.gait.speed:.2f} m/s    x {pos[0]:+.2f} m\n"
-        f"Rear wheels passive    kd {kd:g}    trot {task.gait.hz:g} Hz\n"
+        f"Gait speed {task.gait.speed:.2f} m/s    x {pos[0]:+.2f} m\n"
+        f"Rear wheels passive    kd {kd:g}    {task.gait.hz:g} Hz\n"
         f"Field landings {landings}    precise {good}    toy hits {hits}"
     )
+    if layers.waypoint:
+        status = "REACHED" if waypoint["reached"] else f"{waypoint['remaining_x_m']:.2f} m left in X"
+        text += f"\nWaypoint  ({GOAL_X:.2f}, 0.00) m    {status}"
     if marks:
         text += "\nWhite target    green precise    red toy hit    amber miss"
     right = ["Leg targets (rad)     roll     pitch     knee", "Clock / contact"]
@@ -224,7 +234,7 @@ def run(args):
     dynamics_seed = cfg["seed"] if args.dr_profile == "dynamics" else None
     env = PlaySimulator(
         task, kd, args.mixed_start, limit_n, dynamics_seed=dynamics_seed,
-        steps=args.steps if dynamics_seed is not None else 900,
+        steps=args.steps,
     )
     layers = Layers(args)
     learner = None
@@ -254,8 +264,7 @@ def run(args):
     phase = env.phase.item() if args.phase is None else args.phase
     show_hud = True
     with display as window:
-        if window:
-            set_camera(window.cam, camera, data.qpos[:3])
+        camera_layout = None
         first = True
         while not window or window.is_running():
             if not first:
@@ -270,6 +279,7 @@ def run(args):
             layers.next_refresh = 0.0
             action, frame = predict(env, learner, state)
             pos = env.qpos[0].numpy().copy()
+            waypoint = waypoint_status(pos)
             target = env.ctrl[0].numpy().copy()
             control = commands(
                 t,
@@ -302,7 +312,6 @@ def run(args):
                             window.clear_images()
                     elif key == ord("V"):
                         camera = CAMERAS[(CAMERAS.index(camera) + 1) % len(CAMERAS)]
-                        set_camera(window.cam, camera, pos[:3])
                 if restart:
                     break
                 if not paused or advance_one:
@@ -311,23 +320,25 @@ def run(args):
                     a = action
                     p1 = task.advance(env.phase)
                     target = (
-                        task.targets(p1, a.clamp(-1.0, 1.0))
+                        task.targets(p1, a)
                         .clamp(env.ctrl_lo, env.ctrl_hi)[0]
                         .numpy()
                     )
                     row, info = env.step(a)
                     frame.finish(env, row)
                     layers.sample(frame)
+                    # The simulator can already have reset env.qpos on a terminal step.
+                    pos = info["qpos"][0].numpy()
+                    waypoint = waypoint_status(pos, info["goal"][0])
                     if args.diagnostics and t % args.diagnostics == 0:
                         print(
-                            json.dumps(dict(step=t + 1, **frame.report()), allow_nan=False),
+                            json.dumps(dict(step=t + 1, waypoint=waypoint, **frame.report()), allow_nan=False),
                             flush=True,
                         )
                     rows.append(row)
                     infos.append(info)
                     t += 1
                     state = row["next_s"]
-                    pos = info["qpos"][0].numpy()
                     control = commands(
                         t,
                         target.reshape(4, 3).tolist(),
@@ -354,7 +365,13 @@ def run(args):
                                 good += int(ok)
                     ended = t >= args.steps or bool(row["done"][0])
                 if window:
+                    view = window.viewport
+                    size = (view.width, view.height) if view and view.width and view.height else None
+                    layout = (camera, show_hud and layers.show, size)
                     with window.lock():
+                        if layout != camera_layout:
+                            set_camera(window.cam, camera, pos[:3], layout[1], size)
+                            camera_layout = layout
                         data.qpos[:] = pos
                         data.ctrl[:] = target
                         data.time = t * DT
@@ -362,9 +379,12 @@ def run(args):
                         if camera == "follow":
                             window.cam.lookat[:] = pos[:3] + [0.2, 0.0, -0.13]
                         window.user_scn.ngeom = 0
+                        if layers.waypoint:
+                            draw_waypoint(window.user_scn, pos, waypoint["reached"])
                         scene_layers(window.user_scn, frame, layers)
                         if marks:
-                            markers(window.user_scn, task, state, last, env.phase, env.held)
+                            plan = infos[-1]["landing_plan"] if infos else task.aim(state[0], state[1], env.phase)
+                            markers(window.user_scn, plan, last)
                     if show_hud:
                         hud(
                             window,
@@ -380,6 +400,7 @@ def run(args):
                             landings,
                             marks,
                             layers,
+                            waypoint,
                         )
                         layers.panel(window, frame)
                     window.sync()
@@ -405,6 +426,7 @@ def run(args):
                             controller=tag,
                             steps=t,
                             x_m=float(pos[0]),
+                            waypoint=waypoint,
                             toys=cfg["toys"],
                             seed=cfg["seed"],
                             **stats,

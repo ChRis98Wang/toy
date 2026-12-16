@@ -13,6 +13,7 @@ from . import robot
 from .course import scene_xml
 from .dynamics import EpisodeDynamics
 from .eth.rotations import quat_to_mat
+from .world_reference import WIDTH, limit_action
 
 LEGS = ("FL", "FR", "RL", "RR")
 DT = 0.02
@@ -67,8 +68,9 @@ class Simulator:
             )
         self.steps = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.phase = torch.zeros(num_envs, device=device)
-        self.held = self.phase.new_zeros(num_envs, 4, 3) if task.precision else None
+        self.held = self.phase.new_zeros(num_envs, 4, WIDTH)
         self.prev = torch.zeros(num_envs, 12, device=device)
+        self.prev_residual = self.prev.clone()
         self.initial = torch.tensor(robot.QPOS0, device=device, dtype=torch.float32)
         self.groups = torch.tensor(contact_groups(self.model), device=device)
         self.ctrl_lo, self.ctrl_hi = torch.tensor(
@@ -86,6 +88,11 @@ class Simulator:
         self.contact = torch.ones(num_envs, 4, device=device)
         self.spawns = self.find_spawns() if mixed_start and task.toys else None
         self.reset()
+
+    @property
+    def remaining(self):
+        """Seconds left before step(), including the upcoming control interval."""
+        return (self.max_steps - self.steps).clamp_min(0) * DT
 
     def find_spawns(self):
         # Accept only poses that do not intersect *any* toy in MuJoCo.
@@ -109,11 +116,10 @@ class Simulator:
             self.dynamics.reset(torch.arange(self.n, device=self.device) if ids is None else ids)
             self.sim.recompute_constants(RecomputeLevel.set_const)
         idx = slice(None) if ids is None else ids
-        if self.held is not None:
-            self.held[idx] = 0.
+        self.held[idx] = 0.
         self.qpos[idx] = self.initial
         self.qvel[idx] = 0
-        self.prev[idx] = 0
+        self.prev[idx] = self.prev_residual[idx] = 0
         self.steps[idx] = 0
         self.contact[idx] = 1.0
         # Start on either diagonal. Keep the initial double support window.
@@ -147,9 +153,10 @@ class Simulator:
 
     @torch.no_grad()
     def step(self, a):
-        a = a.clamp(-1, 1)
         s, prev, phase, contact = self.state(), self.prev, self.phase, self.contact
+        remaining = self.remaining
         phase1 = self.task.advance(phase)
+        a = limit_action(self.task, phase1, a)
         self.ctrl[:] = self.task.targets(phase1, a).clamp(self.ctrl_lo, self.ctrl_hi)
         acc = 0.0
         for _ in range(SUBSTEPS):
@@ -163,7 +170,8 @@ class Simulator:
         c1 = (force[:, :4, 2] > 2.0).float()
         reward, done, bad, info = self.task.reward(
             s, s1, a, prev, phase, contact, c1,
-            held=self.held, external_failure=self.toy_contacts.first > 0 if self.toy_contacts is not None else None,
+            prev_residual=self.prev_residual, remaining=remaining, held=self.held,
+            external_failure=self.toy_contacts.first > 0 if self.toy_contacts is not None else None,
         )
         info["qpos"] = self.qpos.clone()
         self.steps += 1
@@ -176,16 +184,18 @@ class Simulator:
             next_s=s1,
             action=a,
             prev_action=prev,
+            prev_residual=self.prev_residual,
             phase=phase,
+            remaining=remaining,
             contact=contact,
             next_contact=c1,
             forces=force,
             reward=reward,
             done=done,
         )
-        if self.held is not None:
-            batch.update(held=self.held, next_held=info["landing_plan"])
-            self.held = info["landing_plan"].clone()
+        batch.update(held=self.held, next_held=info["landing_plan"])
+        self.held = info["landing_plan"].clone()
+        self.prev_residual = info["residual"].clone()
         self.prev, self.phase, self.contact = a.clone(), phase1.clone(), c1.clone()
         ids = done.nonzero(as_tuple=True)[0]
         if ids.numel():

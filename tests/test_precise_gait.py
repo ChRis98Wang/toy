@@ -88,7 +88,7 @@ def test_locked_aim_matches_teacher_at_liftoff_and_releases_per_leg():
     assert not torch.equal(released[:, 0], plan[:, 0])
 
 
-def test_smooth_actor_raises_swing_leg_only_above_a_nearby_obstacle():
+def test_new_actor_does_not_duplicate_the_ik_swing_lift():
     task = Task(toys=0)
     agent = Learner(task, "cpu", hidden=8)
     with torch.no_grad():
@@ -103,12 +103,8 @@ def test_smooth_actor_raises_swing_leg_only_above_a_nearby_obstacle():
     high = flat.clone()
     high[0, 3 * 81 + 40] = -.065
     assert agent.policy(obs, flat).abs().max() == 0
-    a = agent.policy(obs, high)
-    assert a[:, :9].abs().max() == 0
-    q0 = task.home.repeat(2, 1)
-    q0[:, robot.ACTUATED_INDICES] = task.targets(task.advance(phase), torch.cat((a * 0., a)))
-    z = robot.feet(p, R, q0)[:, 3, 2]
-    assert .025 < z[1] - z[0] <= .046
+    # New policies must not lift twice. The world reference owns the arc.
+    assert not agent.policy(obs, high).any()
     old = Learner(Task(precision=False, toys=0), "cpu", hidden=8)
     with pytest.raises(ValueError, match="scan size"):
         agent.load_state_dict(old.state_dict())
