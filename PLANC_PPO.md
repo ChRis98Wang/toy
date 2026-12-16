@@ -169,3 +169,19 @@ Isaac Lab 3.0.0、Newton 1.6.1、Warp 1.17.0、MuJoCo Warp 3.12、RSL-RL 5.5.1�
 | 梯度 | 0.756 | 0.039 | 0.038 | 1.000 | 1.000 |
 
 五个存档已各自加载评估。布局 301、4 件玩具、每相位上限 900 步，教师一次更新后在第 881 和 877 步向后越界，0/2 到达。蒸馏 B 一次更新后在左右开口相位 0 分别于 30 和 38 ms 用左前足撞到近端挡板。真实落足尚未达标。建议先检查起步方向、无解比例与漏步，持续训练到空场稳态后再转移教师权重。
+
+## 6 · 教师 PPO 数值异常后的检查与续训
+
+在仓库根目录使用原 Isaac Lab 环境。将 `T1_ASSET` 指向原训练使用的 USD，必要时设置 `T1_PLANC_PYTHON`。恢复入口只支持本分支的教师 `latest.pt`。以下示例先检查，再启动 50 轮短跑。
+
+```bash
+RUN=runs/your-teacher-run
+bash planc_ppo.sh recover --from-run "$RUN"
+bash planc_ppo.sh recover --from-run "$RUN" --run --iters 50 --save-every 5 --device cuda:0
+```
+
+- 未指定 `--from-run` 时按 `runs/*/metrics.jsonl` 最后一行筛选，默认 `--last-iteration 538 --match-envs 2048`，只接受唯一匹配的教师任务。轮次以检查点内的 `iteration` 为准，可能早于最后一行日志。
+- 默认检查 Actor、Critic、归一化器和 Adam 状态。当前存档损坏时只允许自动回退到原实验记录的 SHA-256 完全一致的上游存档。可用 `--resume PATH` 显式指定可信的同资产教师存档，显式指定失败会终止。
+- `--run` 会重建场景，使用原环境数量和任务配置，在 `runs/recovery-*` 写入新存档和 `recovery.json`。诊断默认参数为 `--lr 1e-4 --std-min 0.02 --std-max 0.25 --entropy-coef 0`。加载 Adam 后再设置学习率。旧存档未完整记录运行时的探索设置，继续使用自定义配置时需通过参数传入。
+- 检查采样、回报、优势、策略概率比、Adam 更新前的全部梯度和更新后的参数。发现异常会中止当前更新并在新目录记录 `failure.json`，不会用零替换异常值。未触地样本预留的空误差不参与训练张量检查。额外检查会增加同步开销，适合诊断短跑。
+- 普通 `train` 入口保持原行为。重复恢复时请显式指定最新的恢复目录。

@@ -37,7 +37,8 @@ case "$cmd" in
     test)
         export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
         exec "$py" -m pytest -q -rs tests/test_{feet,force_planner,learning,rom_model,runtime}.py \
-            tests/test_planc_{asset,benchmark,course,evaluate,tasks,unique}.py "$@" ;;
+            tests/test_planc_{asset,benchmark,course,evaluate,recover,tasks,unique}.py "$@" ;;
+    recover) exec "$py" planc_recover.py --asset "$T1_ASSET" "$@" ;;
     train|distill|finetune|course) exec "$py" -m "planc_ppo.$cmd" "$@" ;;
     smoke|evaluate|benchmark) exec "$py" -m "planc_ppo.$cmd" --asset "$T1_ASSET" "$@" ;;
     model|unique|validate_rom) exec "$py" -m "planc_ppo.$cmd" "$@" ;;
