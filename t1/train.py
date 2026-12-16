@@ -57,6 +57,8 @@ def statistics(task, batch, info):
         )
     return dict(
         reward=batch["reward"].mean().item(),
+        ik_valid_rate=info["ik_valid"].float().mean().item(),
+        residual_rms=info["residual"].square().mean().sqrt().item(),
         proximity_cost=info["proximity_cost"].mean().item(),
         survival_reward=info["survival_reward"].mean().item(),
         progress_reward=info["progress_reward"].mean().item(),
@@ -165,8 +167,8 @@ def main():
         begin = time.monotonic()
         rows, infos = [], []
         for _ in range(args.rollout):
-            a = agent.act(env.state(), env.prev, env.phase, env.held)
-            row, info = env.step(a + args.noise * torch.randn_like(a))
+            a = agent.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining, noise_std=args.noise)
+            row, info = env.step(a)
             rows.append(row)
             infos.append(info)
         batch = stack(rows)

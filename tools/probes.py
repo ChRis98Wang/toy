@@ -11,6 +11,7 @@ from qyro_t1.contacts import ToyContacts
 from t1 import robot
 from t1.eth.rotations import yaw_mat
 from t1.sim import Simulator
+from t1.world_reference import limit_action
 from t1.task import Task
 
 BODIES = (
@@ -27,8 +28,8 @@ BODIES = (
 class PlayTask(Task):
     """Tap the actual policy scan call, without running another FPM or choosing a reward target."""
 
-    def proprio(self, state, prev, phase):
-        self.observed = super().proprio(state, prev, phase)
+    def proprio(self, state, prev, phase, remaining=None, *, legacy=False):
+        self.observed = super().proprio(state, prev, phase, remaining=remaining, legacy=legacy)
         return self.observed
 
     def scan(self, state, offsets, *, legacy=False):
@@ -108,6 +109,7 @@ class Frame:
     measured_point: np.ndarray | None = None
     errors: np.ndarray | None = None
     legacy: bool = False
+    remaining_s: float = 0.
 
     @property
     def fpm(self):
@@ -128,6 +130,8 @@ class Frame:
     def report(self):
         return dict(
             proprio=self.obs.tolist(),
+            actor_command=self.obs[51:].tolist(),
+            remaining_s=self.remaining_s,
             fpm_xyz_m=None if self.fpm is None else self.fpm.tolist(),
             scan_xyz_m=None if self.xyz is None else self.xyz.tolist(),
             scan_input=None if self.scan is None else self.scan.tolist(),
@@ -149,17 +153,18 @@ def predict(env, model, state):
     task = env.task
     xyz = scan = force = load = successor = None
     if model is None:
-        task.proprio(state, env.prev, env.phase)
+        task.proprio(state, env.prev, env.phase, remaining=env.remaining)
         action = torch.zeros_like(env.prev)
     else:
-        action = model.act(state, env.prev, env.phase, env.held)
+        action = model.act(state, env.prev, env.phase, env.held, remaining=env.remaining)
         xyz = array(task.scan_xyz)
         side = isqrt(xyz.shape[1])
         scan = array(task.scan_values).reshape(4, side, side)
+    action = limit_action(task, task.advance(env.phase), action)
     terrain, geo = task.wm_inputs(state)
     if model is not None:
         successor, _, f, prob = model.wm.step_full(
-            state, terrain, action.clamp(-1, 1), env.prev, env.phase, geo
+            state, terrain, action, env.prev, env.phase, geo
         )
         force, load = array(f), array(prob)
     foot, body, _, axes = robot.kinematics(state[0], state[1], state[4])
@@ -177,5 +182,6 @@ def predict(env, model, state):
         load,
         successor,
         legacy=model is not None and model.legacy,
+        remaining_s=float(env.remaining[0]),
     )
     return action, frame

@@ -9,6 +9,7 @@ from t1 import robot
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import Task
+from t1.world_reference import WIDTH, limit_action
 from .contacts import ToyContacts
 
 
@@ -63,11 +64,17 @@ class LegAction(ActionTerm):
         self.spawns = self.find_spawns() if cfg.mixed_start and self.task.toys else None
         self.initial = torch.tensor(robot.QPOS0, device=self.device, dtype=torch.float32)
         self.prev = torch.zeros(self.n, self.action_dim, device=self.device)
+        self.prev_residual = self.prev.clone()
         self.action = self.prev.clone()
         self.contact = torch.ones(self.n, 4, device=self.device)
         self.phase = torch.zeros(self.n, device=self.device)
-        self.held = self.phase.new_zeros(self.n, 4, 3)
+        self.held = self.phase.new_zeros(self.n, 4, WIDTH)
         self.external_block = torch.zeros(self.n, dtype=torch.bool, device=self.device)
+
+    @property
+    def remaining(self):
+        """Seconds left at observation time, including the upcoming control interval."""
+        return (self._env.max_episode_length - self._env.episode_length_buf).clamp_min(0) * DT
 
     @property
     def raw_action(self):
@@ -80,7 +87,7 @@ class LegAction(ActionTerm):
         self.held[ids] = 0.
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
-        self.prev[ids] = self.action[ids] = 0
+        self.prev[ids] = self.prev_residual[ids] = self.action[ids] = 0
         self.contact[ids] = 1
         n = len(ids)
         if self.spawns is not None:
@@ -96,20 +103,24 @@ class LegAction(ActionTerm):
     @torch.no_grad()
     def actor_obs(self):
         state = self.state()
-        obs = self.task.proprio(state, self.prev, self.phase)
-        return torch.cat((obs, self.agent._scan(state, obs, self.held)), -1)
+        obs = self.agent.proprio(state, self.prev, self.phase, remaining=self.remaining)
+        return torch.cat((obs, self.agent._scan(state, obs, self.held, phase=self.phase)), -1)
 
     @torch.no_grad()
     def critic_obs(self):
-        return self.agent._critic_features(self.state(), self.prev, self.phase, self.contact, held=self.held)
+        return self.agent._critic_features(
+            self.state(), self.prev, self.phase, self.contact, held=self.held, remaining=self.remaining,
+        )
 
     def process_actions(self, actions):
         self.before = self.state()
-        self.action = actions.clamp(-1, 1)
+        # mjlab increments episode_length_buf before finish_step.
+        self.before_remaining = self.remaining
         self.next_phase = self.task.advance(self.phase)
+        # The action contains the IK displacement as well as the policy correction.
+        self.action = limit_action(self.task, self.next_phase, actions)
         target = self.task.targets(self.next_phase, self.action).clamp(self.lo, self.hi)
-        # Only explicit guidance can refuse to issue a new point. The learned
-        # policy has no XY setpoint and keeps its existing joint-space rules.
+        # An explicit guidance failure requests a short hold before termination.
         self.target_blocked = self.external_block.clone()
         self.external_block.zero_()
         self.target = torch.where(
@@ -153,7 +164,9 @@ class LegAction(ActionTerm):
         failed = self.target_blocked | collision
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
-            external_failure=failed, held=self.held, return_toy_gaps=self.agent.toy_risk_mode != "off",
+            prev_residual=self.prev_residual, remaining=self.before_remaining,
+            external_failure=failed, held=self.held,
+            return_toy_gaps=self.agent.toy_risk_mode != "off",
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -174,7 +187,9 @@ class LegAction(ActionTerm):
             next_s=after,
             action=self.action.clone(),
             prev_action=self.prev,
+            prev_residual=self.prev_residual,
             phase=self.phase,
+            remaining=self.before_remaining,
             contact=self.contact,
             next_contact=contact,
             forces=force,
@@ -183,6 +198,7 @@ class LegAction(ActionTerm):
             held=self.held, next_held=self.info["landing_plan"],
         )
         self.held = self.info["landing_plan"].clone()
+        self.prev_residual = self.info["residual"].clone()
         if "toy_gaps" in self.info:
             if self.toy_contacts is None:
                 raise ValueError("Toy risk requires strict solver contact labels")

@@ -53,8 +53,9 @@ def test_forecast_precedes_step_and_oracle_excludes_reset_lanes(monkeypatch):
     from tools import risk_eval as ev
 
     state = torch.zeros(2, 1)
-    legs = NS(state=lambda: (state.clone(),), prev=None, phase=torch.zeros(2), held=None)
-    legs.task = NS(wm_inputs=lambda _: (None, None))
+    legs = NS(state=lambda: (state.clone(),), prev=None, phase=torch.zeros(2), held=None, remaining=torch.full((2,), .04))
+    legs.task = NS(wm_inputs=lambda _: (None, None), advance=lambda p: p)
+    monkeypatch.setattr(ev, "limit_action", lambda task, phase, action: action)
     steps = []
 
     def advance(action):
@@ -72,7 +73,7 @@ def test_forecast_precedes_step_and_oracle_excludes_reset_lanes(monkeypatch):
     env = NS(sim=NS(wp_device=None), action_manager=NS(get_term=lambda _: legs), physics_dt=.004,
              reset=lambda: None, step=advance, close=lambda: None)
     agent = NS(wm=NS(step_full=lambda s, *_: ((s[0] + .5,),)), models={}, load_state_dict=lambda _: None,
-               act=lambda *args: torch.zeros(2, 12))
+               act=lambda *args, remaining: torch.zeros(2, 12))
     monkeypatch.setattr(ev, "env_cfg", lambda **kw: NS(scene=NS()))
     monkeypatch.setattr(ev, "ManagerBasedRlEnv", lambda *a, **kw: env)
     monkeypatch.setattr(ev, "Learner", lambda *_: agent)

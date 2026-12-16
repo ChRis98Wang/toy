@@ -5,6 +5,7 @@ the simulator's pre-reset successor to diagnose the effect of WM prediction erro
 """
 
 import argparse
+import math
 import json
 from pathlib import Path
 from statistics import fmean
@@ -19,6 +20,7 @@ from t1.domain import add_option, manifest
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS
 from t1.train import load
+from t1.world_reference import limit_action
 from tools.probes import BODIES
 
 
@@ -71,7 +73,7 @@ def _score(agent, state, successor):
 def evaluate_seed(args, ck, seed):
     cfg = env_cfg(play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile)
     cfg.scene.num_envs = 2
-    cfg.episode_length_s = args.steps * DT
+    cfg.episode_length_s = math.nextafter(args.steps * DT, 0.)
     env = ManagerBasedRlEnv(cfg, device=args.device)
     try:
         legs = env.action_manager.get_term("legs")
@@ -91,7 +93,8 @@ def evaluate_seed(args, ck, seed):
             if args.controller == "reference":
                 action = torch.zeros_like(legs.prev)
             else:
-                action = agent.act(state, legs.prev, legs.phase, legs.held).clamp(-1, 1)
+                action = agent.act(state, legs.prev, legs.phase, legs.held, remaining=legs.remaining)
+            action = limit_action(legs.task, legs.task.advance(legs.phase), action)
             if args.toys:
                 terrain, geo = legs.task.wm_inputs(state)
                 predicted, *_ = agent.wm.step_full(state, terrain, action, legs.prev, legs.phase, geo)

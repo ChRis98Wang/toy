@@ -1,6 +1,7 @@
 """Train or evaluate TGI with immediate termination for excessive contact with toys."""
 
 import argparse
+import math
 from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import asdict
@@ -22,6 +23,7 @@ from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.learner import Learner
+from t1.sim import DT
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS
 from t1.train import load
 from tools.eval_trace import EvalPhysics
@@ -51,7 +53,7 @@ def train(args):
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
-    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=1.0)
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=None)
     try:
         legs = env.unwrapped.action_manager.get_term("legs")
         legs.task.reward_profile = args.reward_profile
@@ -70,7 +72,8 @@ def evaluate(args, seed, seed_index=0):
     cfg = env_cfg(play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile)
     modes = GUIDANCE_MODES if args.guidance else ()
     cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
-    cfg.episode_length_s = args.steps * 0.02
+    # mjlab takes ceil(duration / dt). Avoid an extra tick from float rounding.
+    cfg.episode_length_s = math.nextafter(args.steps * DT, 0.)
     env = ManagerBasedRlEnv(cfg, device=args.device)
     physics = None
     try:
@@ -112,7 +115,10 @@ def evaluate(args, seed, seed_index=0):
             state = legs.state()
             for j, agent in enumerate(agents, start=1):
                 sl = slice(2 * j, 2 * j + 2)
-                action[sl] = agent.act(tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl], legs.held[sl])
+                action[sl] = agent.act(
+                    tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl], legs.held[sl],
+                    remaining=legs.remaining[sl],
+                )
             for j, (mode, controller) in enumerate(guided.items(), start=1 + len(agents)):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = controller.act(

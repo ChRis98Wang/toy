@@ -85,7 +85,7 @@ def test_strict_labels_before_reset_and_shadow_checkpoint_round_trip():
         env.sim.forward()
         obs, *_ = env.step(torch.zeros(3, 12))
         b = legs.transition
-        assert obs["actor"].shape[-1] == 394
+        assert obs["actor"].shape[-1] == 396
         assert b["done"].tolist() == [True, True, False]
         assert b["toy_termination"].tolist() == [True, False, False]
         assert torch.equal(b["toy_termination"], legs.info["first_toy_force_n"] > .5)

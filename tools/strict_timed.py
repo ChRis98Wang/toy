@@ -12,31 +12,15 @@ import torch
 from mjlab.envs import ManagerBasedRlEnv
 
 from qyro_t1.contacts import DEFAULT_LIMIT_N
-from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg
 from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.learner import Learner
 from t1.task import DEFAULT_REWARD, STABLE_PROGRESS
 from t1.train import load, save, source_hash, stack, statistics
+from t1.world_reference import CONTRACT
 from tools.strict_course import StrictCourse
 from tools.timed_train import Publisher
-
-
-class GuidedLearner(Learner):
-    """Supervise the residual actor with terrain-aware IK only during training."""
-
-    def _imagine(self, batch):
-        loss, features, target, alive, stats = super()._imagine(batch)
-        state, phase = batch["s"], batch["phase"]
-        with torch.no_grad():
-            obs = self.task.proprio(state, batch["prev_action"], phase)
-            scans = self._scan(state, obs, batch.get("held"))
-        error = (self.policy(obs, scans) - batch["teacher"]).square().mean(-1)
-        valid = batch["teacher_valid"]
-        mse = (error * valid).sum() / valid.sum().clamp_min(1)
-        stats["teacher_mse"] = mse.detach()
-        return loss + self.teacher_weight * mse, features, target, alive, stats
 
 
 def digest(continuing=False):
@@ -80,7 +64,7 @@ def train(args, pub, ck, deadline):
         if stage != current:
             if env is not None:
                 env.close()
-                env = legs = teacher = None
+                env = legs = None
                 gc.collect()
             cfg = env_cfg(limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile)
             cfg.scene.num_envs = args.num_envs
@@ -89,7 +73,7 @@ def train(args, pub, ck, deadline):
             legs = env.action_manager.get_term("legs")
             legs.task.reward_profile = args.reward_profile
             if agent is None:
-                agent = GuidedLearner(legs.task, device)
+                agent = Learner(legs.task, device)
                 agent.configure_toy_risk(args.toy_risk)
                 if ck:
                     agent.load_state_dict(ck["learner"])
@@ -99,28 +83,20 @@ def train(args, pub, ck, deadline):
             else:
                 agent.task = legs.task
             legs.agent = agent
-            teacher = Guidance(legs.task, args.num_envs)
             env.reset()
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = stage
-        agent.teacher_weight, actor_lr = success.training_params()
+        actor_lr = success.actor_lr()
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
         for _ in range(args.rollout):
             state = legs.state()
-            guide = teacher.act(state, legs.phase)
-            action = agent.act(state, legs.prev, legs.phase, legs.held)
-            env.step(action + 0.05 * torch.randn_like(action))
-            rows.append(dict(legs.transition, teacher=guide, teacher_valid=~teacher.blocked.any(-1)))
+            action = agent.act(state, legs.prev, legs.phase, legs.held,
+                               remaining=legs.remaining, noise_std=.05)
+            env.step(action)
+            rows.append(legs.transition)
             infos.append(legs.info)
-            reset = legs.transition["done"][:, None]
-            teacher.start.masked_fill_(reset[..., None], 0)
-            teacher.offset.masked_fill_(reset[..., None], 0)
-            teacher.last.masked_fill_(reset, True)
-            teacher.blocked.masked_fill_(reset, False)
-            teacher.raise_by.masked_fill_(reset, 0.)
-            teacher.target_xy.masked_fill_(reset[..., None], float("nan"))
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
         metrics.update(success.observe(batch, info))
@@ -138,7 +114,7 @@ def train(args, pub, ck, deadline):
             runner=runner,
             elapsed_s=round(now - start, 3),
             run_s=round(base + now - begin, 3),
-            teacher_weight=agent.teacher_weight,
+            action_contract=CONTRACT,
             dr_profile=args.dr_profile,
             reward_profile=legs.task.reward_profile,
             toy_risk=agent.toy_risk_mode,
