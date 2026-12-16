@@ -1,8 +1,10 @@
 # T1 四拍猫步实验
 
-## 精准落地实验 cat-smooth
+## 精准落地猫步 cat-smooth
 
-在 `experiment/cat-precision` 分支运行。原来的 `tools/contact_course.sh` 仍启动旧猫步。新入口 `tools/precision_course.sh` 使用新的 394 维 Actor，需从头训练。旧的 170 维权重可用原步态评估，不能直接续训到新步态。继续行走课程的升降级条件和碰撞统计不变。BPTT 固定 32 步，WM 窗口 8 步，训练时每批 2048 条想象轨迹。
+适用于 `experiment/cat-gait` 和 `experiment/cat-precision` 分支。[继续行走课程](CONTACT_COURSE.md)的 `tools/contact_course.sh` 和别名 `tools/precision_course.sh` 都使用 394 维 Actor。首次运行从头训练。旧的 170 维权重可用原步态评估，不能直接续训到新步态。继续行走课程的升降级条件和碰撞统计不变。BPTT 固定 32 步，WM 窗口 8 步，训练时每批 2048 条想象轨迹。
+
+手动运行 `tools.strict train` 或 `tools.strict_timed` 时，从头训练默认选用 `cat-smooth`，旧命令中的 `--gait cat` 也会启动新版。评估旧权重时省略 `--gait`，程序会从存档恢复步态。
 
 - 每只脚以 FPM 预测点为中心，观察 20 cm × 20 cm 的 9×9 高程，点距 2.5 cm。FPM 预测落在哪里，目标点则经过玩具几何硬筛。起摆后将选中的目标锁在世界坐标中，保留到计划落地后 80 ms。离散候选索引不求导，起摆位姿对该点的影响可求导。
 - 四拍顺序不变，周期频率 0.86 Hz。平地抬脚指令 85 mm，遇到障碍可额外抬高最多 45 mm。允许摆腿从玩具正上方经过，老师沿起落点之间的直线检查高度。原有三维近碰和实际接触代价继续生效。
@@ -14,7 +16,7 @@
 
 ```bash
 ROOT=$(pwd -P)
-git fetch origin experiment/cat-precision
+git fetch origin experiment/cat-gait
 git worktree add --detach ../toy-cat-precision FETCH_HEAD
 cd ../toy-cat-precision
 mkdir -p assets
@@ -25,9 +27,9 @@ ln -s "$ROOT/.venv" .venv
 先小规模验证，再由操作者确定正式训练的预算秒数。每次启动写入独立目录，终端会打印路径。
 
 ```bash
-DEVICE=cpu NUM_ENVS=8 bash tools/precision_course.sh 5
+DEVICE=cpu NUM_ENVS=8 bash tools/contact_course.sh 5
 read -r -p '正式训练预算秒数（1 至 86400） ' BUDGET
-bash tools/precision_course.sh "$BUDGET"
+bash tools/contact_course.sh "$BUDGET"
 ```
 
 ### 评估和反传检查
@@ -53,9 +55,9 @@ EVAL=$(mktemp -d "$OUT/check-XXXXXXXX")
 
 ## 原四拍猫步 cat
 
-[猫步碰撞后继续行走课程](CONTACT_COURSE.md) 由 `bash tools/contact_course.sh 预算秒数` 启动。脚本选择四拍猫步，按整回合的到达率、碰撞次数和峰值力升降难度。下文的原有 strict 命令仍会在首次超限接触时结束回合。
+下文保留旧版 5×5 猫步作为对照，原有 strict 命令会在首次超限接触时结束回合。
 
-本分支在严格仿真入口增加 `--gait cat`。原有 strict 训练省略这个参数时仍使用 `trot`。保留原来的直行终点、0.20 m/s 固定速度指令、`stable-progress` 奖励权重、落足点硬筛、五个物理子步和 0.5 N 玩具碰撞终止。起跑相位为 0 和 0.5。没有引入转向任务或速度规划器。
+下表列出旧存档的步态设置。保留原来的直行终点、0.20 m/s 固定速度指令、`stable-progress` 奖励权重、落足点硬筛、五个物理子步和 0.5 N 玩具碰撞终止。起跑相位为 0 和 0.5。没有引入转向任务或速度规划器。
 
 ## 参考时钟与动作
 
@@ -73,7 +75,7 @@ EVAL=$(mktemp -d "$OUT/check-XXXXXXXX")
 
 指令抬升量和实际净离地高度有差异。实测足高看轨迹的 `foot_pos_world_m`，支撑看 `contact_after`。不要将时钟标记当成接触测量。
 
-## 服务器开始新实验
+## 精准猫步的首碰终止实验
 
 下面的命令从已有 Toy 仓库根目录执行，保留原训练目录。假定原仓库已有合规的本地简化模型及可用的 CUDA 环境。首次创建独立工作树时执行一次。
 
@@ -94,23 +96,23 @@ nvidia-smi
 bash tools/local.sh test
 ```
 
-如果没有可用环境，按 [安装说明](START_HERE.md) 使用 `bash install.sh cu128`。先用新目录小规模试跑，核对日志的 `gait` 为 `cat`。
+如果没有可用环境，按 [安装说明](START_HERE.md) 使用 `bash install.sh cu128`。先用新目录小规模试跑，核对日志的 `gait` 为 `cat-smooth`。
 
 ```bash
 PILOT="runs/cat-pilot-$(date +%Y%m%d-%H%M%S)"
-.venv/bin/python -m tools.strict train --device cuda:0 --gait cat \
+.venv/bin/python -m tools.strict train --device cuda:0 --gait cat-smooth \
   --reward-profile stable-progress --dr-profile off --limit-n 0.5 \
   --toys 16 --seed 7 --num-envs 64 --rollout 40 --iters 1 --out "$PILOT"
 ```
 
-### 首碰终止的成功率课程
+### 新版猫步的首碰终止课程
 
 以下配置每轮 512 × 40 = 20480 个样本。由操作者确认 GPU 时间，预算单位为秒，最大 86400。课程从 16 个玩具开始，按[起跑线回合的无碰撞到达率](START_HERE.md#首碰终止课程如何升降级)升降级。下面从头训练，保留默认混合起点。不要传入对角步的 `--resume`。
 
 ```bash
 read -r -p '本次课程总预算（秒） ' BUDGET
 OUT="runs/cat-course-$(date +%Y%m%d-%H%M%S)"
-.venv/bin/python -m tools.strict_timed --device cuda:0 --gait cat \
+.venv/bin/python -m tools.strict_timed --device cuda:0 --gait cat-smooth \
   --num-envs 512 --rollout 40 --dr-profile off --reward-profile stable-progress \
   --limit-n 0.5 --seconds "$BUDGET" --budget "$BUDGET" --out "$OUT"
 ```
@@ -139,6 +141,6 @@ done
 - `support_steps` 按 0 至 4 条受力腿统计控制步数。单腿按五个物理子步的平均竖直力大于 2 N 判定承重。玩具碰撞仍按任一物理子步超过 0.5 N 判定。
 - `three_plus_rate` 是三腿或四腿承重步数占总控制步数的比例。长回合贡献更多样本。
 - `swing_unloaded_rate` 是时钟要求摆动的腿次中实测未承重的比例。无摆动样本时为 null。
-- 默认保存本地 NPZ，包含 IMU、14 关节、命令相位、接触、动作，以及策略回合实际使用的 170 维输入（旧策略为 154 维）。只需概要时可用 `--no-trace`。
+- 默认保存本地 NPZ，包含 IMU、14 关节、命令相位、接触、动作，以及策略回合实际使用的输入（精准猫步 394 维，旧版 170 或 154 维）。只需概要时可用 `--no-trace`。
 
 只看参考动作可运行 `./play.sh --reference --gait cat --toys 0 --limit-n 0.5 --once`。对照策略可运行 `./play.sh --checkpoint "$B" --toys 16 --seed 101 --limit-n 0.5 --once`。模型、权重、日志和轨迹都留在本地。

@@ -1,4 +1,4 @@
-"""Compare the reference trot and residual policy on identical held-out courses."""
+"""Compare the reference gait and residual policy on identical held-out courses."""
 
 import argparse
 import json
@@ -24,7 +24,7 @@ def compare(ck, seed, steps):
     learner.load_state_dict(ck["learner"])
     rows, infos = [], []
     for _ in range(steps):
-        action = learner.act(env.state(), env.prev, env.phase)
+        action = learner.act(env.state(), env.prev, env.phase, env.held)
         action[::2] = 0
         transition, info = env.step(action)
         rows.append(transition)

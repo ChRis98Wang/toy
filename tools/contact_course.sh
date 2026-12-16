@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run manually. Supply a time budget in seconds and optionally a compatible cat-gait checkpoint.
+# Run manually. Supply a time budget in seconds and optionally a compatible cat-smooth checkpoint.
 set -euo pipefail
 if (( $# < 1 || $# > 2 )) || ! [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] || (( $1 > 86400 )); then
-  echo 'Usage: bash tools/contact_course.sh SECONDS [TGI32_CAT.pt]   (1..86400)' >&2
+  echo 'Usage: bash tools/contact_course.sh SECONDS [TGI32_CAT_SMOOTH.pt]   (1..86400)' >&2
   exit 2
 fi
 init=()
@@ -16,6 +16,6 @@ mkdir -p runs
 out=$(mktemp -d "runs/cat-contact-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Output: $PWD/$out"
 exec .venv/bin/python -m tools.strict_timed \
-  --gait cat --continue-on-contact --reward-profile stable-progress --dr-profile off --limit-n 0.5 \
+  --gait cat-smooth --continue-on-contact --reward-profile stable-progress --dr-profile off --limit-n 0.5 \
   --device "${DEVICE:-cuda:0}" --num-envs "${NUM_ENVS:-512}" --rollout 40 \
   --seconds "$1" --budget "$1" --out "$out" "${init[@]}"

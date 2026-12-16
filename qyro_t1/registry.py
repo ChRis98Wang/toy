@@ -31,10 +31,14 @@ TASK = dict(seed=7, toys=112, **gait_settings("trot"))
 KD = 0.5
 
 
-def resolve_gait(requested, checkpoints):
+def resolve_gait(requested, checkpoints, *, continuing=False, training=False):
     """All lanes in a registered task share a single reference trajectory."""
     if not checkpoints:
-        return requested or "trot"
+        if training and requested in (None, "cat"):
+            if requested == "cat":
+                print("Fresh --gait cat runs use cat-smooth (9x9). Old checkpoints retain their original gait.")
+            return "cat-smooth"
+        return requested or ("cat-smooth" if continuing else "trot")
     name = requested or checkpoints[0]["task"].get("gait", "trot")
     expected = gait_key(gait_settings(name))
     for ck in checkpoints:

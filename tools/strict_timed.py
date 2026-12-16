@@ -68,7 +68,7 @@ def init_from(agent, legs, ck):
 def train(args, pub, ck, deadline):
     device = args.device
     check_checkpoint(ck, args.dr_profile)
-    gait = resolve_gait(args.gait, [ck] if ck else [])
+    gait = resolve_gait(args.gait, [ck] if ck else [], continuing=args.continue_on_contact, training=True)
     if args.continue_on_contact and gait not in ("cat", "cat-smooth"):
         raise ValueError("Continuing training on this branch requires --gait cat or cat-smooth")
     torch.set_num_threads(2)
@@ -197,6 +197,7 @@ def train(args, pub, ck, deadline):
             teacher_weight=agent.teacher_weight,
             dr_profile=args.dr_profile,
             gait=gait,
+            actor_input_dim=agent.policy.net[0].in_features,
             reward_profile=legs.task.reward_profile,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
@@ -268,7 +269,7 @@ def main():
     parser.add_argument("--success-episodes", type=int,
                         help="Start-line episodes per strict layout (default: max(128, 2 * num_envs))")
     parser.add_argument("--sync-seconds", type=int, default=300)
-    parser.add_argument("--gait", choices=GAITS, help="Use cat for continuing training, otherwise infer on resume or default to trot")
+    parser.add_argument("--gait", choices=GAITS, help="Fresh cat training defaults to cat-smooth (9x9). Evaluation and resume infer the checkpoint gait.")
     parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
@@ -281,8 +282,6 @@ def main():
     if args.continue_on_contact:
         if args.gait == "trot" or args.reward_profile != DEFAULT_REWARD:
             parser.error("--continue-on-contact training requires cat or cat-smooth and --reward-profile stable-progress")
-        if args.gait is None and not args.resume:
-            args.gait = "cat"
     if (
         not 0 < args.seconds <= args.budget <= 86400
         or min(args.num_envs, args.rollout, args.block_seconds, args.sync_seconds) < 1

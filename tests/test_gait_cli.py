@@ -27,6 +27,25 @@ def test_registered_gait_compatibility():
             resolve_gait(request, checkpoints)
 
 
+def test_fresh_strict_and_continuing_cat_commands_use_precision():
+    for continuing in (False, True):
+        for name in (None, "cat", "cat-smooth"):
+            assert resolve_gait(name, [], continuing=continuing, training=True) == "cat-smooth"
+        ck = dict(task=gait_settings("cat"), wheel_kd=KD)
+        assert resolve_gait(None, [ck], continuing=continuing, training=True) == "cat"
+    assert resolve_gait("trot", [], training=True) == "trot"
+
+
+def test_contact_course_defaults_to_dense_cat_but_preserves_checkpoint_gaits():
+    assert resolve_gait(None, [], continuing=True) == "cat-smooth"
+    for name in ("cat", "cat-smooth", "trot"):
+        ck = dict(task=gait_settings(name), wheel_kd=KD)
+        assert resolve_gait(name, [], continuing=True) == name
+        assert resolve_gait(None, [ck], continuing=True) == name
+    with pytest.raises(ValueError, match="gait"):
+        resolve_gait("cat-smooth", [dict(task=gait_settings("cat"), wheel_kd=KD)], continuing=True)
+
+
 def test_play_infers_gait_and_only_reference_can_override(monkeypatch):
     ck = dict(task=dict(seed=42, toys=16, **gait_settings("cat")))
     monkeypatch.setattr(sim_play, "load", lambda _: ck)

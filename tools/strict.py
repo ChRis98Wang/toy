@@ -52,7 +52,7 @@ def train(args):
             raise ValueError("Resume requires the same --limit-n for contact scoring")
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
-    gait = resolve_gait(args.gait, [ck] if ck else [])
+    gait = resolve_gait(args.gait, [ck] if ck else [], continuing=continuing, training=True)
     if continuing and gait not in ("cat", "cat-smooth"):
         raise ValueError("--continue-on-contact training requires --gait cat or cat-smooth")
     cfg = env_cfg(
@@ -79,7 +79,7 @@ def evaluate(args, seed, seed_index=0):
     # Pair both start phases at the same starting line for every controller.
     continuing = getattr(args, "continue_on_contact", False)
     checkpoints = [load(path) for path in args.checkpoint]
-    gait = resolve_gait(getattr(args, "gait", None), checkpoints)
+    gait = resolve_gait(getattr(args, "gait", None), checkpoints, continuing=continuing)
     cfg = env_cfg(
         play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile,
         gait=gait, continue_on_contact=continuing,
@@ -369,7 +369,7 @@ def main():
     training = modes.add_parser("train")
     testing = modes.add_parser("eval")
     for mode in (training, testing):
-        mode.add_argument("--gait", choices=GAITS, help="Default to the checkpoint gait, otherwise trot")
+        mode.add_argument("--gait", choices=GAITS, help="Fresh cat training defaults to cat-smooth (9x9). Evaluation and resume infer the checkpoint gait.")
         mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=DEFAULT_REWARD)
         mode.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
         mode.add_argument(
