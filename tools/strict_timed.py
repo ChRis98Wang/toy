@@ -33,7 +33,7 @@ class GuidedLearner(Learner):
         state, phase = batch["s"], batch["phase"]
         with torch.no_grad():
             obs = self.task.proprio(state, batch["prev_action"], phase)
-            scans = self._scan(state, obs)
+            scans = self._scan(state, obs, batch.get("held"))
         error = (self.policy(obs, scans) - batch["teacher"]).square().mean(-1)
         valid = batch["teacher_valid"]
         mse = (error * valid).sum() / valid.sum().clamp_min(1)
@@ -56,11 +56,11 @@ def init_from(agent, legs, ck):
     task = ck["task"]
     if (
         ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
-        or task.get("gait", "trot") != "cat"
+        or task.get("gait", "trot") not in ("cat", "cat-smooth")
         or gait_key(task) != gait_key(legs.settings)
-        or ck["learner"]["policy"]["extra_norm.mean"].numel() != 116
+        or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
-        raise ValueError("--init-from requires the 170D T1 cat policy and matching gait and damping")
+        raise ValueError("--init-from requires a T1 cat policy and matching gait and damping")
     for key in ("policy", "wm", "fpm"):
         agent.models[key].load_state_dict(ck["learner"][key])
 
@@ -69,8 +69,8 @@ def train(args, pub, ck, deadline):
     device = args.device
     check_checkpoint(ck, args.dr_profile)
     gait = resolve_gait(args.gait, [ck] if ck else [])
-    if args.continue_on_contact and gait != "cat":
-        raise ValueError("Continuing training on this branch requires --gait cat")
+    if args.continue_on_contact and gait not in ("cat", "cat-smooth"):
+        raise ValueError("Continuing training on this branch requires --gait cat or cat-smooth")
     torch.set_num_threads(2)
     torch.manual_seed(7)
     source, runner = source_hash(), digest(args.continue_on_contact)
@@ -155,7 +155,7 @@ def train(args, pub, ck, deadline):
         for _ in range(args.rollout):
             state = legs.state()
             guide = teacher.act(state, legs.phase)
-            action = agent.act(state, legs.prev, legs.phase)
+            action = agent.act(state, legs.prev, legs.phase, legs.held)
             env.step(action + 0.05 * torch.randn_like(action))
             rows.append(dict(legs.transition, teacher=guide, teacher_valid=~teacher.blocked.any(-1)))
             infos.append(legs.info)
@@ -164,6 +164,7 @@ def train(args, pub, ck, deadline):
             teacher.offset.masked_fill_(reset[..., None], 0)
             teacher.last.masked_fill_(reset, True)
             teacher.blocked.masked_fill_(reset, False)
+            teacher.raise_by.masked_fill_(reset, 0.)
             teacher.target_xy.masked_fill_(reset[..., None], float("nan"))
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
@@ -279,8 +280,9 @@ def main():
         parser.error("--init-from requires --continue-on-contact")
     if args.continue_on_contact:
         if args.gait == "trot" or args.reward_profile != DEFAULT_REWARD:
-            parser.error("--continue-on-contact training requires --gait cat --reward-profile stable-progress")
-        args.gait = "cat"
+            parser.error("--continue-on-contact training requires cat or cat-smooth and --reward-profile stable-progress")
+        if args.gait is None and not args.resume:
+            args.gait = "cat"
     if (
         not 0 < args.seconds <= args.budget <= 86400
         or min(args.num_envs, args.rollout, args.block_seconds, args.sync_seconds) < 1

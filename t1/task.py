@@ -9,8 +9,9 @@ from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
-from .gait import Cat, Trot
+from .gait import Cat, SmoothCat, Trot
 from .sim import DT
+from .precision import LandingClearance
 
 
 DEFAULT_REWARD = "stable-progress"
@@ -83,9 +84,11 @@ class Task:
         self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
-        if gait not in ("trot", "cat"):
+        gaits = {"trot": Trot, "cat": Cat, "cat-smooth": SmoothCat}
+        self.smooth = gait == "cat-smooth"
+        if gait not in gaits:
             raise ValueError(f"Unknown gait: {gait}")
-        self.gait = (Cat if gait == "cat" else Trot)(device, frequency, duty, speed, lift)
+        self.gait = gaits[gait](device, frequency, duty, speed, lift)
         self.hm, self.field = fields(self.toys, device)
         # Keep normal ground support out of the swing-path proximity cost.
         # Height samples are a proxy only. Strict termination still uses MuJoCo forces.
@@ -108,12 +111,13 @@ class Task:
             self.joint_mask[i + 8, j : j + 2] = 1
         self.home = torch.tensor(robot.QPOS0[7:], device=device, dtype=torch.float32)
         self.scale = torch.tensor([0.20, 0.28, 0.32] * 4, device=device)
-        self.patch = self.features._rect((-0.1, 0.1, 5), (-0.1, 0.1, 5), device)
+        side = 9 if self.smooth else 5
+        self.patch = self.features._rect((-0.1, 0.1, side), (-0.1, 0.1, side), device)
         self.nominal = torch.tensor(
             [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
         )
         self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
-        if gait == "cat":
+        if isinstance(self.gait, Cat):
             # Each leg lands at a different point in the lateral weight shift.
             # Use that leg's FK once so guidance and reward share the same origin.
             phase = self.gait.touchdown_phases()
@@ -128,6 +132,8 @@ class Task:
         self.footprint[2:, :, 1] *= 0.6
         # Candidate safety is precomputed once for this static heightmap.
         self.candidates = self.features._rect((-0.09, 0.09, 7), (-0.075, 0.075, 7), device)
+
+        self.landing_clearance = LandingClearance(self) if self.smooth else None
 
     def advance(self, phase):
         return (phase + DT * self.gait.hz) % 1.0
@@ -190,7 +196,7 @@ class Task:
         )
 
     def scan(self, S, offsets):
-        # 4 x 5 x 5 yaw-aligned FPM scans, as in tgi_anymal/mdp/interface.py.
+        # Four yaw-aligned FPM scans, as in tgi_anymal/mdp/interface.py.
         p, R = S[:2]
         xy = self.feet(S)[..., :2] + offsets
         pts = xy.unsqueeze(-2) + (self.patch @ yaw_mat(R)[..., :2, :2].transpose(-1, -2)).unsqueeze(-3)
@@ -198,18 +204,50 @@ class Task:
         return (p[..., 2, None, None] - h - 0.4).clamp(-1.0, 1.0).flatten(-2)
 
     @torch.no_grad()
-    def safe_target(self, p, R):
+    def safe_target(self, p, R, lead=None):
         rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
         nominal = p[..., None, :2] + self.nominal @ rot
+        if lead is not None:
+            nominal = nominal + lead[..., None] * rot[..., None, 0, :]
         candidates = nominal.unsqueeze(-2) + (self.candidates @ rot).unsqueeze(-3)
         # Choose near the nominal reach, strongly preferring flat free space.
         score = self.hm.query_support(candidates) - 28 * self.candidates.square().sum(-1)
+        if self.smooth and self.landing_clearance.field is not None:
+            # Prefer a margin around a legal target, including both ends of a rear wheel.
+            clearance = self.landing_clearance.field.query(candidates)
+            rear = candidates[..., 2:, :, :]
+            along = 0.055 * rot[..., None, None, 0, :]
+            rim = torch.minimum(self.landing_clearance.field.query(rear + along), self.landing_clearance.field.query(rear - along))
+            clearance[..., 2:, :] = torch.minimum(clearance[..., 2:, :], rim)
+            score = score - 1.5 * ((0.036 - clearance) / 0.036).clamp(0., 1.)
         legal = ~self.toy_footprint.contains(candidates)
         valid = legal.any(-1)
         i = score.masked_fill(~legal, -torch.inf).argmax(-1, keepdim=True)
         selected = candidates.gather(-2, i[..., None].expand(*i.shape, 2)).squeeze(-2)
         # NaN is deliberately invalid, not an arbitrary candidate or world origin.
         return selected.masked_fill(~valid[..., None], float("nan")), valid
+
+    def aim(self, p, R, phase, held=None):
+        """World XY and validity. Keep one choice through swing and the touchdown lag."""
+        u = self.gait._leg_phase(self.advance(phase))
+        swing = 1.0 - self.gait.duty
+        remaining = (swing - u).clamp_min(0.)
+        fresh = u < self.gait.hz * DT
+        lead = torch.where(fresh, swing, remaining) * (self.gait.speed / self.gait.hz)
+        target, valid = self.safe_target(p, R, lead)
+        # The candidate index is discrete. Recover its local coordinates
+        # without gradients, then keep the derivative of the lift-off pose.
+        heading = yaw_mat(R)[..., :2, :2]
+        with torch.no_grad():
+            offset = torch.where(valid[..., None], target - p[..., None, :2], 0.) @ heading
+        target = p[..., None, :2] + offset @ heading.transpose(-1, -2)
+        # A negative flag is a blocked swing. Zero means no previous target.
+        flag = torch.where(valid, 1., -1.)
+        plan = torch.cat((target.nan_to_num(), flag.unsqueeze(-1)), -1)
+        if held is not None:
+            keep = ~fresh & (u < swing + 0.08 * self.gait.hz) & (held[..., 2] != 0)
+            plan = torch.where(keep[..., None], held, plan)
+        return plan
 
     def path_clearance(self, S, S1, *, sweep=False):
         """Minimum approximate toy clearance over the midpoint and end of one step."""
@@ -227,7 +265,7 @@ class Task:
             return fp, gap[..., :18].amin(dim=(-2, -1)), probes
         return fp, gap.amin(dim=(-2, -1))
 
-    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None, sweep=False):
+    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None, sweep=False, held=None):
         p, R, v, w, q, qd = S1
         stable = self.reward_profile == DEFAULT_REWARD
         if sweep and (not stable or self.toy_field is None):
@@ -249,7 +287,11 @@ class Task:
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
         support = self.hm.query_support(footprint).mean(-1)
         maxh = self.hm.query(footprint).amax(-1)
-        safe_xy, target_valid = self.safe_target(p, R)
+        if self.smooth:
+            plan = self.aim(S[0], S[1], phase, held)
+            safe_xy, target_valid = plan[..., :2], plan[..., 2] > 0
+        else:
+            safe_xy, target_valid = self.safe_target(p, R)
         safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
         error = (foot_xy - safe_xy).norm(dim=-1)
         next_phase = self.advance(phase)
@@ -257,6 +299,10 @@ class Task:
         c = next_contact.float()
         td = (contact < 0.5) & (c >= 0.5)
         hit = maxh > 0.006
+        if self.smooth:
+            margin = self.landing_clearance.gap(fp, R)
+            overlap = margin <= 0.
+            hit = hit | overlap
         bad = (td & (hit | (support < 0.35))).any(-1)
         # The event gates BPTT. The soft losses also apply between discrete events.
         sync = 1.0 - (c - stance.float()).abs().mean(-1)
@@ -276,6 +322,8 @@ class Task:
             progress = 2.0 * dx
             clock_reward = 0.9 * sync
             rising = (1 - contact.float()) * c
+            if self.smooth:
+                _, landing = self.gait.contact_clock(next_phase)
         else:
             failed = fall | outside
             if external_failure is not None:
@@ -287,6 +335,9 @@ class Task:
             # Constant partial load in the WM is not a series of new touchdowns.
             rising = (c - contact.float()).relu()
             quality = torch.where(quality > 0, quality * landing, quality)
+        if self.smooth:
+            # A close match to the centre target cannot make a wheel-edge hit good.
+            quality = torch.where(overlap, quality.clamp_max(0.), quality)
         touchdown = (rising * quality).sum(-1)
         risk = (c * (1.0 - support)).mean(-1)
         motion = torch.exp(
@@ -309,6 +360,27 @@ class Task:
             + survival
             + progress
         )
+        diagnostics = {}
+        if self.smooth:
+            before = self.feet(S)
+            foot_cost = self.landing_clearance.cost(margin, contact, c)
+            # Only penalise translation of loaded forefeet. The rear wheels roll.
+            velocity = (fp - before) / DT
+            sustained = contact[..., :2].float() * c[..., :2]
+            speed = velocity[..., :2, :2].norm(dim=-1)
+            slip = (sustained * speed).sum(-1) / sustained.sum(-1).clamp_min(1.)
+            # Track the locked point at load onset and during settling. No XY
+            # penalty for an unloaded leg passing over a toy during swing.
+            tracking = torch.sqrt(error.square() + 0.005**2) - 0.005
+            settling = landing.square() * c
+            placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
+            impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
+            reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
+            reward = reward - 0.15 * (action - prev).square().mean(-1)
+            diagnostics = dict(
+                landing_plan=plan, landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
+                landing_overlap=overlap & td,
+            )
         if self.reward_profile != "legacy":
             reward = reward + launch_stability_delta(S[0], p, R, w, motion)
         goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
@@ -333,6 +405,7 @@ class Task:
                 survival_reward=survival,
                 progress_reward=progress,
                 support=support,
+                **diagnostics,
                 **({"probe_gaps": probes} if sweep else {}),
             ),
         )

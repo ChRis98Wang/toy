@@ -1,5 +1,58 @@
 # T1 四拍猫步实验
 
+## 精准落地实验 cat-smooth
+
+在 `experiment/cat-precision` 分支运行。原来的 `tools/contact_course.sh` 仍启动旧猫步。新入口 `tools/precision_course.sh` 使用新的 394 维 Actor，需从头训练。旧的 170 维权重可用原步态评估，不能直接续训到新步态。继续行走课程的升降级条件和碰撞统计不变。BPTT 固定 32 步，WM 窗口 8 步，训练时每批 2048 条想象轨迹。
+
+- 每只脚以 FPM 预测点为中心，观察 20 cm × 20 cm 的 9×9 高程，点距 2.5 cm。FPM 预测落在哪里，目标点则经过玩具几何硬筛。起摆后将选中的目标锁在世界坐标中，保留到计划落地后 80 ms。离散候选索引不求导，起摆位姿对该点的影响可求导。
+- 四拍顺序不变，周期频率 0.86 Hz。平地抬脚指令 85 mm，遇到障碍可额外抬高最多 45 mm。允许摆腿从玩具正上方经过，老师沿起落点之间的直线检查高度。原有三维近碰和实际接触代价继续生效。
+- 每个控制步只在末端位置计算足底到玩具边缘的水平间隙。前脚半径按 22 mm，后轮用沿航向的五个采样点近似。距离场网格为 1 cm，期望间隙为 12 mm。每脚代价为 `[max(c_new - c_old, 0) + 0.10 × c_new] × softplus((0.012 - gap_m) / 0.014)`。仿真用五个子步平均竖向力大于 2 N 的承重标记，未承重时该项为零。想象用 WM 接触概率，忽略概率下限噪声。落地重叠不发正落足奖励。控制器还约束落点误差、着地竖向速度及连续承重的前脚水平滑动，后轮可滚动。
+
+### 手动启动
+
+在已有合规模型和 Python 环境的 Toy 仓库根目录，首次创建实验工作树时执行以下命令。
+
+```bash
+ROOT=$(pwd -P)
+git fetch origin experiment/cat-precision
+git worktree add --detach ../toy-cat-precision FETCH_HEAD
+cd ../toy-cat-precision
+mkdir -p assets
+ln -s "$ROOT/assets/t1.xml" assets/t1.xml
+ln -s "$ROOT/.venv" .venv
+```
+
+先小规模验证，再由操作者确定正式训练的预算秒数。每次启动写入独立目录，终端会打印路径。
+
+```bash
+DEVICE=cpu NUM_ENVS=8 bash tools/precision_course.sh 5
+read -r -p '正式训练预算秒数（1 至 86400） ' BUDGET
+bash tools/precision_course.sh "$BUDGET"
+```
+
+### 评估和反传检查
+
+先设定 OUT 为本次新训练打印的目录。下方评估使用独立输出目录。
+
+```bash
+read -r -p '训练输出目录 ' OUT
+EVAL=$(mktemp -d "$OUT/check-XXXXXXXX")
+.venv/bin/python -m tools.strict eval --device cpu --toys 16 --seeds 101 102 108 \
+  --steps 900 --limit-n 0.5 --continue-on-contact --checkpoint "$OUT/latest.pt" \
+  --no-trace --output "$EVAL/field.jsonl"
+.venv/bin/python -m pytest -q tests/test_cat_bptt.py tests/test_precise_gait.py
+.venv/bin/python -m tools.strict eval --device cpu --gait cat-smooth --toys 0 \
+  --steps 900 --seeds 101 --continue-on-contact --output "$EVAL/flat.jsonl"
+.venv/bin/python -m tools.check_cat_bptt "$OUT/latest.pt" \
+  --trace "$EVAL/flat-traces/toy-000-000-seed-101-lane-000.npz"
+```
+
+训练中同时查看 `field_precise_1cm_rate`、`field_landing_overlap_rate`、`field_toy_rate` 和 `stance_slip_mps`。评估汇总中前两项对应 `precision_1cm_rate`、`landing_overlap_rate`。三项比例都以玩具区实际落地足次为分母，分别衡量安全且误差不超过 1 cm、落地轮廓几何重叠、落地控制步内该足实测碰玩具。全回合另外看无碰撞到达率、碰撞次数和峰值力，避免遗漏摆腿、小腿和机身擦碰。
+
+单元测试只留下第 32 步的坏落地代价，比较自动求导与中心差分，另在第 16 步注入坏落地或终止，检查后续代价的梯度是否截断。权重探针把 32 个空场参考姿态平移到玩具边缘，保留实际 WM 输出和事件门控，分别检查末步落地及承重代价到早期动作和 Actor 的梯度。探针验证梯度路径，任务表现需用独立回合评估。
+
+## 原四拍猫步 cat
+
 [猫步碰撞后继续行走课程](CONTACT_COURSE.md) 由 `bash tools/contact_course.sh 预算秒数` 启动。脚本选择四拍猫步，按整回合的到达率、碰撞次数和峰值力升降难度。下文的原有 strict 命令仍会在首次超限接触时结束回合。
 
 本分支在严格仿真入口增加 `--gait cat`。原有 strict 训练省略这个参数时仍使用 `trot`。保留原来的直行终点、0.20 m/s 固定速度指令、`stable-progress` 奖励权重、落足点硬筛、五个物理子步和 0.5 N 玩具碰撞终止。起跑相位为 0 和 0.5。没有引入转向任务或速度规划器。

@@ -76,6 +76,7 @@ class LegAction(ActionTerm):
         self.action = self.prev.clone()
         self.contact = torch.ones(self.n, 4, device=self.device)
         self.phase = torch.zeros(self.n, device=self.device)
+        self.held = self.phase.new_zeros(self.n, 4, 3) if self.task.smooth else None
         self.external_block = torch.zeros(self.n, dtype=torch.bool, device=self.device)
 
     @property
@@ -88,6 +89,8 @@ class LegAction(ActionTerm):
             ids = torch.arange(self.n, device=self.device)[ids]
         if self.episodes is not None:
             self.episodes.reset(ids)
+        if self.held is not None:
+            self.held[ids] = 0.
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
         self.prev[ids] = self.action[ids] = 0
@@ -107,11 +110,11 @@ class LegAction(ActionTerm):
     def actor_obs(self):
         state = self.state()
         obs = self.task.proprio(state, self.prev, self.phase)
-        return torch.cat((obs, self.agent._scan(state, obs)), -1)
+        return torch.cat((obs, self.agent._scan(state, obs, self.held)), -1)
 
     @torch.no_grad()
     def critic_obs(self):
-        return self.agent._critic_features(self.state(), self.prev, self.phase, self.contact)
+        return self.agent._critic_features(self.state(), self.prev, self.phase, self.contact, held=self.held)
 
     def process_actions(self, actions):
         self.before = self.state()
@@ -171,7 +174,7 @@ class LegAction(ActionTerm):
         failed = self.target_blocked | collision
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
-            external_failure=failed,
+            external_failure=failed, held=self.held,
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -217,5 +220,8 @@ class LegAction(ActionTerm):
             reward=reward,
             done=done | timeout,
         )
+        if self.held is not None:
+            self.transition.update(held=self.held, next_held=self.info["landing_plan"])
+            self.held = self.info["landing_plan"].clone()
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()
         return end

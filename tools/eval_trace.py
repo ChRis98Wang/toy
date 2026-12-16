@@ -1,5 +1,7 @@
 """Read-only instrumentation of Toy strict evaluation's solver steps and controller inputs."""
 
+from math import isqrt
+
 import numpy as np
 import torch
 import warp as wp
@@ -95,12 +97,13 @@ class EvalPhysics:
         if self.frames is None:
             return
         pair = self.by_pair[first_lane] = {}
+        heights = len(robot.LEGS) * len(self.legs.task.patch)
 
         def actor(_module, inputs):
             extra = inputs[1]
-            self._record(pair, actor_proprio=inputs[0], actor_terrain=extra[..., :100])
-            if extra.shape[-1] == 116:
-                self._record(pair, actor_foothold_xy_m=extra[..., 100:108], actor_safe_delta_m=extra[..., 108:])
+            self._record(pair, actor_proprio=inputs[0], actor_terrain=extra[..., :heights])
+            if extra.shape[-1] == heights + 16:
+                self._record(pair, actor_foothold_xy_m=extra[..., -16:-8], actor_safe_delta_m=extra[..., -8:])
 
         def mlp(_module, inputs):
             self._record(pair, actor_input_normalized=inputs[0])
@@ -284,6 +287,8 @@ class EvalPhysics:
             FORCE_LIMIT_TOL,
         )
 
+        side = isqrt(len(self.legs.task.patch))
+        extra = "concat(terrain, foothold_xy, safe_delta)" if "actor_foothold_xy_m" in data else "terrain"
         with path.open("xb") as file:
             np.savez_compressed(
                 file,
@@ -314,11 +319,11 @@ class EvalPhysics:
                 ),
                 obs_proprio_field_widths=(3, 3, 3, 14, 14, 12, 2, 3),
                 obs_terrain_layout=(
-                    "4 x 5 x 5 samples at yaw-local FPM offsets from foot positions, "
+                    f"4 x {side} x {side} samples at yaw-local FPM offsets from foot positions, "
                     "clamp(root_z - terrain_z - 0.4, -1, 1), m"
                 ),
                 obs_terrain_patch_xy_m=self.legs.task.patch.cpu().numpy(),
-                obs_normalization="actor_input_normalized = concat(obs_norm(proprio), extra_norm(terrain))",
+                obs_normalization=f"actor_input_normalized = concat(obs_norm(proprio), extra_norm({extra}))",
                 projected_gravity=-rotation[:, 2, :],
                 joint_names=robot.ACTUATED_JOINT_NAMES,
                 cmd_t=times,
