@@ -54,7 +54,11 @@ class TestTask(unittest.TestCase):
     def test_physics_update(self):
         torch.manual_seed(7)
         env = Simulator(self.task, 4, "cpu", mixed_start=True)
-        learner = Learner(self.task, "cpu", hidden=32, horizon=2)
+        with self.assertRaises(ValueError):
+            Learner(self.task, "cpu", hidden=32, horizon=2)
+        learner = Learner(self.task, "cpu", hidden=32)
+        self.assertEqual((learner.horizon, learner.wm_window, learner.policy_batch), (32, 8, 2048))
+        learner.policy_batch = 16
         before = {k: [p.detach().clone() for p in v.parameters()] for k, v in learner.models.items()}
         rows, infos = [], []
         for _ in range(40):

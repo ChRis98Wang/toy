@@ -109,6 +109,9 @@ def evaluate(args, seed, seed_index=0):
         live = torch.ones(n, dtype=torch.bool, device=args.device)
         landings = torch.zeros(n, dtype=torch.long, device=args.device)
         precise = torch.zeros_like(landings)
+        precise_cm = torch.zeros_like(landings)
+        overlaps = torch.zeros_like(landings)
+        toy_landings = torch.zeros_like(landings)
         # Count loaded legs from solver forces, independently of the commanded clock.
         support_steps = landings.new_zeros((n, 5))
         swing_samples = torch.zeros_like(landings)
@@ -118,7 +121,7 @@ def evaluate(args, seed, seed_index=0):
             state = legs.state()
             for j, agent in enumerate(agents, start=1):
                 sl = slice(2 * j, 2 * j + 2)
-                action[sl] = agent.act(tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl])
+                action[sl] = agent.act(tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl], legs.held[sl])
             for j, (mode, controller) in enumerate(guided.items(), start=1 + len(agents)):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = controller.act(
@@ -148,7 +151,11 @@ def evaluate(args, seed, seed_index=0):
             x = legs.task.feet(b["next_s"])[..., 0]
             td = info["touchdown"] & (x >= 0.30) & (x <= 2.90)
             landings += td.sum(-1)
-            precise += (td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"] & (info["error"] <= 0.05)).sum(-1)
+            safe = td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"]
+            precise += (safe & (info["error"] <= 0.05)).sum(-1)
+            precise_cm += (safe & (info["error"] <= 0.01)).sum(-1)
+            overlaps += (info["landing_overlap"] & td).sum(-1)
+            toy_landings += (info["foot_toy"] & td).sum(-1)
             for i in stop.nonzero(as_tuple=True)[0].tolist():
                 body = int(info["first_toy_body"][i])
                 substep = int(info["first_toy_substep"][i])
@@ -189,6 +196,9 @@ def evaluate(args, seed, seed_index=0):
                     x_m=float(b["next_s"][0][i, 0]),
                     field_landings=int(landings[i]),
                     precise=int(precise[i]),
+                    precise_1cm=int(precise_cm[i]),
+                    landing_overlaps=int(overlaps[i]),
+                    toy_landings=int(toy_landings[i]),
                     first_body=BODIES[body] if body >= 0 else None,
                     contact_leg=contact_leg,
                     clock_stance=support,
@@ -255,7 +265,15 @@ def _summary_groups(rows):
             # Strict evaluation starts every base at X=0. Pool all terminal X
             # displacements over total time rather than averaging episode speeds.
             elapsed = DT * sum(r["steps"] for r in group) if all("steps" in r for r in group) else None
+            extra = {}
+            if "precise_1cm" in first:
+                extra.update(
+                    precision_1cm_rate=sum(r["precise_1cm"] for r in group) / landings if landings else None,
+                    landing_overlap_rate=sum(r["landing_overlaps"] for r in group) / landings if landings else None,
+                    field_toy_rate=sum(r["toy_landings"] for r in group) / landings if landings else None,
+                )
             yield dict(
+                **extra,
                 toys=toys,
                 controller_index=index,
                 controller=first["controller"],

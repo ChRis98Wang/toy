@@ -57,7 +57,7 @@ def main():
             window.cam.elevation = -26
         for _ in range(opts.steps):
             tic = time.monotonic()
-            a = env.prev * 0 if opts.reference else learner.act(env.state(), env.prev, env.phase)
+            a = env.prev * 0 if opts.reference else learner.act(env.state(), env.prev, env.phase, env.held)
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)

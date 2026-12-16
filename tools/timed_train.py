@@ -125,7 +125,7 @@ def train(args, publisher, ck, deadline):
             group["lr"] = actor_lr
         rows, infos = [], []
         for _ in range(args.rollout):
-            action = agent.act(env.state(), env.prev, env.phase)
+            action = agent.act(env.state(), env.prev, env.phase, env.held)
             row, info = env.step(action + .075 * torch.randn_like(action))
             rows.append(row)
             infos.append(info)
@@ -174,7 +174,7 @@ def main():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--num-envs", type=int, default=64)
     p.add_argument("--rollout", type=int, default=40)
-    p.add_argument("--horizon", type=int, default=4)
+    p.add_argument("--horizon", type=int, choices=(32,), default=32)
     p.add_argument("--sync-seconds", type=int, default=300)
     p.add_argument("--block-seconds", type=int, default=600)
     args = p.parse_args()

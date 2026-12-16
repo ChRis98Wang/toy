@@ -103,7 +103,10 @@ class Trot:
     def joint_targets(self, phase, wave, progress, delta=None, clearance=False):
         dx = self.x + (progress - 0.5) * self.stride
         # The cat preset already includes most of the clearance in its reference.
-        extra = self.extra_lift * wave.sqrt() if clearance else 0.0
+        if isinstance(clearance, bool):
+            extra = self.extra_lift * wave.sqrt() if clearance else 0.0
+        else:
+            extra = clearance * wave
         dz = self.z - self.lift * wave - extra
         dy = self._lateral(phase, dz)
         if delta is not None:

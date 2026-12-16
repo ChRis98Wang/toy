@@ -28,8 +28,8 @@ class TgiRunner:
         from t1.train import load
 
         ck = load(path)
-        if ck["wheel_kd"] != self.legs.kd or ck["hidden"] != 128:
-            raise ValueError("Registered task requires kd=0.5 and 128 hidden units")
+        if ck["wheel_kd"] != self.legs.kd or ck["hidden"] not in (128, 1024):
+            raise ValueError("Registered task requires kd=0.5 and a supported world model width")
         if gait_key(ck["task"]) != gait_key(self.legs.settings):
             raise ValueError("Incompatible checkpoint gait settings")
         self.agent.load_state_dict(ck["learner"])
@@ -64,7 +64,7 @@ class TgiRunner:
             begin = time.monotonic()
             rows, infos = [], []
             for _ in range(self.cfg["num_steps_per_env"]):
-                action = self.agent.act(term.state(), term.prev, term.phase)
+                action = self.agent.act(term.state(), term.prev, term.phase, term.held)
                 self.env.step(action + 0.075 * torch.randn_like(action))
                 rows.append(term.transition)
                 infos.append(term.info)
@@ -106,7 +106,7 @@ class TgiRunner:
                         task=term.settings,
                         toy_limit_n=term.cfg.limit_n,
                         learner=self.agent.state_dict(),
-                        hidden=128,
+                        hidden=1024,
                         iteration=self.iteration,
                         wheel_kd=term.kd,
                         rng=torch.get_rng_state(),

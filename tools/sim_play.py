@@ -62,7 +62,7 @@ def options(argv=None):
         type=int,
         metavar="N",
         default=0,
-        help="Print FPM, 54 observations, 4x5x5 scans and model vs solver every N steps",
+        help="Print FPM, 54 observations, four foot scans and model vs solver every N steps",
     )
     p.add_argument("--steps", type=int, default=900, help="Maximum control steps per episode")
     p.add_argument("--paused", action="store_true", help="Start paused to inspect the scene")
@@ -70,7 +70,7 @@ def options(argv=None):
         "--waypoint", action=argparse.BooleanOptionalAction, default=True,
         help="Show the goal gate, bearing and remaining distance (W toggles)",
     )
-    p.add_argument("--marks", action="store_true", help="Show nominal targets and latest landings")
+    p.add_argument("--marks", action="store_true", help="Show locked targets and latest landings")
     p.add_argument("--once", action="store_true", help="Exit after one episode instead of looping")
     p.add_argument(
         "--speed", type=float, default=1.0, help="Playback rate, e.g. 0.5 for slow motion"
@@ -152,9 +152,8 @@ def dot(scene, pos, radius, color):
     scene.ngeom += 1
 
 
-def markers(scene, task, state, last):
-    targets, valid = task.safe_target(state[0], state[1])
-    targets = targets[0, valid[0]]
+def markers(scene, plan, last):
+    targets = plan[0, plan[0, :, 2] > 0., :2]
     # Legal targets stand on the flat ground, not the blurred raster edge.
     for xy in targets.tolist():
         dot(scene, [*xy, 0.004], 0.018, [1.0, 1.0, 1.0, 0.92])
@@ -391,7 +390,8 @@ def run(args):
                             draw_waypoint(window.user_scn, pos, waypoint["reached"])
                         scene_layers(window.user_scn, frame, layers)
                         if marks:
-                            markers(window.user_scn, task, state, last)
+                            plan = infos[-1]["landing_plan"] if infos else task.aim(state[0], state[1], env.phase)
+                            markers(window.user_scn, plan, last)
                     if show_hud:
                         hud(
                             window,

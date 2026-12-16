@@ -1,6 +1,14 @@
 # T1 对角步奖励与摆动避障实验
 
-在 `experiment/trot-progress` 上用 `--gait trot --reward-profile trot-clearance` 开启。省略奖励参数仍使用 `stable-progress`。两组都用原 TGI 学习器、154 维 Actor 输入、相同的世界模型、FPM、Critic、事件截断和回报计算。没有碰撞概率网络。时钟保持 1.65 Hz、60% 支撑占比，固定前进指令 0.20 m/s。终点与 play 中的标记保持一致。
+在 `experiment/trot-progress` 上用 `--gait trot --reward-profile trot-clearance` 开启。省略奖励参数仍使用 `stable-progress`。两组使用相同的 394 维 Actor 输入、世界模型、FPM、Critic、事件截断和回报计算。没有碰撞概率网络。时钟保持 1.65 Hz、60% 支撑占比，固定前进指令 0.20 m/s。终点与 play 中的标记保持一致。
+
+## 精准落地与反传验证
+
+- 两个奖励配置都在 FPM 预测点周围采 9×9 个高度，间距 2.5 cm，视野仍为 20×20 cm。策略输入由 54 维本体、324 维高度、8 维预测落点和 8 维目标偏移组成。旧 154 维权重仍按 5×5 扫描评估，新训练要从头开始。
+- 两组使用相同的 Trot 落点排序。起摆时选出的落点在世界坐标中锁定到计划落地后 80 ms。离散选点保留原来的合法性硬筛，入选点对起摆位姿的梯度可以反传。
+- 允许摆腿从玩具上方通过。落地时按前脚及后轮近似轮廓到玩具的水平间隙扣分，余量目标 12 mm。每脚权重为接触量的正增量加当前接触量的 10%。仿真使用二值承重，想象使用 WM 接触概率。未承重时该项为零。另约束落点误差、前脚滑移、竖直着地速度和动作变化。三维近碰和真正擦碰仍按原规则处理。
+- BPTT 固定 32 步，WM 训练窗口 8 步，每批 2048 条想象轨迹。运行 `.venv/bin/python -m pytest -q tests/test_trot_bptt.py tests/test_trot_landing.py` 检查第 32 步落地扣分对第 1 步动作及策略参数的梯度，并用中心差分和第 16 步事件截断作对照。
+- 评估的 `precision_1cm_rate`、`landing_overlap_rate` 和 `field_toy_rate` 以玩具区落地足次为分母，分别是安全且误差不超过 1 cm 的比例、轮廓几何重叠率、落地控制步内该足实测接触玩具的比例。还要单独查看整回合无碰撞到达率。
 
 ## 奖励与老师
 
@@ -39,7 +47,7 @@ done
 
 ## 手动启动成功率课程
 
-每轮 512 × 40 个样本，保留混合起点，按[起跑线回合的无碰撞到达率](START_HERE.md#首碰终止课程如何升降级)调整密度。人工确定总预算，单位为秒，最大 86400。日志应显示 `gait=trot` 与 `reward_profile=trot-clearance`。新实验从头启动，旧的 stable-progress 权重仅用于对照评估。等预算的旧版对照只需换成 `--reward-profile stable-progress` 并更换输出目录。
+每轮 512 × 40 个样本，保留混合起点，按[起跑线回合的无碰撞到达率](START_HERE.md#首碰终止课程如何升降级)调整密度。人工确定总预算，单位为秒，最大 86400。日志应显示 `gait=trot` 与 `reward_profile=trot-clearance`。新实验从头启动，旧的 stable-progress 权重仅用于对照评估。等预算的奖励对照只需换成 `--reward-profile stable-progress` 并更换输出目录。
 
 ```bash
 read -r -p '本次课程总预算（秒） ' BUDGET
@@ -51,9 +59,21 @@ OUT="runs/trot-clearance-$(date +%Y%m%d-%H%M%S)"
 
 分段运行时，`--seconds` 填本段时长，`--budget` 保持原总预算。续训用同版 `--resume "$OUT/latest.pt"`，另设全新输出目录。升级依据训练布局上的成功率。泛化能力需另用留出布局评估。
 
+## 用实际权重验证梯度
+
+以下命令把 32 个空场参考姿态平移到玩具边缘，沿用实际世界模型的承重概率和事件截断，分离第 32 步落地与承重代价对更早动作的梯度。只用于检查计算图。若全部轨迹提前截断，本批无法验证末步反传。
+
+```bash
+PROBE=$(mktemp -d "$OUT/probe-XXXXXXXX")
+.venv/bin/python -m tools.strict eval --device cpu --gait trot --toys 0 \
+  --steps 160 --seeds 101 --output "$PROBE/flat.jsonl"
+.venv/bin/python -m tools.check_trot_bptt "$OUT/latest.pt" \
+  --trace "$PROBE/flat-traces/toy-000-000-seed-101-lane-000.npz"
+```
+
 ## 同场评估
 
-小试权重可直接按下方命令配对。正式比较时把 A 和 B 分别设为旧 Trot 和新课程权重的实际路径。固定评估奖励为 `stable-progress`，让落点精度使用同一套目标。两个起步相位自动配对。先核对 16 玩具，再看 64 玩具。
+小试权重可直接按下方命令配对。正式比较时把 A 和 B 分别设为对照组和实验组权重的实际路径。固定评估奖励为 `stable-progress`，让落点精度使用同一套目标。两个起步相位自动配对。先核对 16 玩具，再看 64 玩具。
 
 ```bash
 A="$RUN/stable-progress/latest.pt"

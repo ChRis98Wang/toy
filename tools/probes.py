@@ -1,6 +1,7 @@
 """Read-only diagnostics of the actual action and its matching mjlab transition."""
 
 from dataclasses import dataclass
+from math import isqrt
 
 import numpy as np
 import torch
@@ -30,13 +31,14 @@ class PlayTask(Task):
         self.observed = super().proprio(state, prev, phase)
         return self.observed
 
-    def scan(self, state, offsets):
-        values = super().scan(state, offsets)
+    def scan(self, state, offsets, *, legacy=False):
+        patch = self.legacy_patch if legacy else self.patch
+        values = super().scan(state, offsets, legacy=legacy)
         self.scan_values = values
         # Offsets have already been rotated from yaw-local to world XY by Learner._scan.
         xy = self.feet(state)[..., :2] + offsets
         rotation = yaw_mat(state[1])[..., :2, :2].transpose(-1, -2)
-        points = xy.unsqueeze(-2) + (self.patch @ rotation).unsqueeze(-3)
+        points = xy.unsqueeze(-2) + (patch @ rotation).unsqueeze(-3)
         self.scan_xyz = torch.cat((points, self.hm.query(points)[..., None]), -1)
         return values
 
@@ -105,10 +107,11 @@ class Frame:
     measured: np.ndarray | None = None
     measured_point: np.ndarray | None = None
     errors: np.ndarray | None = None
+    legacy: bool = False
 
     @property
     def fpm(self):
-        return None if self.xyz is None else self.xyz[:, 12]
+        return None if self.xyz is None else self.xyz[:, self.xyz.shape[1] // 2]
 
     def finish(self, env, row):
         # Match s_t,a_t to the *same* training targets as the supervised world model.
@@ -149,9 +152,10 @@ def predict(env, model, state):
         task.proprio(state, env.prev, env.phase)
         action = torch.zeros_like(env.prev)
     else:
-        action = model.act(state, env.prev, env.phase)
+        action = model.act(state, env.prev, env.phase, env.held)
         xyz = array(task.scan_xyz)
-        scan = array(task.scan_values).reshape(4, 5, 5)
+        side = isqrt(xyz.shape[1])
+        scan = array(task.scan_values).reshape(4, side, side)
     terrain, geo = task.wm_inputs(state)
     if model is not None:
         successor, _, f, prob = model.wm.step_full(
@@ -172,5 +176,6 @@ def predict(env, model, state):
         force,
         load,
         successor,
+        legacy=model is not None and model.legacy,
     )
     return action, frame

@@ -30,7 +30,7 @@ bash tools/local.sh test
 ./play.sh --headless --steps 100 --commands 5 --diagnostics 5
 ```
 
-`runs/latest.pt` 是原第 40 轮，`runs/current/latest.pt` 是原第 1168 轮。较新的训练属于另一个实验，本源码仓库不包括任何历史存档。迭代号仅在同一实验内可比。默认回放使用 112 个玩具，`--training-scene` 按存档的地形回放。空格暂停，右箭头单步，1 和 2 开关 FPM 点和四足 5×5 扫描，3 和 4 开关接触几何和力对照，方括号切换部位，O 显示 54 维本体观测。完整键位见 [README](README.md)。
+`runs/latest.pt` 是原第 40 轮，`runs/current/latest.pt` 是原第 1168 轮。较新的训练属于另一个实验，本源码仓库不包括任何历史存档。迭代号仅在同一实验内可比。默认回放使用 112 个玩具，`--training-scene` 按存档的地形回放。空格暂停，右箭头单步，1 和 2 开关 FPM 点和四足 9×9 扫描（旧权重为 5×5），3 和 4 开关接触几何和力对照，方括号切换部位，O 显示 54 维本体观测。完整键位见 [README](README.md)。
 
 ## 3　从头训练与评测
 
@@ -110,7 +110,7 @@ weights=("$OUT/legacy/latest.pt" "$OUT/launch-stability/latest.pt" "$OUT/stable-
 | 时间轴 | 主要字段 |
 | --- | --- |
 | 4 ms，物理步起点 | `imu_t`、`rpy`、`gyro`、`accel`、`projected_gravity`、`q`、`qd`、`q_cmd`、`torque`、`wheel_q_rad`、`wheel_qd_rad_s`、`contact_force_world_n` |
-| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (100)、`actor_input_normalized` (154)、`fpm_offset_local_m` |
+| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (324)、`actor_foothold_xy_m` (8)、`actor_safe_delta_m` (8)、`actor_input_normalized` (394)（旧权重保留 100 维高度和 154 维输入）、`fpm_offset_local_m` |
 | 同一控制步的指令与结果 | `command_phase`、`clock_stance`、`clock_soft_stance`、`clock_landing`、`action_requested`、`action_applied`、`contact_after`、`survival_reward`、`progress_reward`、`clock_reward`、`touchdown_reward`、`proximity_cost`、`reward` |
 
 IMU 为模拟机身原点真值。角速度为机身系 rad/s，加速度为去重力后的机身系 m/s²，关节角为 rad。参考控制器和引导器没有策略输入，读文件时检查 `policy_obs_present`。关节和接触组顺序见 NPZ 内的名称数组。记录截止在自动复位前。原始轨迹和模型保存在本地，勿提交到仓库。
