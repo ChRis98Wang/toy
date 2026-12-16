@@ -26,7 +26,7 @@ from .domain import events
 from .runner import TgiRunner
 
 # The same layout and gait must be used for the MJCF and all neural terrain queries.
-TASK = dict(seed=7, toys=112, frequency=1.65, duty=0.6, speed=0.20, lift=0.079)
+TASK = dict(seed=7, toys=112, frequency=1.65, duty=0.6, speed=0.20, lift=0.079, precision=True)
 KD = 0.5
 
 

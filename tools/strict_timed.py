@@ -32,7 +32,7 @@ class GuidedLearner(Learner):
         state, phase = batch["s"], batch["phase"]
         with torch.no_grad():
             obs = self.task.proprio(state, batch["prev_action"], phase)
-            scans = self._scan(state, obs)
+            scans = self._scan(state, obs, batch.get("held"))
         error = (self.policy(obs, scans) - batch["teacher"]).square().mean(-1)
         valid = batch["teacher_valid"]
         mse = (error * valid).sum() / valid.sum().clamp_min(1)
@@ -57,9 +57,9 @@ def init_from(agent, legs, ck):
         ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
         or task.get("gait", "trot") != "trot"
         or any(task[k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty"))
-        or ck["learner"]["policy"]["extra_norm.mean"].numel() != 116
+        or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
-        raise ValueError("--init-from requires the 170D T1 trot policy and matching gait and damping")
+        raise ValueError("--init-from requires a matching 394D T1 trot policy and matching gait and damping")
     for key in ("policy", "wm", "fpm"):
         agent.models[key].load_state_dict(ck["learner"][key])
 
@@ -150,7 +150,7 @@ def train(args, pub, ck, deadline):
         for _ in range(args.rollout):
             state = legs.state()
             guide = teacher.act(state, legs.phase)
-            action = agent.act(state, legs.prev, legs.phase)
+            action = agent.act(state, legs.prev, legs.phase, legs.held)
             env.step(action + 0.05 * torch.randn_like(action))
             rows.append(dict(legs.transition, teacher=guide, teacher_valid=~teacher.blocked.any(-1)))
             infos.append(legs.info)
@@ -159,6 +159,7 @@ def train(args, pub, ck, deadline):
             teacher.offset.masked_fill_(reset[..., None], 0)
             teacher.last.masked_fill_(reset, True)
             teacher.blocked.masked_fill_(reset, False)
+            teacher.raise_by.masked_fill_(reset, 0.)
             teacher.target_xy.masked_fill_(reset[..., None], float("nan"))
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
@@ -191,6 +192,8 @@ def train(args, pub, ck, deadline):
             teacher_weight=agent.teacher_weight,
             dr_profile=args.dr_profile,
             reward_profile=legs.task.reward_profile,
+            gait="trot",
+            actor_input_dim=agent.policy.net[0].in_features,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
             max_toy_force_n=float(info["peak_toy_force_n"].max()),

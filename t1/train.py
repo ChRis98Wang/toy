@@ -48,6 +48,13 @@ def statistics(task, batch, info):
     def rate(x, mask):
         return x[mask].float().mean().item() if mask.any().item() else None
 
+    precision = {}
+    if "landing_toy_cost" in info:
+        precision = {key: info[key].mean().item() for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost")}
+        precision.update(
+            field_precise_1cm_rate=rate(good & (info["error"] <= 0.01), landed),
+            field_landing_overlap_rate=rate(info["landing_overlap"], landed),
+        )
     return dict(
         reward=batch["reward"].mean().item(),
         proximity_cost=info["proximity_cost"].mean().item(),
@@ -68,6 +75,7 @@ def statistics(task, batch, info):
         outside=int(info["outside"].sum()),
         gait_agreement=info["sync"].mean().item(),
         forward_mps=batch["next_s"][2][..., 0].mean().item(),
+        **precision,
     )
 
 
@@ -113,6 +121,8 @@ def load(path):
         raise ValueError("Unexpected checkpoint format")
     if ck["source"] != source_hash():
         print("Source files changed since checkpoint. Check model compatibility.", flush=True)
+    # Old checkpoints predate dense terrain patches and the latched target.
+    ck["task"].setdefault("precision", ck["learner"]["policy"]["extra_norm.mean"].numel() == 340)
     return ck
 
 
@@ -133,8 +143,11 @@ def main():
             if f.exists():
                 f.rename(archive / filename)
     cfg = {k: getattr(args, k) for k in ("seed", "toys", "frequency", "duty", "speed", "lift")}
+    cfg["precision"] = True
     start = 0
     if ck:
+        if not ck["task"]["precision"]:
+            raise ValueError("Use the original revision to resume a 5x5 checkpoint")
         cfg = ck["task"]
         args.hidden, args.wheel_kd = ck["hidden"], ck["wheel_kd"]
         start = ck["iteration"]
@@ -157,7 +170,7 @@ def main():
         begin = time.monotonic()
         rows, infos = [], []
         for _ in range(args.rollout):
-            a = agent.act(env.state(), env.prev, env.phase)
+            a = agent.act(env.state(), env.prev, env.phase, env.held)
             row, info = env.step(a + args.noise * torch.randn_like(a))
             rows.append(row)
             infos.append(info)

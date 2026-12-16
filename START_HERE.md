@@ -1,14 +1,14 @@
 # QYRO T1 精准落足实验交接
 
-[碰撞后继续行走课程](CONTACT_COURSE.md) 可从已有 main 小跑权重启动。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
+[碰撞后继续行走课程](CONTACT_COURSE.md) 默认训练 394 维的 9×9 精准落地小跑。首次使用请从头训练，旧版 154 或 170 维权重仍可评估。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
 
 在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
 
 ## TGI 32 步训练
 
-新策略请用新目录从头训练。旧 154 维策略只用于评估。每轮日志核对 `bptt_steps=32`、`wm_window=8`、`imagination_batch=2048`。真实 rollout 默认 40 步，BPTT 固定 32 步（640 ms）。终止和坏触地仍按事件截断。世界模型用最多 8 步连续真实样本监督，遇到重置或采样边界就截断。真实起点不足 2048 时有放回抽样。
+新策略请用新目录从头训练。旧 154 或 170 维策略只用于评估。每轮日志核对 `bptt_steps=32`、`wm_window=8`、`imagination_batch=2048`。真实 rollout 默认 40 步，BPTT 固定 32 步（640 ms）。终止和坏触地仍按事件截断。世界模型用最多 8 步连续真实样本监督，遇到重置或采样边界就截断。真实起点不足 2048 时有放回抽样。
 
-世界模型默认 1024×3，Actor 512/256/128，Critic 512/256，FPM 128/128。折扣 0.99，λ 为 0.95。Actor 的 170 维依次为本体 54、相对高度 100、预测落足 XY 8、安全点减预测点 8。坐标按机身航向排列，单位米，无候选时该腿偏移归零。显式老师仍沿用无解保护。更大的网络和展开长度会增加显存用量，先用 16 件玩具做一次更新。
+世界模型默认 1024×3，Actor 512/256/128，Critic 512/256，FPM 128/128。折扣 0.99，λ 为 0.95。Actor 的 394 维依次为本体 54、相对高度 324、预测落足 XY 8、安全点减预测点 8。坐标按机身航向排列，单位米，无候选时该腿偏移归零。显式老师仍沿用无解保护。更大的网络和展开长度会增加显存用量，先用 16 件玩具做一次更新。
 
 ## 1　安装与检查
 
@@ -38,7 +38,7 @@ bash tools/local.sh test
 ./play.sh --headless --steps 100 --commands 5 --diagnostics 5
 ```
 
-`runs/latest.pt` 是原第 40 轮，`runs/current/latest.pt` 是原第 1168 轮。较新的训练属于另一个实验，本源码仓库不包括任何历史存档。迭代号仅在同一实验内可比。默认回放使用 112 个玩具，`--training-scene` 按存档的地形回放。空格暂停，右箭头单步，1 和 2 开关 FPM 点和四足 5×5 扫描，3 和 4 开关接触几何和力对照，方括号切换部位，O 显示 54 维本体观测。完整键位见 [README](README.md)。
+`runs/latest.pt` 是原第 40 轮，`runs/current/latest.pt` 是原第 1168 轮。较新的训练属于另一个实验，本源码仓库不包括任何历史存档。迭代号仅在同一实验内可比。默认回放使用 112 个玩具，`--training-scene` 按存档的地形回放。空格暂停，右箭头单步，1 和 2 开关 FPM 点和四足扫描（新权重 9×9，旧权重 5×5），3 和 4 开关接触几何和力对照，方括号切换部位，O 显示 54 维本体观测。完整键位见 [README](README.md)。
 
 ## 3　从头训练与评测
 
@@ -90,7 +90,7 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 
 目标速度为 0.20 m/s，每个控制步 20 ms。机身直立、高 0.38 m 且横滚俯仰角速为零时，前进 4 mm 的奖励上限从 1.5 提至 1.875，存活最多加 0.5 分。超速不多得分，后退按位移扣分。新奖励按有符号位移调整存活和步态时钟两项，前进 4 mm 拿满，静止拿一半，后退 4 mm 降为零。跌倒、出界、超限碰撞或无可行目标时，前进、存活和时钟三项清零。
 
-新奖励在每步的 25%、50%、75% 和 100% 处估计前脚与前小腿到玩具的间隙。最小间隙为 20 mm 时额外扣 0.24 分，上限 0.48 分。其余部位在中点和终点采样。仿真和世界模型共用该奖励。对角小跑仍为 1.65 Hz、支撑占比 60%，教师动作和落足筛选不变。接触奖励允许约 30 ms 的跟踪延迟，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。实际碰撞仍在每个 4 ms 物理子步检查，默认超过 0.5 N 即终止。
+新奖励在每步的 25%、50%、75% 和 100% 处估计前脚与前小腿到玩具的间隙。最小间隙为 20 mm 时额外扣 0.24 分，上限 0.48 分。其余部位在中点和终点采样。仿真和世界模型共用该奖励。对角小跑仍为 1.65 Hz、支撑占比 60%，教师依据沿途高度调节抬腿，落足点仍经过几何硬筛。接触奖励允许约 30 ms 的跟踪延迟，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。实际碰撞仍在每个 4 ms 物理子步检查，默认超过 0.5 N 即终止。
 
 同协议小样本对照可在 CPU 上执行。两组都从相同起点、初始化和布局开始，每组 16 × 40 × 16 个控制步。正式训练按实际预算设置。先检查空场两相位，再看 16 个玩具和更密集场地。
 
@@ -121,7 +121,7 @@ weights=("$OUT/stable-progress/latest.pt" "$OUT/trot-clearance/latest.pt")
 | 时间轴 | 主要字段 |
 | --- | --- |
 | 4 ms，物理步起点 | `imu_t`、`rpy`、`gyro`、`accel`、`projected_gravity`、`q`、`qd`、`q_cmd`、`torque`、`wheel_q_rad`、`wheel_qd_rad_s`、`contact_force_world_n` |
-| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (100)、`actor_foothold_xy_m` (8)、`actor_safe_delta_m` (8)、`actor_input_normalized` (170)、`fpm_offset_local_m` |
+| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (324)、`actor_foothold_xy_m` (8)、`actor_safe_delta_m` (8)、`actor_input_normalized` (394)、`fpm_offset_local_m` |
 | 同一控制步的指令与结果 | `command_phase`、`clock_stance`、`clock_soft_stance`、`clock_landing`、`action_requested`、`action_applied`、`contact_after`、`survival_reward`、`progress_reward`、`clock_reward`、`touchdown_reward`、`proximity_cost`、`reward` |
 
 IMU 为模拟机身原点真值。角速度为机身系 rad/s，加速度为去重力后的机身系 m/s²，关节角为 rad。参考控制器和引导器没有策略输入，读文件时检查 `policy_obs_present`。关节和接触组顺序见 NPZ 内的名称数组。记录截止在自动复位前。原始轨迹和模型保存在本地，勿提交到仓库。

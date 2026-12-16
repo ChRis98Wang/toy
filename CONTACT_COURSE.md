@@ -2,20 +2,29 @@
 
 仅用于 main 上的 T1 小跑仿真。每 4 ms 检查一次接触，任一机器人部位与玩具的单点三维力模长超过 0.5 N 就计入统计和惩罚，继续执行下一步。到达终点、跌倒、出界、显式引导无合法目标或超时仍结束回合。合法落足点的几何筛选和老师无解时的监督屏蔽保持原样。
 
+## 精准落地
+
+每只脚在 FPM 预测位置周围查询 9×9 个高程点。间距 2.5 cm，视野 20×20 cm。策略输入从 170 维变为 394 维。旧 154 或 170 维权重仍可回放和配对评估。新训练请使用全新目录。
+
+- 摆腿可以从玩具上方通过。平地抬脚指令 79 mm，遇障可额外增加最多 45 mm。真实碰撞、摆腿净空和机身擦碰仍由原来的三维检测和物理接触项处理。
+- 在几何合法的候选中优先留出足底和后轮余量。起摆时锁定每只脚的世界坐标落点，保留到计划落地后 80 ms。选点索引离散，位姿和选中落点之间保留梯度。
+- 前脚按 22 mm 半径、每个后轮按沿航向的五个点近似。末端间隙目标为 12 mm。落地惩罚按接触量的正增量加当前承重的 10% 加权。真实未承重时水平投影不扣分。想象中使用 WM 接触概率。脚掌中心合法但边缘重叠时不发正落足奖励。另约束落点误差、前脚滑动和落地竖直速度，保留后轮滚动。
+- 训练时查看 `field_precise_1cm_rate`、`field_landing_overlap_rate`、`field_toy_rate` 和 `stance_slip_mps`。对应评估汇总的三个比例为 `precision_1cm_rate`、`landing_overlap_rate`、`field_toy_rate`，分别表示安全且误差不超过 1 cm、落地轮廓重叠、落地控制步该足实测碰玩具的比例。分母都是玩具区实际落地足次。
+
 ## 启动
 
 先按 [安装说明](START_HERE.md) 准备环境和本地资产。请在独立目录使用新版本，保留原实验的代码、输出和权重。确认 GPU 和训练预算后手动启动。以下示例以 24 小时为上限，默认 512 个环境、40 步真实采样、关闭 DR。BPTT 固定展开 32 步，WM 监督窗口最多 8 步，想象轨迹每批 2048 条。原有坏触地梯度截断仍保留。
 
-在仓库根目录执行以下两条命令之一。第一条用已有 main 权重初始化，第二条从头训练。
+在仓库根目录执行以下两条命令之一。第一条从头训练，第二条用同版 394 维小跑权重初始化。
 
 ```bash
-bash tools/contact_course.sh 86400 /path/to/old-main/latest.pt
 bash tools/contact_course.sh 86400
+bash tools/contact_course.sh 86400 /path/to/dense-trot/latest.pt
 ```
 
 启动脚本接受 1 到 86400 的整数秒数，可以用 `NUM_ENVS=64` 或 `DEVICE=cuda:1` 覆盖默认设置。输出写入新建的 `runs/contact-*` 目录。首次编译和最后一次完整更新会占用额外时间。建议先在较少的环境中验证显存。
 
-旧 strict 实验使用 `--init-from`，脚本的第二个参数会自动传入这个选项。仅迁移兼容的 170 维小跑 Actor、1024 宽 WM 和 FPM，步态、阻尼、DR 配置须一致。重建 Critic 和优化器，课程从 16 个玩具开始。不要用旧 strict 权重直接 `--resume`。原实验需要用对应的旧版代码续训。
+从同版 strict 实验迁移可使用 `--init-from`，脚本的第二个参数会自动传入这个选项。仅迁移兼容的 394 维小跑 Actor、1024 宽 WM 和 FPM，步态、阻尼、DR 配置须一致。重建 Critic 和优化器，课程从 16 个玩具开始。不要用旧 strict 权重直接 `--resume`。原实验需要用对应的旧版代码续训。
 
 同版继续课程断点可按下面的方式恢复，保留原预算、布局进度、晋级记录和已完成回合的汇总。重建仿真环境时，未结束的回合不计入统计。示例适用于脚本启动的 86400 秒实验。
 
@@ -80,3 +89,17 @@ COMMON=(--device cpu --toys 16 --limit-n 0.5 --dr-profile off --seeds 101 102 10
 ```
 
 查看各自的 `*-summary.json`，按 `controller_index` 区分同名权重。继续模式的带碰撞到达单独列为 `contact_goal`，不会计入无碰撞到达。
+
+## 验证 32 步梯度
+
+第一条测试把坏落地设在第 32 步，通过中心差分检查第 1 步动作的导数，另在第 16 步注入事件或终止以验证截断。后两条命令用已有的 394 维权重做灵敏度测试，保留 WM 接触预测和事件门控。探针只用 32 个初始姿态，正式训练的想象批量为 2048。通关率须另行评估。
+
+```bash
+.venv/bin/python -m pytest -q tests/test_landing_bptt.py tests/test_precise_gait.py
+read -r -p '新版训练目录 ' OUT
+PROBE=$(mktemp -d "$OUT/probe-XXXXXXXX")
+.venv/bin/python -m tools.strict eval --device cpu --toys 0 --steps 160 --seeds 101 \
+  --continue-on-contact --output "$PROBE/flat.jsonl"
+.venv/bin/python -m tools.check_landing_bptt "$OUT/latest.pt" \
+  --trace "$PROBE/flat-traces/toy-000-000-seed-101-lane-000.npz"
+```

@@ -66,7 +66,7 @@ class TgiRunner:
             begin = time.monotonic()
             rows, infos = [], []
             for _ in range(self.cfg["num_steps_per_env"]):
-                action = self.agent.act(term.state(), term.prev, term.phase)
+                action = self.agent.act(term.state(), term.prev, term.phase, term.held)
                 self.env.step(action + 0.075 * torch.randn_like(action))
                 rows.append(term.transition)
                 infos.append(term.info)

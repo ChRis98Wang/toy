@@ -17,10 +17,37 @@ from .eth.rotations import yaw_mat
 
 PROPRIO_DIM = 54
 HORIZON = 32
-HEIGHT_DIM = 100
-POLICY_SCAN_DIM = HEIGHT_DIM + 2 * 8  # patch heights, predicted XY, safe minus predicted XY
+LEGACY_HEIGHT_DIM = 100
 CRITIC_SCAN_DIM = 50
 ERR_FLOOR = (0.003,) * 3 + (0.005,) * 3 + (0.02,) * 3 + (0.05,) * 3 + (0.003,) * NUM_JOINTS + (0.05,) * NUM_JOINTS
+
+
+class PrecisionPolicy(Policy):
+    """Feed forward extra swing lift only over raised ground near the foot path."""
+
+    def __init__(self, task, obs_dim, extra_dim, hidden):
+        super().__init__(obs_dim, extra_dim, hidden)
+        self.gait = task.gait
+        self.register_buffer("scale", task.scale.clone(), persistent=False)
+        self.register_buffer("patch", task.patch.clone(), persistent=False)
+
+    def forward(self, obs, extra):
+        residual = super().forward(obs, extra)
+        phase = torch.atan2(obs[..., -5], obs[..., -4]) / (2 * torch.pi)
+        phase = (phase + DT * self.gait.hz) % 1.0
+        _, wave, progress = self.gait.clock(phase)
+        # Heights share the same base-z offset. Subtract the local ground
+        # baseline and inspect only the corridor leading to the selected XY.
+        heights = extra[..., :-16].unflatten(-1, (4, len(self.patch)))
+        above = heights.amax(dim=(-2, -1), keepdim=True) - heights
+        dy = extra[..., -8:].unflatten(-1, (4, 2))[..., 1]
+        lateral = (self.patch[:, 1] - dy[..., None]).abs()
+        weight = ((0.06 - lateral) / 0.03).clamp(0., 1.)
+        lift = (above * weight).amax(-1).clamp_max(self.gait.extra_lift)
+        base = self.gait.joint_targets(phase, wave, progress)
+        raised = self.gait.joint_targets(phase, wave, progress, clearance=lift)
+        # This exact command enters the WM, the real robot model and the teacher loss.
+        return (residual + (raised - base) / self.scale).clamp(-1., 1.)
 
 
 class Learner:
@@ -45,11 +72,14 @@ class Learner:
         self.wm = ImpulseWorldModel(task.wm_dim, (hidden,) * 3, task.joint_mask).to(self.device)
         fpm_hidden = hidden if legacy else 128
         self.fpm = FootholdPredictor(PROPRIO_DIM, (fpm_hidden,) * 2).to(self.device)
-        extra = HEIGHT_DIM if legacy else POLICY_SCAN_DIM
-        self.policy = Policy(PROPRIO_DIM, extra, (hidden,) * 2 if legacy else (512, 256, 128)).to(self.device)
+        extra = LEGACY_HEIGHT_DIM if legacy else NUM_FEET * len(task.patch) + 16
+        if task.precision:
+            self.policy = PrecisionPolicy(task, PROPRIO_DIM, extra, (512, 256, 128)).to(self.device)
+        else:
+            self.policy = Policy(PROPRIO_DIM, extra, (hidden,) * 2 if legacy else (512, 256, 128)).to(self.device)
         critic_dim = PROPRIO_DIM + CRITIC_SCAN_DIM + NUM_FEET
         if not legacy:
-            critic_dim += POLICY_SCAN_DIM + 3
+            critic_dim += extra + 3
         self.critic = Critic(critic_dim, (hidden,) * 2 if legacy else (512, 256)).to(self.device)
         self.models = {"wm": self.wm, "fpm": self.fpm, "policy": self.policy, "critic": self.critic}
         self.optimizers = {name: torch.optim.Adam(model.parameters(), lr=lr) for name, model in self.models.items()}
@@ -63,7 +93,7 @@ class Learner:
             opt.step()
         return grad.detach()
 
-    def _scan(self, S, obs):
+    def _scan(self, S, obs, held=None):
         # ETH detaches the predicted scan centers while retaining the terrain lookup gradients.
         local = self.fpm(obs).detach()
         heading = yaw_mat(S[1])[..., :2, :2]
@@ -77,20 +107,26 @@ class Learner:
         world = self.task.feet(S)[..., :2] + offsets
         predicted = (world - p[..., None, :2]) @ heading
         # Bound candidate search memory for time-major real rollouts.
-        parts = [self.task.safe_target(pos, rot) for pos, rot in zip(
-            p.reshape(-1, 3).split(2048), R.reshape(-1, 3, 3).split(2048)
-        )]
-        targets, masks = zip(*parts)
-        target = torch.cat(targets).reshape_as(world)
-        valid = torch.cat(masks).reshape(world.shape[:-1])
+        positions = p.reshape(-1, 3).split(2048)
+        rotations = R.reshape(-1, 3, 3).split(2048)
+        if self.task.precision:
+            phases = (torch.atan2(obs[..., -5], obs[..., -4]) / (2 * torch.pi)).reshape(-1).split(2048)
+            locks = held.reshape(-1, 4, 3).split(2048) if held is not None else [None] * len(phases)
+            plans = [self.task.aim(*args) for args in zip(positions, rotations, phases, locks)]
+            plan = torch.cat(plans).reshape(*world.shape[:-1], 3)
+            target, valid = plan[..., :2], plan[..., 2] > 0
+        else:
+            targets, masks = zip(*(self.task.safe_target(pos, rot) for pos, rot in zip(positions, rotations)))
+            target = torch.cat(targets).reshape_as(world)
+            valid = torch.cat(masks).reshape(world.shape[:-1])
         delta = (torch.where(valid[..., None], target, world) - world) @ heading
         return torch.cat((heights, predicted.flatten(-2), delta.flatten(-2)), -1)
 
-    def _critic_features(self, S, previous, phase, contact, scan=None):
+    def _critic_features(self, S, previous, phase, contact, scan=None, held=None):
         obs = self.task.proprio(S, previous, phase)
         parts = [obs, self.task.critic_scan(S), contact]
         if not self.legacy:
-            parts.append(self._scan(S, obs) if scan is None else scan)
+            parts.append(self._scan(S, obs, held) if scan is None else scan)
             # Closest forefoot, front shank and other body clearances (metres).
             if self.task.toy_field is None:
                 gaps = obs.new_full((*obs.shape[:-1], 3), 0.2)
@@ -106,9 +142,9 @@ class Learner:
         return torch.cat(parts, dim=-1)
 
     @torch.no_grad()
-    def act(self, S, prev_action, phase):
+    def act(self, S, prev_action, phase, held=None):
         obs = self.task.proprio(S, prev_action, phase)
-        return self.policy(obs, self._scan(S, obs))
+        return self.policy(obs, self._scan(S, obs, held))
 
     def _update_world_model(self, batch):
         wm = self.wm
@@ -181,7 +217,8 @@ class Learner:
         time, env = idx // N, idx % N
         S = tuple(x[time, env] for x in batch["s"])
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
-        scan = self._scan(S, self.task.proprio(S, prev, phase))
+        held = batch["held"][time, env] if "held" in batch else None
+        scan = self._scan(S, self.task.proprio(S, prev, phase), held)
         features = [self._critic_features(S, prev, phase, contact, scan)]
         rewards, dones, events = [], [], []
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
@@ -194,7 +231,7 @@ class Learner:
             S1, logits, force, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
             next_contact = logits.sigmoid()
             reward, done, event, info = self.task.reward(
-                S, S1, action, prev, phase, contact, next_contact, sweep=use_cost,
+                S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held,
             )
             if use_cost:
                 cost, previous_occupancy = imagined_cost(
@@ -204,7 +241,8 @@ class Learner:
                 reward = reward - cost
                 costs.append(cost.detach())
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
-            scan = self._scan(S, self.task.proprio(S, prev, phase))
+            held = info.get("landing_plan")
+            scan = self._scan(S, self.task.proprio(S, prev, phase), held)
             features.append(self._critic_features(S, prev, phase, contact, scan))
             rewards.append(reward)
             dones.append(done)
@@ -231,8 +269,8 @@ class Learner:
     def _update_policy_and_critic(self, batch):
         task, critic = self.task, self.critic
         with torch.no_grad():
-            X = self._critic_features(batch["s"], batch["prev_action"], batch["phase"], batch["contact"])
-            X1 = self._critic_features(batch["next_s"], batch["action"], task.advance(batch["phase"]), batch["next_contact"])
+            X = self._critic_features(batch["s"], batch["prev_action"], batch["phase"], batch["contact"], held=batch.get("held"))
+            X1 = self._critic_features(batch["next_s"], batch["action"], task.advance(batch["phase"]), batch["next_contact"], held=batch.get("next_held"))
             critic.norm.update(X)
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
@@ -256,7 +294,7 @@ class Learner:
     def update(self, batch) -> dict[str, float]:
         """Update from time-major real transitions whose successors precede simulator resets."""
         if self.legacy:
-            raise ValueError("154D checkpoints are evaluation-only. Start a fresh 170D training run.")
+            raise ValueError("154D checkpoints are evaluation-only. Start a fresh training run.")
         if batch["done"].numel() == 0:
             raise ValueError("The learner requires at least one transition")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
@@ -270,7 +308,7 @@ class Learner:
         stats.update(self._update_footholds(batch, obs))
         with torch.no_grad():
             self.policy.obs_norm.update(obs)
-            self.policy.extra_norm.update(self._scan(batch["s"], obs))
+            self.policy.extra_norm.update(self._scan(batch["s"], obs, batch.get("held")))
         stats.update(self._update_policy_and_critic(batch))
         return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
 
@@ -280,7 +318,10 @@ class Learner:
         return state
 
     def load_state_dict(self, state):
-        legacy = state["policy"]["extra_norm.mean"].numel() == HEIGHT_DIM
+        width = state["policy"]["extra_norm.mean"].numel()
+        legacy = width == LEGACY_HEIGHT_DIM
+        if (legacy and self.task.precision) or (not legacy and width != NUM_FEET * len(self.task.patch) + 16):
+            raise ValueError("Checkpoint scan size differs from this gait. Use a matching checkpoint.")
         if legacy != self.legacy:
             self._build(state["wm"]["net.0.weight"].shape[0], 3e-4, legacy=legacy)
         for name, model in self.models.items():

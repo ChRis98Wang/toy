@@ -64,7 +64,7 @@ def scene_layers(scene, frame, layers):
                         HIGH if point[2] > 0.006 else GROUND,
                     )
             if layers.fpm:
-                center = points[12]
+                center = frame.fpm[foot]
                 # FPM estimates horizontal displacement. Only the ground height is queried.
                 p = center + [0, 0, 0.009]
                 shape(scene, G.mjGEOM_CYLINDER, (0.019, 0.003, 0), p, MAGENTA)
@@ -229,15 +229,18 @@ def physics_panel(f, layers):
         dp, dv, dw = f.errors
         label(d, (14, 306), f"{dp * 1000:.2f}mm   {dv:.3f}m/s   {dw:.3f}rad/s")
     d.line((14, 337, W - 14, 337), fill=TRACK)
-    label(d, (14, 346), "FPM  /  5x5  /  5 cm pitch", PINK, 15, True)
     if f.xyz is not None:
+        side = f.scan.shape[-1]
+        cell = min(12, 65 // side)
+        pitch = np.linalg.norm(f.xyz[0, 1, :2] - f.xyz[0, 0, :2]) * 100
+        label(d, (14, 346), f"FPM  /  {side}x{side}  /  {pitch:.3g} cm pitch", PINK, 15, True)
         for leg, pts in enumerate(f.xyz):
             x = 18 + 82 * leg
             label(d, (x + 17, 369), LEGS[leg], INK, 13, True)
             for n, z in enumerate(pts[:, 2]):
-                ix, iy = divmod(n, 5)
+                ix, iy = divmod(n, side)
                 # Robot forward is up, robot left is left.
-                left, top = x + (4 - iy) * 12, 390 + (4 - ix) * 12
+                left, top = x + (side - 1 - iy) * cell, 390 + (side - 1 - ix) * cell
                 fill = tuple(
                     int(v)
                     for v in (
@@ -246,9 +249,9 @@ def physics_panel(f, layers):
                     )
                 )
                 d.rectangle(
-                    (left, top, left + 10, top + 10),
+                    (left, top, left + cell - 2, top + cell - 2),
                     fill=fill,
-                    outline=PINK if n == 12 else None,
+                    outline=PINK if n == len(pts) // 2 else None,
                     width=2,
                 )
         label(d, (14, 460), "Height  0 - 7 cm     Forward up", MUTED)
@@ -260,7 +263,10 @@ def physics_panel(f, layers):
 def proprio_panel(f):
     img = Image.new("RGB", (W, 490), SURFACE)
     d = ImageDraw.Draw(img)
-    label(d, (14, 10), "Actor inputs    54 + 100 + 8 + 8", AQUA, 17, True)
+    title = "Reference proprioception"
+    if f.scan is not None:
+        title = f"Actor inputs   {f.obs.size} + {f.scan.size}" + ("" if f.legacy else " + 8 + 8")
+    label(d, (14, 10), title, AQUA, 16, True)
     label(d, (14, 37), "Before running normalization", MUTED)
     obs = f.obs
 

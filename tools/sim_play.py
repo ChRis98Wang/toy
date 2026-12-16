@@ -60,7 +60,7 @@ def options(argv=None):
         type=int,
         metavar="N",
         default=0,
-        help="Print FPM, 54 observations, 4x5x5 scans and model vs solver every N steps",
+        help="Print FPM, 54 observations, per-foot height scans and model vs solver every N steps",
     )
     p.add_argument("--steps", type=int, default=900, help="Maximum control steps per episode")
     p.add_argument("--paused", action="store_true", help="Start paused to inspect the scene")
@@ -133,8 +133,12 @@ def dot(scene, pos, radius, color):
     scene.ngeom += 1
 
 
-def markers(scene, task, state, last):
-    targets, valid = task.safe_target(state[0], state[1])
+def markers(scene, task, state, last, phase, held):
+    if task.precision:
+        plan = task.aim(state[0], state[1], phase, held)
+        targets, valid = plan[..., :2], plan[..., 2] > 0
+    else:
+        targets, valid = task.safe_target(state[0], state[1])
     targets = targets[0, valid[0]]
     # Legal targets stand on the flat ground, not the blurred raster edge.
     for xy in targets.tolist():
@@ -360,7 +364,7 @@ def run(args):
                         window.user_scn.ngeom = 0
                         scene_layers(window.user_scn, frame, layers)
                         if marks:
-                            markers(window.user_scn, task, state, last)
+                            markers(window.user_scn, task, state, last, env.phase, env.held)
                     if show_hud:
                         hud(
                             window,

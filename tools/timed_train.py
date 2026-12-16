@@ -132,7 +132,7 @@ def train(args, publisher, ck, deadline):
             group["lr"] = actor_lr
         rows, infos = [], []
         for _ in range(args.rollout):
-            action = agent.act(env.state(), env.prev, env.phase)
+            action = agent.act(env.state(), env.prev, env.phase, env.held)
             row, info = env.step(action + .075 * torch.randn_like(action))
             rows.append(row)
             infos.append(info)

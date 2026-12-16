@@ -4,6 +4,7 @@ import json
 
 import mujoco
 import numpy as np
+import pytest
 import torch
 
 from t1.eth.rotations import yaw_mat
@@ -15,12 +16,14 @@ from tools.probes import BODIES, PlaySimulator, PlayTask, predict
 from tools.sim_play import options
 
 
-def test_viewer_matches_actor_and_warp():
+@pytest.mark.parametrize("side", [5, 9])
+def test_viewer_matches_actor_and_warp(side):
     torch.set_num_threads(2)
     torch.manual_seed(24)
-    task = PlayTask()
+    task = PlayTask(precision=side == 9)
+    n = 4 * side**2
     env = PlaySimulator(task, 0.5)
-    plain = Simulator(Task(), 1, "cpu")
+    plain = Simulator(Task(precision=side == 9), 1, "cpu")
     plain.phase.copy_(env.phase)
     agent = Learner(task, "cpu", 32)
     # Stress the conversion from yaw-local offsets to world XY.
@@ -34,20 +37,24 @@ def test_viewer_matches_actor_and_warp():
     for i in range(8):
         s = env.state()
         a, f = predict(env, agent, s)
-        assert f.obs.shape == (54,) and f.scan.shape == (4, 5, 5)
+        assert f.obs.shape == (54,) and f.scan.shape == (4, side, side)
         np.testing.assert_array_equal(f.obs, inputs[i][0][0].numpy())
-        np.testing.assert_array_equal(f.scan.ravel(), inputs[i][1][0, :100].numpy())
+        np.testing.assert_array_equal(f.scan.ravel(), inputs[i][1][0, :n].numpy())
         expected = task.feet(s)[0, :, :2] + torch.tensor([0.02, -0.03]) @ yaw_mat(s[1])[0, :2, :2].T
         np.testing.assert_allclose(f.fpm[:, :2], expected.numpy(), atol=1e-6)
         heading = yaw_mat(s[1])[0, :2, :2]
-        xy = inputs[i][1][0, 100:108].reshape(4, 2)
-        delta = inputs[i][1][0, 108:].reshape(4, 2)
+        xy = inputs[i][1][0, n:n+8].reshape(4, 2)
+        delta = inputs[i][1][0, n+8:].reshape(4, 2)
         torch.testing.assert_close(xy, (expected - s[0][0, :2]) @ heading)
-        target, valid = task.safe_target(s[0], s[1])
+        if task.precision:
+            plan = task.aim(s[0], s[1], env.phase, env.held)
+            target, valid = plan[..., :2], plan[..., 2] > 0
+        else:
+            target, valid = task.safe_target(s[0], s[1])
         torch.testing.assert_close((xy + delta)[valid[0]], ((target[0] - s[0][0, :2]) @ heading)[valid[0]])
         h = s[0][0, 2].item() - 0.4 - f.xyz[:, :, 2]
-        np.testing.assert_allclose(h, f.scan.reshape(4, 25), atol=1e-6)
-        assert np.isclose(np.linalg.norm(f.xyz[0, 0, :2] - f.xyz[0, 1, :2]), 0.05)
+        np.testing.assert_allclose(h, f.scan.reshape(4, side**2), atol=1e-6)
+        assert np.isclose(np.linalg.norm(f.xyz[0, 0, :2] - f.xyz[0, 1, :2]), .2 / (side - 1))
         row, info = env.step(a)
         check, info2 = plain.step(a)
         f.finish(env, row)
@@ -62,7 +69,7 @@ def test_viewer_matches_actor_and_warp():
     layers.sample(f)
     scene = mujoco.MjvScene(env.model, maxgeom=500)
     scene_layers(scene, f, layers)
-    assert 100 + 4 * 4 + 13 * 2 + 2 <= scene.ngeom < 500
+    assert n + 4 * 4 + 13 * 2 + 2 <= scene.ngeom < 500
     for i in range(len(BODIES)):
         assert layers.body == i
         assert physics_panel(f, layers).size == (350, 490)

@@ -146,7 +146,8 @@ def test_trace_loader_accepts_optional_streams_and_rejects_paths(tmp_path):
 @torch.no_grad()
 def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypatch, tmp_path):
     task = Task("cpu", seed=101, toys=16)
-    agents = [strict.Learner(task, "cpu", hidden=8) for _ in range(2)]
+    old = Task("cpu", seed=101, toys=16, precision=False)
+    agents = [strict.Learner(t, "cpu", hidden=8) for t in (old, task)]
     checkpoints = {}
     for index, agent in enumerate(agents):
         # Distinct offsets and norms expose lane swaps or use of the environment's own agent.
@@ -175,14 +176,16 @@ def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypa
             j = row["checkpoint_index"]
             policy = agents[j].policy
             assert z["obs_proprio_field_widths"].sum() == z["actor_proprio"].shape[1] == 54
-            assert z["actor_terrain"].shape == (3, 100)
+            n = 100 if j == 0 else 324
+            assert z["actor_terrain"].shape == (3, n)
+            np.testing.assert_array_equal(z["obs_terrain_patch_xy_m"], agents[j].task.patch.numpy())
             np.testing.assert_array_equal(z["actor_proprio"][:, 6:9], z["projected_gravity"][::5])
             np.testing.assert_array_equal(z["actor_proprio"][:, 37:49], z["action_previous"])
             np.testing.assert_allclose(z["fpm_offset_local_m"], 0.01 * (j + 1))
             pro, scan = map(torch.from_numpy, (z["actor_proprio"], z["actor_terrain"]))
             scan = torch.cat((scan, torch.from_numpy(z["actor_foothold_xy_m"]),
                               torch.from_numpy(z["actor_safe_delta_m"])), -1)
-            assert scan.shape == (3, 116)
+            assert scan.shape == (3, n + 16)
             normalized = torch.cat((policy.obs_norm(pro), policy.extra_norm(scan)), -1)
             np.testing.assert_array_equal(z["actor_input_normalized"], normalized.numpy())
             np.testing.assert_allclose(z["action_requested"], policy(pro, scan).numpy(), atol=1e-6)

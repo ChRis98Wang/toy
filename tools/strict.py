@@ -21,7 +21,7 @@ from qyro_t1.registry import env_cfg
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.learner import Learner
-from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE
+from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE, Task
 from t1.train import load
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
@@ -94,7 +94,12 @@ def evaluate(args, seed, seed_index=0):
                 ck["task"][k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty")
             ):
                 raise ValueError(f"Gait or damping mismatch for {path}")
-            agent = Learner(legs.task, args.device, ck["hidden"])
+            # Keep evaluation criteria identical across mixed old/new pairs.
+            # Only the old policy's own terrain lookup and target selection use 5x5.
+            actor_task = legs.task
+            if ck["learner"]["policy"]["extra_norm.mean"].numel() in (100, 116):
+                actor_task = Task(args.device, **dict(legs.settings, precision=False), dr_profile=args.dr_profile)
+            agent = Learner(actor_task, args.device, ck["hidden"])
             agent.load_state_dict(ck["learner"])
             labels.append(f"{path.name}@{ck['iteration']}")
             agents.append(agent)
@@ -114,12 +119,15 @@ def evaluate(args, seed, seed_index=0):
         live = torch.ones(n, dtype=torch.bool, device=args.device)
         landings = torch.zeros(n, dtype=torch.long, device=args.device)
         precise = torch.zeros_like(landings)
+        precise_cm = torch.zeros_like(landings)
+        overlaps = torch.zeros_like(landings)
+        toy_landings = torch.zeros_like(landings)
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
             for j, agent in enumerate(agents, start=1):
                 sl = slice(2 * j, 2 * j + 2)
-                action[sl] = agent.act(tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl])
+                action[sl] = agent.act(tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl], legs.held[sl])
             for j, (mode, controller) in enumerate(guided.items(), start=1 + len(agents)):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = controller.act(
@@ -137,11 +145,16 @@ def evaluate(args, seed, seed_index=0):
                 _, _, terminated, timeout, _ = env.step(action)
             b, info = legs.transition, legs.info
             physics.finish_step(b, info)
-            stop = live & (terminated | timeout)
+            stop = live.clone() if step == args.steps else live & (terminated | timeout)
             x = legs.task.feet(b["next_s"])[..., 0]
-            td = info["touchdown"] & (x >= 0.30) & (x <= 2.90)
+            td = live[:, None] & info["touchdown"] & (x >= 0.30) & (x <= 2.90)
             landings += td.sum(-1)
-            precise += (td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"] & (info["error"] <= 0.05)).sum(-1)
+            safe = td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"]
+            precise += (safe & (info["error"] <= 0.05)).sum(-1)
+            if legs.task.precision:
+                precise_cm += (safe & (info["error"] <= 0.01)).sum(-1)
+                overlaps += (info["landing_overlap"] & td).sum(-1)
+                toy_landings += (info["foot_toy"] & td).sum(-1)
             for i in stop.nonzero(as_tuple=True)[0].tolist():
                 # The last control interval need not contain the first impact.
                 event = physics.events.get(i, {})
@@ -183,6 +196,9 @@ def evaluate(args, seed, seed_index=0):
                     first_force_n=event.get("first_force_n", 0.0),
                     peak_force_n=float(info["peak_toy_force_n"][i]),
                 )
+                if legs.task.precision:
+                    row.update(precise_1cm=int(precise_cm[i]), landing_overlaps=int(overlaps[i]),
+                               toy_landings=int(toy_landings[i]))
                 if continuing:
                     count = int(info["episode_toy_events"][i])
                     row.update(
@@ -265,7 +281,15 @@ def _summary_groups(rows):
             distances = [r["first_distance_m"] for r in group if r["first_distance_m"] is not None]
             landings = sum(r["field_landings"] for r in group)
             precise = sum(r["precise"] for r in group)
+            extra = {}
+            if "precise_1cm" in first:
+                extra.update(
+                    precision_1cm_rate=sum(r["precise_1cm"] for r in group) / landings if landings else None,
+                    landing_overlap_rate=sum(r["landing_overlaps"] for r in group) / landings if landings else None,
+                    field_toy_rate=sum(r["toy_landings"] for r in group) / landings if landings else None,
+                )
             yield dict(
+                **extra,
                 toys=toys,
                 controller_index=index,
                 controller=first["controller"],
