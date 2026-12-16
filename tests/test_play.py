@@ -34,7 +34,7 @@ def test_viewer_matches_actor_and_warp():
     for i in range(8):
         s = env.state()
         a, f = predict(env, agent, s)
-        assert f.obs.shape == (54,) and f.scan.shape == (4, 5, 5)
+        assert f.obs.shape == (56,) and f.scan.shape == (4, 5, 5)
         np.testing.assert_array_equal(f.obs, inputs[i][0][0].numpy())
         np.testing.assert_array_equal(f.scan.ravel(), inputs[i][1][0, :100].numpy())
         expected = task.feet(s)[0, :, :2] + torch.tensor([0.02, -0.03]) @ yaw_mat(s[1])[0, :2, :2].T
@@ -43,7 +43,8 @@ def test_viewer_matches_actor_and_warp():
         xy = inputs[i][1][0, 100:108].reshape(4, 2)
         delta = inputs[i][1][0, 108:].reshape(4, 2)
         torch.testing.assert_close(xy, (expected - s[0][0, :2]) @ heading)
-        target, valid = task.safe_target(s[0], s[1])
+        plan = task.aim(s[0], s[1], env.phase, env.held)
+        target, valid = plan[..., :2], plan[..., 2] > 0
         torch.testing.assert_close((xy + delta)[valid[0]], ((target[0] - s[0][0, :2]) @ heading)[valid[0]])
         h = s[0][0, 2].item() - 0.4 - f.xyz[:, :, 2]
         np.testing.assert_allclose(h, f.scan.reshape(4, 25), atol=1e-6)

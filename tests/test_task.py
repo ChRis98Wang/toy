@@ -69,9 +69,12 @@ class TestTask(unittest.TestCase):
         # Net upward contact force over 0.8 s approximately supports weight.
         fz = b["forces"][..., 2].sum(-1).mean().item()
         self.assertAlmostEqual(fz, env.model.body_mass.sum() * 9.81, delta=40.0)
+        self.assertEqual(learner.policy_batch, 2048)
+        # Keep the full 32-step graph but bound memory on CPU-only test hosts.
+        learner.policy_batch = 16
         losses = learner.update(b)
         self.assertEqual(losses["bptt_steps"], 32)
-        self.assertEqual(losses["imagination_batch"], 2048)
+        self.assertEqual(losses["imagination_batch"], 16)
         self.assertEqual(losses["wm_window"], 8)
         self.assertTrue(all(math.isfinite(v) for v in losses.values()))
         self.assertGreater(losses["fpm_label_share"], 0)

@@ -14,12 +14,13 @@ def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
     agent.policy_batch = 3
     wm = agent.wm
     # The initial WM output layer is zero. Give the actual WM a small lateral
-    # response to the first action only, centred at zero displacement.
+    # response to a[0]. Keep the synthetic displacement below the available
+    # 10 mm overlap over all 32 steps, even with a nonzero IK component.
     with torch.no_grad():
         wm.net[0].weight.zero_()
         wm.net[0].weight[0, -26] = 1.0  # a[0] precedes 11 actions, 12 previous actions and sin/cos.
-        wm.net[-1].weight[1, 0] = 0.01
-        wm.net[-1].bias[1] = -0.01 * wm.net[:-1](torch.zeros(wm.in_dim))[0]
+        wm.net[-1].weight[1, 0] = 0.00015
+        wm.net[-1].bias[1] = -0.00015 * wm.net[:-1](torch.zeros(wm.in_dim))[0]
         # Remove value bootstrapping, leaving only the last landing cost as a signal.
         agent.critic.net[-1].weight.zero_()
         agent.critic.net[-1].bias.zero_()
@@ -92,7 +93,7 @@ def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
     assert not first[1:].any()
 
     # Recompute the whole rollout, including selected landing positions.
-    eps = 1e-3
+    eps = 5e-3
     with torch.no_grad():
         finite_difference = (run(eps) - run(-eps)) / (2 * eps)
     torch.testing.assert_close(first[0, 0], finite_difference, rtol=0.03, atol=1e-6)

@@ -165,6 +165,10 @@ def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypa
     for row in rows:
         with np.load(tmp_path / row["trace_file"], allow_pickle=False) as z:
             np.testing.assert_equal(z["control_phase"][0], row["phase"])
+            np.testing.assert_allclose(z["remaining_s"], [.06, .04, .02], atol=1e-7)
+            assert z["waypoint_command"].shape == (3, 5)
+            np.testing.assert_array_equal(z["waypoint_command"][:, -1], z["remaining_s"])
+            np.testing.assert_allclose(z["waypoint_command"][0], [3.12, 0., 0., 1., .06], atol=1e-6)
             np.testing.assert_array_equal(z["control_phase"][1:], z["command_phase"][:-1])
             np.testing.assert_array_equal(z["action_previous"][1:], z["action_applied"][:-1])
             assert ("placement_xy_m" in z) == row["explicit_targets"]
@@ -174,7 +178,10 @@ def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypa
                 continue
             j = row["checkpoint_index"]
             policy = agents[j].policy
-            assert z["obs_proprio_field_widths"].sum() == z["actor_proprio"].shape[1] == 54
+            assert z["obs_proprio_field_widths"].sum() == z["actor_proprio"].shape[1] == agents[j].proprio_dim
+            np.testing.assert_array_equal(z["actor_command"], z["actor_proprio"][:, 51:])
+            if agents[j].proprio_dim == 56:
+                np.testing.assert_array_equal(z["actor_command"], z["waypoint_command"])
             assert z["actor_terrain"].shape == (3, 100)
             np.testing.assert_array_equal(z["actor_proprio"][:, 6:9], z["projected_gravity"][::5])
             np.testing.assert_array_equal(z["actor_proprio"][:, 37:49], z["action_previous"])
@@ -185,8 +192,12 @@ def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypa
             assert scan.shape == (3, 116)
             normalized = torch.cat((policy.obs_norm(pro), policy.extra_norm(scan)), -1)
             np.testing.assert_array_equal(z["actor_input_normalized"], normalized.numpy())
-            np.testing.assert_allclose(z["action_requested"], policy(pro, scan).numpy(), atol=1e-6)
+            np.testing.assert_allclose(z["actor_residual"], policy(pro, scan).numpy(), atol=1e-6)
             np.testing.assert_array_equal(z["action_requested"], z["action_applied"])
+            applied = torch.from_numpy(z["action_applied"])
+            phase = torch.from_numpy(z["command_phase"])
+            command = agents[j].task.targets(phase, applied)
+            np.testing.assert_allclose(z["q_cmd"][::5], command.numpy(), atol=1e-6)
 
 
 def test_trace_output_defaults_and_explicit_overrides(monkeypatch, tmp_path):
@@ -298,3 +309,46 @@ def test_launch_stability_training_requires_fixed_start():
     args = SimpleNamespace(reward_profile="launch-stability", start_line_only=False)
     with pytest.raises(ValueError, match="--start-line-only"):
         strict.train(args)
+
+
+@torch.no_grad()
+def test_encoded_action_survives_manager_and_direct_reset():
+    from qyro_t1.registry import env_cfg
+    from t1.sim import Simulator
+    from t1.world_reference import WIDTH
+
+    cfg = env_cfg(play=True, toys=0)
+    cfg.episode_length_s = 0.04
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        env.reset()
+        legs = env.action_manager.get_term("legs")
+        sim = Simulator(legs.task, 1, "cpu", episode_steps=2)
+        sim.phase.zero_()
+        legs.phase.zero_()
+        action = torch.zeros_like(legs.prev)
+        # A feasible 0.25 rad roll exceeds the old unit action bound.
+        action[:, 0] = 1.25
+        env.step(action)
+        row, _ = sim.step(action)
+        for data in (legs.transition, row):
+            torch.testing.assert_close(data["remaining"], torch.tensor([.04]))
+            assert data["held"].shape == (1, 4, WIDTH)
+            assert not data["held"].any()
+            torch.testing.assert_close(data["action"], action)
+        plan, residual = legs.held.clone(), legs.prev_residual.clone()
+        assert plan.any() and residual.any()
+        env.step(action)
+        row, _ = sim.step(action)
+        for data in (legs.transition, row):
+            assert data["done"].all()
+            torch.testing.assert_close(data["remaining"], torch.tensor([.02]))
+            torch.testing.assert_close(data["held"], plan)
+            torch.testing.assert_close(data["prev_residual"], residual)
+            assert data["next_held"].any()
+        for controller in (legs, sim):
+            torch.testing.assert_close(controller.remaining, torch.tensor([.04]))
+            assert not controller.held.any()
+            assert not controller.prev_residual.any()
+    finally:
+        env.close()

@@ -21,8 +21,8 @@ def test_registered_physics_and_reset():
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         obs, _ = env.reset()
-        assert obs["actor"].shape == (2, 170)
-        assert obs["critic"].shape == (2, 227)
+        assert obs["actor"].shape == (2, 172)
+        assert obs["critic"].shape == (2, 229)
         legs = env.action_manager.get_term("legs")
         direct = Simulator(legs.task, 2, "cpu", episode_steps=6)
         direct.phase.copy_(legs.phase)
@@ -58,6 +58,8 @@ def test_tgi_runner(tmp_path):
         act = runner.get_inference_policy()(obs)
         legs = runner.legs
         torch.testing.assert_close(act, legs.agent.act(legs.state(), legs.prev, legs.phase))
+        assert runner.agent.policy_batch == 2048
+        runner.agent.policy_batch = 16
         runner.learn(num_learning_iterations=1)
         path = tmp_path / "latest.pt"
         ck = load(path)

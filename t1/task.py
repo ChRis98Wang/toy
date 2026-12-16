@@ -4,7 +4,8 @@ import math
 
 import torch
 
-from . import robot
+from . import robot, world_reference
+from .foothold_safety import footprint_safe
 from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
@@ -130,7 +131,7 @@ class Task:
         self.footprint[:2] *= 0.72
         self.footprint[2:, :, 0] *= 1.8
         self.footprint[2:, :, 1] *= 0.6
-        # Candidate safety is precomputed once for this static heightmap.
+        # Use the same 49 candidates for footprint checks and landing IK.
         self.candidates = self.features._rect((-0.09, 0.09, 7), (-0.075, 0.075, 7), device)
 
         self.landing_clearance = LandingClearance(self) if self.smooth else None
@@ -173,11 +174,27 @@ class Task:
     def critic_scan(self, S):
         return self.features.critic_scan(S[0], S[1])
 
-    def proprio(self, S, prev, phase):
+    def waypoint(self, S, remaining=None):
+        """ETH goal_features convention. The course has one world-frame finish waypoint."""
+        p, R = S[:2]
+        yaw = torch.atan2(R[..., 1, 0], R[..., 0, 0])
+        dx, dy = FINISH + 0.22 - p[..., 0], -p[..., 1]
+        c, s = yaw.cos(), yaw.sin()
+        gain = (5.0 / (dx.square() + dy.square() + 1e-8).sqrt()).clamp_max(1.)
+        # The finish heading is +X. Offline single-state probes start at t=0.
+        if remaining is None:
+            remaining = torch.full_like(yaw, 18.)
+        return torch.stack(((dx * c + dy * s) * gain, (dy * c - dx * s) * gain,
+                            -s, c, remaining.clamp_min(0.).expand_as(yaw)), -1)
+
+    def proprio(self, S, prev, phase, remaining=None, *, legacy=False):
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
         angle = phase * (2 * math.pi)
-        cmd = torch.stack((self.gait.speed - v[..., 0], -p[..., 1], -R[..., 1, 0]), -1)
+        if legacy:
+            cmd = torch.stack((self.gait.speed - v[..., 0], -p[..., 1], -R[..., 1, 0]), -1)
+        else:
+            cmd = self.waypoint(S, remaining)
         # No commands to the wheels. Wrap absolute travel angles for proprioception.
         dq = q - self.home
         return torch.cat(
@@ -220,7 +237,12 @@ class Task:
             rim = torch.minimum(self.landing_clearance.field.query(rear + along), self.landing_clearance.field.query(rear - along))
             clearance[..., 2:, :] = torch.minimum(clearance[..., 2:, :], rim)
             score = score - 1.5 * ((0.036 - clearance) / 0.036).clamp(0., 1.)
-        legal = ~self.toy_footprint.contains(candidates)
+        legal = footprint_safe(self, candidates, R)
+        # Remove the predicted base translation separately for each leg.
+        relative = candidates
+        if lead is not None:
+            relative = candidates - lead[..., None, None] * rot[..., None, None, 0, :]
+        legal &= world_reference.reachable(relative, p, R)
         valid = legal.any(-1)
         i = score.masked_fill(~legal, -torch.inf).argmax(-1, keepdim=True)
         selected = candidates.gather(-2, i[..., None].expand(*i.shape, 2)).squeeze(-2)
@@ -229,10 +251,8 @@ class Task:
 
     def aim(self, p, R, phase, held=None):
         """World XY and validity. Keep one choice through swing and the touchdown lag."""
-        u = self.gait._leg_phase(self.advance(phase))
-        swing = 1.0 - self.gait.duty
+        u, swing, fresh, keep = world_reference.timing(self, phase)
         remaining = (swing - u).clamp_min(0.)
-        fresh = u < self.gait.hz * DT
         lead = torch.where(fresh, swing, remaining) * (self.gait.speed / self.gait.hz)
         target, valid = self.safe_target(p, R, lead)
         # The candidate index is discrete. Recover its local coordinates
@@ -245,8 +265,8 @@ class Task:
         flag = torch.where(valid, 1., -1.)
         plan = torch.cat((target.nan_to_num(), flag.unsqueeze(-1)), -1)
         if held is not None:
-            keep = ~fresh & (u < swing + 0.08 * self.gait.hz) & (held[..., 2] != 0)
-            plan = torch.where(keep[..., None], held, plan)
+            keep = keep & (held[..., 2] != 0)
+            plan = torch.where(keep[..., None], held[..., :3], plan)
         return plan
 
     def path_clearance(self, S, S1, *, sweep=False):
@@ -265,7 +285,11 @@ class Task:
             return fp, gap[..., :18].amin(dim=(-2, -1)), probes
         return fp, gap.amin(dim=(-2, -1))
 
-    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None, sweep=False, held=None):
+    def reward(
+        self, S, S1, action, prev, phase, contact, next_contact, *,
+        external_failure=None, sweep=False, held=None,
+        remaining=None, prev_residual=None, decision=None, reference_action=None, ik_valid=None,
+    ):
         p, R, v, w, q, qd = S1
         stable = self.reward_profile == DEFAULT_REWARD
         if sweep and (not stable or self.toy_field is None):
@@ -287,11 +311,16 @@ class Task:
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
         support = self.hm.query_support(footprint).mean(-1)
         maxh = self.hm.query(footprint).amax(-1)
-        if self.smooth:
-            plan = self.aim(S[0], S[1], phase, held)
-            safe_xy, target_valid = plan[..., :2], plan[..., 2] > 0
-        else:
-            safe_xy, target_valid = self.safe_target(p, R)
+        # When replaying an actual transition, recover the applied correction
+        # from its command. In imagination reuse the exact differentiable base.
+        plan = decision if decision is not None else world_reference.prepare(self, S, phase, held)
+        if reference_action is None:
+            reference_action, ik_valid = world_reference.compose(
+                self, S, phase, plan, torch.zeros_like(action)
+            )
+        residual = action - reference_action
+        previous = prev_residual if prev_residual is not None else prev
+        safe_xy, target_valid = plan[..., :2], plan[..., 2] > 0
         safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
         error = (foot_xy - safe_xy).norm(dim=-1)
         next_phase = self.advance(phase)
@@ -352,8 +381,8 @@ class Task:
             - 7.0 * step_clearance
             - 2.5 * posture
             - 0.035 * w.square().sum(-1)
-            - 0.1 * action.square().mean(-1)
-            - 0.08 * (action - prev).square().mean(-1)
+            - 0.1 * residual.square().mean(-1)
+            - 0.08 * (residual - previous).square().mean(-1)
             - 1.5 * p[..., 1].square()
             + 0.35 * R[..., 0, 0]
             - proximity
@@ -376,9 +405,9 @@ class Task:
             placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
             impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
             reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
-            reward = reward - 0.15 * (action - prev).square().mean(-1)
+            reward = reward - 0.15 * (residual - previous).square().mean(-1)
             diagnostics = dict(
-                landing_plan=plan, landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
+                landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
                 landing_overlap=overlap & td,
             )
         if self.reward_profile != "legacy":
@@ -394,6 +423,9 @@ class Task:
                 touchdown=td,
                 error=error,
                 target_valid=target_valid,
+                landing_plan=plan,
+                residual=residual,
+                ik_valid=ik_valid,
                 unsafe=hit,
                 fall=fall,
                 goal=goal,

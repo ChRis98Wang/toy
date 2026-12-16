@@ -18,13 +18,13 @@ def compare(ck, seed, steps):
     torch.manual_seed(seed)
     task = Task("cpu", **dict(ck["task"], seed=seed))
     # One pair per initial diagonal. Only the first episode counts for each.
-    env = Simulator(task, 4, "cpu", ck["wheel_kd"])
+    env = Simulator(task, 4, "cpu", ck["wheel_kd"], episode_steps=steps)
     env.phase[:] = torch.tensor([0.0, 0.0, 0.5, 0.5])
     learner = Learner(task, "cpu", ck["hidden"])
     learner.load_state_dict(ck["learner"])
     rows, infos = [], []
     for _ in range(steps):
-        action = learner.act(env.state(), env.prev, env.phase, env.held)
+        action = learner.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining)
         action[::2] = 0
         transition, info = env.step(action)
         rows.append(transition)

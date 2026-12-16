@@ -169,7 +169,7 @@ for task_id, limit_n in ((TASK_ID, None), (STRICT_ID, DEFAULT_LIMIT_N)):
             logger="tensorboard",
             save_interval=5,
             upload_model=False,
-            clip_actions=1.0,
+            clip_actions=None,
             load_checkpoint="latest.pt",
         ),
         runner_cls=TgiRunner,

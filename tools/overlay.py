@@ -50,7 +50,7 @@ def link(scene, kind, start, end, width, color):
 
 
 # Mirror the crossing plane in Task.reward. FINISH alone is the last toy row.
-# The gate exists only in the viewer, outside the training source hash.
+# Only the marker is visual. The goal is also used for the waypoint command.
 GOAL_X = FINISH + 0.22
 GOAL_HALF_WIDTH = HALF_WIDTH - 0.14
 MINT = (0.04, 0.90, 0.59, 1.0)
@@ -59,7 +59,7 @@ WHITE = (0.96, 1.0, 1.0, 1.0)
 
 
 def waypoint_status(pos, reached=False):
-    """The gate center is a visual bearing. Only the simulator awards a goal."""
+    """Show the waypoint center. Only the simulator awards a goal."""
     return dict(
         center_xy_m=[GOAL_X, 0.0],
         half_width_m=GOAL_HALF_WIDTH,
@@ -328,7 +328,7 @@ def proprio_panel(f):
         (
             ("sin(q-home)   roll / pitch / knee / wheel", 9),
             ("qd x .05", 23),
-            ("Previous residual", 37),
+            ("Previous encoded action", 37),
         )
     ):
         y = 144 + i * 96
@@ -336,6 +336,10 @@ def proprio_panel(f):
         for k, start in enumerate((0, 3, 6, 10) if i < 2 else (0, 3, 6, 9)):
             n = 4 if k >= 2 and i < 2 else 3
             label(d, (14, y + 18 + 18 * k), f"{LEGS[k]}   {values(base + start, n)}", INK, 13)
-    label(d, (14, 440), f"Phase     {values(49, 2)}")
-    label(d, (14, 461), f"Tracking  {values(51, 3)}")
+    label(d, (14, 428), f"Phase      {values(49, 2)}")
+    if obs.size == 56:
+        label(d, (14, 448), f"Goal XY m  {values(51, 2)}   {obs[55]:.2f} s", AQUA, 13)
+        label(d, (14, 467), f"Yaw error  sin {obs[53]:+.3f}  cos {obs[54]:+.3f}", AQUA, 13)
+    else:
+        label(d, (14, 452), f"Tracking   {values(51, 3)}")
     return img

@@ -26,17 +26,18 @@ def test_exact_box_cylinder_and_sphere_boundaries_match_collision_model(profile)
         assert actual.tolist() == [True, True, True, False, True, False, toy.kind == "box"]
 
 
-def test_ranking_masks_illegal_and_reports_no_target():
-    task = Task(toys=0)
-    task.nominal.zero_()
-    # One nominal-sized blocker is preferable under the old distance scoring,
-    # but the immediately adjacent free candidate must win.
-    task.toy_footprint = ToyFootprint([Toy("box", 0., 0., 0.04, 0.03, 0.03, "")], "cpu")
-    task.candidates = torch.tensor([[0., 0.], [0.04, 0.], [0.0401, 0.]])
-    p, r = torch.zeros(1, 3), torch.eye(3).expand(1, 3, 3)
+def test_ranking_masks_illegal_and_reports_no_target(monkeypatch):
+    # Put a box at each real leg's nominal landing. A centre just outside
+    # the box is still blocked. A lateral 60 mm move clears the full sole.
+    nominal = Task(toys=0).nominal
+    boxes = [Toy("box", float(x), float(y), .04, .03, .03, "") for x, y in nominal]
+    monkeypatch.setattr("t1.task.layout", lambda *a: boxes)
+    task = Task(toys=4)
+    task.candidates = torch.tensor([[0., 0.], [.0401, 0.], [0., .060]])
+    p, r = torch.tensor([[0., 0., .38]]), torch.eye(3).expand(1, 3, 3)
     goal, valid = task.safe_target(p, r)
     assert valid.all() and torch.isfinite(goal).all()
-    assert torch.allclose(goal[0, 0], task.candidates[-1])
+    torch.testing.assert_close(goal[0], task.nominal + task.candidates[-1])
     task.candidates = task.candidates[:-1]
     goal, valid = task.safe_target(p, r)
     assert not valid.any()

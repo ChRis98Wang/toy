@@ -58,11 +58,20 @@ def test_touchdown_origins_include_lateral_shift_and_teacher_uses_same_ik():
     p, R = torch.zeros(4, 3), torch.eye(3).repeat(4, 1, 1)
     feet = robot.feet(p, R, q)
     torch.testing.assert_close(feet[leg, leg, :2], task.nominal)
-    # Mid-swing on open ground the teacher should preserve the lateral shift.
+    # Check each leg reaches its own locked world goal at touchdown.
+    p[:, 2] = .38
+    before = phases - (1. - gait.duty)
+    state = (p, R, p*0, p*0, q, q*0)
     guide = Guidance(task, 4)
-    action = guide.act((p, R), torch.arange(4) / 4 + 0.1, clearance=False)
-    assert not guide.blocked.any()
-    assert action.abs().max() < 1e-5
+    guide.act(state, before, clearance=False)
+    goal = guide.target_xy[leg, leg].clone()
+    p[:, 0] += .02
+    action = guide.act(state, phases - gait.hz * .02, clearance=False)
+    assert not guide.blocked[leg, leg].any()
+    q[:, robot.ACTUATED_INDICES] = task.targets(phases, action)
+    actual = robot.feet(p, R, q)[leg, leg]
+    torch.testing.assert_close(actual[:, :2], goal, atol=1e-5, rtol=0)
+    assert actual[:, 2].abs().max() < 1e-5
 
 
 def test_soft_landing_tracks_each_leg_and_legacy_trot_is_still_default():

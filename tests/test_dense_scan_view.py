@@ -49,4 +49,7 @@ def test_dense_scan_view_and_trace(monkeypatch, tmp_path):
         extra = torch.from_numpy(np.concatenate([trace[k] for k in keys], axis=-1))
         assert extra.shape == (2, 340)
         obs = torch.from_numpy(trace["actor_proprio"])
-        np.testing.assert_allclose(agent.policy(obs, extra).numpy(), trace["action_requested"], atol=1e-6)
+        assert obs.shape == (2, 56)
+        np.testing.assert_allclose(trace["remaining_s"], [.04, .02])
+        np.testing.assert_array_equal(trace["waypoint_command"], obs[:, 51:].numpy())
+        np.testing.assert_allclose(agent.policy(obs, extra).numpy(), trace["actor_residual"], atol=1e-6)
