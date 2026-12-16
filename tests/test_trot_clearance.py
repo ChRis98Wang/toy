@@ -36,8 +36,12 @@ def test_signed_pace_scales_survival_and_clock_without_rewarding_rocking():
     for key in ("survival_reward", "clock_reward"):
         torch.testing.assert_close(info[key], old[key] * torch.tensor([1., .5, 0., .75, 1.]))
     assert reward[0] > reward[3] > reward[1] > reward[2]
-    torch.testing.assert_close(reward[0] + reward[2], 2 * reward[1])
-    torch.testing.assert_close(reward[4], reward[0])
+    # Translating these loaded soles imposes a real slip penalty. Check the
+    # signed pace and cap independently of the added settling and slip costs.
+    assert reward[0] + reward[2] < 2 * reward[1]
+    pace = reward + 0.8 * info["stance_slip_mps"] + 0.55 * info["landing_cost"]
+    torch.testing.assert_close(pace[0] + pace[2], 2 * pace[1])
+    torch.testing.assert_close(pace[4], pace[0])
     reward.sum().backward()
     assert torch.isfinite(p.grad).all() and p.grad[3, 0] > 0
 
@@ -121,7 +125,7 @@ def test_strict_collision_and_blocked_reset_keep_gaps_out_of_actor():
         assert info["toy_termination"].tolist() == [True, False, False]
         assert torch.equal(info["toy_termination"], info["first_toy_force_n"] > .5)
         assert info["target_blocked"].tolist() == [False, True, False]
-        assert obs["actor"].shape == (3, 154)
+        assert obs["actor"].shape == (3, 394)
         for key in ("survival_reward", "progress_reward", "clock_reward"):
             assert not info[key][:2].any()
     finally:

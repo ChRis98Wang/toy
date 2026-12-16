@@ -6,6 +6,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import robot
+from .sim import DT
 from .eth.foothold import FootholdPredictor, foothold_labels
 from .eth.networks import NUM_FEET, NUM_JOINTS, Critic, ImpulseWorldModel, Policy
 from .eth.returns import event_return, lambda_returns
@@ -15,31 +17,74 @@ from .toy_risk import RISK_MODES, ToyRisk, expected_reward
 
 
 PROPRIO_DIM = 54
-POLICY_SCAN_DIM = 100
+HORIZON = 32
+HEIGHT_DIM = 100
+POLICY_SCAN_DIM = 4 * 9 * 9 + 2 * 8  # patch heights, predicted XY, safe minus predicted XY
 CRITIC_SCAN_DIM = 50
 ERR_FLOOR = (0.003,) * 3 + (0.005,) * 3 + (0.02,) * 3 + (0.05,) * 3 + (0.003,) * NUM_JOINTS + (0.05,) * NUM_JOINTS
+
+
+class SmoothPolicy(Policy):
+    """Feed forward extra swing lift only over raised ground near the foot path."""
+
+    def __init__(self, task, obs_dim, extra_dim, hidden):
+        super().__init__(obs_dim, extra_dim, hidden)
+        self.gait = task.gait
+        self.register_buffer("scale", task.scale.clone(), persistent=False)
+        self.register_buffer("patch", task.patch.clone(), persistent=False)
+
+    def forward(self, obs, extra):
+        residual = super().forward(obs, extra)
+        phase = torch.atan2(obs[..., -5], obs[..., -4]) / (2 * torch.pi)
+        phase = (phase + DT * self.gait.hz) % 1.0
+        _, wave, progress = self.gait.clock(phase)
+        # Heights share the same base-z offset. Subtract the local ground
+        # baseline and inspect only the corridor leading to the selected XY.
+        heights = extra[..., :-16].unflatten(-1, (4, len(self.patch)))
+        above = heights.amax(dim=(-2, -1), keepdim=True) - heights
+        dy = extra[..., -8:].unflatten(-1, (4, 2))[..., 1]
+        lateral = (self.patch[:, 1] - dy[..., None]).abs()
+        weight = ((0.06 - lateral) / 0.03).clamp(0., 1.)
+        lift = (above * weight).amax(-1).clamp_max(self.gait.extra_lift)
+        base = self.gait.joint_targets(phase, wave, progress)
+        raised = self.gait.joint_targets(phase, wave, progress, clearance=lift)
+        # This exact command enters the WM, the real robot model and the teacher loss.
+        return (residual + (raised - base) / self.scale).clamp(-1., 1.)
 
 
 class Learner:
     """Fit the world model, foothold predictor and critic, then update the policy with BPTT."""
 
-    def __init__(self, task, device, hidden: int = 128, horizon: int = 4, lr: float = 3e-4):
-        if horizon < 1:
-            raise ValueError("Imagination horizon must be positive")
+    def __init__(self, task, device, hidden: int = 1024, horizon: int = HORIZON, lr: float = 3e-4):
+        if horizon != HORIZON:
+            raise ValueError("T1 requires exactly 32 imagination steps")
         self.task = task
         self.device = torch.device(device)
-        self.horizon = horizon
-        self.gamma, self.lam = 0.98, 0.9
-        self.wm_window = 3
+        self.horizon = HORIZON
+        self.gamma, self.lam = 0.99, 0.95
+        self.wm_window = 8
         self.wm_batch = 256
-        self.policy_batch = 256
+        self.policy_batch = 2048
+        self._build(hidden, lr, legacy=False)
+        self.error_floor = torch.tensor(ERR_FLOOR, device=self.device)
+
+    def _build(self, hidden, lr, *, legacy):
+        self.legacy = legacy
+        task = self.task
         self.wm = ImpulseWorldModel(task.wm_dim, (hidden,) * 3, task.joint_mask).to(self.device)
-        self.fpm = FootholdPredictor(PROPRIO_DIM, (hidden,) * 2).to(self.device)
-        self.policy = Policy(PROPRIO_DIM, POLICY_SCAN_DIM, (hidden,) * 2).to(self.device)
-        self.critic = Critic(PROPRIO_DIM + CRITIC_SCAN_DIM + NUM_FEET, (hidden,) * 2).to(self.device)
+        fpm_hidden = hidden if legacy else 128
+        self.fpm = FootholdPredictor(PROPRIO_DIM, (fpm_hidden,) * 2).to(self.device)
+        extra = HEIGHT_DIM if legacy else NUM_FEET * len(task.patch) + 16
+        if not legacy:
+            self.policy = SmoothPolicy(task, PROPRIO_DIM, extra, (512, 256, 128)).to(self.device)
+        else:
+            self.policy = Policy(PROPRIO_DIM, extra, (hidden,) * 2).to(self.device)
+        critic_dim = PROPRIO_DIM + CRITIC_SCAN_DIM + NUM_FEET
+        if not legacy:
+            critic_dim += extra + 3
+        self.critic = Critic(critic_dim, (hidden,) * 2 if legacy else (512, 256)).to(self.device)
         self.models = {"wm": self.wm, "fpm": self.fpm, "policy": self.policy, "critic": self.critic}
         self.optimizers = {name: torch.optim.Adam(model.parameters(), lr=lr) for name, model in self.models.items()}
-        self.error_floor = torch.tensor(ERR_FLOOR, device=self.device)
 
         self.toy_risk_mode = "off"
 
@@ -70,20 +115,53 @@ class Learner:
             opt.step()
         return grad.detach()
 
-    def _scan(self, S, obs):
+    def _scan(self, S, obs, held=None):
         # ETH detaches the predicted scan centers while retaining the terrain lookup gradients.
         local = self.fpm(obs).detach()
         heading = yaw_mat(S[1])[..., :2, :2]
-        return self.task.scan(S, local @ heading.transpose(-1, -2))
+        offsets = local @ heading.transpose(-1, -2)
+        if self.legacy:
+            return self.task.scan(S, offsets, legacy=True)
+        heights = self.task.scan(S, offsets)
+        # FPM predicts displacement from each sole. Express both sets of XY
+        # in the same yaw-local base frame, keeping the patch centers unchanged.
+        p, R = S[:2]
+        world = self.task.feet(S)[..., :2] + offsets
+        predicted = (world - p[..., None, :2]) @ heading
+        # Bound candidate search memory for time-major real rollouts.
+        positions = p.reshape(-1, 3).split(2048)
+        rotations = R.reshape(-1, 3, 3).split(2048)
+        phases = (torch.atan2(obs[..., -5], obs[..., -4]) / (2 * torch.pi)).reshape(-1).split(2048)
+        locks = held.reshape(-1, 4, 3).split(2048) if held is not None else [None] * len(phases)
+        plans = [self.task.aim(*args) for args in zip(positions, rotations, phases, locks)]
+        plan = torch.cat(plans).reshape(*world.shape[:-1], 3)
+        target, valid = plan[..., :2], plan[..., 2] > 0
+        delta = (torch.where(valid[..., None], target, world) - world) @ heading
+        return torch.cat((heights, predicted.flatten(-2), delta.flatten(-2)), -1)
 
-    def _critic_features(self, S, previous, phase, contact):
+    def _critic_features(self, S, previous, phase, contact, scan=None, held=None):
         obs = self.task.proprio(S, previous, phase)
-        return torch.cat((obs, self.task.critic_scan(S), contact), dim=-1)
+        parts = [obs, self.task.critic_scan(S), contact]
+        if not self.legacy:
+            parts.append(self._scan(S, obs, held) if scan is None else scan)
+            # Closest forefoot, front shank and other body clearances (metres).
+            if self.task.toy_field is None:
+                gaps = obs.new_full((*obs.shape[:-1], 3), 0.2)
+            else:
+                _, probes, radii = robot.toy_probes(S[0], S[1], S[4], whole_body=True)
+                # A query inspects 121 columns per probe. Avoid materializing
+                # every neighbourhood in a 512 x 40 rollout at the same time.
+                chunks = probes.reshape(-1, probes.shape[-2], 3).split(1024)
+                gap = torch.cat([self.task.toy_field.query(x) for x in chunks])
+                gap = gap.reshape(probes.shape[:-1]) - radii
+                gaps = torch.stack([x.amin(-1) for x in (gap[..., :2], gap[..., 2:6], gap[..., 6:])], -1)
+            parts.append(gaps.clamp(-0.2, 0.2))
+        return torch.cat(parts, dim=-1)
 
     @torch.no_grad()
-    def act(self, S, prev_action, phase):
+    def act(self, S, prev_action, phase, held=None):
         obs = self.task.proprio(S, prev_action, phase)
-        return self.policy(obs, self._scan(S, obs))
+        return self.policy(obs, self._scan(S, obs, held))
 
     def _update_world_model(self, batch):
         wm = self.wm
@@ -175,11 +253,17 @@ class Learner:
 
     def _imagine(self, batch):
         T, N = batch["done"].shape
-        idx = torch.randperm(T * N, device=self.device)[:self.policy_batch]
+        # Keep the imagination batch fixed even on small pilot rollouts.
+        if T * N < self.policy_batch:
+            idx = torch.randint(T * N, (self.policy_batch,), device=self.device)
+        else:
+            idx = torch.randperm(T * N, device=self.device)[:self.policy_batch]
         time, env = idx // N, idx % N
         S = tuple(x[time, env] for x in batch["s"])
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
-        features = [self._critic_features(S, prev, phase, contact)]
+        held = batch["held"][time, env] if "held" in batch else None
+        scan = self._scan(S, self.task.proprio(S, prev, phase), held)
+        features = [self._critic_features(S, prev, phase, contact, scan)]
         rewards, dones, events, hazards = [], [], [], []
         use_risk = self.toy_risk_mode == "expected" and bool(self.task.toys)
         if use_risk:
@@ -187,12 +271,12 @@ class Learner:
             mix = head.mix()
         for _ in range(self.horizon):
             obs = self.task.proprio(S, prev, phase)
-            action = self.policy(obs, self._scan(S, obs))
+            action = self.policy(obs, scan)
             terrain, geo = self.task.wm_inputs(S)
             S1, logits, _, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
             next_contact = logits.sigmoid()
             reward, done, event, info = self.task.reward(
-                S, S1, action, prev, phase, contact, next_contact, return_toy_gaps=use_risk,
+                S, S1, action, prev, phase, contact, next_contact, return_toy_gaps=use_risk, held=held,
             )
             if use_risk:
                 # Freeze head weights, not the path through geometry to the action.
@@ -200,7 +284,9 @@ class Learner:
                 reward = expected_reward(reward, info, h)
                 hazards.append(h)
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
-            features.append(self._critic_features(S, prev, phase, contact))
+            held = info.get("landing_plan")
+            scan = self._scan(S, self.task.proprio(S, prev, phase), held)
+            features.append(self._critic_features(S, prev, phase, contact, scan))
             rewards.append(reward)
             dones.append(done)
             events.append(event)
@@ -211,7 +297,10 @@ class Learner:
         objective = event_return(rewards, dones, events, values, self.gamma, hazard=hazard)
         target = lambda_returns(rewards, dones, values, self.gamma, self.lam, hazard=hazard)
         alive = torch.cat((torch.ones_like(dones[:1]), (~dones[:-1]).cumprod(0).bool()), dim=0)
-        metrics = dict(imagined_return=objective.mean().detach(),
+        metrics = dict(bptt_steps=rewards.new_tensor(len(dones)),
+                       imagination_batch=rewards.new_tensor(len(idx)),
+                       wm_window=rewards.new_tensor(self.wm_window),
+                       imagined_return=objective.mean().detach(),
                        imagined_reward=(rewards.detach() * alive).sum() / alive.sum(),
                        imagined_done_share=(dones & alive).sum() / alive.sum(),
                        imagined_event_share=(events & alive).sum() / alive.sum())
@@ -227,8 +316,8 @@ class Learner:
     def _update_policy_and_critic(self, batch):
         task, critic = self.task, self.critic
         with torch.no_grad():
-            X = self._critic_features(batch["s"], batch["prev_action"], batch["phase"], batch["contact"])
-            X1 = self._critic_features(batch["next_s"], batch["action"], task.advance(batch["phase"]), batch["next_contact"])
+            X = self._critic_features(batch["s"], batch["prev_action"], batch["phase"], batch["contact"], held=batch.get("held"))
+            X1 = self._critic_features(batch["next_s"], batch["action"], task.advance(batch["phase"]), batch["next_contact"], held=batch.get("next_held"))
             critic.norm.update(X)
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
@@ -253,6 +342,8 @@ class Learner:
 
     def update(self, batch) -> dict[str, float]:
         """Update from time-major real transitions whose successors precede simulator resets."""
+        if self.legacy:
+            raise ValueError("154D checkpoints are evaluation-only. Start a fresh training run.")
         if self.toy_risk_mode == "off" and "toy_risk" in self.models:
             # A risk checkpoint may have been loaded for inference by a legacy runner.
             raise ValueError("Resume a toy-risk checkpoint with its original strict --toy-risk mode")
@@ -270,7 +361,7 @@ class Learner:
         stats.update(self._update_footholds(batch, obs))
         with torch.no_grad():
             self.policy.obs_norm.update(obs)
-            self.policy.extra_norm.update(self._scan(batch["s"], obs))
+            self.policy.extra_norm.update(self._scan(batch["s"], obs, batch.get("held")))
         stats.update(self._update_policy_and_critic(batch))
         return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
 
@@ -280,6 +371,12 @@ class Learner:
         return state
 
     def load_state_dict(self, state):
+        width = state["policy"]["extra_norm.mean"].numel()
+        legacy = width == HEIGHT_DIM
+        if not legacy and width != POLICY_SCAN_DIM:
+            raise ValueError("Checkpoint scan size differs from this gait. Use a matching checkpoint.")
+        if legacy != self.legacy:
+            self._build(state["wm"]["net.0.weight"].shape[0], 3e-4, legacy=legacy)
         # Evaluation can inspect a trained head without turning on training logic.
         if "toy_risk" in state:
             self._add_risk_head()

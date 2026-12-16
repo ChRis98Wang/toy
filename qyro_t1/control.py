@@ -66,6 +66,7 @@ class LegAction(ActionTerm):
         self.action = self.prev.clone()
         self.contact = torch.ones(self.n, 4, device=self.device)
         self.phase = torch.zeros(self.n, device=self.device)
+        self.held = self.phase.new_zeros(self.n, 4, 3)
         self.external_block = torch.zeros(self.n, dtype=torch.bool, device=self.device)
 
     @property
@@ -76,6 +77,7 @@ class LegAction(ActionTerm):
         ids = torch.arange(self.n, device=self.device) if env_ids is None else env_ids
         if isinstance(ids, slice):
             ids = torch.arange(self.n, device=self.device)[ids]
+        self.held[ids] = 0.
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
         self.prev[ids] = self.action[ids] = 0
@@ -95,11 +97,11 @@ class LegAction(ActionTerm):
     def actor_obs(self):
         state = self.state()
         obs = self.task.proprio(state, self.prev, self.phase)
-        return torch.cat((obs, self.agent._scan(state, obs)), -1)
+        return torch.cat((obs, self.agent._scan(state, obs, self.held)), -1)
 
     @torch.no_grad()
     def critic_obs(self):
-        return self.agent._critic_features(self.state(), self.prev, self.phase, self.contact)
+        return self.agent._critic_features(self.state(), self.prev, self.phase, self.contact, held=self.held)
 
     def process_actions(self, actions):
         self.before = self.state()
@@ -151,7 +153,7 @@ class LegAction(ActionTerm):
         failed = self.target_blocked | collision
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
-            external_failure=failed, return_toy_gaps=self.agent.toy_risk_mode != "off",
+            external_failure=failed, held=self.held, return_toy_gaps=self.agent.toy_risk_mode != "off",
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -178,7 +180,9 @@ class LegAction(ActionTerm):
             forces=force,
             reward=reward,
             done=done | timeout,
+            held=self.held, next_held=self.info["landing_plan"],
         )
+        self.held = self.info["landing_plan"].clone()
         if "toy_gaps" in self.info:
             if self.toy_contacts is None:
                 raise ValueError("Toy risk requires strict solver contact labels")

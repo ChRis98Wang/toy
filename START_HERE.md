@@ -30,7 +30,7 @@ bash tools/local.sh test
 ./play.sh --headless --steps 100 --commands 5 --diagnostics 5
 ```
 
-`runs/latest.pt` 是原第 40 轮，`runs/current/latest.pt` 是原第 1168 轮。较新的训练属于另一个实验，本源码仓库不包括任何历史存档。迭代号仅在同一实验内可比。默认回放使用 112 个玩具，`--training-scene` 按存档的地形回放。空格暂停，右箭头单步，1 和 2 开关 FPM 点和四足 5×5 扫描，3 和 4 开关接触几何和力对照，方括号切换部位，O 显示 54 维本体观测。完整键位见 [README](README.md)。
+`runs/latest.pt` 是原第 40 轮，`runs/current/latest.pt` 是原第 1168 轮。较新的训练属于另一个实验，本源码仓库不包括任何历史存档。迭代号仅在同一实验内可比。默认回放使用 112 个玩具，`--training-scene` 按存档的地形回放。空格暂停，右箭头单步，1 和 2 开关 FPM 点和四足 9×9 扫描（旧 154 维存档仍为 5×5），3 和 4 开关接触几何和力对照，方括号切换部位，O 显示 54 维本体观测。完整键位见 [README](README.md)。
 
 ## 3　从头训练与评测
 
@@ -48,7 +48,7 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 .venv/bin/train Mjlab-QYRO-T1-Foothold-TGI-Strict --env.scene.num-envs 2 --agent.num-steps-per-env 5 --agent.max-iterations 1 --gpu-ids None
 ```
 
-以下两种 GPU 训练可独立运行。第一条固定密度。第二条按起跑线回合的无碰撞到达率调整玩具数量。课程额外使用地形引导的摆腿和落点作为策略训练的辅助监督，推理仍只需 54 维本体状态和 100 个高度值。只在控制器消融试验 `--guidance` 中单独使用引导器。
+以下两种 GPU 训练可独立运行。第一条固定密度。第二条按起跑线回合的无碰撞到达率调整玩具数量。课程额外使用地形引导的摆腿和落点作为策略训练的辅助监督，推理使用 54 维本体状态、324 个高度值、8 维预测落点和 8 维目标偏移。新训练需从头开始。只在控制器消融试验 `--guidance` 中单独使用引导器。
 
 ```bash
 .venv/bin/python -m tools.strict train --device cuda:0 --toys 32 --iters 200 --out runs/fixed32
@@ -80,7 +80,7 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 
 目标速度为 0.20 m/s，每个控制步 20 ms。机身直立、高 0.38 m 且横滚俯仰角速为零时，前进 4 mm 的奖励上限从 1.5 提至 1.875，存活最多加 0.5 分。超速不多得分，后退按位移扣分。新奖励按有符号位移调整存活和步态时钟两项，前进 4 mm 拿满，静止拿一半，后退 4 mm 降为零。跌倒、出界、超限碰撞或无可行目标时，前进、存活和时钟三项清零。
 
-新奖励在每步的 25%、50%、75% 和 100% 处估计前脚与前小腿到玩具的间隙。最小间隙为 20 mm 时额外扣 0.24 分，上限 0.48 分。其余部位在中点和终点采样。仿真和世界模型共用该奖励。对角小跑仍为 1.65 Hz、支撑占比 60%，教师动作和落足筛选不变。接触奖励允许约 30 ms 的跟踪延迟，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。实际碰撞仍在每个 4 ms 物理子步检查，默认超过 0.5 N 即终止。
+新奖励在每步的 25%、50%、75% 和 100% 处估计前脚与前小腿到玩具的间隙。最小间隙为 20 mm 时额外扣 0.24 分，上限 0.48 分。其余部位在中点和终点采样。仿真和世界模型共用该奖励。对角小跑仍为 1.65 Hz、支撑占比 60%，教师在起摆时锁定落点，遇到玩具才额外抬脚。落足点与玩具水平间隙的代价仅针对落地和承重。接触奖励允许约 30 ms 的跟踪延迟，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。实际碰撞仍在每个 4 ms 物理子步检查，默认超过 0.5 N 即终止。
 
 同协议小样本对照可在 CPU 上执行。两组都从相同起点、初始化和布局开始，每组 16 × 40 × 16 个控制步。正式训练按实际预算设置。先检查空场两相位，再看 16 个玩具和更密集场地。
 
@@ -111,7 +111,7 @@ weights=("$OUT/stable-progress/latest.pt" "$OUT/trot-clearance/latest.pt")
 | 时间轴 | 主要字段 |
 | --- | --- |
 | 4 ms，物理步起点 | `imu_t`、`rpy`、`gyro`、`accel`、`projected_gravity`、`q`、`qd`、`q_cmd`、`torque`、`wheel_q_rad`、`wheel_qd_rad_s`、`contact_force_world_n` |
-| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (100)、`actor_input_normalized` (154)、`fpm_offset_local_m` |
+| 20 ms，策略决策前 | `control_t`、`control_phase`、14 关节角和角速度、`action_previous`、`actor_proprio` (54)、`actor_terrain` (324)、`actor_foothold_xy_m` (8)、`actor_safe_delta_m` (8)、`actor_input_normalized` (394)、`fpm_offset_local_m` |
 | 同一控制步的指令与结果 | `command_phase`、`clock_stance`、`clock_soft_stance`、`clock_landing`、`action_requested`、`action_applied`、`contact_after`、`survival_reward`、`progress_reward`、`clock_reward`、`touchdown_reward`、`proximity_cost`、`reward` |
 
 IMU 为模拟机身原点真值。角速度为机身系 rad/s，加速度为去重力后的机身系 m/s²，关节角为 rad。参考控制器和引导器没有策略输入，读文件时检查 `policy_obs_present`。关节和接触组顺序见 NPZ 内的名称数组。记录截止在自动复位前。原始轨迹和模型保存在本地，勿提交到仓库。

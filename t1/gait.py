@@ -5,6 +5,8 @@ import torch
 
 
 class Trot:
+    extra_lift = 0.045
+
     def __init__(self, device, frequency=1.65, duty=0.60, speed=0.20, lift=0.079):
         if not (
             0.5 <= duty < 0.85 and 0.5 <= frequency <= 4 and 0 <= speed <= 0.5 and 0 <= lift <= 0.13
@@ -57,11 +59,19 @@ class Trot:
     def reference(self, phase):
         """Sagittal IK for a modest trot; the policy controls 12 residuals."""
         _, wave, progress = self.clock(phase)
+        return self.joint_targets(phase, wave, progress)
+
+    def joint_targets(self, phase, wave, progress, delta=None, clearance=0.):
         dx = self.x + (progress - 0.5) * self.stride
-        dz = self.z - self.lift * wave
+        dz = self.z - (self.lift + clearance) * wave
+        if delta is None:
+            roll = torch.zeros_like(dz)
+        else:
+            dx = dx + delta[..., 0]
+            roll = torch.atan2(delta[..., 1], dz)
         a, b = self.l1, self.l2
         knee = -torch.acos(
             ((dx.square() + dz.square() - a * a - b * b) / (2 * a * b)).clamp(-0.999, 0.999)
         )
         pitch = torch.atan2(-dx, dz) - torch.atan2(b * knee.sin(), a + b * knee.cos())
-        return torch.stack((torch.zeros_like(knee), pitch, knee - self.bias), -1).flatten(-2)
+        return torch.stack((roll, pitch, knee - self.bias), -1).flatten(-2)

@@ -53,7 +53,7 @@ def test_forecast_precedes_step_and_oracle_excludes_reset_lanes(monkeypatch):
     from tools import risk_eval as ev
 
     state = torch.zeros(2, 1)
-    legs = NS(state=lambda: (state.clone(),), prev=None, phase=torch.zeros(2))
+    legs = NS(state=lambda: (state.clone(),), prev=None, phase=torch.zeros(2), held=None)
     legs.task = NS(wm_inputs=lambda _: (None, None))
     steps = []
 

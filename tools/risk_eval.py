@@ -91,7 +91,7 @@ def evaluate_seed(args, ck, seed):
             if args.controller == "reference":
                 action = torch.zeros_like(legs.prev)
             else:
-                action = agent.act(state, legs.prev, legs.phase).clamp(-1, 1)
+                action = agent.act(state, legs.prev, legs.phase, legs.held).clamp(-1, 1)
             if args.toys:
                 terrain, geo = legs.task.wm_inputs(state)
                 predicted, *_ = agent.wm.step_full(state, terrain, action, legs.prev, legs.phase, geo)

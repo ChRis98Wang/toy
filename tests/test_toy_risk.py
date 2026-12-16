@@ -85,7 +85,7 @@ def test_strict_labels_before_reset_and_shadow_checkpoint_round_trip():
         env.sim.forward()
         obs, *_ = env.step(torch.zeros(3, 12))
         b = legs.transition
-        assert obs["actor"].shape[-1] == 154
+        assert obs["actor"].shape[-1] == 394
         assert b["done"].tolist() == [True, True, False]
         assert b["toy_termination"].tolist() == [True, False, False]
         assert torch.equal(b["toy_termination"], legs.info["first_toy_force_n"] > .5)
@@ -126,7 +126,8 @@ def test_warmup_and_empty_scene_are_inert():
 
 def test_imagined_critic_weights_survival_before_current_step(monkeypatch):
     task = Task(toys=1)
-    agent = Learner(task, "cpu", horizon=3)
+    agent = Learner(task, "cpu", hidden=32)
+    agent.policy_batch = 1
     agent.configure_toy_risk("expected")
     head = agent.models["toy_risk"]
     head.positives.fill_(64)
@@ -141,7 +142,7 @@ def test_imagined_critic_weights_survival_before_current_step(monkeypatch):
     )
     _, _, target, weights, metrics = agent._imagine(batch)
     assert not weights.requires_grad and not target.requires_grad
-    torch.testing.assert_close(weights[:, 0], torch.tensor([1., .5, .25]))
+    torch.testing.assert_close(weights[:, 0], 0.5**torch.arange(32))
     assert metrics["imagined_hazard"] == .5
     agent.configure_toy_risk("shadow")
     _, _, _, baseline, stats = agent._imagine(batch)
