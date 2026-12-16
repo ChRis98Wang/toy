@@ -47,10 +47,8 @@ class StrictCourse:
             toys = LEVELS[self.level]
         return f"strict-{toys}", toys, 2000 + self.layout
 
-    def training_params(self):
-        teacher_weight = 16.0 if self.level < LEVELS.index(64) else 8.0
-        actor_lr = 3e-5 if self.level < LEVELS.index(112) else 1e-5
-        return teacher_weight, actor_lr
+    def actor_lr(self):
+        return 3e-5 if self.level < LEVELS.index(112) else 1e-5
 
     def _advance(self):
         if 100 * self.goals >= 65 * self.window:

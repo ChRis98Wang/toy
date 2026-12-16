@@ -98,9 +98,12 @@ class EvalPhysics:
         pair = self.by_pair[first_lane] = {}
         heights = len(robot.LEGS) * len(self.legs.task.legacy_patch if agent.legacy else self.legs.task.patch)
 
-        def actor(_module, inputs):
+        def actor(_module, inputs, output):
             extra = inputs[1]
-            self._record(pair, actor_proprio=inputs[0], actor_terrain=extra[..., :heights])
+            self._record(
+                pair, actor_proprio=inputs[0], actor_command=inputs[0][..., 51:],
+                actor_terrain=extra[..., :heights], actor_residual=output,
+            )
             if extra.shape[-1] == heights + 16:
                 self._record(pair, actor_foothold_xy_m=extra[..., -16:-8], actor_safe_delta_m=extra[..., -8:])
 
@@ -111,7 +114,7 @@ class EvalPhysics:
             self._record(pair, fpm_offset_local_m=output)
 
         self.hooks.extend((
-            agent.policy.register_forward_pre_hook(actor),
+            agent.policy.register_forward_hook(actor),
             agent.policy.net.register_forward_pre_hook(mlp),
             agent.fpm.register_forward_hook(fpm),
         ))
@@ -151,6 +154,8 @@ class EvalPhysics:
             toy_gap_m=gaps,
             control_phase=phase,
             command_phase=command_phase,
+            remaining_s=transition["remaining"],
+            waypoint_command=task.waypoint(state, transition["remaining"]),
             clock_stance=stance,
             clock_soft_stance=expected,
             clock_landing=landing,
@@ -281,11 +286,13 @@ class EvalPhysics:
         patch = task.legacy_patch if "actor_terrain" in data and "actor_foothold_xy_m" not in data else task.patch
         side = isqrt(len(patch))
         extra = "concat(terrain, foothold_xy, safe_delta)" if "actor_foothold_xy_m" in data else "terrain"
+        legacy_command = "actor_command" in data and data["actor_command"].shape[-1] == 3
         with path.open("xb") as file:
             np.savez_compressed(
                 file,
                 **data,
-                schema_version=3,
+                schema_version=4,
+                waypoint_command_fields=("x_heading_m", "y_heading_m", "sin_yaw_error", "cos_yaw_error", "remaining_s"),
                 policy_obs_present="actor_proprio" in pair,
                 reward_profile=self.legs.task.reward_profile,
                 gait=self.legs.task.gait.name,
@@ -307,14 +314,15 @@ class EvalPhysics:
                     "contact_after, reward, next_* and termination flags follow five solver steps."
                 ),
                 action_semantics=(
-                    "requested: controller output, applied: clipped residual, q_cmd: solver target in rad"
+                    "actor_residual: policy output, requested: encoded command, "
+                    "applied: command after joint limits, q_cmd: solver target in rad"
                 ),
                 obs_proprio_field_names=(
                     "linear_velocity_body", "angular_velocity_body_x0.2", "projected_gravity",
                     "sin_joint_offset", "joint_velocity_x0.05", "previous_action",
-                    "phase_sin_cos", "command_vx_lateral_yaw_error",
+                    "phase_sin_cos", "command_vx_lateral_yaw_error" if legacy_command else "waypoint_command",
                 ),
-                obs_proprio_field_widths=(3, 3, 3, 14, 14, 12, 2, 3),
+                obs_proprio_field_widths=(3, 3, 3, 14, 14, 12, 2, 3 if legacy_command else 5),
                 obs_terrain_layout=(
                     f"4 x {side} x {side} samples at yaw-local FPM offsets from foot positions, "
                     "clamp(root_z - terrain_z - 0.4, -1, 1), m"

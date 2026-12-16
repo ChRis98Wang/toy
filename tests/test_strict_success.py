@@ -86,8 +86,8 @@ def test_strict_params_follow_level_and_saved_window():
     assert StrictCourse.restore(None, None, 4).window == 128
     assert StrictCourse.restore(None, None, 512).window == 1024
     course = StrictCourse.restore(None, 1, 64)
-    for expected in [(16, 3e-5), (16, 3e-5), (8, 3e-5), (8, 3e-5), (8, 1e-5), (8, 1e-5)]:
-        assert course.training_params() == expected
+    for expected in [3e-5] * 4 + [1e-5] * 2:
+        assert course.actor_lr() == expected
         layout(course, 1)
         layout(course, 1)
     ck = {"strict_course": asdict(course)}

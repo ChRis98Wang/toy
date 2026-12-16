@@ -33,19 +33,19 @@ def test_front_clearance_latched_for_ascent_and_descent():
     task.reward_profile = "trot-clearance"
     guide = Guidance(task, 2)
     state = _state(task)
+    plain = Guidance(task, 2)
     _swing_obstacle(task)
     lanes, legs = [0, 1], [0, 1]
     for phase in (.067, .167, .317):
         p = torch.tensor([phase, phase + .5])
         action = guide.act(state, p, placement=False)
-        assert torch.isfinite(action).all() and action.abs().max() < 1
+        assert torch.isfinite(action).all() and not guide.blocked.any()
         # The obstacle is removed after launch. Teacher keeps the same arc.
         task.hm.h.zero_()
-        assert (guide.swing_height[lanes, legs] > .05).all()
+        torch.testing.assert_close(guide.held[lanes, legs, 6], torch.full((2,), .042))
         assert torch.isnan(guide.target_xy).all()
         commanded = task.advance(p)
-        _, wave, progress = task.gait.clock(commanded)
-        nominal = task.gait.joint_targets(commanded, wave, progress, clearance=True)
+        nominal = task.targets(commanded, plain.act(state, p, placement=False))
         q1, q2 = state[4].clone(), state[4].clone()
         q1[:, robot.ACTUATED_INDICES] = nominal
         q2[:, robot.ACTUATED_INDICES] = task.targets(commanded, action)
@@ -54,9 +54,9 @@ def test_front_clearance_latched_for_ascent_and_descent():
         torch.testing.assert_close(new[:, :2], old[:, :2], atol=1e-6, rtol=0)
         assert (new[:, 2] > old[:, 2] + .005).all()
     # A new swing with no obstacle must not inherit the old arc.
-    guide.act(state, torch.tensor([.46, .96]), placement=False)
-    action = guide.act(state, torch.tensor([.067, .567]), placement=False)
-    assert action.count_nonzero() == 0
+    guide.act(state, torch.tensor([.63, .13]), placement=False)
+    action = guide.act(state, torch.tensor([.035, .535]), placement=False)
+    assert not guide.held[lanes, legs, 6].any()
 
 
 def test_trot_clearance_respects_ablation_and_blocked_target():
@@ -64,7 +64,7 @@ def test_trot_clearance_respects_ablation_and_blocked_target():
     state = _state(task)
     p = torch.tensor([.067, .567])
     task.reward_profile = "trot-clearance"
-    assert Guidance(task, 2).act(state, p).abs().max() < 1e-5
+    torch.testing.assert_close(Guidance(task, 2).act(state, p), Guidance(task, 2).act(state, p, clearance=False))
     _swing_obstacle(task)
     guide = Guidance(task, 2)
     assert guide.act(state, p, placement=False, clearance=False).count_nonzero() == 0

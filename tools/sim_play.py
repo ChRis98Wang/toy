@@ -62,7 +62,7 @@ def options(argv=None):
         type=int,
         metavar="N",
         default=0,
-        help="Print FPM, 54 observations, four foot scans and model vs solver every N steps",
+        help="Print FPM, observations and the active command, four foot scans and model vs solver every N steps",
     )
     p.add_argument("--steps", type=int, default=900, help="Maximum control steps per episode")
     p.add_argument("--paused", action="store_true", help="Start paused to inspect the scene")
@@ -181,7 +181,7 @@ def commands(step, target, contact, stance):
 def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, marks, layers, waypoint):
     text = (
         f"{title}     {t * DT:5.2f} s   {'PAUSED' if paused else 'RUN'}\n"
-        f"Forward command {task.gait.speed:.2f} m/s    x {pos[0]:+.2f} m\n"
+        f"Gait speed {task.gait.speed:.2f} m/s    x {pos[0]:+.2f} m\n"
         f"Rear wheels passive    kd {kd:g}    {task.gait.hz:g} Hz\n"
         f"Field landings {landings}    precise {good}    toy hits {hits}"
     )
@@ -241,7 +241,7 @@ def run(args):
     dynamics_seed = cfg["seed"] if args.dr_profile == "dynamics" else None
     env = PlaySimulator(
         task, kd, args.mixed_start, limit_n, dynamics_seed=dynamics_seed,
-        steps=args.steps if dynamics_seed is not None else 900,
+        steps=args.steps,
     )
     layers = Layers(args)
     learner = None
@@ -327,7 +327,7 @@ def run(args):
                     a = action
                     p1 = task.advance(env.phase)
                     target = (
-                        task.targets(p1, a.clamp(-1.0, 1.0))
+                        task.targets(p1, a)
                         .clamp(env.ctrl_lo, env.ctrl_hi)[0]
                         .numpy()
                     )

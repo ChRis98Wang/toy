@@ -13,6 +13,10 @@ from t1.gait import gait_key
 class TgiRunner:
     def __init__(self, env, agent_cfg, log_dir=None, device="cpu"):
         self.env, self.cfg = env, agent_cfg
+        # A caller may have constructed an RSL wrapper with a legacy unit clip.
+        # LegAction applies the physical limits after IK and residual composition.
+        if getattr(env, "clip_actions", None) is not None:
+            env.clip_actions = None
         self.legs = env.unwrapped.action_manager.get_term("legs")
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
@@ -40,12 +44,11 @@ class TgiRunner:
         )
 
     def get_inference_policy(self, device=None):
-        from t1.learner import PROPRIO_DIM
-
         @torch.no_grad()
         def policy(obs):
-            x = obs["actor"]
-            return self.agent.policy(x[..., :PROPRIO_DIM], x[..., PROPRIO_DIM:])
+            # World IK needs the current pose and the committed swing snapshot.
+            term = self.legs
+            return self.agent.act(term.state(), term.prev, term.phase, term.held, remaining=term.remaining)
 
         return policy
 
@@ -64,8 +67,10 @@ class TgiRunner:
             begin = time.monotonic()
             rows, infos = [], []
             for _ in range(self.cfg["num_steps_per_env"]):
-                action = self.agent.act(term.state(), term.prev, term.phase, term.held)
-                self.env.step(action + 0.075 * torch.randn_like(action))
+                action = self.agent.act(
+                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=0.075,
+                )
+                self.env.step(action)
                 rows.append(term.transition)
                 infos.append(term.info)
             batch = stack(rows)

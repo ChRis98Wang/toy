@@ -1,74 +1,52 @@
-"""Experimental, policy-independent swing and placement ablations for T1."""
+"""Standalone IK controller used for the strict evaluation ablations."""
 
 import torch
-from t1.eth.rotations import yaw_mat
-from t1.task import TROT_CLEARANCE
+
+from t1 import leg_ik, robot, world_reference as reference
 
 
 class Guidance:
-    """Latch a reachable terrain offset at lift-off and track it through stance."""
+    """Run the same controller as the learned policy with zero correction."""
 
     def __init__(self, task, count):
         self.task = task
-        self.offset = task.nominal.new_zeros((count, 4, 2))
-        self.start = torch.zeros_like(self.offset)
-        self.last = torch.ones((count, 4), device=self.offset.device, dtype=torch.bool)
-        self.blocked = torch.zeros_like(self.last)
-        self.target_xy = torch.full_like(self.offset, float("nan"))
-        self.swing_height = self.offset.new_zeros((count, 4))
-        self.along = torch.linspace(0, 1, 17, device=self.offset.device)[:, None]
+        self.held = task.nominal.new_zeros((count, 4, reference.WIDTH))
+        self.blocked = self.held[..., 2].bool()
+        self.target_xy = torch.full_like(self.held[..., :2], float("nan"))
 
-    def _swept_height(self, state, heading, end):
-        """Highest rasterized toy under the moving sole, including both ends."""
-        t = self.task
-        start = t.feet(state)[..., :2]
-        centers = torch.lerp(start.unsqueeze(-2), end.unsqueeze(-2), self.along)
-        footprint = t.footprint @ heading.transpose(-1, -2).unsqueeze(1)
-        points = centers.unsqueeze(-2) + footprint.unsqueeze(-3)
-        return t.hm.query_nearest(points).amax((-1, -2))
+    def reset(self, ids):
+        self.held[ids] = 0.
+        self.blocked[ids] = False
+        self.target_xy[ids] = float("nan")
 
     @torch.no_grad()
     def act(self, state, phase, placement=True, clearance=True):
-        t, gait = self.task, self.task.gait
-        next_phase = t.advance(phase)
-        stance, wave, progress = gait.clock(next_phase)
-        lift = self.last & ~stance
-        self.last = stance
-        adaptive = clearance and t.reward_profile == TROT_CLEARANCE and gait.name == "trot"
-        if (placement or adaptive) and lift.any():
-            p, R = state[:2]
-            heading = yaw_mat(R)[..., :2, :2]
-            # Extrapolate only to the next landing, and keep a fixed
-            # target across the entire swing to avoid changing gaps in midair.
-            lead = (1 - gait.duty) * gait.speed / gait.hz
-            landing = p.clone()
-            landing[:, :2] += lead * heading[..., :, 0]
-            if placement:
-                chosen, valid = t.safe_target(landing, R)
-                self.blocked = torch.where(lift, ~valid, self.blocked)
-                self.target_xy = torch.where(lift[..., None], chosen, self.target_xy)
-                use = lift & valid
-                local = (chosen - landing[:, None, :2]) @ heading - t.nominal
-                self.start = torch.where(use[..., None], self.offset, self.start)
-                self.offset = torch.where(use[..., None], local, self.offset)
-            if adaptive:
-                # Clearance-only ablation follows nominal XY without issuing a target.
-                end = landing[:, None, :2] + (t.nominal + self.offset) @ heading.transpose(-1, -2)
-                height = self._swept_height(state, heading, end)
-                self.swing_height = torch.where(lift, height, self.swing_height)
-        path = torch.where(stance, 1.0, progress)
-        delta = torch.lerp(self.start, self.offset, path[..., None])
-        if adaptive:
-            # Keep full lift over the obstacle even after the sole has passed it.
-            # Front shanks need clearance on ascent and descent. Preserve XY
-            # timing and bound the nominal 79 mm swing plus boost to 121 mm.
-            risk = (self.swing_height / 0.035).clamp(0, 1).masked_fill(stance, 0)
-            extra = risk * wave.sqrt()
-            extra[:, :2] *= 0.042 * (1.75 - 0.75 * wave[:, :2])
-            extra[:, 2:] *= gait.extra_lift
-            if gait.lift > 0:
-                wave = wave + extra / gait.lift
-        target = gait.joint_targets(next_phase, wave, progress, delta, clearance and not adaptive)
-        residual = ((target - gait.reference(next_phase)) / t.scale).clamp(-1, 1)
-        # No new placement for a blocked swing. Caller can request an exact hold.
-        return residual.masked_fill(self.blocked.any(-1, keepdim=True), 0.0)
+        zero = self.held.new_zeros((*phase.shape, 12))
+        if not placement and not clearance:
+            return zero
+        self.held = reference.prepare(self.task, state, phase, self.held,
+                                      placement=placement, clearance=clearance)
+        if placement:
+            action, valid = reference.compose(self.task, state, phase, self.held, zero)
+        else:
+            # Isolate the vertical clearance ablation. The nominal gait owns XY.
+            nominal = self.task.gait.reference(self.task.advance(phase))
+            q = state[4].clone()
+            q[..., list(robot.ACTUATED_INDICES)] = nominal
+            targets = robot.feet(*state[:2], q)
+            u, swing, _, _ = reference.timing(self.task, phase)
+            t = (u / swing).clamp(0., 1.)
+            lift = self.held[..., 6].clamp_min(0.) * (4. * t * (1. - t)).square()
+            targets[..., 2] += lift
+            ik, valid, _ = leg_ik.solve(*state[:2], targets)
+            valid |= lift == 0
+            correction = torch.where((lift > 0)[..., None], ik - nominal.unflatten(-1, (4, 3)), 0.)
+            action = correction.flatten(-2) / self.task.scale
+        self.blocked = ~valid
+        self.target_xy = self.held[..., :2].clone()
+        self.target_xy.masked_fill_((self.held[..., 6] < 0.)[..., None], float("nan"))
+        if not placement:
+            self.target_xy.fill_(float("nan"))
+        else:
+            self.target_xy.masked_fill_((self.held[..., 2] <= 0)[..., None], float("nan"))
+        return action.masked_fill(self.blocked.any(-1, keepdim=True), 0.)

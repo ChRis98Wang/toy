@@ -12,7 +12,7 @@ bash install.sh cpu
 ./tools/local.sh test
 ```
 
-GPU 训练前安装 `bash install.sh cu128` 并确认 `nvidia-smi`。新实验先跑小规模，输出使用新目录。
+GPU 训练前安装 `bash install.sh cu128` 并确认 `nvidia-smi`。新实验先跑小规模，输出使用新目录。续训和迁移初始化只接受 `learner.action_contract = world_ik_v1`、56 维本体与指令的匹配存档。旧 54 维版本仅可评估。
 
 ```bash
 OUT="runs/toy-pilot-$(date +%Y%m%d-%H%M%S)"
@@ -34,7 +34,8 @@ PT=/approved/path/iter-0001269.pt
 
 ## 不变量 / 从哪里改
 
-- `t1/task.py` 和 `qyro_t1/guidance.py`：显式落足目标按实际箱/柱/球 XY 占地硬筛，边界非法，紧邻外部合法。无解时不发新目标，实际 Guidance 短暂保持并单独终止为 `target_blocked`；老师监督屏蔽无解样本。FPM 的扫描中心不是下达的目标。
-- `qyro_t1/contacts.py` 和 `qyro_t1/control.py`：每控制步 5 个物理子步，实际玩具接触 >0.5 N 终止，独立于落足目标几何规则。不要把“目标合法”等同于“足体轨迹不碰”。
-- `t1/learner.py`、`t1/task.py`、`tools/strict_timed.py`：世界模型/策略、奖励与老师监督。改奖励先固定 DR、起点、布局和样本预算，并跑同协议 A/B。
-- 已有 SW CPU 验收 31 项，含几何边界、无候选回退和碰撞；短跑只证明入口可运行，不证明成功率提高。
+- `t1/task.py` 的五维指令包含航向坐标系下的相对终点、偏航差的正余弦和剩余秒数。仿真与想象都按 20 ms 推进，想象起点应继承采样时的倒计时与落足计划。
+- `t1/foothold_safety.py` 和 `t1/leg_ik.py` 排除与玩具重叠、余量不足或不可达的候选。FPM 提供扫描中心。`t1/world_reference.py` 在世界系锁定落点，每步求解 IK。某腿无解时使用该腿的名义步态加策略补偿。显式 Guidance 无解时保持一控制步并以 `target_blocked` 结束。
+- `qyro_t1/contacts.py` 和 `qyro_t1/control.py` 每控制步检查 5 个物理子步。严格模式下实际玩具接触超过 0.5 N 即终止。目标合法不能保证足体轨迹无碰撞。
+- `t1/learner.py`、`t1/task.py` 和 `tools/strict_timed.py` 使用 IK 参考加 12 维策略补偿。仅补偿量限制在 ±1，上一动作和 WM 读取组合动作。训练不再监督 Teacher 动作。改奖励前固定 DR、起点、布局和样本预算，按同一协议比较。
+- 旧版已有 SW CPU 验收 31 项，含几何边界、无候选回退和碰撞；短跑只证明入口可运行，不证明成功率提高。

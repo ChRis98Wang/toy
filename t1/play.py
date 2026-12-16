@@ -38,7 +38,7 @@ def main():
         cfg["seed"] = opts.seed
     torch.manual_seed(cfg["seed"])
     task = Task(opts.device, **cfg)
-    env = Simulator(task, 1, opts.device, ck["wheel_kd"], mixed_start=opts.mixed_start)
+    env = Simulator(task, 1, opts.device, ck["wheel_kd"], mixed_start=opts.mixed_start, episode_steps=opts.steps)
     learner = Learner(task, opts.device, ck["hidden"])
     learner.load_state_dict(ck["learner"])
     display = nullcontext()
@@ -57,7 +57,7 @@ def main():
             window.cam.elevation = -26
         for _ in range(opts.steps):
             tic = time.monotonic()
-            a = env.prev * 0 if opts.reference else learner.act(env.state(), env.prev, env.phase, env.held)
+            a = env.prev * 0 if opts.reference else learner.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining)
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)

@@ -99,23 +99,21 @@ def test_approach_ranking_follows_heading_and_cannot_override_boundary(monkeypat
     toy = Toy("box", .98, .01, .023, .023, .04, "")
     monkeypatch.setattr("t1.task.layout", lambda *args: [toy])
     task = Task(toys=1, reward_profile=TROT_CLEARANCE)
-    task.nominal.zero_()
-    task.candidates = torch.tensor([[.036, 0.], [-.034, 0.]])
-    p = torch.tensor([[toy.x, toy.y, .38]]).expand(2, 3)
+    task.candidates = torch.tensor([[.075, 0.], [-.075, 0.], [.10, 0.]])
     r = torch.eye(3).repeat(2, 1, 1)
     r[1, :2, :2] = torch.tensor([[0., -1.], [1., 0.]])
-    target, valid = task.safe_target(p, r)
-    assert valid.all()
-    direction = r[:, None, :2, 0]
-    offsets = torch.tensor([-.034, -.034, .036, .036])
-    torch.testing.assert_close(target, p[:, None, :2] + direction * offsets[:, None])
-
+    # Align one real leg with the box per lane. The old zero-nominal
+    # geometry would place every leg directly under the body centre.
+    for leg, offset in ((0, -.075), (2, .10)):
+        p = torch.tensor([[toy.x, toy.y, .38]]).repeat(2, 1)
+        p[:, :2] -= (r[:, :2, :2] @ task.nominal[leg])
+        target, valid = task.safe_target(p, r)
+        assert valid[:, leg].all()
+        expected = torch.tensor([toy.x, toy.y]) + r[:, :2, 0] * offset
+        torch.testing.assert_close(target[:, leg], expected)
     task.candidates = torch.tensor([[toy.a, 0.], [toy.a + .0001, 0.]])
     target, valid = task.safe_target(p, r)
-    assert valid.all() and not task.toy_footprint.contains(target).any()
-    task.candidates = task.candidates[:1]
-    target, valid = task.safe_target(p, r)
-    assert not valid.any() and torch.isnan(target).all()
+    assert not valid[:, leg].any() and torch.isnan(target[:, leg]).all()
 
 
 def test_strict_collision_and_blocked_reset_keep_gaps_out_of_actor():
@@ -138,7 +136,7 @@ def test_strict_collision_and_blocked_reset_keep_gaps_out_of_actor():
         assert torch.equal(info["toy_termination"], info["first_toy_force_n"] > .5)
         assert info["target_blocked"].tolist() == [False, True, False]
         assert info["toy_gaps"].shape == (3, 3) and torch.isfinite(info["toy_gaps"]).all()
-        assert obs["actor"].shape == (3, 394)
+        assert obs["actor"].shape == (3, 396)
         for key in ("survival_reward", "progress_reward", "clock_reward"):
             assert not info[key][:2].any()
     finally:
