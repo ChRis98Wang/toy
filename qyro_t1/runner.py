@@ -31,7 +31,7 @@ class TgiRunner:
             raise ValueError("Checkpoint contact mode differs from the training task")
         if ck["wheel_kd"] != self.legs.kd or ck["hidden"] not in (128, 1024):
             raise ValueError("Registered task requires kd=0.5 and a supported WM width")
-        for key in ("frequency", "duty", "speed", "lift"):
+        for key in ("gait", "frequency", "duty", "speed", "lift"):
             if ck["task"][key] != self.legs.settings[key]:
                 raise ValueError(f"Incompatible gait setting: {key}")
         self.agent.load_state_dict(ck["learner"])

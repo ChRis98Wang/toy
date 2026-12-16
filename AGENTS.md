@@ -1,6 +1,6 @@
 # Toy T1 Agent 交接
 
-`experiment/tgi-no-teacher` 只覆盖 toy 原生 TGI 的 T1 小跑避障仿真，使用 mjlab 和 MuJoCo Warp。与 Shoumen 守门分开维护奖励、控制器和权重。公司 GPU 由操作者手动启动。不要自动开 Colab、长训或改真机。
+`experiment/cat-no-teacher` 只覆盖 toy 原生 TGI 的 T1 四拍猫步避障仿真，使用 mjlab 和 MuJoCo Warp。与 Shoumen 守门分开维护奖励、控制器和权重。公司 GPU 由操作者手动启动。不要自动开 Colab、长训或改真机。
 
 ## 首次运行
 
@@ -12,7 +12,7 @@ bash install.sh cpu
 ./tools/local.sh test
 ```
 
-GPU 训练前安装 `bash install.sh cu128` 并确认 `nvidia-smi`。新实验先跑小规模，输出使用新目录。训练、评估、回放和导出仅接受本分支的 `learner.action_contract = direct_joint_v1` 存档。无匹配权重时从头训练。
+GPU 训练前安装 `bash install.sh cu128` 并确认 `nvidia-smi`。小跑在 `experiment/tgi-no-teacher` 中单独训练。两组使用[相同的新课程](CONTACT_COURSE.md#启动)，请分别在对应工作树执行 `bash tools/contact_course.sh 预算秒数`。新实验先跑小规模，输出使用新目录。下例仅检查固定场地首碰终止入口。训练、评估、回放和导出仅接受本分支的 `cat-smooth` 步态和 `learner.action_contract = direct_joint_v1` 存档。无匹配权重时从头训练。
 
 ```bash
 OUT="runs/toy-pilot-$(date +%Y%m%d-%H%M%S)"
@@ -30,7 +30,7 @@ PT="$OUT/latest.pt"
 ./play.sh --checkpoint "$PT" --training-scene --toys 16 --limit-n 0.5 --once
 ```
 
-同版两组权重传给同一个 `--checkpoint A.pt B.pt`，相同种子、两种对角相位、同样步数和碰撞阈值比较。先保住 16 玩具基线，不用默认 112 玩具的可视化来断言性能。回传起始权重文件名、命令、脱敏评估 JSONL、实际随机化清单 `dr_resolved.json`（若启用）。评估看无碰撞到达、行走距离、首碰部位/力、跌倒。仅在显式引导对照中检查 `target_blocked`。未获准的日志/模型不进仓库。
+同版两组权重传给同一个 `--checkpoint A.pt B.pt`，相同种子、起始相位 0 和 0.5、同样步数和碰撞阈值比较。先保住 16 玩具基线，不用默认 112 玩具的可视化来断言性能。回传起始权重文件名、命令、脱敏评估 JSONL、实际随机化清单 `dr_resolved.json`（若启用）。评估看无碰撞到达、行走距离、首碰部位/力、跌倒。仅在显式引导对照中检查 `target_blocked`。未获准的日志/模型不进仓库。
 
 ## 不变量 / 从哪里改
 

@@ -35,7 +35,7 @@ def test_standalone_policy_matches_learner(tmp_path, monkeypatch):
     state = agent.state_dict()
     assert state["action_contract"] == ACTION_CONTRACT
     # A minimal actor/FPM snapshot must also work without optimizer or training networks.
-    snapshot = {k: state[k] for k in ("action_contract", "policy", "fpm")}
+    snapshot = {k: state[k] for k in ("action_contract", "gait", "policy", "fpm")}
     checkpoint = tmp_path / "checkpoint.pt"
     torch.save(dict(format="qyro_t1_tgi_v1", learner=snapshot), checkpoint)
     export_policy(checkpoint, tmp_path / "policy.ts")
@@ -66,6 +66,7 @@ def test_standalone_policy_matches_learner(tmp_path, monkeypatch):
 import sys
 import torch
 model = torch.jit.load("policy.ts", map_location="cpu")
+assert model.gait_name == "cat-smooth" and model.gait_hz == 0.86
 assert set(dict(model.named_children())) == {"policy", "fpm"}
 assert not any(p.requires_grad for p in model.parameters())
 for inputs, expected in torch.load("cases.pt", weights_only=True):

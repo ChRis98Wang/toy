@@ -41,7 +41,7 @@ def options(argv=None):
     p.add_argument("--toys", type=int, help="Override toy count, 0..128 (default 112)")
     p.add_argument("--seed", type=int, help="Override layout seed (default 7)")
     p.add_argument(
-        "--phase", type=float, choices=[0.0, 0.5], help="Initial diagonal phase, in cycles"
+        "--phase", type=float, choices=[0.0, 0.5], help="Initial four-beat phase, in cycles"
     )
     p.add_argument(
         "--mixed-start", action="store_true", help="Allow collision-free starts inside the field"
@@ -239,7 +239,7 @@ def run(args):
         learner = Learner(task, "cpu", ck["hidden"])
         learner.load_state_dict(ck["learner"])
         tag = f"TGI iter {ck['iteration']}"
-    title = f"T1   {tag}    {cfg['toys']} toys   seed {cfg['seed']}"
+    title = f"T1   {task.gait.name}   {tag}    {cfg['toys']} toys   seed {cfg['seed']}"
     if env.dynamics is not None:
         dr = env.dynamics
         mu = dr.sim.model.geom_friction[0, dr.floor, 0].item()

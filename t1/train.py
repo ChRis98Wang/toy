@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from .course import FINISH, START
+from .gait import SmoothCat
 from .learner import Learner
 from .sim import Simulator
 from .task import ACTION_CONTRACT, Task
@@ -57,6 +58,9 @@ def statistics(task, batch, info):
         )
     return dict(
         action_contract=ACTION_CONTRACT,
+        gait=task.gait.name,
+        gait_hz=task.gait.hz,
+        stance_duty=task.gait.duty,
         actor_input_dim=56 + 4 * (len(task.patch) + 2),
         reward=batch["reward"].mean().item(),
         plan_valid_rate=info["target_valid"].float().mean().item(),
@@ -101,10 +105,10 @@ def options():
     p.add_argument("--rollout", type=int, default=40)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--toys", type=int, default=112)
-    p.add_argument("--frequency", type=float, default=1.65)
-    p.add_argument("--duty", type=float, default=0.60)
-    p.add_argument("--speed", type=float, default=0.20)
-    p.add_argument("--lift", type=float, default=0.079)
+    p.add_argument("--frequency", type=float, default=SmoothCat.frequency)
+    p.add_argument("--duty", type=float, default=SmoothCat.stance_fraction)
+    p.add_argument("--speed", type=float, default=SmoothCat.nominal_speed)
+    p.add_argument("--lift", type=float, default=SmoothCat.step_height)
     p.add_argument("--wheel-kd", type=float, default=0.5)
     p.add_argument("--hidden", type=int, default=1024)
     p.add_argument("--horizon", type=int, choices=(32,), default=32)
@@ -127,6 +131,8 @@ def load(path):
         print("Source files changed since checkpoint. Check model compatibility.", flush=True)
     if ck["learner"].get("action_contract") != ACTION_CONTRACT:
         raise ValueError(f"Incompatible action contract. This branch requires {ACTION_CONTRACT}.")
+    if ck["task"].get("gait") != SmoothCat.name or ck["learner"].get("gait") != SmoothCat.name:
+        raise ValueError("Use a cat-smooth no-teacher checkpoint on this branch")
     return ck
 
 
@@ -147,7 +153,7 @@ def main():
             if f.exists():
                 f.rename(archive / filename)
     cfg = {k: getattr(args, k) for k in ("seed", "toys", "frequency", "duty", "speed", "lift")}
-    cfg["precision"] = True
+    cfg.update(precision=True, gait=SmoothCat.name)
     start = 0
     if ck:
         if not ck["task"]["precision"]:

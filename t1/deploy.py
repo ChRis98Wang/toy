@@ -24,6 +24,9 @@ class DeploymentPolicy(nn.Module):
 
     def __init__(self, task, policy, fpm):
         super().__init__()
+        # Static metadata for the caller supplying phase sin/cos at 50 Hz.
+        self.gait_name = task.gait.name
+        self.gait_hz = float(task.gait.hz)
         self.policy = policy
         # Avoid capturing FootholdPredictor.forward's Python module-level NUM_FEET.
         self.fpm = nn.Sequential(fpm.norm, fpm.net, nn.Unflatten(-1, (4, 2)))

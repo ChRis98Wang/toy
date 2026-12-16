@@ -1,14 +1,25 @@
-# QYRO T1 玩具避障 · 无 Teacher 策略
+# QYRO T1 玩具避障 · 无 Teacher 四拍猫步
 
-`experiment/tgi-no-teacher` 是 toy 原生 TGI 的小跑仿真实验。**最终策略只需 FPM、Actor 和观测处理。** 它根据本体、五维 waypoint 和高度图直接给出 12 个关节目标。几何落点用于训练奖励、Critic 和评测，策略不接收安全点偏移，也不调用规划器、IK 或名义步态生成器。此版本没有 Teacher 动作模仿损失。
+`experiment/cat-no-teacher` 是 toy 原生 TGI 的四拍猫步仿真实验。**最终策略只需 FPM、Actor 和观测处理。** 它根据本体、五维 waypoint 和高度图直接给出 12 个关节目标。几何落点用于训练奖励、Critic 和评测，策略不接收安全点偏移，也不调用规划器、IK 或名义步态生成器。此版本没有 Teacher 动作模仿损失。
 
-本分支使用 `learner.action_contract = direct_joint_v1`。首次训练用新目录从头开始。旧权重请留在对应版本回放、评估或续训。模型效果与真机适用性尚未验证。
+首次训练请从头开始，使用独立目录。本分支的存档采用 `direct_joint_v1` 动作和 `cat-smooth` 步态。小跑与猫步各自训练、恢复、评估和导出。旧版 IK 残差权重留在原版本使用。模型效果与真机适用性尚未验证。
 
 1. 按[本地资产说明](assets/README.md)准备受许可的 `assets/t1.xml`，按[安装指南](START_HERE.md)检查环境。
 2. 用[碰撞后继续行走课程](CONTACT_COURSE.md)训练，或用 [strict](START_HERE.md) 做首碰终止实验。[域随机化](DOMAIN_RANDOMIZATION.md)默认关闭。
 3. 评估从起点出发的无碰撞到达率、碰撞次数和峰值力，再[导出策略](#导出策略)。
 
 仿真使用 mjlab 和 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。只做仿真，GPU 任务由操作者手动启动。
+
+## 两组无教师实验
+
+| 训练分支 | 摆腿顺序（起始相位 0） | 每腿周期频率 | 支撑占比 | 平地抬脚奖励目标 |
+| --- | --- | --- | --- | --- |
+| 本分支 `experiment/cat-no-teacher` | 左后 → 左前 → 右后 → 右前 | 0.86 Hz | 79.3% | 85 mm |
+| [experiment/tgi-no-teacher](https://github.com/ChRis98Wang/toy/tree/experiment/tgi-no-teacher) | 左前与右后 → 右前与左后 | 1.65 Hz | 60% | 79 mm |
+
+猫步的节拍和抬脚目标来自 [cat-smooth 的步态定义](https://github.com/ChRis98Wang/toy/blob/0ce5aad6be5fdad155e6eb68ba963410764799d7/t1/gait.py)，无教师训练流程沿用[小跑版本](https://github.com/ChRis98Wang/toy/commit/bd65215962776a38ac76bffcf64f53b01a53bde4)。时钟决定各腿期望的支撑、摆动和落地时间。Actor 通过相位观测与奖励学习关节控制。训练无需外部动作文件，也不会给关节叠加时钟轨迹。
+
+两组都用 [碰撞后继续行走的新课程](CONTACT_COURSE.md#启动)。在各自的工作树内执行 `bash tools/contact_course.sh 86400` 即可分别启动 24 小时预算的实验。脚本沿用同一奖励配置名 `trot-clearance`，实际步态由各分支的时钟决定。两组都从 16 个玩具开始，按整程表现升降级，发生碰撞时记录并扣分，继续行走。
 
 ## 五维终点指令与动作
 
@@ -121,7 +132,7 @@ PT=runs/check-cpu/latest.pt
 | 9–22 | 14 | 所有关节相对 home 的 sin(q − q_home)，含后轮 |
 | 23–36 | 14 | 关节速度乘 0.05，含后轮 |
 | 37–48 | 12 | 上一控制周期的归一化动作，复位时为 0 |
-| 49–50 | 2 | 全局相位 sin(2πφ)、cos(2πφ)，默认每 20 ms 增加 0.033 周期 |
+| 49–50 | 2 | 全局相位 sin(2πφ)、cos(2πφ)，猫步每 20 ms 增加 0.0172 周期，达到 1 后取余 |
 | 51–52 | 2 | 终点在机身航向坐标系中的相对 XY，向量长度最多 5 m |
 | 53–54 | 2 | 目标偏航角减当前偏航角的正弦和余弦 |
 | 55 | 1 | 本回合剩余秒数 |
@@ -136,7 +147,7 @@ FPM 读取以上 56 维，输出四足各自的二维落点预测。Actor 输入
 
 ## 修改后上传和训练（原始模式）
 
-严格任务请使用 [交接与运行说明](START_HERE.md) 中的命令。
+本节介绍历史 Colab 模式。训练猫步和小跑的新课程请使用[双工作树启动说明](CONTACT_COURSE.md#启动)。
 
 先用 `git diff` 和 `git colab pack --include-mjcf` 在本机检查改动和上传文件。只有在允许将简化训练模型传给个人 Colab 时才使用 `--include-mjcf`。这个选项仅附加本地 `assets/t1.xml`，Git 忽略规则保持不变。默认上传当前工作区，包括允许目录下尚未提交的新文件。工作区含敏感信息时先移走它们。项目用 [Google Colab CLI](https://github.com/googlecolab/google-colab-cli) 直接同步，本地 Git 独立管理版本，不需要公开代码或在 notebook 中保存 GitHub 令牌。使用 GitHub 私有仓库时仍然不要上传训练产物或授权文件。
 
@@ -172,14 +183,14 @@ colab usage
 | 文件 | 内容 |
 | --- | --- |
 | [资产说明](assets/README.md) 与 [robot.py](t1/robot.py) | T1-V2 原始型号，12 个腿部动作，两个无驱动后轮，默认被动阻尼 0.5 |
-| [gait.py](t1/gait.py) | 左前与右后同相，右前与左后同相，两对相差半周期。频率 1.65 Hz、支撑占比 60%、奖励目标速度 0.20 m/s、名义抬脚高度 79 mm |
+| [gait.py](t1/gait.py) | 四拍猫步时钟。频率 0.86 Hz、支撑占比 79.3%、奖励目标速度 0.20 m/s、平地抬脚奖励目标 85 mm |
 | [leg_ik.py](t1/leg_ik.py) 与 [foothold_safety.py](t1/foothold_safety.py) | 训练与诊断使用的几何目标、轮廓与运动学可达性检查 |
 | [deploy.py](t1/deploy.py) 与 [export_policy.py](tools/export_policy.py) | 独立策略的扫描、推理和动作换算，及 TorchScript 导出入口 |
 | [course.py](t1/course.py) | 默认种子 7，2.6 m × 1.1 m 平地区域放 112 个固定方块、圆柱和球。相同几何产生碰撞体、1.5 cm 高度网格与三维距离查询 |
 | [task.py](t1/task.py) 与 [sim.py](t1/sim.py) | 时钟进入观测和奖励。固定 home 加归一化动作换算关节目标。物理步长 4 ms，每 5 步控制一次。用求解器接触力提取落足 |
 | [ETH 模块对应关系](t1/eth/PROVENANCE.md) 与 [learner.py](t1/learner.py) | 复用 ANYmal 地形查询，适配接触冲量世界模型、四足落点预测、策略、价值网络及事件截断回报。预测落足点周围每足查询 9×9 网格 |
 
-这是可训练的最小移植。训练从当前采样批次学习，世界模型训练窗口为 8 步，每批 2048 条想象轨迹，BPTT 固定 32 步。未复现完整经验回放。固定场地训练使用单个布局，历史入口 `tools.timed_train` 按时间分段切换场地。[首碰终止课程](START_HERE.md#首碰终止课程如何升降级)按起跑线回合的无碰撞到达率升降级，约 65% 的重置从无初始玩具碰撞的场内位置出发。可用 `--start-line-only` 强制从起点出发。玩具不滚动，地形来自仿真真值，轮缘与地形法向接触为近似。权重仅供仿真实验。
+新课程通过 `tools/contact_course.sh` 启动，始终从起跑线出发。训练从当前采样批次学习，世界模型训练窗口为 8 步，每批 2048 条想象轨迹，BPTT 固定 32 步。未复现完整经验回放。固定场地训练使用单个布局，历史入口 `tools.timed_train` 按时间分段切换场地。[首碰终止课程](START_HERE.md#首碰终止课程如何升降级)按起跑线回合的无碰撞到达率升降级，约 65% 的重置从无初始玩具碰撞的场内位置出发。可用 `--start-line-only` 强制从起点出发。玩具不滚动，地形来自仿真真值，轮缘与地形法向接触为近似。权重仅供仿真实验。
 
 ## 怎样判断是否进步
 
@@ -187,7 +198,7 @@ colab usage
 
 评测从起点出发。以足端纵向位置在 0.30 到 2.90 m 内且由离地转为接触的事件计数。接触按该控制周期平均竖直力大于 2 N 判定。`field_toy_rate` 为落地周期内该足与玩具产生大于 0.5 N 接触的比例。`field_precise_rate` 还要求该足没有上述接触、足底采样最高点不超过 6 mm、有有效目标且距参考落点不超过 5 cm。新版 9×9 配置另报告 1 cm 精度和落地轮廓重叠率。无有效落地时显示 null。训练中从场内起步达到终点不能证明从起点走完全程。
 
-请使用固定的留出种子、起点和两种对角相位，分别报告首碰、前进距离、跌倒和无碰撞到达。相同后端和场地上进行配对评估。本仓库不含历史评估记录。
+请使用固定的留出种子、起点和两个起始相位（0 和 0.5），分别报告首碰、前进距离、跌倒和无碰撞到达。相同后端和场地上进行配对评估。本仓库不含历史评估记录。
 
 ## 换电脑
 

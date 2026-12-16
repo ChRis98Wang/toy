@@ -82,7 +82,7 @@ def train(args):
 
 @torch.no_grad()
 def evaluate(args, seed, seed_index=0):
-    # Pair both diagonals at the same starting line for every controller.
+    # Pair both mirrored starts at the same starting line for every controller.
     continuing = getattr(args, "continue_on_contact", False)
     cfg = env_cfg(
         play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile,
@@ -103,7 +103,7 @@ def evaluate(args, seed, seed_index=0):
         for path in args.checkpoint:
             ck = load(path)
             if ck["wheel_kd"] != legs.kd or any(
-                ck["task"][k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty")
+                ck["task"][k] != legs.settings[k] for k in ("gait", "frequency", "speed", "lift", "duty")
             ):
                 raise ValueError(f"Gait or damping mismatch for {path}")
             agent = Learner(legs.task, args.device, ck["hidden"])
@@ -186,6 +186,8 @@ def evaluate(args, seed, seed_index=0):
                     seed=seed,
                     toys=args.toys,
                     limit_n=args.limit_n,
+                    gait=legs.task.gait.name,
+                    gait_hz=legs.task.gait.hz,
                     controller=labels[controller],
                     controller_index=controller,
                     controller_mode=mode,

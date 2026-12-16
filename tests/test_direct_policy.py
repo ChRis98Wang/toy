@@ -58,15 +58,16 @@ def test_act_and_joint_targets_work_with_all_guidance_disabled(monkeypatch):
         torch.testing.assert_close(task.targets(phase + offset, action * 0), torch.tensor([robot.HOME]))
 
 
-def test_held_plan_is_visible_to_critic_only():
+@pytest.mark.parametrize("leg,beat", [(2, 0.), (0, .25), (3, .50), (1, .75)])
+def test_held_plan_is_visible_to_critic_only(leg, beat):
     task = Task(toys=0)
     agent = Learner(task, "cpu", hidden=16)
     S = state(task)
-    phase, prev = torch.tensor([.18]), torch.zeros(1, 12)
+    phase, prev = torch.tensor([beat + .18]), torch.zeros(1, 12)
     obs = task.proprio(S, prev, phase)
-    plan = task.aim(*S[:2], torch.tensor([.035]))
+    plan = task.aim(*S[:2], torch.tensor([beat + .01]))
     shifted = plan.clone()
-    shifted[:, [0, 3], 0] += .02
+    shifted[:, leg, 0] += .02
     torch.testing.assert_close(agent._scan(S, obs, plan, phase=phase),
                                agent._scan(S, obs, shifted, phase=phase), atol=0., rtol=0.)
     torch.testing.assert_close(agent.act(S, prev, phase, plan),
@@ -75,7 +76,7 @@ def test_held_plan_is_visible_to_critic_only():
     a = agent._critic_features(S, prev, phase, contact, held=plan)
     b = agent._critic_features(S, prev, phase, contact, held=shifted)
     change = torch.zeros_like(a)
-    change[:, [-11, -5]] = .02  # FL and RR x in the privileged XY deltas
+    change[:, -11 + 2 * leg] = .02  # Active leg x in the privileged XY deltas
     torch.testing.assert_close(b - a, change)
 
 

@@ -1,4 +1,4 @@
-"""Footprint avoidance, terrain adaptation and gait stability in trot."""
+"""Footprint avoidance, terrain adaptation and gait stability in the four-beat clock."""
 
 import pytest
 import torch
@@ -69,13 +69,13 @@ def test_touchdown_event_charges_only_the_loaded_foot_at_the_endpoint():
     assert not info["landing_overlap"].any() and info["landing_toy_cost"].item() < .1
 
 
-def test_locked_aim_matches_teacher_at_liftoff_and_releases_per_leg():
+def test_locked_aim_matches_diagnostic_baseline_at_liftoff_and_releases_per_leg():
     task = Task(toys=16, seed=101)
     p = torch.tensor([[.52, 0., .38]])
     R = torch.eye(3)[None]
     q = task.home[None]
     state = p, R, p * 0., p * 0., q, q * 0.
-    phase = torch.tensor([.035])
+    phase = torch.tensor([.26])  # FL starts its swing at phase .2715.
     guide = Guidance(task, 1)
     guide.act(state, phase)
     plan = task.aim(p, R, phase)
@@ -110,7 +110,7 @@ def test_direct_actor_has_no_external_swing_lift():
         agent.load_state_dict(old.state_dict())
 
 
-def test_teacher_lifts_over_the_toy_and_stays_low_on_open_ground():
+def test_diagnostic_baseline_lifts_over_the_toy_and_stays_low_on_open_ground():
     task = Task(toys=16, seed=101)
     toy = task.toys[3]
     x = torch.tensor([[[toy.x, toy.y + .02]] * 4])

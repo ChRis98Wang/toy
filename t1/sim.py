@@ -120,7 +120,7 @@ class Simulator:
         self.prev[idx] = 0
         self.steps[idx] = 0
         self.contact[idx] = 1.0
-        # Start on either diagonal. Keep the initial double support window.
+        # Mirror the start by half a cycle, inside the four-foot transfer interval.
         n = self.n if ids is None else len(ids)
         if self.spawns is not None:
             starts = self.spawns[torch.randint(len(self.spawns), (n,), device=self.device)]

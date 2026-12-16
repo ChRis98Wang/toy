@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run manually. Supply a time budget in seconds and optionally a compatible direct_joint_v1 checkpoint.
+# Run manually. Supply a time budget in seconds and optionally a compatible cat-smooth direct_joint_v1 checkpoint.
 set -euo pipefail
 if (( $# < 1 || $# > 2 )) || ! [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] || (( $1 > 86400 )); then
-  echo 'Usage: bash tools/contact_course.sh SECONDS [DIRECT_JOINT.pt]   (1..86400)' >&2
+  echo 'Usage: bash tools/contact_course.sh SECONDS [CAT_DIRECT_JOINT.pt]   (1..86400)' >&2
   exit 2
 fi
 init=()
@@ -13,8 +13,8 @@ fi
 cd "$(dirname "$0")/.."
 [[ -x .venv/bin/python && -s assets/t1.xml ]] || { echo 'Install .venv and assets/t1.xml first.' >&2; exit 2; }
 mkdir -p runs
-out=$(mktemp -d "runs/direct-contact-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-echo "Output: $PWD/$out"
+out=$(mktemp -d "runs/direct-cat-contact-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+echo "Cat (cat-smooth) | direct_joint_v1 | continue-on-contact | $PWD/$out"
 exec .venv/bin/python -m tools.strict_timed \
   --continue-on-contact --reward-profile trot-clearance --dr-profile off --limit-n 0.5 \
   --device "${DEVICE:-cuda:0}" --num-envs "${NUM_ENVS:-512}" --rollout 40 \

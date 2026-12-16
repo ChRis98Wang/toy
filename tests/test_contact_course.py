@@ -81,9 +81,10 @@ def test_real_cost_and_imagined_per_body_force_gate():
 def test_warm_start_transfers_shared_features_only():
     task = Task("cpu", toys=0)
     agent = Learner(task, "cpu")
-    settings = dict(frequency=1.65, duty=.6, speed=.2, lift=.079)
+    settings = dict(gait="cat-smooth", frequency=.86, duty=.793, speed=.2, lift=.085, precision=True)
     legs = SimpleNamespace(kd=.5, settings=settings)
     ck = dict(task=settings, learner=agent.state_dict(), hidden=1024, wheel_kd=.5)
+    assert ck["learner"]["gait"] == settings["gait"]
     new = Learner(task, "cpu")
     critic_initial = new.critic.net[0].weight.detach().clone()
     init_from(new, legs, ck)
@@ -91,8 +92,21 @@ def test_warm_start_transfers_shared_features_only():
         torch.testing.assert_close(agent.models[k].net[0].weight, new.models[k].net[0].weight)
     torch.testing.assert_close(new.critic.net[0].weight, critic_initial)
     assert all(not opt.state for opt in new.optimizers.values())
+    # A Trot policy has the same 388 inputs and action encoding, but a different clock.
+    for other in (
+        dict(settings, gait="trot"),
+        dict(settings, gait="cat"),
+        dict(frequency=1.65, duty=.6, speed=.2, lift=.079, precision=True),
+    ):
+        with pytest.raises(ValueError):
+            init_from(new, legs, {**ck, "task": other})
+    # Retagging the task alone must not allow an untagged Trot archive.
+    untagged = dict(ck["learner"])
+    untagged.pop("gait")
     with pytest.raises(ValueError):
-        init_from(new, legs, {**ck, "task": {**settings, "gait": "cat"}})
+        init_from(new, legs, {**ck, "learner": untagged})
+    with pytest.raises(ValueError, match="gait"):
+        new.load_state_dict(untagged)
 
 
 def test_publisher_sends_only_new_completed_episodes(tmp_path):

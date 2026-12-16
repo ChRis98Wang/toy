@@ -16,6 +16,7 @@ from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
 from qyro_t1.registry import env_cfg
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
+from t1.gait import SmoothCat
 from t1.learner import Learner
 from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
@@ -40,11 +41,12 @@ def init_from(agent, legs, ck):
     task = ck["task"]
     if (
         ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
-        or task.get("gait", "trot") != "trot"
+        or task.get("gait") != SmoothCat.name or ck["learner"].get("gait") != SmoothCat.name
+        or legs.settings.get("gait") != SmoothCat.name
         or any(task[k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty"))
         or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
-        raise ValueError("--init-from requires a matching 388D T1 trot policy and matching gait and damping")
+        raise ValueError("--init-from requires a matching 388D T1 cat-smooth policy and matching gait and damping")
     for key in ("policy", "wm", "fpm"):
         agent.models[key].load_state_dict(ck["learner"][key])
 
@@ -167,7 +169,6 @@ def train(args, pub, ck, deadline):
             run_s=round(base + now - begin, 3),
             dr_profile=args.dr_profile,
             reward_profile=legs.task.reward_profile,
-            gait="trot",
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
             max_toy_force_n=float(info["peak_toy_force_n"].max()),

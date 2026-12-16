@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 from t1.deploy import DeploymentPolicy
+from t1.gait import SmoothCat
 from t1.learner import build_actor_fpm
 from t1.task import ACTION_CONTRACT, Task
 
@@ -18,11 +19,14 @@ def export_policy(checkpoint: Path, output: Path) -> None:
     state = ck["learner"]
     if state.get("action_contract") != ACTION_CONTRACT:
         raise ValueError(f"Export requires a {ACTION_CONTRACT} checkpoint")
+    settings = ck.get("task")
+    if state.get("gait") != SmoothCat.name or (settings is not None and settings.get("gait") != SmoothCat.name):
+        raise ValueError("Export requires a cat-smooth no-teacher checkpoint")
     if state["policy"]["obs_norm.mean"].numel() != 56 or state["policy"]["extra_norm.mean"].numel() != 332:
         raise ValueError("Expected 56 proprio features and four 9x9 scans plus predicted XY")
 
     # Read nominal geometry once. Neither task nor training scene is serialized.
-    task = Task("cpu", toys=0)
+    task = Task("cpu", **dict(settings or {}, toys=0))
     policy, fpm = build_actor_fpm(task)
     policy.load_state_dict(state["policy"])
     fpm.load_state_dict(state["fpm"])

@@ -38,23 +38,24 @@ def test_waypoint_yaw_clip_and_network_dimensions():
     assert agent.wm.in_dim == 188 and agent.wm.net[-1].out_features == 892
 
 
-def test_locked_target_survives_base_motion_and_full_rotation():
+@pytest.mark.parametrize("leg,beat", [(2, 0.), (0, .25), (3, .50), (1, .75)])
+def test_locked_target_survives_base_motion_and_full_rotation(leg, beat):
     task = Task(toys=0)
     guide = Guidance(task, 1)
     S = state(task)
-    guide.act(S, torch.tensor([.035]))
-    goal = guide.target_xy[:, [0, 3]].clone()
-    start = guide.held[:, [0, 3], 3:6].clone()
+    guide.act(S, torch.tensor([beat + .01]))
+    goal = guide.target_xy[:, [leg]].clone()
+    start = guide.held[:, [leg], 3:6].clone()
     S[0][0] += torch.tensor([.024, -.012, .002])
     S[1][:] = so3_exp(torch.tensor([[.025, -.038, .06]]))
-    phase = torch.tensor([.425])  # first 20 ms interval crossing scheduled touchdown
+    phase = torch.tensor([beat + .22])  # first 20 ms interval crossing scheduled touchdown
     action = guide.act(S, phase)
     assert not guide.blocked.any()
-    torch.testing.assert_close(guide.held[:, [0, 3], 3:6], start)
-    torch.testing.assert_close(guide.target_xy[:, [0, 3]], goal)
+    torch.testing.assert_close(guide.held[:, [leg], 3:6], start)
+    torch.testing.assert_close(guide.target_xy[:, [leg]], goal)
     q = S[4].clone()
     q[:, robot.ACTUATED_INDICES] = task.targets(task.advance(phase), action)
-    actual = robot.feet(*S[:2], q)[:, [0, 3]]
+    actual = robot.feet(*S[:2], q)[:, [leg]]
     torch.testing.assert_close(actual[..., :2], goal, atol=1e-5, rtol=0.)
     assert actual[..., 2].abs().max() < 1e-5
     guide.reset([0])

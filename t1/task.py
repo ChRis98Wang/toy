@@ -10,13 +10,14 @@ from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
-from .gait import Trot
+from .gait import SmoothCat
 from .sim import DT
 from .precision import LandingClearance
 
 
 ACTION_CONTRACT = "direct_joint_v1"
 STABLE_PROGRESS = "stable-progress"
+# Both experiments use the same cost weights. The gait object supplies the timing.
 TROT_CLEARANCE = "trot-clearance"
 DEFAULT_REWARD = TROT_CLEARANCE
 REWARD_PROFILES = ("legacy", "launch-stability", STABLE_PROGRESS, TROT_CLEARANCE)
@@ -79,9 +80,12 @@ class ToyFootprint:
 
 class Task:
     def __init__(
-        self, device="cpu", seed=7, toys=112, frequency=1.65, duty=0.60, speed=0.20, lift=0.079,
-        *, dr_profile="off", reward_profile=DEFAULT_REWARD, precision=True
+        self, device="cpu", seed=7, toys=112, frequency=SmoothCat.frequency,
+        duty=SmoothCat.stance_fraction, speed=SmoothCat.nominal_speed, lift=SmoothCat.step_height,
+        *, dr_profile="off", reward_profile=DEFAULT_REWARD, precision=True, gait=SmoothCat.name
     ):
+        if gait != SmoothCat.name:
+            raise ValueError(f"This experiment requires {SmoothCat.name}, got {gait}")
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
         self.reward_profile = reward_profile
@@ -89,7 +93,7 @@ class Task:
         self.contact_cost_scale = 0.0  # opt in via the mjlab continuation curriculum
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
-        self.gait = Trot(device, frequency, duty, speed, lift)
+        self.gait = SmoothCat(device, frequency, duty, speed, lift)
         self.hm, self.field = fields(self.toys, device)
         # Keep normal ground support out of the swing-path proximity cost.
         # Height samples are a proxy only. Strict termination still uses MuJoCo forces.
@@ -120,10 +124,8 @@ class Task:
             raise ValueError("T1 home pose must be inside every joint and actuator limit")
         side = 9 if precision else 5
         self.patch = self.features._rect((-0.1, 0.1, side), (-0.1, 0.1, side), device)
-        self.nominal = torch.tensor(
-            [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
-        )
-        self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
+        hip_xy = self.home.new_tensor(robot._HIP_OFFSETS)[:, :2]
+        self.nominal = hip_xy + self.gait.touchdown_offsets()
         self.footprint = self.features.foot_grid[None].expand(4, -1, -1).clone()
         self.footprint[:2] *= 0.72
         self.footprint[2:, :, 0] *= 1.8

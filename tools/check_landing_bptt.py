@@ -1,4 +1,4 @@
-"""Read-only 32-step gradient probe for a trot checkpoint.
+"""Read-only 32-step gradient probe for a cat-smooth checkpoint.
 
 Translate flat-ground reference poses near a toy to test the path from the last
 load-weighted landing cost to earlier actions. This is a sensitivity probe only.
@@ -18,9 +18,9 @@ from t1.train import load
 def probe(ck, trace):
     torch.set_num_threads(2)
     torch.manual_seed(37)
-    if not ck["task"].get("precision") or ck["task"].get("gait", "trot") != "trot":
-        raise ValueError("Use a trot checkpoint with the 9x9 scanner")
-    task = Task('cpu', seed=101, toys=16)
+    if not ck["task"].get("precision") or ck["task"].get("gait") != "cat-smooth":
+        raise ValueError("Use a cat-smooth checkpoint with the 9x9 scanner")
+    task = Task('cpu', **dict(ck['task'], seed=101, toys=16))
     task.contact_cost_scale = ck["record"].get("contact_cost_scale", 0.0)
     agent = Learner(task, "cpu", hidden=ck["hidden"])
     agent.load_state_dict(ck['learner'])
@@ -29,8 +29,8 @@ def probe(ck, trace):
     agent.policy_batch = 32
     toy = task.toys[3]  # first cylinder on layout 101
     with np.load(trace) as data:
-        if str(data["gait"]) != "trot" or len(data["control_phase"]) < 146:
-            raise ValueError("Use at least 146 frames of a trot reference trace")
+        if str(data["gait"]) != "cat-smooth" or len(data["control_phase"]) < 146:
+            raise ValueError("Use at least 146 frames of a cat-smooth reference trace")
         ids = np.linspace(10, 145, agent.policy_batch, dtype=int)
 
         def tensor(key, decimation=1):

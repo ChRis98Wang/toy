@@ -304,12 +304,15 @@ class Learner:
     def state_dict(self):
         state = {name: model.state_dict() for name, model in self.models.items()}
         state["action_contract"] = ACTION_CONTRACT
+        state["gait"] = self.task.gait.name
         state["optimizers"] = {name: optimizer.state_dict() for name, optimizer in self.optimizers.items()}
         return state
 
     def load_state_dict(self, state):
         if state.get("action_contract") != ACTION_CONTRACT:
             raise ValueError(f"Incompatible action contract. Start fresh or load a {ACTION_CONTRACT} checkpoint.")
+        if state.get("gait") != self.task.gait.name:
+            raise ValueError(f"Incompatible gait. Expected {self.task.gait.name}.")
         if state["policy"]["obs_norm.mean"].numel() != PROPRIO_DIM:
             raise ValueError("Checkpoint waypoint observation size differs from this policy")
         if state["policy"]["extra_norm.mean"].numel() != self.policy.extra_norm.mean.numel():

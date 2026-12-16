@@ -19,6 +19,7 @@ from mjlab.tasks.registry import register_mjlab_task
 from mjlab.viewer import ViewerConfig
 
 from t1 import robot
+from t1.gait import SmoothCat
 from t1.course import layout, scene_xml
 from . import STRICT_ID, TASK_ID
 from .contacts import DEFAULT_LIMIT_N
@@ -26,7 +27,8 @@ from .domain import events
 from .runner import TgiRunner
 
 # The same layout and gait must be used for the MJCF and all neural terrain queries.
-TASK = dict(seed=7, toys=112, frequency=1.65, duty=0.6, speed=0.20, lift=0.079, precision=True)
+TASK = dict(seed=7, toys=112, precision=True, gait=SmoothCat.name, frequency=SmoothCat.frequency,
+            duty=SmoothCat.stance_fraction, speed=SmoothCat.nominal_speed, lift=SmoothCat.step_height)
 KD = 0.5
 
 
@@ -142,7 +144,7 @@ for task_id, limit_n in ((TASK_ID, None), (STRICT_ID, DEFAULT_LIMIT_N)):
             seed=7,
             num_steps_per_env=40,
             max_iterations=10,
-            experiment_name="qyro_t1_foothold" + ("_strict" if limit_n is not None else ""),
+            experiment_name="qyro_t1_cat_no_teacher" + ("_strict" if limit_n is not None else ""),
             logger="tensorboard",
             save_interval=5,
             upload_model=False,

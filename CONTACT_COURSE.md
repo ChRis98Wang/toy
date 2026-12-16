@@ -1,6 +1,6 @@
 # T1 碰撞后继续行走课程
 
-本课程用于 `experiment/tgi-no-teacher` 的 T1 小跑仿真。每 4 ms 检查一次接触。任一机器人部位与玩具的单点三维力模长超过 0.5 N 就计入统计和惩罚，继续执行下一步。到达终点、跌倒、出界或超时结束回合。策略直接输出相对固定 home 的 12 维归一化动作。详见[五维指令与动作](README.md#五维终点指令与动作)。
+`experiment/cat-no-teacher` 的四拍猫步和 `experiment/tgi-no-teacher` 的小跑共用这套课程。每 4 ms 检查一次接触。任一机器人部位与玩具的单点三维力模长超过 0.5 N 就计入统计和惩罚，继续执行下一步。到达终点、跌倒、出界或超时结束回合。策略直接输出相对固定 home 的 12 维归一化动作。详见[五维指令与动作](README.md#五维终点指令与动作)。
 
 ## 精准落地
 
@@ -15,16 +15,54 @@
 
 先按 [安装说明](START_HERE.md) 准备环境和本地资产。请在独立目录使用新版本，保留原实验的代码、输出和权重。确认 GPU 和训练预算后手动启动。以下示例以 24 小时为上限，默认 512 个环境、40 步真实采样、关闭 DR。BPTT 固定展开 32 步，WM 监督窗口最多 8 步，想象轨迹每批 2048 条。遇坏触地事件时截断回传。仿真采样时在归一化动作上加入标准差 0.05 的探索噪声，再按限位裁剪。Actor 学习率在前 55% 预算内为 `3e-5`，随后为 `1e-5`。
 
-在仓库根目录执行以下两条命令之一。第一条从头训练，第二条用本分支同版 388 维小跑权重初始化。
+### 分开准备猫步和小跑
+
+在已有 `.venv` 和 `assets/t1.xml` 的 Toy 仓库根目录执行一次。下面的命令创建独立工作树，保留原来的训练目录。两个目标目录应当尚未创建。工作树共用现有依赖和本地模型，训练产物分开存放。
+
+```bash
+(
+  set -eu
+  ROOT=$(pwd -P)
+  test -x "$ROOT/.venv/bin/python"
+  test -s "$ROOT/assets/t1.xml"
+  for gait in trot cat; do
+    branch=experiment/tgi-no-teacher
+    if [ "$gait" = cat ]; then
+      branch=experiment/cat-no-teacher
+    fi
+    work="../toy-$gait-no-teacher"
+    git fetch origin "$branch"
+    git worktree add --detach "$work" FETCH_HEAD
+    ln -s "$ROOT/.venv" "$work/.venv"
+    ln -s "$ROOT/assets/t1.xml" "$work/assets/t1.xml"
+  done
+)
+```
+
+从上述仓库根目录在两个终端分别启动。示例使用两张 GPU，单卡时依次运行，两次都指定 GPU 0。每组从头训练，不需要另传步态参数或轨迹。确认第一条 `metrics.jsonl` 的 `gait` 分别为 `trot` 和 `cat-smooth`，`continue_on_contact` 都为 `true`。两组用同一组前进与净空奖励，日志里的 `trot-clearance` 是奖励配置名。
+
+```bash
+(cd ../toy-trot-no-teacher && CUDA_VISIBLE_DEVICES=0 bash tools/contact_course.sh 86400)
+```
+
+```bash
+(cd ../toy-cat-no-teacher && CUDA_VISIBLE_DEVICES=1 bash tools/contact_course.sh 86400)
+```
+
+小跑输出到对应工作树的 `runs/direct-contact-*`，猫步输出到 `runs/direct-cat-contact-*`。两组晋级标准相同，实际晋级时间取决于各自完成的回合。
+
+### 单独启动或恢复猫步
+
+在猫步工作树根目录执行以下两条命令之一。第一条从头训练，第二条用本分支同版 388 维猫步权重初始化。
 
 ```bash
 bash tools/contact_course.sh 86400
-bash tools/contact_course.sh 86400 /path/to/direct-joint-strict/latest.pt
+bash tools/contact_course.sh 86400 /path/to/direct-cat-strict/latest.pt
 ```
 
-启动脚本接受 1 到 86400 的整数秒数，可以用 `NUM_ENVS=64` 或 `DEVICE=cuda:1` 覆盖默认设置。输出写入新建的 `runs/direct-contact-*` 目录。首次编译和最后一次完整更新会占用额外时间。建议先在较少的环境中验证显存。
+启动脚本接受 1 到 86400 的整数秒数，可以用 `NUM_ENVS=64` 或 `DEVICE=cuda:1` 覆盖默认设置。每次都会创建新输出目录。首次编译和最后一次完整更新会占用额外时间。建议先在较少的环境中验证显存。
 
-从同版 strict 实验迁移可使用 `--init-from`，脚本的第二个参数会自动传入这个选项。存档须有 `learner.action_contract = direct_joint_v1` 和 56 维本体与指令。仅迁移兼容的 388 维小跑 Actor、1024 宽 WM 和 FPM，步态、阻尼、DR 配置须一致。重建 Critic 和优化器，课程从 16 个玩具开始。旧权重只能在原版本使用。
+从同版 strict 实验迁移可使用 `--init-from`，脚本的第二个参数会自动传入这个选项。存档须有 `learner.action_contract = direct_joint_v1`、`cat-smooth` 步态和 56 维本体与指令。仅迁移兼容的 388 维猫步 Actor、1024 宽 WM 和 FPM，步态、阻尼、DR 配置须一致。重建 Critic 和优化器，课程从 16 个玩具开始。不要在两组之间互传存档，旧版含 IK 的存档只在原版本使用。
 
 同版继续课程断点可按下面的方式恢复，保留原预算、布局进度、晋级记录和已完成回合的汇总。重建仿真环境时，未结束的回合不计入统计。示例适用于脚本启动的 86400 秒实验。
 
@@ -37,7 +75,7 @@ bash tools/contact_course.sh 86400 /path/to/direct-joint-strict/latest.pt
 
 ## 如何升降级
 
-按 16 → 32 → 64 → 96 → 112 个玩具分级。全部从起跑线开始，两个初始相位随机。每个布局至少运行 600 秒且完成至少 32 个回合才换种子。连续两个布局均满足以下两项才升级。
+按 16 → 32 → 64 → 96 → 112 个玩具分级。全部从起跑线开始，在相位 0 和 0.5 之间随机选择起始相位。每个布局至少运行 600 秒且完成至少 32 个回合才换种子。连续两个布局均满足以下两项才升级。
 
 - 所有结束的回合中至少 65% 到达终点。
 - 所有结束的回合中至少 50% 到达终点，且碰撞不超过 2 次、回合峰值不超过 60 N。零碰撞到达也满足此项。
@@ -79,7 +117,7 @@ w × [2.5 × 碰撞次数 + 1.5 × Σ log(1 + 每次峰值力 / 20 N)
 将 `RUN` 换成启动脚本打印的实际目录。只传 `--checkpoint` 时，评估只执行该策略。部署接口见[导出策略](README.md#导出策略)。
 
 ```bash
-RUN=/path/to/direct-contact-run
+RUN=/path/to/direct-cat-contact-run
 .venv/bin/python -m tools.strict eval --device cpu --checkpoint "$RUN/latest.pt" \
   --continue-on-contact --toys 16 --limit-n 0.5 --seeds 101 102 103 --steps 900 \
   --no-trace --output "$RUN/eval-full.jsonl"
@@ -88,10 +126,12 @@ RUN=/path/to/direct-contact-run
 
 ## 同条件配对评估
 
-同版两组权重用同一批未参与训练的种子、相位、步数和力阈值。先测 16 件玩具，再逐级增加。下面两次评估分别统计整程碰撞和原来的首碰终止。比较碰撞次数与力时，在同一个继续模式下比较两个权重。
+跨步态比较时，在各自工作树中按上一节分别评估，保持密度、种子、起始相位、步数和碰撞阈值一致，再比较两份汇总。不要把不同步态的存档一起传给 `--checkpoint`。
+
+同一步态的两组权重用同一批未参与训练的种子、相位、步数和力阈值。先测 16 件玩具，再逐级增加。下面两次评估分别统计整程碰撞和原来的首碰终止。比较碰撞次数与力时，在同一个继续模式下比较两个权重。
 
 ```bash
-OLD=/path/to/direct-joint-strict/latest.pt
+OLD=/path/to/direct-cat-strict/latest.pt
 NEW=/path/to/contact-run/latest.pt
 PAIR="runs/contact-eval-$(date +%Y%m%d-%H%M%S)"
 COMMON=(--device cpu --toys 16 --limit-n 0.5 --dr-profile off --seeds 101 102 103 \
