@@ -5,7 +5,7 @@ import torch
 import warp as wp
 from mjlab.managers.action_manager import ActionTerm
 
-from t1 import robot
+from t1 import robot, plan as planning
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import Task
@@ -77,6 +77,18 @@ class LegAction(ActionTerm):
         self.contact = torch.ones(self.n, 4, device=self.device)
         self.phase = torch.zeros(self.n, device=self.device)
         self.external_block = torch.zeros(self.n, dtype=torch.bool, device=self.device)
+        self.plan = None
+        self.ground = self.contact.clone()
+
+    def set_variant(self, variant):
+        """Select once before reset. Old mjlab runners still default to A."""
+        self.task.set_variant(variant)
+        self.plan = planning.initial(self.task, self.n, self.cfg.layout_seed) if variant == "B" else None
+
+    def decision(self, state):
+        # Standard resets are in double support. All subsequent lift-offs are
+        # prepared in finish_step, before actions for a new tick are requested.
+        return self.plan
 
     @property
     def raw_action(self):
@@ -88,6 +100,9 @@ class LegAction(ActionTerm):
             ids = torch.arange(self.n, device=self.device)[ids]
         if self.episodes is not None:
             self.episodes.reset(ids)
+        if self.plan is not None:
+            self.plan = planning.reset(self.plan, ids)
+            self.ground[ids] = 1
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
         self.prev[ids] = self.action[ids] = 0
@@ -107,11 +122,16 @@ class LegAction(ActionTerm):
     def actor_obs(self):
         state = self.state()
         obs = self.task.proprio(state, self.prev, self.phase)
-        return torch.cat((obs, self.agent._scan(state, obs)), -1)
+        return torch.cat((obs, self.agent._scan(state, obs, self.plan)), -1)
 
     @torch.no_grad()
     def critic_obs(self):
-        return self.agent._critic_features(self.state(), self.prev, self.phase, self.contact)
+        state = self.state()
+        scan = None
+        if self.plan is not None:
+            obs = self.task.proprio(state, self.prev, self.phase)
+            scan = self.agent._scan(state, obs, self.plan)
+        return self.agent._critic_features(state, self.prev, self.phase, self.contact, scan)
 
     def process_actions(self, actions):
         self.before = self.state()
@@ -129,6 +149,7 @@ class LegAction(ActionTerm):
             self.episodes.begin_step()
         self.substep = 0
         self.accum = 0.0
+        self.floor_load = None
         self.toy_contacts = (
             ToyContacts(self.n, self.device, self.cfg.limit_n)
             if self.cfg.limit_n is not None
@@ -141,6 +162,17 @@ class LegAction(ActionTerm):
             # Simulator.forces populated the solver wrench buffer for this substep.
             geom = self.geom.long().clamp(0, len(self.groups) - 1)
             pairs = self.groups[geom]
+            if self.plan is not None:
+                # Decode floor reactions independently. A toe resting on a toy
+                # can load the joint, but is not a successful ground touchdown.
+                a, b = pairs.unbind(-1)
+                foot = torch.maximum(a, b)
+                floor = (self.ids < self.count[0]) & (torch.minimum(a, b) == -1) & (foot >= 0) & (foot < 4)
+                flat = self.world.long().clamp(0, self.n - 1) * 4 + foot.clamp(0, 3)
+                fz = torch.where(b >= 0, self.wrench[:, 2], -self.wrench[:, 2])
+                if self.floor_load is None:
+                    self.floor_load = fz.new_zeros(self.n * 4)
+                self.floor_load.index_add_(0, flat, fz.masked_fill(~floor, 0.0))
             toy_ids = None
             if self.episodes is not None:
                 toy_ids = self.toy_indices[geom].amax(-1)
@@ -169,10 +201,28 @@ class LegAction(ActionTerm):
         strict = self.toy_contacts is not None and self.episodes is None
         collision = self.toy_contacts.first > 0 if strict else False
         failed = self.target_blocked | collision
+        options = {}
+        if self.plan is not None:
+            if self.floor_load is None:
+                raise RuntimeError("B requires toy and floor force decoding. Set limit_n.")
+            floor = self.floor_load.view(self.n, 4) > 2.0 * SUBSTEPS
+            hits = self.toy_contacts.foot_hits if self.episodes is not None else toy[:, :4]
+            settled, events = planning.settle(self.plan, floor, hits)
+            next_plan = planning.prepare(self.task, after, self.next_phase, settled)
+            # A blocked next decision closes the current executed transition.
+            # Never add a fictitious zero-action hold or replace a natural end.
+            fall, outside, goal = self.task.terminal(after)
+            self.target_blocked |= next_plan["blocked"].any(-1) & ~(fall | outside | goal | failed)
+            failed = self.target_blocked | collision
+            options.update(locked=(self.plan["goal_w"][..., :2], self.plan["valid"]),
+                           score_mask=events["touchdown"])
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
-            external_failure=failed,
+            external_failure=failed, **options,
         )
+        if self.plan is not None:
+            self.info.update({"plan_" + name: value for name, value in events.items()})
+            self.info["touchdown"] = events["touchdown"]
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
         reward = reward - 8.0 * (self.target_blocked & ~already_failed).float()
@@ -217,5 +267,14 @@ class LegAction(ActionTerm):
             reward=reward,
             done=done | timeout,
         )
+        if self.plan is not None:
+            # Plan operations, including reset, are functional. Copy once at
+            # the replay boundary to keep terminal rows independent of reset.
+            for prefix, snap in (("plan_", self.plan), ("next_plan_", next_plan)):
+                self.transition.update({prefix + k: v for k, v in planning.snapshot(snap).items()})
+            self.transition["ground"] = self.ground
+            self.ground = (floor & ~hits).float()
+            self.transition["next_ground"] = self.ground.clone()
+            self.plan = next_plan
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()
         return end

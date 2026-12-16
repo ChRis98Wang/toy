@@ -11,6 +11,7 @@ from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
 from .gait import Trot
 from .sim import DT
+from .spatial import IndexedToyFootprint, ToyFootprint
 
 
 STABLE_PROGRESS = "stable-progress"
@@ -52,39 +53,18 @@ def stable_progress(dx, p, R, w, speed, failed):
     return survival.masked_fill(failed, 0.0), progress.masked_fill(failed, 0.0)
 
 
-class ToyFootprint:
-    """Exact XY projections of the same axis-aligned collision geoms used by MJCF."""
-
-    def __init__(self, toys, device):
-        self.center = torch.tensor([(t.x, t.y) for t in toys], device=device).reshape(-1, 2)
-        self.size = torch.tensor([(t.a, t.b) for t in toys], device=device).reshape(-1, 2)
-        self.box = torch.tensor([t.kind == "box" for t in toys], device=device, dtype=torch.bool)
-
-    def contains(self, xy):
-        occupied = ~torch.isfinite(xy).all(-1)
-        # One micrometre avoids misclassifying a boundary after float32 transforms.
-        # This is only numerical tolerance, not a foot-radius buffer.
-        tolerance = 1e-6
-        for start in range(0, len(self.center), 16):
-            i = slice(start, start + 16)
-            delta = (xy.unsqueeze(-2) - self.center[i]).abs()
-            box = (delta <= self.size[i] + tolerance).all(-1)
-            circle = delta.square().sum(-1) <= (self.size[i, 0] + tolerance).square()
-            occupied = occupied | torch.where(self.box[i], box, circle).any(-1)
-        return occupied
-
-
 class Task:
     def __init__(
         self, device="cpu", seed=7, toys=112, frequency=1.65, duty=0.60, speed=0.20, lift=0.079,
-        *, dr_profile="off", reward_profile=DEFAULT_REWARD
+        *, dr_profile="off", reward_profile=DEFAULT_REWARD, variant="A"
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
         self.reward_profile = reward_profile
         self.contact_cost_scale = 0.0  # opt in via the mjlab continuation curriculum
         self.toys = layout(seed, toys, dr_profile)
-        self.toy_footprint = ToyFootprint(self.toys, device)
+        self.device = device
+        self.set_variant(variant)
         self.gait = Trot(device, frequency, duty, speed, lift)
         self.hm, self.field = fields(self.toys, device)
         # Keep normal ground support out of the swing-path proximity cost.
@@ -119,6 +99,13 @@ class Task:
         self.footprint[2:, :, 1] *= 0.6
         # Candidate safety is precomputed once for this static heightmap.
         self.candidates = self.features._rect((-0.09, 0.09, 7), (-0.075, 0.075, 7), device)
+
+    def set_variant(self, variant):
+        if variant not in ("A", "A1", "B"):
+            raise ValueError(f"Unknown T1 variant: {variant}")
+        self.variant = variant
+        footprint = ToyFootprint if variant == "A" else IndexedToyFootprint
+        self.toy_footprint = footprint(self.toys, self.device)
 
     def advance(self, phase):
         return (phase + DT * self.gait.hz) % 1.0
@@ -180,19 +167,22 @@ class Task:
             -1,
         )
 
-    def scan(self, S, offsets):
+    def scan(self, S, offsets, *, feet=None):
         # 4 x 5 x 5 yaw-aligned FPM scans, as in tgi_anymal/mdp/interface.py.
         p, R = S[:2]
-        xy = self.feet(S)[..., :2] + offsets
+        xy = (self.feet(S) if feet is None else feet)[..., :2] + offsets
         pts = xy.unsqueeze(-2) + (self.patch @ yaw_mat(R)[..., :2, :2].transpose(-1, -2)).unsqueeze(-3)
         h = self.hm.query(pts)
         return (p[..., 2, None, None] - h - 0.4).clamp(-1.0, 1.0).flatten(-2)
 
     @torch.no_grad()
-    def safe_target(self, p, R):
+    def safe_target(self, p, R, *, return_index=False):
         rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
         nominal = p[..., None, :2] + self.nominal @ rot
         candidates = nominal.unsqueeze(-2) + (self.candidates @ rot).unsqueeze(-3)
+        return self._choose(candidates, return_index)
+
+    def _choose(self, candidates, return_index=False):
         # Choose near the nominal reach, strongly preferring flat free space.
         score = self.hm.query_support(candidates) - 28 * self.candidates.square().sum(-1)
         legal = ~self.toy_footprint.contains(candidates)
@@ -200,9 +190,46 @@ class Task:
         i = score.masked_fill(~legal, -torch.inf).argmax(-1, keepdim=True)
         selected = candidates.gather(-2, i[..., None].expand(*i.shape, 2)).squeeze(-2)
         # NaN is deliberately invalid, not an arbitrary candidate or world origin.
-        return selected.masked_fill(~valid[..., None], float("nan")), valid
+        result = selected.masked_fill(~valid[..., None], float("nan")), valid
+        if return_index:
+            return (*result, i.squeeze(-1).masked_fill(~valid, -1))
+        return result
 
-    def path_clearance(self, S, S1, *, grouped=False, per_probe=False):
+    @torch.no_grad()
+    def preview(self, p, R, locked=None):
+        """Preview only uncommitted legs. Preserve world coordinates of every lock.
+
+        Supports batched and time-major states. Chunking caps temporary search
+        tensors for the real rollout. No cache is retained across state changes.
+        """
+        p2 = p.reshape(-1, 3)
+        R2 = R.reshape(-1, 3, 3)
+        if locked is not None:
+            goals = locked[0].reshape(-1, 4, 2)
+            active = locked[1].reshape(-1, 4)
+        parts = []
+        for start in range(0, len(p2), 2048):
+            sl = slice(start, start + 2048)
+            if locked is None:
+                parts.append(self.safe_target(p2[sl], R2[sl]))
+                continue
+            # B keeps support-leg previews. Compact BEFORE the 49-point search:
+            # a committed leg must not get a second independently selected goal.
+            xy, valid = goals[sl].clone(), active[sl].clone()
+            env, leg = (~valid).nonzero(as_tuple=True)
+            if env.numel():
+                rot = yaw_mat(R2[sl])[..., :2, :2].transpose(-1, -2)
+                nominal = p2[sl, None, :2] + self.nominal @ rot
+                candidates = nominal[env, leg, None, :] + (self.candidates @ rot)[env]
+                xy[env, leg], valid[env, leg] = self._choose(candidates)
+            parts.append((xy, valid))
+        if not parts:
+            return (p.new_empty((*p.shape[:-1], 4, 2)),
+                    p.new_empty((*p.shape[:-1], 4), dtype=torch.bool))
+        xy, valid = zip(*parts)
+        return torch.cat(xy).reshape(*p.shape[:-1], 4, 2), torch.cat(valid).reshape(*p.shape[:-1], 4)
+
+    def path_clearance(self, S, S1, *, grouped=False, per_probe=False, cache=None):
         """Differentiable sweep proxy, independent of the five solver force samples."""
         _, start, _ = robot.toy_probes(S[0], S[1], S[4], whole_body=grouped)
         fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4], whole_body=grouped)
@@ -210,6 +237,13 @@ class Task:
         gap = self.toy_field.query(samples) - radii
         if not grouped:
             return fp, gap.amin(dim=(-2, -1))
+        if cache is not None:
+            # Critic observes this instant, not the swept minimum used by the
+            # reward. Retain the differentiable endpoint of the same query.
+            g = gap[..., -1, :]
+            cache["end_gaps"] = torch.stack(
+                [x.amin(-1) for x in (g[..., :2], g[..., 2:6], g[..., 6:])], -1
+            )
         # The fastest-moving probes can cross a toy between the two samples.
         a, b = start[..., :6, :], end[..., :6, :]
         extra = torch.stack((torch.lerp(a, b, 0.25), torch.lerp(a, b, 0.75)), dim=-3)
@@ -222,14 +256,27 @@ class Task:
             gap[..., 6:].amin(dim=(-2, -1)),
         ), dim=-1)
 
-    def reward(self, S, S1, action, prev, phase, contact, next_contact, *, external_failure=None, sweep=False):
+    @staticmethod
+    def terminal(S1):
+        """Natural endpoints, independent of toy contacts or planner status."""
+        p, R = S1[:2]
+        fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
+        outside = (p[..., 1].abs() > HALF_WIDTH - 0.14) | (p[..., 0] < -0.3)
+        goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
+        return fall, outside, goal
+
+    def reward(self, S, S1, action, prev, phase, contact, next_contact, *,
+               external_failure=None, sweep=False, locked=None, score_mask=None, return_cache=False):
         p, R, v, w, q, qd = S1
+        cache = {}
         clearance = self.reward_profile == TROT_CLEARANCE
         stable = clearance or self.reward_profile == STABLE_PROGRESS
         if sweep and (not clearance or self.toy_field is None):
             raise ValueError("Swept contact costs need trot-clearance and a nonempty toy field")
         if stable and self.toy_field is not None:
-            fp, gaps = self.path_clearance(S, S1, grouped=clearance, per_probe=sweep)
+            fp, gaps = self.path_clearance(
+                S, S1, grouped=clearance, per_probe=sweep, cache=cache if return_cache else None,
+            )
             if sweep:
                 probes = gaps
                 gaps = torch.stack([x.amin(-1) for x in (probes[..., :2], probes[..., 2:6], probes[..., 6:])], -1)
@@ -250,7 +297,17 @@ class Task:
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
         support = self.hm.query_support(footprint).mean(-1)
         maxh = self.hm.query(footprint).amax(-1)
-        safe_xy, target_valid = self.safe_target(p, R)
+        if locked is None:
+            if self.variant == "B":
+                raise ValueError("Variant B rewards require the executed plan (goal_xy_w, valid)")
+            safe_xy, target_valid = self.safe_target(p, R)
+        else:
+            # Score the plan that produced the action, never the newly prepared plan.
+            safe_xy, target_valid = locked[0].detach(), locked[1]
+        if return_cache:
+            cache["feet"] = fp  # preserve the gradient for the subsequent scan
+            if locked is None:
+                cache["choice"] = (safe_xy, target_valid)  # keep raw NaNs, NOT the reward fallback
         safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
         error = (foot_xy - safe_xy).norm(dim=-1)
         next_phase = self.advance(phase)
@@ -269,8 +326,7 @@ class Task:
             height = (height + 0.020 * arc * (1.0 - support)).clamp_max(0.13)
         step_clearance = (fp[..., 2] - height).abs().mean(-1)
         quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
-        fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
-        outside = (p[..., 1].abs() > HALF_WIDTH - 0.14) | (p[..., 0] < -0.3)
+        fall, outside, goal = self.terminal(S1)
         dx = p[..., 0] - S[0][..., 0]
         if not stable:
             survival = torch.zeros_like(dx)
@@ -298,6 +354,12 @@ class Task:
             # Constant partial load in the WM is not a series of new touchdowns.
             rising = (c - contact.float()).relu()
             quality = torch.where(quality > 0, quality * landing, quality)
+        if locked is not None:
+            # No positive touchdown reward for support previews, toy impacts,
+            # repeated contacts or feet that never left the floor. Preserve the
+            # continuous negative safety signal on every leg.
+            eligible = target_valid if score_mask is None else target_valid & score_mask
+            quality = torch.where(eligible, quality, quality.clamp_max(0.0))
         touchdown = (rising * quality).sum(-1)
         risk = (c * (1.0 - support)).mean(-1)
         motion = torch.exp(
@@ -322,7 +384,6 @@ class Task:
         )
         if self.reward_profile != "legacy":
             reward = reward + launch_stability_delta(S[0], p, R, w, motion)
-        goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
         done = fall | outside | goal
         reward = reward - 8.0 * (fall | outside).float() + 10.0 * goal.float()
         return (
@@ -345,5 +406,6 @@ class Task:
                 progress_reward=progress,
                 support=support,
                 **({"probe_gaps": probes} if sweep else {}),
+                **cache,
             ),
         )

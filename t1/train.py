@@ -107,10 +107,12 @@ def options():
     return args
 
 
-def load(path):
+def load(path, *, allow_planc=False):
     ck = torch.load(path, map_location="cpu", weights_only=True)
     if ck.get("format") != "qyro_t1_tgi_v1":
         raise ValueError("Unexpected checkpoint format")
+    if ck.get("variant") == "B" and not allow_planc:
+        raise ValueError("This checkpoint needs world-frame plans. Use tools.paired or tools.strict_timed --variant B.")
     if ck["source"] != source_hash():
         print("Source files changed since checkpoint. Check model compatibility.", flush=True)
     return ck

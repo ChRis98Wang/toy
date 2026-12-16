@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import plan as planning
 from . import robot
 from .contact_cost import body_gaps, imagined_cost
 from .sim import DT
@@ -63,36 +64,67 @@ class Learner:
             opt.step()
         return grad.detach()
 
-    def _scan(self, S, obs):
+    def _plan(self, batch, prefix="plan_"):
+        """Reconstruct one decision snapshot without reading future rollout rows."""
+        if self.task.variant != "B":
+            return None
+        plan = {k.removeprefix(prefix): v for k, v in batch.items() if k.startswith(prefix)}
+        if not plan:
+            raise ValueError(f"Variant B requires stored {prefix}* tensors")
+        return plan
+
+    @staticmethod
+    def _locked(plan):
+        return plan["goal_w"][..., :2], plan["valid"]
+
+    def _scan(self, S, obs, plan=None, *, feet=None, choice=None):
+        variant = self.task.variant
+        if variant == "B" and (plan is None or self.legacy):
+            raise ValueError("Variant B requires a decision plan and 170D policy")
         # ETH detaches the predicted scan centers while retaining the terrain lookup gradients.
         local = self.fpm(obs).detach()
         heading = yaw_mat(S[1])[..., :2, :2]
         offsets = local @ heading.transpose(-1, -2)
-        heights = self.task.scan(S, offsets)
+        if variant == "A":
+            heights = self.task.scan(S, offsets)
+        else:
+            # During BPTT this must be the attached FK, including its pose gradients.
+            if feet is None:
+                feet = self.task.feet(S)
+            heights = self.task.scan(S, offsets, feet=feet)
         if self.legacy:
             return heights
         # FPM predicts displacement from each sole. Express both sets of XY
         # in the same yaw-local base frame, keeping the patch centers unchanged.
         p, R = S[:2]
-        world = self.task.feet(S)[..., :2] + offsets
+        world = (self.task.feet(S) if feet is None else feet)[..., :2] + offsets
         predicted = (world - p[..., None, :2]) @ heading
-        # Bound candidate search memory for time-major real rollouts.
-        parts = [self.task.safe_target(pos, rot) for pos, rot in zip(
-            p.reshape(-1, 3).split(2048), R.reshape(-1, 3, 3).split(2048)
-        )]
-        targets, masks = zip(*parts)
-        target = torch.cat(targets).reshape_as(world)
-        valid = torch.cat(masks).reshape(world.shape[:-1])
+        if variant == "A":
+            # Keep the original independent, bounded search for the baseline.
+            parts = [self.task.safe_target(pos, rot) for pos, rot in zip(
+                p.reshape(-1, 3).split(2048), R.reshape(-1, 3, 3).split(2048)
+            )]
+            targets, masks = zip(*parts)
+            target = torch.cat(targets).reshape_as(world)
+            valid = torch.cat(masks).reshape(world.shape[:-1])
+        elif variant == "B":
+            # Active goals are world-fixed. Recompute their local coordinates at S.
+            target, valid = self.task.preview(p, R, locked=self._locked(plan))
+        else:
+            target, valid = self.task.preview(p, R) if choice is None else choice
         delta = (torch.where(valid[..., None], target, world) - world) @ heading
         return torch.cat((heights, predicted.flatten(-2), delta.flatten(-2)), -1)
 
-    def _critic_features(self, S, previous, phase, contact, scan=None):
+    def _critic_features(self, S, previous, phase, contact, scan=None, *, end_gaps=None):
         obs = self.task.proprio(S, previous, phase)
         parts = [obs, self.task.critic_scan(S), contact]
         if not self.legacy:
             parts.append(self._scan(S, obs) if scan is None else scan)
             # Closest forefoot, front shank and other body clearances (metres).
-            if self.task.toy_field is None:
+            if end_gaps is not None:
+                # The critic sees current distances, never the path minima.
+                gaps = end_gaps
+            elif self.task.toy_field is None:
                 gaps = obs.new_full((*obs.shape[:-1], 3), 0.2)
             else:
                 _, probes, radii = robot.toy_probes(S[0], S[1], S[4], whole_body=True)
@@ -106,9 +138,9 @@ class Learner:
         return torch.cat(parts, dim=-1)
 
     @torch.no_grad()
-    def act(self, S, prev_action, phase):
+    def act(self, S, prev_action, phase, plan=None):
         obs = self.task.proprio(S, prev_action, phase)
-        return self.policy(obs, self._scan(S, obs))
+        return self.policy(obs, self._scan(S, obs, plan))
 
     def _update_world_model(self, batch):
         wm = self.wm
@@ -155,7 +187,8 @@ class Learner:
         with torch.no_grad():
             S, S1 = batch["s"], batch["next_s"]
             label, valid = foothold_labels(
-                self.task.feet(S), self.task.feet(S1), S[1], batch["contact"], batch["next_contact"], batch["done"],
+                self.task.feet(S), self.task.feet(S1), S[1],
+                batch.get("ground", batch["contact"]), batch.get("next_ground", batch["next_contact"]), batch["done"],
             )
             mask = valid.any(dim=-1)
             states = obs[mask]
@@ -181,20 +214,43 @@ class Learner:
         time, env = idx // N, idx % N
         S = tuple(x[time, env] for x in batch["s"])
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
-        scan = self._scan(S, self.task.proprio(S, prev, phase))
+        # A mid-swing start inherits the exact decision plan used by the solver.
+        # No later real state, label or plan is used inside the imagined rollout.
+        plan = self._plan(batch)
+        if plan is not None:
+            plan = planning.index(plan, time, env)
+        scan = self._scan(S, self.task.proprio(S, prev, phase), plan)
         features = [self._critic_features(S, prev, phase, contact, scan)]
         rewards, dones, events = [], [], []
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
         previous_occupancy = 0.0
         costs = []
+        reuse = self.task.variant != "A"
         for _ in range(self.horizon):
             obs = self.task.proprio(S, prev, phase)
             action = self.policy(obs, scan)
             terrain, geo = self.task.wm_inputs(S)
             S1, logits, force, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
             next_contact = logits.sigmoid()
+            next_phase = self.task.advance(phase)
+            options = {"return_cache": True} if reuse else {}
+            if plan is not None:
+                # Prepare the *next* decision to detect a blocked target. These
+                # functions are pure: this step is still scored against the old plan.
+                with torch.no_grad():
+                    after, landing = planning.settle(plan, next_contact, dt=DT)
+                    next_plan = planning.prepare(self.task, S1, next_phase, after)
+                    fall, outside, goal = self.task.terminal(S1)
+                    blocked = next_plan["blocked"].any(-1) & ~(fall | outside | goal)
+                options["external_failure"] = blocked
+                # Gate by prior state, not by a hard threshold on the new WM output.
+                # task.reward keeps the differentiable positive contact increment.
+                options["locked"] = self._locked(plan)
+                options["score_mask"] = (plan["valid"] & plan["was_airborne"] &
+                                         ~plan["scored"] & ~landing["missed"])
             reward, done, event, info = self.task.reward(
                 S, S1, action, prev, phase, contact, next_contact, sweep=use_cost,
+                **options,
             )
             if use_cost:
                 cost, previous_occupancy = imagined_cost(
@@ -203,9 +259,16 @@ class Learner:
                 cost = self.task.contact_cost_scale * cost
                 reward = reward - cost
                 costs.append(cost.detach())
-            S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
-            scan = self._scan(S, self.task.proprio(S, prev, phase))
-            features.append(self._critic_features(S, prev, phase, contact, scan))
+            S, prev, phase, contact = S1, action, next_phase, next_contact
+            if plan is not None:
+                # Charge the failed next plan once, without a fictitious action.
+                reward = reward - 8.0 * blocked.float()
+                done = done | blocked
+                plan = next_plan
+            scan = self._scan(S, self.task.proprio(S, prev, phase), plan,
+                              feet=info.get("feet"), choice=info.get("choice"))
+            features.append(self._critic_features(S, prev, phase, contact, scan,
+                                                  end_gaps=info.get("end_gaps")))
             rewards.append(reward)
             dones.append(done)
             events.append(event)
@@ -231,8 +294,15 @@ class Learner:
     def _update_policy_and_critic(self, batch):
         task, critic = self.task, self.critic
         with torch.no_grad():
-            X = self._critic_features(batch["s"], batch["prev_action"], batch["phase"], batch["contact"])
-            X1 = self._critic_features(batch["next_s"], batch["action"], task.advance(batch["phase"]), batch["next_contact"])
+            X = self._critic_features(batch["s"], batch["prev_action"], batch["phase"],
+                                      batch["contact"], batch.get("_scan"))
+            phase1 = task.advance(batch["phase"])
+            scan1 = None
+            if task.variant == "B":
+                obs1 = task.proprio(batch["next_s"], batch["action"], phase1)
+                scan1 = self._scan(batch["next_s"], obs1, self._plan(batch, "next_plan_"))
+            X1 = self._critic_features(batch["next_s"], batch["action"], phase1,
+                                       batch["next_contact"], scan1)
             critic.norm.update(X)
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
@@ -270,7 +340,12 @@ class Learner:
         stats.update(self._update_footholds(batch, obs))
         with torch.no_grad():
             self.policy.obs_norm.update(obs)
-            self.policy.extra_norm.update(self._scan(batch["s"], obs))
+            scan = self._scan(batch["s"], obs, self._plan(batch))
+            self.policy.extra_norm.update(scan)
+            if self.task.variant != "A":
+                # Local to this detached real batch, after the FPM update. The
+                # critic and IK teacher may share it, never the BPTT successors.
+                batch["_scan"] = scan
         stats.update(self._update_policy_and_critic(batch))
         return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
 

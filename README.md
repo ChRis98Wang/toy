@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+> **planc 分支**　[服务器训练和双相位评估](PLANC.md) · 用已有的 `assets/t1.xml` 和 `.venv` 运行 `bash planc.sh smoke`，再用 `bash planc.sh train`。脚本默认 B，保留 A、A1 对照。B 权重需要计划状态，请使用 `bash planc.sh eval --checkpoint 路径/latest.pt` 评估。
+
 [碰撞后继续行走课程](CONTACT_COURSE.md) 可从已有 main 小跑权重启动。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
 
 本地编辑和评测，Colab GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。Git 仓库只含代码和说明。先按[本地资产说明](assets/README.md)放好模型，再按[安装指南](START_HERE.md)检查环境。
