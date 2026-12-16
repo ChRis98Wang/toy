@@ -6,6 +6,7 @@ import warp as wp
 from mjlab.managers.action_manager import ActionTerm
 
 from t1 import robot
+from t1.forward_history import advance_history, empty_history
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import Task
@@ -52,6 +53,7 @@ class LegAction(ActionTerm):
         self.episodes = None
         if cfg.continue_on_contact:
             self.task.contact_cost_scale = 1.0
+            self.task.forward_start = True
             self.episodes = ToyEpisodes(self.n, self.device, len(self.task.toys), DT / SUBSTEPS)
             # Geometry order was checked above. The floor and robot map to -1.
             ids = np.full(self.model.ngeom, -1, dtype=np.int64)
@@ -76,6 +78,8 @@ class LegAction(ActionTerm):
         self.action = self.prev.clone()
         self.contact = torch.ones(self.n, 4, device=self.device)
         self.phase = torch.zeros(self.n, device=self.device)
+        if self.task.forward_start:
+            self.forward_history = empty_history(self.phase)
         self.held = self.phase.new_zeros(self.n, 4, 3)  # training-only world XY and validity
         self.external_block = torch.zeros(self.n, dtype=torch.bool, device=self.device)
 
@@ -94,6 +98,8 @@ class LegAction(ActionTerm):
             ids = torch.arange(self.n, device=self.device)[ids]
         if self.episodes is not None:
             self.episodes.reset(ids)
+        if self.task.forward_start:
+            self.forward_history[ids] = 0.
         self.held[ids] = 0.
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
@@ -177,10 +183,14 @@ class LegAction(ActionTerm):
         strict = self.toy_contacts is not None and self.episodes is None
         collision = self.toy_contacts.first > 0 if strict else False
         failed = self.target_blocked | collision
+        window = {}
+        if self.task.forward_start:
+            dx = after[0][:, 0] - self.before[0][:, 0]
+            window["net_vx"], next_history = advance_history(self.forward_history, dx)
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
             remaining=self.before_remaining,
-            external_failure=failed, held=self.held,
+            external_failure=failed, held=self.held, **window,
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -227,6 +237,10 @@ class LegAction(ActionTerm):
             reward=reward,
             done=done | timeout,
         )
+        if self.task.forward_start:
+            # Store the pre-action window so an imagined rollout can branch here.
+            self.transition["forward_history"] = self.forward_history
+            self.forward_history = next_history
         self.transition.update(held=self.held, next_held=self.info["landing_plan"])
         self.held = self.info["landing_plan"].clone()
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()

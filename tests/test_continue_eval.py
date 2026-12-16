@@ -117,6 +117,9 @@ def test_resume_requires_matching_contact_mode(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", [*argv, "--continue-on-contact", "--reward-profile", "legacy"])
     with pytest.raises(ValueError, match="trot-clearance"):
         strict.main()
+    monkeypatch.setattr(sys, "argv", [*argv, "--continue-on-contact"])
+    with pytest.raises(ValueError, match="Older reward"):
+        strict.main()
 
 
 def test_contact_training_preserves_previous_episode_log(monkeypatch, tmp_path):

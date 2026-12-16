@@ -10,6 +10,10 @@
 
 仿真使用 mjlab 和 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。只做仿真，GPU 任务由操作者手动启动。
 
+## 从头训练自主起步
+
+完成安装后在本分支根目录运行 `bash tools/contact_course.sh 86400`，示例预算 24 小时。不传第二个参数就会创建新目录、从头训练。首行日志应有 `forward_start=true`，训练记录中应有 `exploration_rho=0.85`。见[起步奖励与诊断](CONTACT_COURSE.md#自主起步)。旧实验请保留在原目录，勿用旧版奖励的断点直接续训。
+
 ## 五维终点指令与动作
 
 新策略每 20 ms 读取一次终点指令 `[x^h, y^h, sin(ψ_goal − yaw), cos(ψ_goal − yaw), T_remaining]`。任务只有一个世界坐标目标，默认 `(x, y, ψ_goal) = (3.12 m, 0 m, 0 rad)`，朝向世界 +X。前两项是从机身指向终点的水平向量，转到当前航向坐标系后按向量长度限幅至 5 m。最后一项是本回合还剩多少秒，默认时限 18 s。想象轨迹从采样时刻继承倒计时，每步扣除 0.02 s。步态和速度奖励仍使用 0.20 m/s 的前进目标。
