@@ -59,6 +59,7 @@ class TgiRunner:
         return policy
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
+        from t1.exploration import EXPLORATION_RHO, EXPLORATION_STD, advance_exploration
         from t1.train import save, source_hash, stack, statistics
 
         if self.out is None:
@@ -66,6 +67,7 @@ class TgiRunner:
         self.out.mkdir(parents=True, exist_ok=True)
         self.env.reset()
         term = self.legs
+        noise = EXPLORATION_STD * torch.randn_like(term.prev) if term.cfg.continue_on_contact else None
         write_manifest(self.out, self.env.unwrapped, term.cfg.dr_profile, term.settings["seed"], term.settings["toys"])
         digest = source_hash()
         device = self.agent.device
@@ -73,10 +75,15 @@ class TgiRunner:
             begin = time.monotonic()
             rows, infos = [], []
             for _ in range(self.cfg["num_steps_per_env"]):
-                action = self.agent.act(
-                    term.state(), term.prev, term.phase, remaining=term.remaining, noise_std=0.075,
-                )
+                if noise is None:
+                    action = self.agent.act(
+                        term.state(), term.prev, term.phase, remaining=term.remaining, noise_std=0.075,
+                    )
+                else:
+                    action = self.agent.act(term.state(), term.prev, term.phase, remaining=term.remaining, noise=noise)
                 self.env.step(action)
+                if noise is not None:
+                    noise = advance_exploration(noise, term.transition["done"])
                 rows.append(term.transition)
                 infos.append(term.info)
             batch = stack(rows)
@@ -95,7 +102,11 @@ class TgiRunner:
                     self.out, batch, info, iteration=self.iteration + 1, seed=term.settings["seed"],
                     toys=term.settings["toys"], stage="fixed", limit_n=term.cfg.limit_n,
                 )
-                metrics.update(summary, continue_on_contact=True, contact_cost_scale=term.task.contact_cost_scale)
+                metrics.update(
+                    summary, continue_on_contact=True, contact_cost_scale=term.task.contact_cost_scale,
+                    forward_start=term.task.forward_start, exploration_rho=EXPLORATION_RHO,
+                    exploration_std=EXPLORATION_STD,
+                )
             losses = self.agent.update(batch)
             self.iteration += 1
             record = dict(

@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from . import robot, world_reference
+from . import forward_reward, robot, world_reference
 from .foothold_safety import footprint_safe
 from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
@@ -90,6 +90,7 @@ class Task:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
         self.reward_profile = reward_profile
         self.precision = precision
+        self.forward_start = False  # enabled by the continuing-contact environment
         self.contact_cost_scale = 0.0  # opt in via the mjlab continuation curriculum
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
@@ -300,11 +301,12 @@ class Task:
     def reward(
         self, S, S1, action, prev, phase, contact, next_contact, *,
         external_failure=None, sweep=False, held=None,
-        remaining=None, decision=None,
+        remaining=None, decision=None, net_vx=None,
     ):
         p, R, v, w, q, qd = S1
         clearance = self.reward_profile == TROT_CLEARANCE
         stable = clearance or self.reward_profile == STABLE_PROGRESS
+        forward = self.forward_start and clearance and self.gait.speed > 0
         if sweep and (not clearance or self.toy_field is None):
             raise ValueError("Swept contact costs need trot-clearance and a nonempty toy field")
         if stable and self.toy_field is not None:
@@ -352,7 +354,10 @@ class Task:
             # and keeps it on descent. Leave stance and open ground unchanged.
             arc = (wave + 1e-12).sqrt() - 1e-6
             height = (height + 0.020 * arc * (1.0 - support)).clamp_max(0.13)
-        step_clearance = (fp[..., 2] - height).abs().mean(-1)
+        if forward:
+            step_clearance = forward_reward.clearance_error(stance, fp[..., 2], height)
+        else:
+            step_clearance = (fp[..., 2] - height).abs().mean(-1)
         quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
         fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
         outside = (p[..., 1].abs() > HALF_WIDTH - 0.14) | (p[..., 0] < -0.3)
@@ -378,8 +383,14 @@ class Task:
                 pace = (dx / (self.gait.speed * DT)).clamp(-1.0, 1.0)
                 factor = 0.5 * (1.0 + pace)
                 survival = survival * factor
-                clock_reward = clock_reward * factor
-                progress = 1.25 * progress
+                if forward:
+                    # At rest the clock still teaches unloading. All feet on the
+                    # ground give zero clock credit, for both trot and cat.
+                    clock_reward = forward_reward.unloading_reward(expected, c)
+                    progress = 1.5 * progress
+                else:
+                    clock_reward = clock_reward * factor
+                    progress = 1.25 * progress
             if clearance:
                 clock_reward = clock_reward.masked_fill(failed, 0.0)
             # Constant partial load in the WM is not a series of new touchdowns.
@@ -411,11 +422,27 @@ class Task:
             + progress
         )
         diagnostics = {}
+        if forward or self.precision:
+            velocity = (fp - self.feet(S)) / DT
+        if forward:
+            # A single transition has only its own displacement available.
+            # Collectors and imagination supply the causal rolling estimate.
+            if net_vx is None:
+                net_vx = dx / DT
+            move, push = forward_reward.stride_rewards(
+                dx / DT, velocity, fp[..., 2], stance, wave, expected, contact.float(), c,
+            )
+            move = move.masked_fill(failed, 0.)
+            push = push.masked_fill(failed, 0.)
+            stall = forward_reward.stall_reward(net_vx).masked_fill(failed, 0.)
+            reward = reward + stall + move + push
+            diagnostics.update(
+                net_vx=net_vx, stall_reward=stall, swing_forward_reward=move,
+                push_reward=push, height_reward=-7.0 * step_clearance,
+            )
         if self.precision:
-            before = self.feet(S)
             foot_cost = self.landing_clearance.cost(margin, contact, c)
             # Only penalise translation of loaded forefeet. The rear wheels roll.
-            velocity = (fp - before) / DT
             sustained = contact[..., :2].float() * c[..., :2]
             speed = velocity[..., :2, :2].norm(dim=-1)
             slip = (sustained * speed).sum(-1) / sustained.sum(-1).clamp_min(1.)
@@ -427,7 +454,7 @@ class Task:
             impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
             reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
             reward = reward - 0.15 * (action - prev).square().mean(-1)
-            diagnostics = dict(
+            diagnostics.update(
                 landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
                 landing_overlap=overlap & td,
             )

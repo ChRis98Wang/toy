@@ -65,6 +65,8 @@ def train(args):
             raise ValueError("Resume requires the same --limit-n for contact scoring")
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
+        if continuing and not ck.get("record", {}).get("forward_start", False):
+            raise ValueError("Older reward checkpoint. Start a fresh continuing run without --resume.")
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))

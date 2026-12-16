@@ -16,6 +16,7 @@ from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
 from qyro_t1.registry import env_cfg
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
+from t1.exploration import EXPLORATION_RHO, EXPLORATION_STD, advance_exploration
 from t1.gait import SmoothCat
 from t1.learner import Learner
 from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
@@ -122,6 +123,8 @@ def train(args, pub, ck, deadline):
                 agent.task = legs.task
             legs.agent = agent
             env.reset()
+            # The noise belongs to each live simulation, across rollout boundaries.
+            noise = EXPLORATION_STD * torch.randn_like(legs.prev) if curriculum else None
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = stage
         if curriculum:
@@ -134,9 +137,13 @@ def train(args, pub, ck, deadline):
         rows, infos = [], []
         for _ in range(args.rollout):
             state = legs.state()
-            action = agent.act(state, legs.prev, legs.phase,
-                               remaining=legs.remaining, noise_std=.05)
+            if noise is None:
+                action = agent.act(state, legs.prev, legs.phase, remaining=legs.remaining, noise_std=.05)
+            else:
+                action = agent.act(state, legs.prev, legs.phase, remaining=legs.remaining, noise=noise)
             env.step(action)
+            if noise is not None:
+                noise = advance_exploration(noise, legs.transition["done"])
             rows.append(legs.transition)
             infos.append(legs.info)
         batch, info = stack(rows), stack(infos)
@@ -149,6 +156,8 @@ def train(args, pub, ck, deadline):
             curriculum.observe(episodes)
             metrics.update(
                 **summary, **curriculum.metrics(), continue_on_contact=True,
+                forward_start=legs.task.forward_start, exploration_rho=EXPLORATION_RHO,
+                exploration_std=EXPLORATION_STD,
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
             )
         else:

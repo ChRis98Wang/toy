@@ -39,6 +39,24 @@ def stack(rows):
     }
 
 
+def _completed_steps(batch, touchdown, x_before, fp):
+    """Signed X travel in cm for complete, unloaded swings within this rollout."""
+    tick = torch.arange(len(fp), device=fp.device)[:, None, None]
+    loaded = batch["next_contact"] >= 0.5
+
+    def last(mask):
+        return torch.where(mask, tick, -1).cummax(0).values[:-1]
+
+    # At touchdown t, look only through t-1. A terminal touchdown is valid,
+    # but no loaded sample or episode reset may interrupt the measured swing.
+    lift = last((batch["contact"] >= 0.5) & ~loaded)
+    stop = last(loaded | batch["done"][..., None])
+    high = last(~loaded & (fp[..., 2] >= 0.01))
+    complete = touchdown[1:] & (lift > stop) & (high >= lift)
+    start_x = x_before.gather(0, lift.clamp_min(0))
+    return 100 * (fp[1:, ..., 0] - start_x), complete
+
+
 def statistics(task, batch, info):
     td = info["touchdown"]
     fp = task.feet(batch["next_s"])
@@ -49,6 +67,24 @@ def statistics(task, batch, info):
     def rate(x, mask):
         return x[mask].float().mean().item() if mask.any().item() else None
 
+    forward = {}
+    if "net_vx" in info:
+        speed = info["net_vx"]
+        stance, _, _ = task.gait.clock(task.advance(batch["phase"]))
+        loaded = batch["next_contact"] >= 0.5
+        dx_cm, complete = _completed_steps(batch, td, task.feet(batch["s"])[..., 0], fp)
+        forward = dict(
+            net_forward_mps=speed.mean().item(),
+            stall_rate=(speed < 0.02).float().mean().item(),
+            reverse_rate=(speed < -0.02).float().mean().item(),
+            swing_unloaded_rate=rate(~loaded, ~stance),
+            stance_loaded_rate=rate(loaded, stance),
+            completed_step_count=int(complete.sum()),
+            step_length_cm=rate(dx_cm, complete),
+            stall_reward=info["stall_reward"].mean().item(),
+            swing_forward_reward=info["swing_forward_reward"].mean().item(),
+            push_reward=info["push_reward"].mean().item(),
+        )
     precision = {}
     if "landing_toy_cost" in info:
         precision = {key: info[key].mean().item() for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost")}
@@ -84,6 +120,7 @@ def statistics(task, batch, info):
         gait_agreement=info["sync"].mean().item(),
         forward_mps=batch["next_s"][2][..., 0].mean().item(),
         **precision,
+        **forward,
     )
 
 

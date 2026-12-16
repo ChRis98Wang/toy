@@ -10,6 +10,7 @@ from . import robot
 from .task import ACTION_CONTRACT
 from .contact_cost import body_gaps, imagined_cost
 from .sim import DT
+from .forward_history import advance_history, empty_history
 from .eth.foothold import FootholdPredictor, foothold_labels
 from .eth.networks import NUM_FEET, NUM_JOINTS, Critic, ImpulseWorldModel, Policy
 from .eth.returns import event_return, lambda_returns
@@ -109,17 +110,24 @@ class Learner:
         parts.append(gaps.clamp(-0.2, 0.2))
         return torch.cat(parts, dim=-1)
 
-    def _action(self, obs, scan, noise_std=0.):
+    def _action(self, obs, scan, noise_std=0., *, noise=None):
         action = self.policy(obs, scan)
-        if noise_std:
+        if noise is not None:
+            if noise_std:
+                raise ValueError("Choose either external action noise or noise_std")
+            action = action + noise
+        elif noise_std:
             action = action + noise_std * torch.randn_like(action)
         return self.task.clip_action(action)
 
     @torch.no_grad()
-    def act(self, S, prev_action, phase, held=None, *, remaining=None, noise_std=0.):
+    def act(self, S, prev_action, phase, held=None, *, remaining=None, noise_std=0., noise=None):
         # Ignore a scorer's snapshot even when supplied by an older caller.
         obs = self.proprio(S, prev_action, phase, remaining)
-        return self._action(obs, self._scan(S, obs), noise_std)
+        scan = self._scan(S, obs)
+        if noise is not None:
+            return self._action(obs, scan, noise_std, noise=noise)
+        return self._action(obs, scan, noise_std)
 
     def _update_world_model(self, batch):
         wm = self.wm
@@ -193,6 +201,10 @@ class Learner:
         S = tuple(x[time, env] for x in batch["s"])
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
         held = batch["held"][time, env] if "held" in batch else None
+        if self.task.forward_start:
+            # Only the observations preceding the sampled action are available.
+            history = (batch["forward_history"][time, env] if "forward_history" in batch
+                       else empty_history(phase))
         remaining = batch["remaining"][time, env] if "remaining" in batch else torch.full_like(phase, 18.)
         decision = self.task.aim(S[0], S[1], phase, held)
         obs = self.proprio(S, prev, phase, remaining)
@@ -202,14 +214,17 @@ class Learner:
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
         previous_occupancy = 0.0
         costs = []
+        window = {}
         for _ in range(self.horizon):
             action = self._action(obs, scan)
             terrain, geo = self.task.wm_inputs(S)
             S1, logits, force, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
             next_contact = logits.sigmoid()
+            if self.task.forward_start:
+                window["net_vx"], history = advance_history(history, S1[0][..., 0] - S[0][..., 0])
             reward, done, event, info = self.task.reward(
                 S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held,
-                decision=decision, remaining=remaining,
+                decision=decision, remaining=remaining, **window,
             )
             done = done | (remaining <= DT + 1e-6)
             if use_cost:
