@@ -1,5 +1,9 @@
 # QYRO T1 在密集玩具间精准落足
 
+> **experiment/planc-ppo 分支**　新实验使用 Isaac Lab 3.0 和 RSL-RL。请先看 [PLANC PPO 安装、五个任务 ID 和训练命令](PLANC_PPO.md)，用 `bash planc_ppo.sh list` 查看注册表。物理 500 Hz，策略 50 Hz。下方保留旧实验说明。
+
+## 旧版 mjlab 与 TGI 对照
+
 > **planc 分支**　[服务器训练和双相位评估](PLANC.md) · 用已有的 `assets/t1.xml` 和 `.venv` 运行 `bash planc.sh smoke`，再用 `bash planc.sh train`。脚本默认 B，保留 A、A1 对照。B 权重需要计划状态，请使用 `bash planc.sh eval --checkpoint 路径/latest.pt` 评估。
 
 [碰撞后继续行走课程](CONTACT_COURSE.md) 可从已有 main 小跑权重启动。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
