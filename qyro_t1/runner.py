@@ -1,12 +1,14 @@
 """mjlab train/play interface for the four-network TGI learner."""
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 import time
 
 import torch
 
 from t1.domain import pack_checkpoint, write_manifest
+from t1.warmup import TrainingPhases, Warmup
 from t1.gait import gait_key
 
 
@@ -21,6 +23,7 @@ class TgiRunner:
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
         self.iteration = 0
+        self.warmup = Warmup(**self.cfg.get("warmup", {}))
         if torch.device(device).type != self.agent.device.type:
             raise ValueError("Runner and simulation must share a device")
 
@@ -40,6 +43,7 @@ class TgiRunner:
             raise ValueError("Incompatible checkpoint gait settings")
         self.agent.load_state_dict(ck["learner"])
         self.iteration = ck["iteration"]
+        self.warmup = Warmup(**ck["warmup"]) if "warmup" in ck else Warmup(0, 0, 0)
         print(
             f"TGI iteration {self.iteration}, trained with {ck['task']['toys']} toys, "
             f"active course {self.legs.settings['toys']} toys"
@@ -61,18 +65,25 @@ class TgiRunner:
         if self.out is None:
             raise ValueError("Training requires a log directory")
         self.out.mkdir(parents=True, exist_ok=True)
+        if not self.agent.wm_available:
+            raise ValueError("Legacy WM is evaluation-only. Use tools.strict_timed --init-from.")
+        phases = TrainingPhases(self.warmup)
         self.env.reset()
         term = self.legs
         write_manifest(self.out, self.env.unwrapped, term.cfg.dr_profile, term.settings["seed"], term.settings["toys"])
         digest = source_hash()
         device = self.agent.device
         for index in range(num_learning_iterations):
-            term.task.schedule = TrainingSchedule.for_update(self.iteration + 1)
+            reset = index > 0 and self.iteration == self.warmup.wm_only_iters
+            if reset:
+                self.env.reset()
+            prefill = phases.begin(self.agent, self.iteration + 1, reset=reset)
+            term.task.schedule = TrainingSchedule.for_update(max(1, self.warmup.policy_iteration(self.iteration + 1)))
             begin = time.monotonic()
             rows, infos = [], []
-            for _ in range(self.cfg["num_steps_per_env"]):
+            for _ in range(self.cfg["num_steps_per_env"] + prefill):
                 action = self.agent.act(
-                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=0.075,
+                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=.10 if phases.warming else .075,
                 )
                 self.env.step(action)
                 rows.append(term.transition)
@@ -86,7 +97,7 @@ class TgiRunner:
                     toy_terminations=int(info["toy_termination"].sum()),
                     max_toy_force_n=float(info["peak_toy_force_n"].max()),
                 )
-            if term.cfg.continue_on_contact:
+            if term.cfg.continue_on_contact and not phases.warming:
                 from .episode_log import record_episodes
 
                 summary, _ = record_episodes(
@@ -94,7 +105,7 @@ class TgiRunner:
                     toys=term.settings["toys"], stage="fixed", limit_n=term.cfg.limit_n, gait=term.task.gait.name,
                 )
                 metrics.update(summary, continue_on_contact=True, contact_cost_scale=term.task.contact_cost_scale)
-            losses = self.agent.update(batch)
+            losses = phases.update(self.agent, batch)
             self.iteration += 1
             record = dict(
                 iteration=self.iteration,
@@ -125,7 +136,7 @@ class TgiRunner:
                         continue_on_contact=term.cfg.continue_on_contact,
                         learner=self.agent.state_dict(),
                         hidden=1024,
-                        iteration=self.iteration,
+                        iteration=self.iteration, warmup=asdict(self.warmup),
                         wheel_kd=term.kd,
                         rng=torch.get_rng_state(),
                         cuda_rng=torch.cuda.get_rng_state(device)

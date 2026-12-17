@@ -11,6 +11,12 @@ def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
         torch.manual_seed(71)
         task = Task("cpu", seed=101, toys=16, gait="cat-smooth")
         agent = Learner(task, "cpu", hidden=32)
+    # The first perturbation moves a foot by less than one micrometre. Compute
+    # only grid coordinates in double precision to avoid bilinear rounding.
+    # The actor, dynamics, reward and all gradients still use float32.
+    field = task.landing_clearance.field
+    query = field.query
+    monkeypatch.setattr(field, "query", lambda xy: query(xy.double()).to(xy))
     agent.policy_batch = 3
     wm = agent.wm
     # The initial WM output layer is zero. Give the actual WM a small lateral

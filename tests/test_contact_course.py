@@ -87,11 +87,28 @@ def test_warm_start_transfers_shared_features_only():
     ck = dict(task=settings, learner=agent.state_dict(), hidden=1024, wheel_kd=.5)
     new = Learner(task, "cpu")
     critic_initial = new.critic.net[0].weight.detach().clone()
-    init_from(new, legs, ck)
+    assert init_from(new, legs, ck)
     for k in ("policy", "wm", "fpm"):
         torch.testing.assert_close(agent.models[k].net[0].weight, new.models[k].net[0].weight)
     torch.testing.assert_close(new.critic.net[0].weight, critic_initial)
     assert all(not opt.state for opt in new.optimizers.values())
+    # An old 396D checkpoint has obsolete contact heads and WM optimizer.
+    old = dict(ck["learner"])
+    old.pop("wheel_wm_version")
+    old.pop("fpm_active")
+    old["wm"] = {"net.0.weight": torch.zeros(1)}
+    fresh = Learner(task, "cpu")
+    initial = fresh.wm.net[0].weight.detach().clone()
+    assert not init_from(fresh, legs, {**ck, "learner": old})
+    torch.testing.assert_close(fresh.wm.net[0].weight, initial)
+    for k in ("policy", "fpm"):
+        torch.testing.assert_close(agent.models[k].net[0].weight, fresh.models[k].net[0].weight)
+    fresh.load_state_dict(old)
+    assert not fresh.wm_available and fresh.fpm_active
+    with pytest.raises(ValueError, match="evaluation-only"):
+        fresh.update({})
+    with pytest.raises(ValueError, match="uninitialized"):
+        fresh.state_dict()
     for wrong in [gait_settings("trot"), {**settings, "frequency": 0.5}]:
         with pytest.raises(ValueError):
             init_from(new, legs, {**ck, "task": wrong})

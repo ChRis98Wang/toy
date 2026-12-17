@@ -19,16 +19,19 @@ def body_gaps(probes):
     ), -1)
 
 
-def imagined_cost(gaps, forces, previous, dt):
-    """Approximate onsets and force using toy proximity, never total ground load.
-
-    The WM predicts average forces by body, not peaks on individual toys.
-    Only gate each force by its own swept clearance. Detach the previous
-    occupancy so the policy cannot reduce future cost by hitting earlier.
-    """
+def imagined_cost(gaps, forces, previous, dt, *, wheel=None):
+    """Use predicted wheel toy forces only. Other bodies retain the swept proxy."""
     occupancy = torch.sigmoid(-gaps / 0.005)
-    onset = (occupancy - previous).relu()
     magnitude = forces.norm(dim=-1)
+    if wheel is not None:
+        # Keep the closing geometry gradient, including impacts between states.
+        # Never bill floor support, even as the wheel rolls into a riser.
+        hit = 1. - (1. - wheel["hit"]).prod(-1)
+        rolling = torch.maximum(occupancy[..., 2:4], hit)
+        occupancy = torch.cat((occupancy[..., :2], rolling, occupancy[..., 4:]), -1)
+        toy_force = wheel["force"][..., 1:, :].norm(dim=-1).sum(-1)
+        magnitude = torch.cat((magnitude[..., :2], toy_force, magnitude[..., 4:]), -1)
+    onset = (occupancy - previous).relu()
     cost = collision_cost(
         onset.sum(-1), (onset * torch.log1p(magnitude / 20.0)).sum(-1),
         dt * occupancy.amax(-1), dt * (occupancy * magnitude).sum(-1),

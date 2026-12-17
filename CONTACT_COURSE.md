@@ -2,6 +2,20 @@
 
 在 `experiment/cat-gait` 分支运行。默认启用[精准落地猫步](CAT_GAIT.md) `cat-smooth`。保留四拍步序和 `stable-progress` 基础奖励，周期频率 0.86 Hz，支撑占比 79.3%。每足用 9×9 高程点，间距 2.5 cm。摆腿可以从玩具上方经过，落地时避开玩具，持续承重时仍有较小的重叠代价。每 4 ms 检查一次接触，任一机器人部位与玩具的单点三维力模长超过 0.5 N 就计入统计和惩罚，继续执行下一步。到达终点、跌倒、出界、显式引导无合法目标或超时仍结束回合。训练使用[世界坐标 IK 参考与五维终点指令](README.md#世界坐标落足与五维终点指令)。策略只输出补偿，不再拟合 Teacher 动作标签。无解时该腿退回名义步态参考加补偿。
 
+## 预热与轮端动力学
+
+按 [ETH ANYmal 的预热顺序](https://github.com/leggedrobotics/terrain-grounded-imagination/blob/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal/src/tgi_anymal/training/trainer.py#L401-L435)，同一次更新的实际采样和想象轨迹使用相同的扫描方式。保留世界坐标 IK、目标偏差和每足 9×9 高程，策略输入仍为 396 维。
+
+| 总轮次 | 日志中的 `training_phase` | 更新的网络 | 扫描中心 |
+| --- | --- | --- | --- |
+| 1 至 300 | `model_warmup` | WM、FPM。冻结 Actor、Critic 及其归一化统计 | 机身航向坐标系下四个名义位置 |
+| 301 至 1500 | `fixed_scan` | 加入 Actor 和 Critic | 名义位置 |
+| 1501 起 | `learned_scan` | 继续联合训练 | FPM 预测落点 |
+
+冷启动先额外采 64 步。每次预热更新拟合 WM 8 批，缓存保留当前布局最近 200 步。缓存超过 100 步且有有效落地标签时才拟合 FPM，最多 8 次。请核对 `wm_updates`、`fpm_updates`、`fpm_label_share`、`fpm_active`。第 301 轮重建计时课程的场景，清空预热回合，从 `policy_iteration=1` 开始计分。预热计入总时间预算，课程窗口和惩罚进度从策略训练开始。用 `--wm-only-iters` 和 `--fpm-bootstrap` 可修改两个总轮次边界，续训沿用存档设置。
+
+每个后轮分别估计地面支撑，以及轮子下部、上部、前侧、后侧与玩具的接触，允许同一时刻承重并碰到台阶立面。各点共用被动轮轴转速，按接触点滑移和摩擦上限计算切向力，合力矩、阻尼和惯量决定转速变化。仿真每步从 5 个子步提取有符号的接触力、轮轴力矩和分区撞击标签。查看 `wheel_torque_mae_nm`、`wheel_speed_mae_rad_s`、`wheel_hit_brier` 时应同时检查 `wheel_toy_hit_rate_by_sector`，没有碰撞样本时低误差不能证明撞击预测准确。
+
 ## 启动
 
 先按 [安装说明](START_HERE.md) 准备环境和本地资产。请在独立目录使用新版本，保留原实验的代码、输出和权重。确认 GPU 和训练预算后手动启动。以下示例以 24 小时为上限，默认 512 个环境、40 步真实采样、关闭 DR。BPTT 固定展开 32 步，WM 监督窗口最多 8 步，想象轨迹每批 2048 条。原有坏触地梯度截断仍保留。
@@ -15,7 +29,7 @@ bash tools/contact_course.sh 86400 /path/to/cat-smooth/latest.pt
 
 启动脚本接受 1 到 86400 的整数秒数，可以用 `NUM_ENVS=64` 或 `DEVICE=cuda:1` 覆盖默认设置。输出写入新建的 `runs/cat-contact-*` 目录。首次编译和最后一次完整更新会占用额外时间。建议先在较少的环境中验证显存。
 
-脚本的第二个参数自动传入 `--init-from`。存档须有 `learner.action_contract = world_ik_v1` 和 56 维本体与指令。仅迁移兼容的 396 维 `cat-smooth` Actor、1024 宽 WM 和 FPM，步态、阻尼、DR 配置须一致。重建 Critic 和优化器，课程从 16 个玩具开始。小跑权重和旧版 394、170 或 154 维策略不能用来初始化这套课程。旧版继续行走权重也可按上述要求用 `--init-from` 初始化。用 `--resume` 续训时需要与原实验匹配的源码、课程设置和预算。
+脚本的第二个参数自动传入 `--init-from`。存档须有 `learner.action_contract = world_ik_v1` 和 56 维本体与指令。仅迁移兼容的 396 维 `cat-smooth` Actor 和 FPM，步态、阻尼、DR 配置须一致。仅同版多接触 WM 可迁移，旧单接触 WM 会重新初始化，见 `init_wm_transferred`。重建 Critic 和优化器，课程从 16 个玩具开始。小跑权重和旧版 394、170 或 154 维策略不能用来初始化这套课程。旧版继续行走权重也可按上述要求用 `--init-from` 初始化。用 `--resume` 续训时需要与原实验匹配的源码、课程设置和预算。
 
 同版继续课程断点可按下面的方式恢复，保留原预算、布局进度、晋级记录和已完成回合的汇总。重建仿真环境时，未结束的回合不计入统计。示例适用于脚本启动的 86400 秒实验。
 
@@ -28,7 +42,7 @@ bash tools/contact_course.sh 86400 /path/to/cat-smooth/latest.pt
 
 ## 如何升降级
 
-前 1000 轮正常评估和晋级，低到达率和高碰撞信号只记日志，不累计降级次数。第 1001 轮起恢复下述降级规则。查看 `block_demote_guard`、`block_demotion_reason` 与 `block_decision`。
+前 1000 次策略更新正常评估和晋级，低到达率和高碰撞信号只记日志，不累计降级次数。第 1001 次策略更新起恢复下述降级规则。查看 `block_demote_guard`、`block_demotion_reason` 与 `block_decision`。
 
 `tools/contact_course.sh` 和新开的 `tools.strict_timed --continue-on-contact` 默认用 `progressive`。从 16 件开始，每个布局至少运行 600 秒且完成至少 32 个回合。每个布局都从起跑线开始，起始相位随机取 0 或 0.5。**连续两个布局达标才升一级**。统计分母为所有已结束回合，包含跌倒、出界和超时。
 
