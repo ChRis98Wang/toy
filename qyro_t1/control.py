@@ -8,10 +8,12 @@ from mjlab.managers.action_manager import ActionTerm
 from t1 import robot
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
-from t1.task import Task
+from t1.task import DEFAULT_REWARD, Task
 from t1.world_reference import WIDTH, limit_action
 from .contacts import ToyContacts, ToyEpisodes
 from t1.contact_cost import collision_cost
+from t1.contact_geometry import grouped_gaps
+from t1.contact_risk import hit_cost
 
 
 class LegAction(ActionTerm):
@@ -182,10 +184,13 @@ class LegAction(ActionTerm):
         strict = self.toy_contacts is not None and self.episodes is None
         collision = self.toy_contacts.first > 0 if strict else False
         failed = self.target_blocked | collision
+        # Legacy evaluation profiles need no training labels or swept reward.
+        sweep = (self.episodes is not None and self.task.toy_field is not None
+                 and self.task.reward_profile == DEFAULT_REWARD)
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
             prev_residual=self.prev_residual, remaining=self.before_remaining,
-            external_failure=failed, held=self.held,
+            external_failure=failed, held=self.held, sweep=sweep,
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -204,9 +209,13 @@ class LegAction(ActionTerm):
             )
             # Keep progress, the goal and the transition to the next control
             # step. A fall, an exit or a blocked target still ends the episode.
-            reward = reward - cost
+            # process_actions creates a fresh guard every interval. Unlike a
+            # debounced event, continuing contact is a positive label each time.
+            hit = guard.first > 0
+            risk_cost = hit_cost(hit, self.task.contact_cost_scale)
+            reward = reward - cost - risk_cost
             self.info.update(
-                **episode, toy_collision_cost=cost,
+                **episode, toy_collision_cost=cost, contact_risk_cost=risk_cost,
                 toy_termination=torch.zeros_like(done),
                 first_toy_substep=guard.first, first_toy_body=guard.body,
                 first_toy_force_n=guard.first_force, peak_toy_force_n=guard.peak,
@@ -217,7 +226,7 @@ class LegAction(ActionTerm):
         timeout = self._env.episode_length_buf >= self._env.max_episode_length
         self.info.update(toy_hit=toy.any(-1), foot_toy=toy[:, :4], timeout=timeout)
         if self.episodes is not None:
-            self.info.update(toy_hit=guard.first > 0, foot_toy=guard.foot_hits)
+            self.info.update(toy_hit=hit, foot_toy=guard.foot_hits)
         # Preserve terminal data before mjlab resets any subset of the batch.
         self.transition = dict(
             s=self.before,
@@ -234,6 +243,8 @@ class LegAction(ActionTerm):
             done=done | timeout,
         )
         self.transition.update(held=self.held, next_held=self.info["landing_plan"])
+        if sweep:
+            self.transition.update(toy_hit=hit, toy_gaps=grouped_gaps(self.info.pop("probe_gaps")))
         self.held = self.info["landing_plan"].clone()
         self.prev_residual = self.info["residual"].clone()
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()

@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from .course import FINISH, START
+from .gait_cost import REWARD_VERSION, local_feet, spans
 from .learner import Learner
 from .sim import Simulator
 from .task import Task
@@ -38,6 +39,64 @@ def stack(rows):
     }
 
 
+GEOMETRY = ("front_width", "rear_width", "fore_hind_span")
+
+
+def support_rates(counts):
+    """Per-step and per-foot rates, also used after pooling episode counts."""
+    support = counts["support_steps"]
+    n = sum(support)
+    rates = dict(
+        three_plus_rate=sum(support[3:]) / n,
+        clock_match_rate=counts["clock_match_steps"] / n,
+    )
+    for metric, window in (("diagonal_match", "diagonal"), ("handoff_under_three", "handoff")):
+        samples = counts[window + "_steps"]
+        rates[metric + "_rate"] = counts[metric + "_steps"] / samples if samples else None
+    stance = counts["stance_samples_per_foot"]
+    for metric, samples in (("stance_loaded", stance), ("swing_unloaded", [n - k for k in stance])):
+        hits = counts[metric + "_steps_per_foot"]
+        rates[metric + "_per_foot"] = [h / k if k else None for h, k in zip(hits, samples)]
+        rates[metric + "_rate"] = sum(hits) / sum(samples) if sum(samples) else None
+    rates["swing_samples"] = 4 * n - sum(stance)
+    rates["swing_unloaded"] = sum(counts["swing_unloaded_steps_per_foot"])
+    return rates
+
+
+def gait_statistics(geometry, stance, loaded):
+    """Measure simultaneous feet and actual contact against the hard command clock."""
+    stance, loaded = stance.reshape(-1, 4), loaded.reshape(-1, 4)
+    matched = (stance == loaded).all(-1)
+    # FL/RR or FR/RL alone. A wrong pair cannot pass by matching the foot count.
+    fl, fr, rl, rr = stance.unbind(-1)
+    diagonal = (fl == rr) & (fr == rl) & (fl != fr)
+    handoff = stance.all(-1)
+    support = loaded.sum(-1)
+    events = torch.stack((
+        *(support == k for k in range(5)),
+        matched, diagonal, diagonal & matched, handoff, handoff & (support < 3),
+    )).sum(1).tolist()
+    scheduled, carried, free = torch.stack((stance, stance & loaded, ~stance & ~loaded)).sum(1).tolist()
+    result = dict(
+        support_steps=events[:5],
+        clock_match_steps=events[5],
+        diagonal_steps=events[6],
+        diagonal_match_steps=events[7],
+        handoff_steps=events[8],
+        handoff_under_three_steps=events[9],
+        stance_samples_per_foot=scheduled,
+        stance_loaded_steps_per_foot=carried,
+        swing_unloaded_steps_per_foot=free,
+    )
+    result.update(support_rates(result))
+    cm = 100 * geometry.reshape(-1, 3)
+    mean, p95 = torch.stack((cm.mean(0), cm.quantile(.95, dim=0))).tolist()
+    for key, avg, tail in zip(GEOMETRY, mean, p95):
+        result[key + "_cm"] = avg
+        result[key + "_p95_cm"] = tail
+    return result
+
+
 def statistics(task, batch, info):
     td = info["touchdown"]
     fp = task.feet(batch["next_s"])
@@ -48,6 +107,14 @@ def statistics(task, batch, info):
     def rate(x, mask):
         return x[mask].float().mean().item() if mask.any().item() else None
 
+    stance = task.gait.clock(task.advance(batch["phase"]))[0]
+    geometry = spans(local_feet(fp[..., :2], *batch["next_s"][:2]))
+    gait = gait_statistics(geometry, stance, batch["next_contact"] >= .5)
+    if "spread_cost" in info:
+        gait["gait_reward_version"] = REWARD_VERSION
+    costs = [key for key in ("spread_cost", "coordination_cost", "phase_cost", "approach_cost", "target_window_cost") if key in info]
+    if costs:
+        gait.update(zip(costs, torch.stack([info[key].mean() for key in costs]).tolist()))
     precision = {}
     if "landing_toy_cost" in info:
         precision = {key: info[key].mean().item() for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost")}
@@ -78,6 +145,7 @@ def statistics(task, batch, info):
         gait_agreement=info["sync"].mean().item(),
         forward_mps=batch["next_s"][2][..., 0].mean().item(),
         **precision,
+        **gait,
     )
 
 

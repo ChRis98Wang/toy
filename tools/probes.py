@@ -32,13 +32,14 @@ class PlayTask(Task):
         self.observed = super().proprio(state, prev, phase, remaining=remaining, legacy=legacy)
         return self.observed
 
-    def scan(self, state, offsets):
-        values = super().scan(state, offsets)
+    def scan(self, state, offsets, *, patch=None):
+        patch = self.patch if patch is None else patch
+        values = super().scan(state, offsets, patch=patch)
         self.scan_values = values
         # Offsets have already been rotated from yaw-local to world XY by Learner._scan.
         xy = self.feet(state)[..., :2] + offsets
         rotation = yaw_mat(state[1])[..., :2, :2].transpose(-1, -2)
-        points = xy.unsqueeze(-2) + (self.patch @ rotation).unsqueeze(-3)
+        points = xy.unsqueeze(-2) + (patch @ rotation).unsqueeze(-3)
         self.scan_xyz = torch.cat((points, self.hm.query(points)[..., None]), -1)
         return values
 
@@ -157,7 +158,7 @@ def predict(env, model, state):
     else:
         action = model.act(state, env.prev, env.phase, env.held, remaining=env.remaining)
         xyz = array(task.scan_xyz)
-        side = isqrt(len(task.patch))
+        side = isqrt(xyz.shape[1])
         scan = array(task.scan_values).reshape(4, side, side)
     action = limit_action(task, task.advance(env.phase), action)
     terrain, geo = task.wm_inputs(state)

@@ -126,6 +126,9 @@ def test_new_actor_does_not_duplicate_the_ik_swing_lift():
     # New policies must not lift twice. The world reference owns the arc.
     assert not agent.policy(obs, high).any()
     old = Learner(Task(gait="cat", toys=0), "cpu", hidden=8)
+    # Construct an actual archived 5x5 actor. Fresh cat runs now use 9x9.
+    old._build(8, 3e-4, legacy=False, coarse_scan=True)
+    assert old.policy.extra_norm.mean.numel() == 116
     with pytest.raises(ValueError, match="scan size"):
         agent.load_state_dict(old.state_dict())
 

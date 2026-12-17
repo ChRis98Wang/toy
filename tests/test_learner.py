@@ -68,7 +68,7 @@ def test_blocked_scan_and_legacy_evaluation(monkeypatch):
     obs = task.proprio(state, prev, phase)
     monkeypatch.setattr(task.toy_footprint, "contains", lambda x: torch.ones_like(x[..., 0], dtype=torch.bool))
     scan = agent._scan(state, obs)
-    assert scan.shape == (1, 116) and torch.isfinite(scan).all()
+    assert scan.shape == (1, 340) and torch.isfinite(scan).all()
     assert not scan[:, -8:].any()
     assert torch.isfinite(agent._critic_features(state, prev, phase, torch.ones(1, 4))).all()
     agent._build(32, 3e-4, legacy=True)

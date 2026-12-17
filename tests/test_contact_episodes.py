@@ -167,7 +167,10 @@ def test_physics_contact_continues_but_exit_and_fall_still_reset():
             row["s"], row["next_s"], row["action"], row["prev_action"],
             row["phase"], row["contact"], row["next_contact"],
         )
-        torch.testing.assert_close(reward, base - info["toy_collision_cost"])
+        assert torch.equal(row["toy_hit"], info["toy_hit"])
+        assert row["toy_gaps"].shape == (4, 3)
+        torch.testing.assert_close(info["contact_risk_cost"], torch.tensor([1.2, 0., 1.2, 1.2]))
+        torch.testing.assert_close(reward, base - info["toy_collision_cost"] - info["contact_risk_cost"])
         assert info["progress_reward"][0] > 0 and info["survival_reward"][0] > 0
 
         # Continuing the same physical contact incurs drag but no second onset.
@@ -175,6 +178,8 @@ def test_physics_contact_continues_but_exit_and_fall_still_reset():
         assert legs.info["episode_steps"].tolist() == [2, 2, 1, 1]
         assert legs.info["episode_toy_events"].tolist() == [1, 0, 0, 0]
         assert legs.info["toy_hit"][0] and legs.info["toy_events"][0] == 0
+        assert legs.transition["toy_hit"].tolist() == [True, False, False, False]
+        assert legs.info["contact_risk_cost"][0].item() == pytest.approx(1.2)
         assert legs.info["toy_collision_cost"][0] > 0
         assert legs.info["episode_dx_m"][0] > info["episode_dx_m"][0]
     finally:

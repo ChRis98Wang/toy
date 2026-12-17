@@ -34,21 +34,21 @@ def test_viewer_matches_actor_and_warp():
     for i in range(8):
         s = env.state()
         a, f = predict(env, agent, s)
-        assert f.obs.shape == (56,) and f.scan.shape == (4, 5, 5)
+        assert f.obs.shape == (56,) and f.scan.shape == (4, 9, 9)
         np.testing.assert_array_equal(f.obs, inputs[i][0][0].numpy())
-        np.testing.assert_array_equal(f.scan.ravel(), inputs[i][1][0, :100].numpy())
+        np.testing.assert_array_equal(f.scan.ravel(), inputs[i][1][0, :-16].numpy())
         expected = task.feet(s)[0, :, :2] + torch.tensor([0.02, -0.03]) @ yaw_mat(s[1])[0, :2, :2].T
         np.testing.assert_allclose(f.fpm[:, :2], expected.numpy(), atol=1e-6)
         heading = yaw_mat(s[1])[0, :2, :2]
-        xy = inputs[i][1][0, 100:108].reshape(4, 2)
-        delta = inputs[i][1][0, 108:].reshape(4, 2)
+        xy = inputs[i][1][0, -16:-8].reshape(4, 2)
+        delta = inputs[i][1][0, -8:].reshape(4, 2)
         torch.testing.assert_close(xy, (expected - s[0][0, :2]) @ heading)
         plan = task.aim(s[0], s[1], env.phase, env.held)
         target, valid = plan[..., :2], plan[..., 2] > 0
         torch.testing.assert_close((xy + delta)[valid[0]], ((target[0] - s[0][0, :2]) @ heading)[valid[0]])
         h = s[0][0, 2].item() - 0.4 - f.xyz[:, :, 2]
-        np.testing.assert_allclose(h, f.scan.reshape(4, 25), atol=1e-6)
-        assert np.isclose(np.linalg.norm(f.xyz[0, 0, :2] - f.xyz[0, 1, :2]), 0.05)
+        np.testing.assert_allclose(h, f.scan.reshape(4, 81), atol=1e-6)
+        assert np.isclose(np.linalg.norm(f.xyz[0, 0, :2] - f.xyz[0, 1, :2]), 0.025)
         row, info = env.step(a)
         check, info2 = plain.step(a)
         f.finish(env, row)
@@ -63,7 +63,7 @@ def test_viewer_matches_actor_and_warp():
     layers.sample(f)
     scene = mujoco.MjvScene(env.model, maxgeom=500)
     scene_layers(scene, f, layers)
-    assert 100 + 4 * 4 + 13 * 2 + 2 <= scene.ngeom < 500
+    assert 324 + 4 * 4 + 13 * 2 + 2 <= scene.ngeom < 500
     for i in range(len(BODIES)):
         assert layers.body == i
         assert physics_panel(f, layers).size == (350, 490)

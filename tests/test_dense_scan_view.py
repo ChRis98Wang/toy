@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import mujoco
 import numpy as np
+import pytest
 import torch
 
 from t1.gait import gait_settings
@@ -53,3 +54,25 @@ def test_dense_scan_view_and_trace(monkeypatch, tmp_path):
         np.testing.assert_allclose(trace["remaining_s"], [.04, .02])
         np.testing.assert_array_equal(trace["waypoint_command"], obs[:, 51:].numpy())
         np.testing.assert_allclose(agent.policy(obs, extra).numpy(), trace["actor_residual"], atol=1e-6)
+
+
+@pytest.mark.parametrize("legacy, old_command", [(True, True), (False, True), (False, False)])
+@torch.no_grad()
+def test_old_cat_grids_are_replay_only_and_do_not_resize_shared_task(legacy, old_command):
+    task = PlayTask(seed=101, toys=16, **gait_settings("cat"))
+    env = PlaySimulator(task, 0.5)
+    dense = Learner(task, "cpu", hidden=8)
+    assert dense.policy.net[0].in_features == 396
+    old = Learner(task, "cpu", hidden=8)
+    old._build(8, 3e-4, legacy=legacy, old_command=old_command, coarse_scan=True)
+    clone = Learner(task, "cpu", hidden=8)
+    clone.load_state_dict(old.state_dict())
+    assert clone.policy.extra_norm.mean.numel() == (100 if legacy else 116)
+    action, frame = predict(env, clone, env.state())
+    assert frame.scan.shape == (4, 5, 5)
+    np.testing.assert_allclose(np.linalg.norm(frame.xyz[0, 1, :2] - frame.xyz[0, 0, :2]), .05, atol=1e-6)
+    torch.testing.assert_close(action, predict(env, old, env.state())[0])
+    with pytest.raises(ValueError, match="evaluation-only|9x9"):
+        clone.update({})
+    clone.load_state_dict(dense.state_dict())
+    assert predict(env, clone, env.state())[1].scan.shape == (4, 9, 9)

@@ -2,7 +2,7 @@
 
 ## 精准落地猫步 cat-smooth
 
-适用于 `experiment/cat-gait` 和 `experiment/cat-precision` 分支。[继续行走课程](CONTACT_COURSE.md)的 `tools/contact_course.sh` 和别名 `tools/precision_course.sh` 都使用 396 维 Actor 和 453 维 Critic。首次运行从头训练。续训或迁移初始化只接受匹配的 `world_ik_v1` 存档。旧 54 维本体与指令的权重仅可用原步态评估。继续行走课程的升降级条件和碰撞统计不变。BPTT 固定 32 步，WM 窗口 8 步，训练时每批 2048 条想象轨迹。
+适用于 `experiment/cat-gait` 分支。[继续行走课程](CONTACT_COURSE.md)的 `tools/contact_course.sh` 和别名 `tools/precision_course.sh` 都使用 396 维 Actor 和 453 维 Critic。首次运行从头训练。续训或迁移初始化只接受匹配的 `world_ik_v1` 存档。旧 54 维本体与指令的权重仅可用原步态评估。继续行走课程默认使用渐进档位，保留原有碰撞事件统计。BPTT 固定 32 步，WM 窗口 8 步，训练时每批 2048 条想象轨迹。
 
 新策略用[五维终点指令和世界坐标 IK 参考](README.md#世界坐标落足与五维终点指令)。FPM 读取含指令的 56 维本体观测。摆腿时按实时机身位姿求三维 IK，计划触地后 80 ms 内平滑回到猫步支撑动作。Actor 在参考上叠加 12 维补偿，训练不再使用 Teacher 动作 MSE。
 

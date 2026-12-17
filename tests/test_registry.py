@@ -21,8 +21,8 @@ def test_registered_physics_and_reset():
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         obs, _ = env.reset()
-        assert obs["actor"].shape == (2, 172)
-        assert obs["critic"].shape == (2, 229)
+        assert obs["actor"].shape == (2, 396)
+        assert obs["critic"].shape == (2, 453)
         legs = env.action_manager.get_term("legs")
         direct = Simulator(legs.task, 2, "cpu", episode_steps=6)
         direct.phase.copy_(legs.phase)

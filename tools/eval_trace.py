@@ -40,6 +40,7 @@ class EvalPhysics:
         self.control_index = 0
         self.controls = {}
         self.by_pair = {}
+        self.actor_patches = {}
         self.hooks = []
         if record:
             data = env.sim.wp_data
@@ -97,7 +98,8 @@ class EvalPhysics:
         if self.frames is None:
             return
         pair = self.by_pair[first_lane] = {}
-        heights = len(robot.LEGS) * len(self.legs.task.patch)
+        self.actor_patches[first_lane] = agent.scan_patch
+        heights = len(robot.LEGS) * len(agent.scan_patch)
 
         def actor(_module, inputs, output):
             extra = inputs[1]
@@ -292,7 +294,8 @@ class EvalPhysics:
             FORCE_LIMIT_TOL,
         )
 
-        side = isqrt(len(self.legs.task.patch))
+        patch = self.actor_patches.get(lane - lane % 2, self.legs.task.patch)
+        side = isqrt(len(patch))
         extra = "concat(terrain, foothold_xy, safe_delta)" if "actor_foothold_xy_m" in data else "terrain"
         legacy_command = "actor_command" in data and data["actor_command"].shape[-1] == 3
         with path.open("xb") as file:
@@ -330,7 +333,7 @@ class EvalPhysics:
                     f"4 x {side} x {side} samples at yaw-local FPM offsets from foot positions, "
                     "clamp(root_z - terrain_z - 0.4, -1, 1), m"
                 ),
-                obs_terrain_patch_xy_m=self.legs.task.patch.cpu().numpy(),
+                obs_terrain_patch_xy_m=patch.cpu().numpy(),
                 obs_normalization=f"actor_input_normalized = concat(obs_norm(proprio), extra_norm({extra}))",
                 projected_gravity=-rotation[:, 2, :],
                 joint_names=robot.ACTUATED_JOINT_NAMES,
