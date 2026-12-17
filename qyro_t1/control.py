@@ -10,6 +10,8 @@ from t1.forward_history import advance_history, empty_history
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import Task
+from t1.wheel_labels import WheelLabels
+from t1.wheel_dynamics import stumble_cost
 from .contacts import ToyContacts, ToyEpisodes
 from t1.contact_cost import collision_cost
 
@@ -25,6 +27,7 @@ class LegAction(ActionTerm):
         super().__init__(cfg, env)
         self.settings, self.kd = settings, kd
         self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile)
+        self.task.wheel_kd = kd
         self.agent = Learner(self.task, self.device)
         self.n, self.sim = env.num_envs, env.sim
         self.dynamics = None
@@ -72,6 +75,7 @@ class LegAction(ActionTerm):
         self.wp_ids = wp.from_torch(self.ids)
         self.raw = wp.zeros(len(self.geom), dtype=wp.spatial_vector, device=self.device)
         self.wrench = wp.to_torch(self.raw)
+        self.wheel_labels = WheelLabels(self.groups, self.model.jnt_bodyid[0], self.n)
         self.spawns = self.find_spawns() if cfg.mixed_start and self.task.toys else None
         self.initial = torch.tensor(robot.QPOS0, device=self.device, dtype=torch.float32)
         self.prev = torch.zeros(self.n, self.action_dim, device=self.device)
@@ -141,6 +145,7 @@ class LegAction(ActionTerm):
         )
         if self.episodes is not None:
             self.episodes.begin_step()
+        self.wheel_labels.begin_step()
         self.substep = 0
         self.accum = 0.0
         self.toy_contacts = (
@@ -177,7 +182,7 @@ class LegAction(ActionTerm):
         acc = self.accum + self.sample_forces()
         force, toy = acc[..., :3] / SUBSTEPS, acc[..., 3] > 0
         after = self.state()
-        contact = (force[:, :4, 2] > 2.0).float()
+        contact, wheel = self.wheel_labels.finish_step(force, SUBSTEPS)
         # The solver has now sampled all five substeps. Suppress the two new
         # bonuses even on a simultaneous goal without changing failure priority.
         strict = self.toy_contacts is not None and self.episodes is None
@@ -209,6 +214,9 @@ class LegAction(ActionTerm):
             )
             # Keep progress, the goal and the transition to the next control
             # step. A fall, an exit or a blocked target still ends the episode.
+            stumble = self.task.schedule.wheel * stumble_cost(wheel["wheel_toy_hit"])
+            cost = cost + stumble
+            self.info["wheel_stumble_cost"] = stumble
             reward = reward - cost
             self.info.update(
                 **episode, toy_collision_cost=cost,
@@ -236,6 +244,7 @@ class LegAction(ActionTerm):
             forces=force,
             reward=reward,
             done=done | timeout,
+            **wheel,
         )
         if self.task.forward_start:
             # Store the pre-action window so an imagined rollout can branch here.

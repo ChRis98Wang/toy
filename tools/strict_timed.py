@@ -18,7 +18,8 @@ from qyro_t1.registry import env_cfg
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.exploration import EXPLORATION_RHO, EXPLORATION_STD, advance_exploration
 from t1.gait import SmoothCat
-from t1.learner import Learner
+from t1.gait_cost import TrainingSchedule
+from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION, Learner
 from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
@@ -36,20 +37,29 @@ def digest(continuing=False):
 
 
 def init_from(agent, legs, ck):
-    """Transfer only the three shared networks. A new return needs a fresh critic."""
+    """Keep Actor and FPM across the WM change. Never import old single-contact dynamics."""
     if ck["learner"].get("action_contract") != ACTION_CONTRACT:
         raise ValueError("--init-from needs an existing direct_joint_v1 waypoint checkpoint")
     task = ck["task"]
     if (
-        ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
+        ck["wheel_kd"] != legs.kd
         or task.get("gait") != SmoothCat.name or ck["learner"].get("gait") != SmoothCat.name
         or legs.settings.get("gait") != SmoothCat.name
         or any(task[k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty"))
+        or ck["learner"]["policy"]["obs_norm.mean"].numel() != PROPRIO_DIM
         or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
         raise ValueError("--init-from requires a matching 388D T1 cat-smooth policy and matching gait and damping")
-    for key in ("policy", "wm", "fpm"):
+    version = ck["learner"].get("wheel_wm_version")
+    if version is not None and version != WHEEL_WM_VERSION:
+        raise ValueError("Unknown wheel WM version for --init-from")
+    # Actor/FPM widths are fixed across both versions. Only WM depends on hidden.
+    if version is not None and ck["hidden"] != 1024:
+        raise ValueError("--init-from needs a matching 1024-wide wheel WM")
+    keys = ("policy", "fpm") if version is None else ("policy", "fpm", "wm")
+    for key in keys:
         agent.models[key].load_state_dict(ck["learner"][key])
+    return "wm" in keys
 
 
 def train(args, pub, ck, deadline):
@@ -64,6 +74,7 @@ def train(args, pub, ck, deadline):
         (ck.get("runner") != runner and not (
             args.continue_on_contact and (ck.get("runner"), runner) == CONTACT_MIGRATION
         ))
+        or ck["learner"].get("wheel_wm_version") != WHEEL_WM_VERSION
         or ck.get("source") != source
         or ck.get("continue_on_contact", False) != args.continue_on_contact
         or (args.continue_on_contact and ck.get("block_seconds") != args.block_seconds)
@@ -71,7 +82,7 @@ def train(args, pub, ck, deadline):
         or ck.get("budget_s") != args.budget
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
-        raise ValueError("Only a matching strict curriculum can be continued")
+        raise ValueError("--resume requires the same wheel WM, source, course and budget. Use --init-from to transfer a Cat policy.")
     curriculum = success = None
     initial = None
     if args.continue_on_contact:
@@ -84,6 +95,7 @@ def train(args, pub, ck, deadline):
     else:
         success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
     init_iteration = initial["iteration"] if initial else (ck or {}).get("init_iteration")
+    init_wm_transferred = (ck or {}).get("init_wm_transferred", False)
     begin = time.monotonic()
     publish_at = begin
     env = agent = current = None
@@ -113,7 +125,7 @@ def train(args, pub, ck, deadline):
             if agent is None:
                 agent = Learner(legs.task, device)
                 if initial:
-                    init_from(agent, legs, initial)
+                    init_wm_transferred = init_from(agent, legs, initial)
                     initial = None
                 if ck:
                     agent.load_state_dict(ck["learner"])
@@ -129,6 +141,8 @@ def train(args, pub, ck, deadline):
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = stage
         if curriculum:
+            schedule = TrainingSchedule.for_update(iteration + 1)
+            legs.task.schedule = schedule
             legs.task.contact_cost_scale = penalty_scale(elapsed, args.budget)
             actor_lr = 3e-5 if elapsed < 0.55 * args.budget else 1e-5
         else:
@@ -160,6 +174,9 @@ def train(args, pub, ck, deadline):
                 forward_start=legs.task.forward_start, exploration_rho=EXPLORATION_RHO,
                 exploration_std=EXPLORATION_STD,
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
+                init_wm_transferred=init_wm_transferred, wheel_wm_version=WHEEL_WM_VERSION,
+                gait_cost_scale=schedule.gait, target_window_scale=schedule.target,
+                approach_cost_scale=schedule.approach, wheel_cost_scale=schedule.wheel,
             )
         else:
             metrics.update(success.observe(batch, info))
@@ -167,7 +184,9 @@ def train(args, pub, ck, deadline):
         iteration += 1
         now = time.monotonic()
         if curriculum:
-            metrics.update(curriculum.finish_rollout(base + now - begin, args.block_seconds))
+            metrics.update(curriculum.finish_rollout(
+                base + now - begin, args.block_seconds, allow_demote=schedule.allow_demote,
+            ))
         record = dict(
             iteration=iteration,
             steps=args.num_envs * args.rollout,
@@ -210,6 +229,7 @@ def train(args, pub, ck, deadline):
                     block_seconds=args.block_seconds,
                     contact_curriculum=asdict(curriculum) if curriculum else None,
                     init_iteration=init_iteration,
+                    init_wm_transferred=init_wm_transferred,
                     cuda_rng=torch.cuda.get_rng_state(device)
                     if device.startswith("cuda")
                     else None,
@@ -239,7 +259,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", type=Path)
-    source.add_argument("--init-from", type=Path, help="Start a new continuing course with direct_joint_v1 actor, WM and FPM")
+    source.add_argument("--init-from", type=Path,
+                        help="Transfer matching Cat actor and FPM, plus the wheel WM only if compatible")
     parser.add_argument("--continue-on-contact", action="store_true",
                         help="Measure contacts without terminating and promote using whole episodes")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)

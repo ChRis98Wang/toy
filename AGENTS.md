@@ -1,6 +1,6 @@
 # Toy T1 Agent 交接
 
-`experiment/cat-no-teacher` 只覆盖 toy 原生 TGI 的 T1 四拍猫步避障仿真，使用 mjlab 和 MuJoCo Warp。与 Shoumen 守门分开维护奖励、控制器和权重。公司 GPU 由操作者手动启动。不要自动开 Colab、长训或改真机。
+`experiment/cat-wheel-wm` 只覆盖 toy 原生 TGI 的 T1 四拍猫步避障仿真，使用 mjlab 和 MuJoCo Warp。与 Shoumen 守门分开维护奖励、控制器和权重。公司 GPU 由操作者手动启动。不要自动开 Colab、长训或改真机。
 
 ## 首次运行
 
@@ -12,7 +12,7 @@ bash install.sh cpu
 ./tools/local.sh test
 ```
 
-GPU 训练前安装 `bash install.sh cu128` 并确认 `nvidia-smi`。小跑在 `experiment/tgi-no-teacher` 中单独训练。两组使用[相同的新课程](CONTACT_COURSE.md#启动)，请分别在对应工作树执行 `bash tools/contact_course.sh 预算秒数`。新实验先跑小规模，输出使用新目录。下例仅检查固定场地首碰终止入口。训练、评估、回放和导出仅接受本分支的 `cat-smooth` 步态和 `learner.action_contract = direct_joint_v1` 存档。无匹配权重时从头训练。
+GPU 训练前安装 `bash install.sh cu128` 并确认 `nvidia-smi`。小跑在 `experiment/tgi-no-teacher` 中单独训练。本分支使用[轮端模型和渐进课程](CONTACT_COURSE.md#启动)，在对应工作树执行 `bash tools/contact_course.sh 预算秒数`。新实验先跑小规模，输出使用新目录。下例仅检查固定场地首碰终止入口。训练、评估、回放和导出仅接受本分支的 `cat-smooth` 步态和 `learner.action_contract = direct_joint_v1` 存档。无匹配权重时从头训练。
 
 ```bash
 OUT="runs/toy-pilot-$(date +%Y%m%d-%H%M%S)"

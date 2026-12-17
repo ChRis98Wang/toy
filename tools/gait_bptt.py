@@ -17,6 +17,7 @@ import torch
 from t1.eth.rotations import yaw_mat
 from t1.exploration import EXPLORATION_STD, EXPLORATION_RHO, advance_exploration
 from t1.forward_history import advance_history, empty_history
+from t1.gait_cost import TrainingSchedule
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator
 from t1.task import ACTION_CONTRACT, TROT_CLEARANCE, Task
@@ -143,14 +144,14 @@ def gradient_probe(task, agent, batch, count):
                 swing_forward=info["swing_forward_reward"],
                 push=info["push_reward"],
                 height=info["height_reward"],
-                spread=-info["spread_cost"], phase_match=-info["phase_cost"],
-                **({"approach": -info["approach_cost"]} if task.toy_field is not None else {}),
+                spread=-task.schedule.gait * info["spread_cost"], phase_match=-task.schedule.gait * info["phase_cost"],
+                **({"approach": -task.schedule.approach * info["approach_cost"]} if task.toy_field is not None else {}),
             )
         else:
             terms = legacy_terms(task, s, s1, phase, c, info)
         terms.update(
             progress=info["progress_reward"], touchdown=info["touchdown_reward"],
-            placement=-.55 * info["landing_cost"], slip=-.8 * info["stance_slip_mps"],
+            placement=-.55 * task.schedule.target * info["landing_cost"], slip=-.8 * info["stance_slip_mps"],
         )
         if not task.forward_start:
             terms["clock_total"] = info["clock_reward"]
@@ -311,12 +312,15 @@ def main():
     task = Task("cpu", **ck["task"])
     task.forward_start = rec.get("forward_start", False)
     task.contact_cost_scale = rec["contact_cost_scale"]
+    if "wheel_cost_scale" in rec:
+        task.schedule = TrainingSchedule.for_update(ck["iteration"])
     agent = Learner(task, "cpu", hidden=ck["hidden"])
     agent.load_state_dict(ck["learner"])
     keys = (
         "forward_mps", "gait_agreement", "policy_grad", "contact_accuracy", "fpm_label_share", "wm_dyn",
         "block_goal_rate", "episode_mean_dx_m", "contact_cost_scale", "net_forward_mps", "stall_rate",
         "reverse_rate", "swing_unloaded_rate", "stance_loaded_rate",
+        "wheel_torque_mae_nm", "wheel_speed_mae_rad_s", "wheel_hit_brier", "imagined_wheel_cut_share",
     )
     report = dict(
         iteration=ck["iteration"], gait=task.gait.name, seed=args.seed, task=ck["task"],

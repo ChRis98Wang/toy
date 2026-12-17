@@ -14,8 +14,8 @@ cd "$(dirname "$0")/.."
 [[ -x .venv/bin/python && -s assets/t1.xml ]] || { echo 'Install .venv and assets/t1.xml first.' >&2; exit 2; }
 course="${CONTACT_COURSE:-progressive}"
 mkdir -p runs
-out=$(mktemp -d "runs/direct-cat-contact-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-echo "Cat (cat-smooth) | direct_joint_v1 | continue-on-contact | $course | forward_start=true | $PWD/$out"
+out=$(mktemp -d "runs/direct-cat-wheel-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+echo "Cat (cat-smooth) | wheel WM | direct_joint_v1 | continue-on-contact | $course | forward_start=true | $PWD/$out"
 exec .venv/bin/python -m tools.strict_timed \
   --continue-on-contact --contact-course "$course" --reward-profile trot-clearance --dr-profile off --limit-n 0.5 \
   --device "${DEVICE:-cuda:0}" --num-envs "${NUM_ENVS:-512}" --rollout 40 \

@@ -1,12 +1,12 @@
 # QYRO T1 精准落足实验交接
 
-本指南针对 `experiment/cat-no-teacher` 四拍猫步。小跑在 `experiment/tgi-no-teacher` 中独立训练。两组分别使用[工作树与新课程启动命令](CONTACT_COURSE.md#启动)。默认从头训练 388 维 Actor。用[碰撞后继续行走课程](CONTACT_COURSE.md)按整程到达率、碰撞次数和峰值力逐级增加玩具。下文 strict 命令默认在首碰超限时终止。两个入口都保留五维 waypoint，动作执行都不依赖 Teacher。
+本指南针对 `experiment/cat-wheel-wm` 四拍猫步。小跑在 `experiment/tgi-no-teacher` 中独立训练。[轮端模型和新课程启动命令](CONTACT_COURSE.md#启动)适用于本分支。默认从头训练 388 维 Actor。用[碰撞后继续行走课程](CONTACT_COURSE.md)按整程到达率、碰撞次数和峰值力逐级增加玩具。下文 strict 命令默认在首碰超限时终止。两个入口都保留五维 waypoint，动作执行都不依赖 Teacher。
 
 在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
 
 ## TGI 32 步训练
 
-使用全新输出目录。续训、迁移、评估、回放和导出均要求本分支匹配的 `cat-smooth` 步态和 `learner.action_contract = direct_joint_v1` 存档。旧权重请在原版本使用。
+使用全新输出目录。续训、迁移、评估、回放和导出均要求本分支匹配的 `cat-smooth` 步态和 `learner.action_contract = direct_joint_v1` 存档。迁移旧版同构 Cat 策略请使用新课程的 `--init-from`，仅加载 Actor 与 FPM。
 
 - [每轮训练](README.md#网络与每轮训练)先采样，依次更新 WM、FPM，再在想象中更新 Actor，最后用仿真与想象回报更新 Critic。每轮核对 `bptt_steps=32`、`wm_window=8`、`imagination_batch=2048`。仿真采样默认 40 步，WM 监督窗口最多 8 步，遇重置或采样边界截断。想象起点不足 2048 时有放回抽样。BPTT 固定 32 步（640 ms），终止与坏触地按事件截断。
 - Actor 的 388 维依次为含指令的本体观测 56、相对高度 324、预测落足 XY 8。Critic 为 453 维，另含 8 维安全目标偏移及其他特权观测。Actor 不读安全目标，没有 Teacher 动作损失。策略的 12 维动作直接按固定 home、缩放和限位换算成关节角。

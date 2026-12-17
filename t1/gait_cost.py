@@ -1,11 +1,38 @@
 """Differentiable foot geometry and timing for continuing T1 walking (FL FR RL RR)."""
 
+from dataclasses import dataclass
+
 import torch
 from torch.nn import functional as F
 
 from .eth.rotations import yaw_mat
 
-REWARD_VERSION = 2
+REWARD_VERSION = 4
+WARMUP_UPDATES = 1000
+
+
+@dataclass(frozen=True)
+class TrainingSchedule:
+    """One set of weights per update, shared by simulation and imagination."""
+
+    gait: float = 1.
+    target: float = 1.
+    approach: float = 1.
+    wheel: float = 1.
+    allow_demote: bool = True
+
+    @classmethod
+    def for_update(cls, iteration):
+        # Use the one-based update number, including on resume and layout changes.
+        if iteration <= WARMUP_UPDATES:
+            return cls(.20, .10, .20, .20, allow_demote=False)
+        if iteration < 3000:
+            u = (iteration - WARMUP_UPDATES) / (3000 - WARMUP_UPDATES)
+            return cls(.20 + .40 * u, .10 + .50 * u, .20 + .50 * u, .20 + .50 * u)
+        if iteration < 5000:
+            u = (iteration - 3000) / 2000
+            return cls(.60 + .40 * u, .60 + .40 * u, .70 + .30 * u, .70 + .30 * u)
+        return cls()
 
 
 def local_feet(foot_xy, p, R):

@@ -93,7 +93,8 @@ def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
     assert not first[1:].any()
 
     # Recompute the whole rollout, including selected landing positions.
-    eps = 5e-3
+    # Keep the displacement above float32 height-map coordinate rounding.
+    eps = 1e-2
     with torch.no_grad():
         finite_difference = (run(eps) - run(-eps)) / (2 * eps)
     torch.testing.assert_close(first[0, 0], finite_difference, rtol=0.03, atol=1e-6)

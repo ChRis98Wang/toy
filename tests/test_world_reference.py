@@ -35,7 +35,7 @@ def test_waypoint_yaw_clip_and_network_dimensions():
     assert agent.fpm.net[0].in_features == 56
     assert agent.policy.net[0].in_features == 56 + 4 * len(t.patch) + 8 == 388
     assert agent.critic.net[0].in_features == 388 + 50 + 4 + 8 + 3 == 453
-    assert agent.wm.in_dim == 188 and agent.wm.net[-1].out_features == 892
+    assert agent.wm.in_dim == 312 and agent.wm.net[-1].out_features == 932
 
 
 @pytest.mark.parametrize("leg,beat", [(2, 0.), (0, .25), (3, .50), (1, .75)])

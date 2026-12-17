@@ -6,6 +6,8 @@ import torch
 
 from . import forward_reward, gait_cost, robot, world_reference
 from .foothold_safety import footprint_safe
+from . import wheel_dynamics
+from .wheel_geometry import WheelGeometry
 from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
@@ -109,7 +111,14 @@ class Task:
             names + ["base"],
             "shank:tolerated,thigh:forbidden",
         )
-        self.wm_dim = self.features.wm_dim
+        self.schedule = gait_cost.TrainingSchedule()
+        self.wheel_kd = .5
+        inertia, friction = wheel_dynamics.axle_properties()
+        self.axle_inertia = self.hm.h.new_tensor(inertia)
+        self.wheel_mu = self.hm.h.new_tensor(friction)
+        self.wheel_strip = self.features._rect((-.1, .1, 9), (-.015, .015, 3), device)
+        self.wheel_geometry = WheelGeometry(self.toys, device)
+        self.wm_dim = self.features.wm_dim + wheel_dynamics.FEATURES
         self.joint_mask = torch.zeros(13, 14, device=device)
         for i, j in enumerate((0, 3, 6, 10)):
             self.joint_mask[i, j : j + (3 if i < 2 else 4)] = 1
@@ -165,24 +174,9 @@ class Task:
         p, R, _, _, q, _ = S
         fp, cp, org, ax = robot.kinematics(p, R, q)
         tf, _, _, _, _, geo = self.features.wm_features(p, R, fp, cp)
-        # Replace the two spherical rear proxies with finite-width cylinder
-        # support points in the direction returned by ETH's terrain field.
-        axis = ax[..., [9, 13], :]
-        normal = geo["n"][..., 2:4, :]
-        along = (axis * normal).sum(-1, keepdim=True)
-        radial = normal - along * axis
-        ray = 0.07 * torch.nn.functional.normalize(radial, dim=-1) + 0.015 * along.sign() * axis
-        centers = fp[..., 2:, :] + fp.new_tensor([0.0, 0.0, 0.07])
-        extent = (ray * normal).sum(-1)
-        phi = geo["phi"]
-        x = geo["x"]
-        return tf, dict(
-            geo,
-            org=org,
-            ax=ax,
-            phi=torch.cat((phi[..., :2], phi[..., 2:4] + 0.07 - extent, phi[..., 4:]), -1),
-            x=torch.cat((x[..., :2, :], centers - ray, x[..., 4:, :]), -2),
-        )
+        extra, wheel = wheel_dynamics.wheel_inputs(self, S, fp, org, ax, yaw_mat(R))
+        # Replace both old sphere slots. The other 11 contacts keep their order.
+        return torch.cat((tf, extra), -1), dict(geo, org=org, ax=ax, wheel=wheel)
 
     def terrain(self, S):
         return self.wm_inputs(S)[0]
@@ -292,16 +286,16 @@ class Task:
         gap = self.toy_field.query(samples) - radii
         if not grouped:
             return fp, gap.amin(dim=(-2, -1))
-        # The fastest-moving probes can cross a toy between the two samples.
-        a, b = start[..., :6, :], end[..., :6, :]
+        # Densify the swing sweep for forefeet, shanks, hubs and both wheel rims.
+        a, b = start[..., :20, :], end[..., :20, :]
         extra = torch.stack((torch.lerp(a, b, 0.25), torch.lerp(a, b, 0.75)), dim=-3)
-        front = torch.minimum(gap[..., :6], self.toy_field.query(extra) - radii[:6])
+        fine = torch.minimum(gap[..., :20], self.toy_field.query(extra) - radii[:20])
+        swept = torch.cat((fine.amin(-2), gap[..., 20:].amin(-2)), -1)
         if per_probe:
             # Reuse the same queries for the force proxy in imagination.
-            return fp, torch.cat((front.amin(-2), gap[..., 6:].amin(-2)), dim=-1)
+            return fp, swept
         return fp, torch.stack((
-            front[..., :2].amin(dim=(-2, -1)), front[..., 2:].amin(dim=(-2, -1)),
-            gap[..., 6:].amin(dim=(-2, -1)),
+            swept[..., :2].amin(-1), swept[..., 2:6].amin(-1), swept[..., 6:].amin(-1),
         ), dim=-1)
 
     def reward(
@@ -446,7 +440,8 @@ class Task:
             spread = self.envelope.cost(local)
             phase_error = gait_cost.phase_cost(expected, c, fp[..., 2])
             approach = gait_cost.approach_cost(probes) if self.toy_field is not None else torch.zeros_like(dx)
-            reward = reward + stall + move + push - spread - phase_error - approach
+            reward = reward + stall + move + push
+            reward = reward - self.schedule.gait * (spread + phase_error) - self.schedule.approach * approach
             diagnostics.update(
                 spread_cost=spread, phase_cost=phase_error, approach_cost=approach,
                 net_vx=net_vx, stall_reward=stall, swing_forward_reward=move,
@@ -466,7 +461,7 @@ class Task:
                 settling = landing.square() * c
                 placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
             impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
-            reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
+            reward = reward - foot_cost - 0.55 * (self.schedule.target if forward else 1.) * placement - 0.8 * slip - 0.4 * impact
             reward = reward - 0.15 * (action - prev).square().mean(-1)
             diagnostics.update(
                 landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,

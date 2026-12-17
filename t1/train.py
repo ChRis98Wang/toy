@@ -82,6 +82,40 @@ def gait_statistics(counts, geometry):
     return metrics
 
 
+@torch.no_grad()
+def wheel_statistics(batch):
+    """Solver measurements per RL/RR wheel over all environment control steps.
+
+    Sectors are bottom, top, front and back. A hit can last one substep even
+    when the 20 ms force average vanishes. Supported means bottom support in
+    this step and sustained requires support in the preceding step as well.
+    Both joint rates still use all steps as their denominator.
+    """
+    if not {"wheel_forces", "wheel_toy_forces", "wheel_toy_hit"} <= batch.keys():
+        return {}
+    hits = batch["wheel_toy_hit"]
+    stumble = hits[..., 2:].any(-1)
+    supported = stumble & (batch["next_contact"][..., 2:] >= .5)
+    sustained = supported & (batch["contact"][..., 2:] >= .5)
+    toy = batch["wheel_toy_forces"]
+    ground_z = batch["wheel_forces"][..., 0, 2] - toy[..., 0, 2]
+    # Keep vertical signs and avoid cancelling front and back impacts.
+    side_xy = toy[..., 2:, :2].norm(dim=-1).sum(-1)
+    values = dict(
+        wheel_stumble_rate=stumble,
+        wheel_supported_stumble_rate=supported,
+        wheel_sustained_stumble_rate=sustained,
+        wheel_ground_bottom_fz_n=ground_z,
+        wheel_toy_bottom_fz_n=toy[..., 0, 2],
+        wheel_toy_top_fz_n=toy[..., 1, 2],
+        wheel_toy_side_fxy_n=side_xy,
+    )
+    # A single device read for the entire rollout.
+    rows = torch.cat((hits, torch.stack(tuple(values.values()), -1)), -1)
+    summary = rows.flatten(0, -3).mean(0).T.tolist()
+    return dict(zip(values, summary[4:]), wheel_toy_hit_rate_by_sector=[list(col) for col in zip(*summary[:4])])
+
+
 def statistics(task, batch, info):
     td = info["touchdown"]
     fp = task.feet(batch["next_s"])
@@ -102,7 +136,7 @@ def statistics(task, batch, info):
         p, R = batch["next_s"][:2]
         geometry = spans(local_feet(fp[..., :2], p, R)) if R is not None else None
         forward = gait_statistics(gait_counts(stance, loaded, landed, info).sum((0, 1)), geometry)
-        costs = [key for key in ("spread_cost", "phase_cost", "approach_cost") if key in info]
+        costs = [key for key in ("spread_cost", "phase_cost", "approach_cost", "wheel_stumble_cost") if key in info]
         if costs:
             forward.update(zip(costs, torch.stack([info[key].mean() for key in costs]).tolist()))
         forward.update(
@@ -151,6 +185,7 @@ def statistics(task, batch, info):
         outside=int(info["outside"].sum()),
         gait_agreement=info["sync"].mean().item(),
         forward_mps=batch["next_s"][2][..., 0].mean().item(),
+        **wheel_statistics(batch),
         **precision,
         **forward,
     )
