@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import robot, world_reference
+from . import robot, wheel_dynamics, world_reference
 from .foot_scan import scan_metrics
 from .contact_cost import body_gaps, imagined_cost
 from .contact_geometry import grouped_gaps
@@ -18,6 +20,7 @@ from .eth.returns import event_return, lambda_returns
 from .eth.rotations import yaw_mat
 
 
+WHEEL_WM_VERSION = 1
 PROPRIO_DIM = 56
 OLD_PROPRIO_DIM = 54
 HORIZON = 32
@@ -69,6 +72,10 @@ class Learner:
         self.wm_window = 8
         self.wm_batch = 256
         self.policy_batch = 2048
+        default_chunk = 512 if self.device.type == "cpu" else 2048
+        self.imagination_microbatch = int(os.environ.get("IMAGINATION_MICROBATCH", default_chunk))
+        if self.imagination_microbatch < 1:
+            raise ValueError("IMAGINATION_MICROBATCH must be positive")
         self._build(hidden, lr, legacy=False)
         self.error_floor = torch.tensor(ERR_FLOOR, device=self.device)
 
@@ -76,6 +83,8 @@ class Learner:
         self.world_ik = not (legacy or old_command)
         self.proprio_dim = PROPRIO_DIM if self.world_ik else OLD_PROPRIO_DIM
         self.legacy = legacy
+        self.fpm_active = True
+        self.wm_available = True
         task = self.task
         self.wm = ImpulseWorldModel(task.wm_dim, (hidden,) * 3, task.joint_mask).to(self.device)
         fpm_hidden = hidden if legacy else 128
@@ -96,6 +105,10 @@ class Learner:
         opt = self.optimizers[name]
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        return self._apply_gradients(name)
+
+    def _apply_gradients(self, name):
+        opt = self.optimizers[name]
         grad = nn.utils.clip_grad_norm_(self.models[name].parameters(), 1.0)
         if torch.isfinite(grad):
             opt.step()
@@ -107,18 +120,22 @@ class Learner:
     def _scan(self, S, obs, held=None, *, decision=None, phase=None):
         if not self.world_ik and obs.shape[-1] == PROPRIO_DIM:
             obs = self.proprio(S, obs[..., 37:49], torch.atan2(obs[..., 49], obs[..., 50]) / (2 * torch.pi))
-        # ETH detaches the predicted scan centers while retaining the terrain lookup gradients.
-        local = self.fpm(obs).detach()
-        heading = yaw_mat(S[1])[..., :2, :2]
-        offsets = local @ heading.transpose(-1, -2)
+        # Keep world-IK planning. Only the centre of the four height patches
+        # and the matching target deltas follow ETH's FPM bootstrap.
+        p, R = S[:2]
+        heading = yaw_mat(R)[..., :2, :2]
+        feet = self.task.feet(S)[..., :2]
+        if self.fpm_active:
+            offsets = self.fpm(obs).detach() @ heading.transpose(-1, -2)
+            world = feet + offsets
+            predicted = (world - p[..., None, :2]) @ heading
+        else:
+            predicted = self.task.envelope.center.expand(*p.shape[:-1], -1, -1)
+            world = p[..., None, :2] + predicted @ heading.transpose(-1, -2)
+            offsets = world - feet
         heights = self.task.scan(S, offsets)
         if self.legacy:
             return heights
-        # FPM predicts displacement from each sole. Express both sets of XY
-        # in the same yaw-local base frame, keeping the patch centers unchanged.
-        p, R = S[:2]
-        world = self.task.feet(S)[..., :2] + offsets
-        predicted = (world - p[..., None, :2]) @ heading
         if decision is not None:
             target, valid = decision[..., :2], decision[..., 2] > 0
         else:
@@ -173,7 +190,8 @@ class Learner:
     def _update_world_model(self, batch):
         wm = self.wm
         T, N = batch["done"].shape
-        idx = torch.randperm(T * N, device=self.device)[:self.wm_batch]
+        shuffled = torch.randperm(T * N, device=self.device)
+        idx = shuffled[:self.wm_batch]
         time, env = idx // N, idx % N
         S = tuple(x[time, env] for x in batch["s"])
         terrain, geo = self.task.wm_inputs(S)
@@ -181,6 +199,14 @@ class Learner:
             successors = tuple(x[time, env] for x in batch["next_s"])
             wm.in_norm.update(wm.inputs(S, terrain, batch["action"][time, env], batch["prev_action"][time, env], batch["phase"][time, env]))
             wm.out_norm.update(wm.targets(S, successors))
+        # Keep normalization on uniform transitions. Reserve up to a quarter
+        # of WM starts for rare wheel hits from this same layout, without
+        # duplicate starts or routing those labels to the policy.
+        if T * N > self.wm_batch and self.wm_batch >= 4:
+            idx = wheel_dynamics.contact_starts(shuffled, batch["wheel_toy_hit"], self.wm_batch)
+            time, env = idx // N, idx % N
+            S = tuple(x[time, env] for x in batch["s"])
+            terrain, geo = self.task.wm_inputs(S)
         scale = torch.maximum(wm.out_norm.std(), self.error_floor)
         valid = torch.ones_like(time, dtype=torch.bool)
         stats = []
@@ -191,27 +217,61 @@ class Learner:
             a, prev, phase = (batch[key][step, env] for key in ("action", "prev_action", "phase"))
             if offset:
                 terrain, geo = self.task.wm_inputs(S)
-            S, logits, force, load = wm.step_full(S, terrain, a, prev, phase, geo)
+            S, logits, force, load, wheel = wm.step_full(S, terrain, a, prev, phase, geo, True)
             successors = tuple(x[step, env] for x in batch["next_s"])
             target_force = batch["forces"][step, env]
-            target_load = (target_force.norm(dim=-1) > 1.0).to(force.dtype)
+            # Preserve the eleven original single-contact targets. RL/RR
+            # have five physical force labels each, never a summed-force loss.
+            reference = torch.cat((target_force[..., :2, :], target_force[..., 4:, :]), -2)
+            predicted = torch.cat((force[..., :2, :], force[..., 4:, :]), -2)
+            prob = torch.cat((load[..., :2], load[..., 4:]), -1)
+            target_load = (reference.norm(dim=-1) > 1.0).float()
             dyn = (wm.targets(successors, S) / scale).square().mean(-1)
-            force_loss = ((force - target_force) / wm.F0).square().sum(-1).mean(-1)
-            load_loss = F.binary_cross_entropy(load.clamp(1e-5, 1.0 - 1e-5), target_load, reduction="none").mean(-1)
+            body_force = ((predicted - reference) / wm.F0).square().sum(-1).mean(-1)
+            body_load = F.binary_cross_entropy(prob.clamp(1e-5, 1.0 - 1e-5), target_load, reduction="none").mean(-1)
+            toy_hit = batch["wheel_toy_hit"][step, env]
+            wf, wl, wh, we = wheel_dynamics.wheel_supervision(
+                wheel, batch["wheel_forces"][step, env], batch["wheel_toy_forces"][step, env], toy_hit, wm.F0,
+            )
+            if offset == 0:
+                # Fit the measured contact response before state drift can change
+                # the active face. Sparse toy impacts must not be diluted by
+                # averaging over all bodies and all eight predicted states.
+                measured = batch["wheel_toy_forces"][step, env]
+                error = (wheel["force"][..., 1:, :] - measured).norm(dim=-1)
+                robust = F.smooth_l1_loss(error / 20., torch.zeros_like(error), reduction="none")
+                impulse_fit = (robust * toy_hit).sum() / toy_hit.sum().clamp_min(8)
+            force_loss = (11. * body_force + 10. * wf) / 21.
+            # Match the solver's combined Fz > 2 N support, including a
+            # transfer between floor and toy that does not unload the wheel.
+            support = F.binary_cross_entropy_with_logits(
+                logits[..., 2:4], batch["next_contact"][step, env, 2:4].float(), reduction="none"
+            ).mean(-1)
+            load_loss = (11. * body_load + 10. * wl + 2. * support) / 23.
+            brier = (wheel["hit"] - toy_hit.float()).square().mean((-2, -1))
             contact_acc = ((logits > 0) == (batch["next_contact"][step, env] > 0.5)).float().mean(-1)
             force_err = (force - target_force).norm(dim=-1).mean(-1)
-            stats.append((torch.stack((dyn, force_loss, load_loss, contact_acc, force_err)) * valid).sum(-1))
+            torque_error = wheel["torque"] - batch["wheel_torque"][step, env]
+            torque_loss = (torque_error / (.07 * wm.F0)).square().mean(-1)
+            speed_error = (wheel["speed"] - successors[5][..., (9, 13)]).abs().mean(-1)
+            values = (dyn, force_loss, load_loss, contact_acc, force_err, wf, wl, wh, we, brier,
+                      torque_loss, torque_error.abs().mean(-1), speed_error)
+            stats.append((torch.stack(values) * valid).sum(-1))
             count += valid.sum()
             valid = valid & ~batch["done"][step, env]
             # Keep invalid windows at the recorded state, preventing unbounded extrapolation across a reset.
             S = tuple(torch.where(valid.view(-1, *([1] * (x.ndim - 1))), x, y) for x, y in zip(S, successors))
-        dyn, force_loss, load_loss, contact_acc, force_err = torch.stack(stats).sum(0) / count
-        loss = dyn + force_loss + load_loss
-        self._step("wm", loss)
+        (dyn, force_loss, load_loss, contact_acc, force_err, wf, wl, wh, we, brier,
+         torque_loss, torque_mae, speed_mae) = torch.stack(stats).sum(0) / count
+        loss = dyn + force_loss + load_loss + wh + torque_loss + .5 * impulse_fit
+        grad = self._step("wm", loss)
         return dict(wm_loss=loss.detach(), wm_dyn=dyn.detach(), wm_force=force_loss.detach(), wm_load=load_loss.detach(),
+                    wm_grad=grad, wm_wheel_impact_fit=impulse_fit.detach(), wm_wheel_torque=torque_loss.detach(), wheel_torque_mae_nm=torque_mae.detach(),
+                    wheel_speed_mae_rad_s=speed_mae.detach(), wm_wheel_force=wf.detach(), wm_wheel_load=wl.detach(), wm_wheel_hit=wh.detach(),
+                    wheel_force_error_n=we.detach(), wheel_hit_brier=brier.detach(),
                     contact_accuracy=contact_acc.detach(), force_error_n=force_err.detach())
 
-    def _update_footholds(self, batch, obs):
+    def _update_footholds(self, batch, obs, steps=1):
         with torch.no_grad():
             S, S1 = batch["s"], batch["next_s"]
             label, valid = foothold_labels(
@@ -222,14 +282,23 @@ class Learner:
             self.fpm.norm.update(states)
         if states.shape[0] == 0:
             zero = obs.new_zeros(())
-            return dict(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero)
-        valid = valid[mask]
-        error = self.fpm(states) - label[mask]
-        huber = F.huber_loss(error, torch.zeros_like(error), reduction="none", delta=0.01).mean(-1)
-        loss = (huber * valid).sum() / valid.sum()
-        self._step("fpm", loss)
-        return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * valid).sum() / valid.sum(),
-                    fpm_label_share=valid.sum() / label[..., 0].numel())
+            return dict(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero, fpm_updates=zero)
+        valid, targets = valid[mask], label[mask]
+        updates = obs.new_zeros(())
+        for _ in range(steps):
+            # The same real labels can supervise several independently sampled
+            # minibatches. Never treat an unobserved foot as a zero target.
+            if steps > 1 and len(states) > 4096:
+                ids = torch.randint(len(states), (4096,), device=obs.device)
+                x, y, weight = states[ids], targets[ids], valid[ids]
+            else:
+                x, y, weight = states, targets, valid
+            error = self.fpm(x) - y
+            huber = F.huber_loss(error, torch.zeros_like(error), reduction="none", delta=0.01).mean(-1)
+            loss = (huber * weight).sum() / weight.sum()
+            updates += torch.isfinite(self._step("fpm", loss))
+        return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * weight).sum() / weight.sum(),
+                    fpm_label_share=valid.sum() / label[..., 0].numel(), fpm_updates=updates)
 
     def _add_contact_risk(self):
         # Strict and old evaluation checkpoints retain their four-network state.
@@ -261,15 +330,20 @@ class Learner:
             risk_mix=head.mix(), contact_risk_cost=hit_cost(labels.mean(), self.task.contact_cost_scale),
         )
 
-    def _imagine(self, batch):
+    def _starts(self, batch):
+        size = batch["done"].numel()
+        if size < self.policy_batch:
+            return torch.randint(size, (self.policy_batch,), device=self.device)
+        return torch.randperm(size, device=self.device)[:self.policy_batch]
+
+    def _imagine(self, batch, idx=None):
         if not self.world_ik:
             raise ValueError("Old action contracts are evaluation-only. Start a fresh world IK run.")
-        T, N = batch["done"].shape
-        # Keep the imagination batch fixed even on small pilot rollouts.
-        if T * N < self.policy_batch:
-            idx = torch.randint(T * N, (self.policy_batch,), device=self.device)
-        else:
-            idx = torch.randperm(T * N, device=self.device)[:self.policy_batch]
+        if not self.wm_available:
+            raise ValueError("Legacy WM is evaluation-only. Use --init-from to retrain wheel dynamics.")
+        if idx is None:
+            idx = self._starts(batch)
+        N = batch["done"].shape[1]
         time, env = idx // N, idx % N
         S = tuple(x[time, env] for x in batch["s"])
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
@@ -286,6 +360,13 @@ class Learner:
         if risk is not None:
             mix = risk.mix()
         previous_occupancy = 0.0
+        # A replay seed may start midway through a scrape. Read only past labels.
+        previous_hit = torch.zeros((*phase.shape, 2, 4), device=phase.device, dtype=torch.bool)
+        if "wheel_toy_hit" in batch:
+            prior = (time - 1).clamp_min(0)
+            valid = (time > 0) & ~batch["done"][prior, env].bool()
+            previous_hit = batch["wheel_toy_hit"][prior, env] & valid[..., None, None]
+        wheel_events, stumbles = [], []
         costs, risk_costs = [], []
         for _ in range(self.horizon):
             residual = self.policy(obs, scan)
@@ -293,18 +374,23 @@ class Learner:
                 self.task, S, phase, decision, residual, return_base=True,
             )
             terrain, geo = self.task.wm_inputs(S)
-            S1, logits, force, _ = self.wm.step_full(S, terrain, action, prev, phase, geo)
+            S1, logits, force, _, wheel = self.wm.step_full(S, terrain, action, prev, phase, geo, True)
             next_contact = logits.sigmoid()
             reward, done, event, info = self.task.reward(
                 S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held,
                 decision=decision, reference_action=base, ik_valid=valid, prev_residual=last, remaining=remaining,
             )
             done = done | (remaining <= DT + 1e-6)
+            wheel_event, previous_hit = wheel_dynamics.rolling_impact(wheel["hit"], previous_hit)
+            wheel_events.append(wheel_event)
+            event = event | wheel_event
             if use_cost:
                 cost, previous_occupancy = imagined_cost(
-                    body_gaps(info["probe_gaps"]), force, previous_occupancy, DT,
+                    body_gaps(info["probe_gaps"]), force, previous_occupancy, DT, wheel=wheel,
                 )
-                cost = self.task.contact_cost_scale * cost
+                stumble = self.task.schedule.wheel * wheel_dynamics.stumble_cost(wheel["hit"])
+                stumbles.append(stumble.detach())
+                cost = self.task.contact_cost_scale * cost + stumble
                 reward = reward - cost
                 costs.append(cost.detach())
                 if risk is not None:
@@ -337,7 +423,11 @@ class Learner:
                        imagined_reward=(rewards.detach() * alive).sum() / alive.sum(),
                        imagined_done_share=(dones & alive).sum() / alive.sum(),
                        imagined_event_share=(events & alive).sum() / alive.sum())
+        metrics["imagined_wheel_cut_share"] = (torch.stack(wheel_events) & alive).sum() / alive.sum()
         if self.task.contact_cost_scale > 0:
+            metrics["imagined_wheel_stumble_cost"] = (
+                (torch.stack(stumbles) * alive).sum() / alive.sum() if stumbles else rewards.new_zeros(())
+            )
             metrics["imagined_toy_cost"] = (
                 (torch.stack(costs) * alive).sum() / alive.sum() if costs else rewards.new_zeros(())
             )
@@ -345,6 +435,26 @@ class Learner:
                 (torch.stack(risk_costs) * alive).sum() / alive.sum() if risk_costs else rewards.new_zeros(())
             )
         return -objective.mean(), X[:-1].detach(), target, alive, metrics
+
+    def _actor_backward(self, batch):
+        """Split only the start dimension. Normalize and clip once per update."""
+        starts = self._starts(batch)
+        self.optimizers["policy"].zero_grad(set_to_none=True)
+        chunks = []
+        for ids in starts.split(self.imagination_microbatch):
+            loss, x, target, alive, metrics = self._imagine(batch, ids)
+            (loss * (len(ids) / len(starts))).backward()
+            chunks.append((x, target, alive, metrics))
+        features, targets, masks, reports = zip(*chunks)
+        n = torch.stack([m.sum() for m in masks])
+        sizes = n.new_tensor([m.shape[1] for m in masks])
+        stats = {}
+        for k in reports[0]:
+            weights = sizes if k in ("imagined_return", "bptt_steps", "wm_window") else n
+            stats[k] = (torch.stack([r[k] for r in reports]) * weights).sum() / weights.sum()
+        stats["imagination_batch"] = sizes.sum().float()
+        stats["imagination_microbatch"] = sizes.max().float()
+        return torch.cat(features, 1), torch.cat(targets, 1), torch.cat(masks, 1), stats
 
     def _update_policy_and_critic(self, batch):
         task, critic = self.task, self.critic
@@ -360,6 +470,9 @@ class Learner:
                 held=batch.get("next_held"), remaining=next_remaining,
             )
             critic.norm.update(X)
+            if not self.fpm_active:
+                # Account for the 8 waypoint deltas and 3 clearances after XY.
+                critic.norm.var[-19:-11].clamp_min_(.05**2)
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
         frozen = (self.wm, critic, self.fpm)
@@ -368,8 +481,9 @@ class Learner:
         for module in frozen:
             module.requires_grad_(False)
         try:
-            policy_loss, imag_X, imag_target, alive, stats = self._imagine(batch)
-            stats["policy_grad"] = self._step("policy", policy_loss)
+            imag_X, imag_target, alive, stats = self._actor_backward(batch)
+            policy_loss = -stats["imagined_return"]
+            stats["policy_grad"] = self._apply_gradients("policy")
         finally:
             for module in frozen:
                 module.requires_grad_(True)
@@ -381,34 +495,57 @@ class Learner:
         self._step("critic", critic_loss)
         return dict(**stats, policy_loss=policy_loss.detach(), critic_loss=critic_loss.detach())
 
-    def update(self, batch) -> dict[str, float]:
-        """Update from time-major real transitions whose successors precede simulator resets."""
-        if not self.world_ik:
-            raise ValueError("Old action contracts are evaluation-only. Start a fresh world IK run.")
+    def update(self, batch, *, model_only=False, replay=None, wm_batches=1, fpm_steps=1):
+        """Fit models from real transitions. Keep policy starts on the live rollout."""
+        if not self.world_ik or not self.wm_available:
+            raise ValueError("Old action contracts or WM versions are evaluation-only. Use --init-from.")
         scan = scan_metrics(self, training=True)
-        if batch["done"].numel() == 0:
-            raise ValueError("The learner requires at least one transition")
+        if batch["done"].numel() == 0 or min(wm_batches, fpm_steps) < 1:
+            raise ValueError("The learner requires real transitions and positive update counts")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
                  for key, value in batch.items()}
-        # Contacts arrive either as boolean flags or floating-point indicators.
         batch["contact"] = batch["contact"].float()
         batch["next_contact"] = batch["next_contact"].float()
-        stats = self._update_world_model(batch)
-        if self.task.contact_cost_scale > 0 and self.task.toy_field is not None:
+        data = batch if replay is None else replay
+        wm_updates = batch["phase"].new_zeros(())
+        for _ in range(wm_batches):
+            stats = self._update_world_model(data)
+            wm_updates += torch.isfinite(stats["wm_grad"])
+        stats["wm_updates"] = wm_updates
+        zero = wm_updates.new_zeros(())
+        if model_only and replay is not None and len(data["done"]) <= 100:
+            stats.update(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero, fpm_updates=zero)
+        else:
+            with torch.no_grad():
+                states = self.proprio(data["s"], data["prev_action"], data["phase"], data.get("remaining"))
+            stats.update(self._update_footholds(data, states, fpm_steps))
+        if not model_only and self.task.contact_cost_scale > 0 and self.task.toy_field is not None:
             stats.update(self._fit_contact_risk(batch))
-        with torch.no_grad():
-            obs = self.proprio(batch["s"], batch["prev_action"], batch["phase"], batch.get("remaining"))
-        stats.update(self._update_footholds(batch, obs))
-        with torch.no_grad():
-            self.policy.obs_norm.update(obs)
-            self.policy.extra_norm.update(self._scan(batch["s"], obs, batch.get("held"), phase=batch["phase"]))
-        stats.update(self._update_policy_and_critic(batch))
-        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()), **scan)
+        if model_only:
+            # Neither optimizer nor running statistics of Actor/Critic change.
+            stats.update(bptt_steps=zero, imagination_batch=zero,
+                         wm_window=zero.new_tensor(min(self.wm_window, len(data["done"]))))
+        else:
+            with torch.no_grad():
+                obs = self.proprio(batch["s"], batch["prev_action"], batch["phase"], batch.get("remaining"))
+                self.policy.obs_norm.update(obs)
+                self.policy.extra_norm.update(self._scan(batch["s"], obs, batch.get("held"), phase=batch["phase"]))
+                if not self.fpm_active:
+                    # The last 8 values are IK target deltas. Only the
+                    # preceding FPM centres stay fixed throughout bootstrap.
+                    self.policy.extra_norm.var[-16:-8].clamp_min_(.05**2)
+            stats.update(self._update_policy_and_critic(batch))
+        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()), **scan,
+                    wheel_wm_version=WHEEL_WM_VERSION)
 
     def state_dict(self):
         state = {name: model.state_dict() for name, model in self.models.items()}
         if self.world_ik:
             state["action_contract"] = world_reference.CONTRACT
+        if not self.wm_available:
+            raise ValueError("Cannot save a model with uninitialized wheel dynamics")
+        state["wheel_wm_version"] = WHEEL_WM_VERSION
+        state["fpm_active"] = self.fpm_active
         state["optimizers"] = {name: optimizer.state_dict() for name, optimizer in self.optimizers.items()}
         return state
 
@@ -429,6 +566,13 @@ class Learner:
         else:
             self.models.pop("contact_risk", None)
             self.optimizers.pop("contact_risk", None)
+        version = state.get("wheel_wm_version")
+        if version not in (None, WHEEL_WM_VERSION):
+            raise ValueError("Unknown wheel WM version")
+        self.wm_available = version == WHEEL_WM_VERSION
+        self.fpm_active = state.get("fpm_active", True)
         for name, model in self.models.items():
+            if name == "wm" and not self.wm_available:
+                continue
             model.load_state_dict(state[name])
             self.optimizers[name].load_state_dict(state["optimizers"][name])

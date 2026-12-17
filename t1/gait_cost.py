@@ -20,6 +20,10 @@ class TrainingSchedule:
     approach: float = 1.
     allow_demote: bool = True
 
+    @property
+    def wheel(self):
+        return self.approach
+
     @classmethod
     def for_update(cls, iteration):
         # One-based learner update. Restoring the iteration restores the ramp.

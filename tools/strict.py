@@ -24,6 +24,7 @@ from t1.domain import add_option, check_checkpoint, manifest
 from t1.foot_scan import scan_metrics
 from t1.gait_cost import local_feet, spans
 from t1.learner import Learner
+from t1.warmup import Warmup
 from t1.sim import DT
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE, Task
 from t1.train import GEOMETRY, gait_statistics, load, support_rates
@@ -63,6 +64,7 @@ def train(args):
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
+    opts["warmup"] = asdict(Warmup.resolve(args, ck if args.resume else None))
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=None)
     try:
         env.unwrapped.action_manager.get_term("legs").task.reward_profile = args.reward_profile
@@ -387,6 +389,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     training = modes.add_parser("train")
+    Warmup.add_options(training)
     testing = modes.add_parser("eval")
     for mode in (training, testing):
         # Keep evaluation scores comparable with previous runs.
