@@ -65,10 +65,14 @@ class StrictCourse:
     def actor_lr(self):
         return 3e-5 if self.level < self.levels.index(112) else 1e-5
 
-    def _advance(self):
+    @property
+    def _low_goal(self):
+        return 100 * self.goals < 25 * self.window
+
+    def _advance(self, *, allow_demote=True):
         if 100 * self.goals >= 65 * self.window:
             self.streak = max(0, self.streak) + 1
-        elif 100 * self.goals < 25 * self.window:
+        elif allow_demote and self._low_goal:
             self.streak = min(0, self.streak) - 1
         else:
             self.streak = 0
@@ -84,7 +88,7 @@ class StrictCourse:
         return "promote" if self.level > old else "demote"
 
     @torch.no_grad()
-    def observe(self, batch, info):
+    def observe(self, batch, info, *, allow_demote=True):
         """Admit the first W start-line episodes, then wait for every admitted lane."""
         done = batch["done"].bool()
         if self._pending is None:
@@ -107,13 +111,17 @@ class StrictCourse:
         n, g, self._active = torch.stack((ended.sum(), successes.sum(), self._pending.sum())).tolist()
         self.completed += n
         self.goals += g
+        complete = self.completed == self.window
         stats = dict(
+            strict_demote_guard=not allow_demote,
+            # Report a low window even when the guard cancels its negative vote.
+            strict_demotion_reason="low_goal" if complete and self._low_goal else None,
             strict_window=self.window, strict_episodes=self.completed,
             strict_successes=self.goals, strict_pending=self._active,
             strict_success_rate=self.goals / self.completed if self.completed else None,
             strict_course=self.mode, strict_level=self.level,
         )
-        decision = self._advance() if self.completed == self.window else "collect"
+        decision = self._advance(allow_demote=allow_demote) if complete else "collect"
         stats.update(strict_decision=decision, strict_streak=self.streak,
                      strict_next_toys=self.stage()[1])
         return stats
