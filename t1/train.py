@@ -111,10 +111,19 @@ def statistics(task, batch, info):
     geometry = spans(local_feet(fp[..., :2], *batch["next_s"][:2]))
     gait = gait_statistics(geometry, stance, batch["next_contact"] >= .5)
     if "spread_cost" in info:
-        gait["gait_reward_version"] = REWARD_VERSION
+        schedule = task.schedule
+        gait.update(gait_reward_version=REWARD_VERSION, gait_cost_scale=schedule.gait,
+                    target_window_scale=schedule.target, approach_cost_scale=schedule.approach)
     costs = [key for key in ("spread_cost", "coordination_cost", "phase_cost", "approach_cost", "target_window_cost") if key in info]
     if costs:
         gait.update(zip(costs, torch.stack([info[key].mean() for key in costs]).tolist()))
+    if "spread_cost" in info:
+        # Preserve unweighted component means for comparisons across updates.
+        gait["weighted_aux_cost"] = (
+            schedule.gait * (gait["spread_cost"] + gait["phase_cost"] + gait["coordination_cost"])
+            + schedule.target * gait.get("target_window_cost", 0.)
+            + schedule.approach * gait["approach_cost"]
+        )
     precision = {}
     if "landing_toy_cost" in info:
         precision = {key: info[key].mean().item() for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost")}

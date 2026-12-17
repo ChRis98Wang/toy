@@ -13,9 +13,21 @@ read -r -p '训练预算秒数（1 至 86400） ' BUDGET
 bash tools/contact_course.sh "$BUDGET"
 ```
 
-[继续行走课程](CONTACT_COURSE.md)从 16 件开始，默认使用 `progressive`。按 `block_decision` 和 `block_next_toys` 核对升降级，`block_gate_result` 显示未达标原因。第二个参数可以传同一步态、同配置的 396 维 `world_ik_v1` 权重，使用 `--init-from` 在新目录重建 Critic、风险模型和优化器。 旧版本的计时断点不能直接用 `--resume` 接续。每次启动脚本都会创建新目录。
+[继续行走课程](CONTACT_COURSE.md)从 16 件开始，默认使用 `progressive`。按 `block_decision` 和 `block_next_toys` 核对升降级，`block_gate_result` 显示未达标原因。旧版本的计时断点不能直接用 `--resume` 接续。每次启动脚本都会创建新目录。
 
-新训日志应显示 `gait_reward_version=3`、`foot_scan_side=9`、`foot_scan_spacing_m=0.025`、`foot_scan_dim=324` 和 `actor_input_dim=396`。每足以 FPM 预测的落点为中心，沿机身航向覆盖 20 × 20 cm，中心和四条边都参与采样。实采与 32 步想象共用高程输入。选点的 7×7 候选和世界模型的局部接触网格保持独立。
+如需复用旧训练成果，可以用 `bash tools/contact_course.sh "$BUDGET" "$CHECKPOINT"`，其中 `CHECKPOINT` 为同一步态、同阻尼和同随机化配置的 396 维 `world_ik_v1` 存档路径。只迁移 Actor、WM 和 FPM，重建其余网络与优化器。从 16 件、第 1 轮重新计数，`init_iteration` 记录原轮次。相同版本的 `--resume` 按存档轮次继续。
+
+**前 1000 轮可升不降**。照常换布局和统计成绩，已结算的低分窗口不计入后续降级次数。第 1001 轮起恢复原判定，以窗口结算轮次为准。查看 `block_demote_guard` 与 `block_demotion_reason`，后者记录完整窗口的信号。`low_goal` 表示到达率低于 25%。在 16 件时，`high_impact` 表示到达率高但碰撞过多或过重。实际是否降级看 `block_decision`。
+
+| 更新轮次 | 步宽、相位、协同 | 落地前后目标跟踪 | 足端及小腿接近玩具 |
+| --- | ---: | ---: | ---: |
+| 1 至 1000 | 20% | 10% | 20% |
+| 3000 | 60% | 60% | 70% |
+| 5000 及以后 | 100% | 100% | 100% |
+
+节点间线性插值。实采与想象共用系数 `gait_cost_scale`、`target_window_scale` 和 `approach_cost_scale`。五个分项记录原始均值，`weighted_aux_cost` 记录加权后每步合计扣分。原有前进、存活、落地和碰撞项的权重规则不变。
+
+新训日志应显示 `gait_reward_version=4`、`foot_scan_side=9`、`foot_scan_spacing_m=0.025`、`foot_scan_dim=324` 和 `actor_input_dim=396`。每足以 FPM 预测的落点为中心，沿机身航向覆盖 20 × 20 cm，中心和四条边都参与采样。实采与 32 步想象共用高程输入。选点的 7×7 候选和世界模型的局部接触网格保持独立。
 
 对角小跑的前宽、后宽和前后跨度免罚范围分别为 33.23 ± 3 cm、26.84 ± 3 cm 和 36 ± 6 cm。支撑时检查每个对角组中承重更弱的腿，摆动时检查拖地更严重的腿。看 `diagonal_match_rate`，只在时钟要求两脚对角支撑时检查实际支撑的四腿组合。
 
