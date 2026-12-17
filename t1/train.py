@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from .course import FINISH, START
+from .gait_cost import REWARD_VERSION, local_feet, spans
 from .learner import Learner
 from .sim import Simulator
 from .task import ACTION_CONTRACT, Task
@@ -56,6 +57,30 @@ def _completed_steps(batch, touchdown, x_before, fp):
     return 100 * (fp[1:, ..., 0] - start_x), complete
 
 
+def gait_counts(stance, loaded, landed, info):
+    """Per-foot sums and denominators for both rollouts and first-episode eval."""
+    valid = landed & info["target_valid"]
+    error_cm = torch.where(valid, 100 * info["error"], 0.)
+    return torch.stack((stance & loaded, stance, ~stance & ~loaded, ~stance, error_cm, valid), -2)
+
+
+def gait_statistics(counts, geometry):
+    """Reduce one rollout or one lane. Keep missing phase/foot measurements null."""
+    metrics = {}
+    if geometry is not None:
+        cm = 100 * geometry.reshape(-1, 3)
+        mean, p95 = torch.stack((cm.mean(0), cm.quantile(.95, dim=0))).tolist()
+        for key, avg, tail in zip(("front_width", "rear_width", "fore_hind_span"), mean, p95):
+            metrics[key + "_cm"] = avg
+            metrics[key + "_p95_cm"] = tail
+    pairs = counts.reshape(3, 2, 4).tolist()
+    for key, (total, n) in zip(("stance_loaded", "swing_unloaded", "field_target_error_cm"), pairs):
+        metrics[key + "_per_foot"] = [v / k if k else None for v, k in zip(total, n)]
+        if key != "field_target_error_cm":
+            metrics[key + "_rate"] = sum(total) / sum(n) if sum(n) else None
+    return metrics
+
+
 def statistics(task, batch, info):
     td = info["touchdown"]
     fp = task.feet(batch["next_s"])
@@ -72,13 +97,20 @@ def statistics(task, batch, info):
         stance, _, _ = task.gait.clock(task.advance(batch["phase"]))
         loaded = batch["next_contact"] >= 0.5
         dx_cm, complete = _completed_steps(batch, td, task.feet(batch["s"])[..., 0], fp)
-        forward = dict(
+        completed = complete.sum((0, 1)).tolist()
+        p, R = batch["next_s"][:2]
+        geometry = spans(local_feet(fp[..., :2], p, R)) if R is not None else None
+        forward = gait_statistics(gait_counts(stance, loaded, landed, info).sum((0, 1)), geometry)
+        costs = [key for key in ("spread_cost", "phase_cost", "approach_cost") if key in info]
+        if costs:
+            forward.update(zip(costs, torch.stack([info[key].mean() for key in costs]).tolist()))
+        forward.update(
+            gait_reward_version=REWARD_VERSION,
             net_forward_mps=speed.mean().item(),
             stall_rate=(speed < 0.02).float().mean().item(),
             reverse_rate=(speed < -0.02).float().mean().item(),
-            swing_unloaded_rate=rate(~loaded, ~stance),
-            stance_loaded_rate=rate(loaded, stance),
-            completed_step_count=int(complete.sum()),
+            completed_step_count=sum(completed),
+            completed_steps_per_foot=completed,
             step_length_cm=rate(dx_cm, complete),
             stall_reward=info["stall_reward"].mean().item(),
             swing_forward_reward=info["swing_forward_reward"].mean().item(),

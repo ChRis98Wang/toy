@@ -70,6 +70,11 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
         assert z["toy_event_peak_delta_n"].sum() / hit["toy_events"] == pytest.approx(hit["mean_event_peak_n"])
     all_phases, phase_zero, phase_half = strict._summary_groups([hit, clean])
     assert all_phases["goals"] == 2 and all_phases["goal_rate"] == 1
+    assert all_phases["rear_width_cm"] == pytest.approx((hit["rear_width_cm"] + clean["rear_width_cm"]) / 2)
+    soft = dict(hit, toy_events=2, peak_force_n=60.)
+    hard = dict(hit, toy_events=2, peak_force_n=60.01)
+    many = dict(hit, toy_events=3, peak_force_n=40.)
+    assert strict._contact_summary([soft, hard, many, clean])["gentle_goal_rate"] == .5
     assert all_phases["clean_goals"] == all_phases["contact_goals"] == 1
     assert all_phases["clean_goal_rate"] == all_phases["contact_goal_rate"] == 0.5
     assert all_phases["episodes_with_contact"] == 1
@@ -98,6 +103,7 @@ def test_contact_eval_cli_empty_course(monkeypatch, tmp_path):
     group = report["groups"][0]
     assert group["goal_rate"] == group["clean_goal_rate"] == group["contact_goal_rate"] == 0
     assert group["mean_toy_contact_s"] == group["max_peak_force_n"] == 0
+    assert group["gentle_goal_rate"] == 0
 
 
 def test_resume_requires_matching_contact_mode(monkeypatch, tmp_path):
@@ -118,6 +124,7 @@ def test_resume_requires_matching_contact_mode(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="trot-clearance"):
         strict.main()
     monkeypatch.setattr(sys, "argv", [*argv, "--continue-on-contact"])
+    ck["record"]["forward_start"] = True  # Older running course, different critic targets.
     with pytest.raises(ValueError, match="Older reward"):
         strict.main()
 

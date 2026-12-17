@@ -10,6 +10,10 @@
 
 仿真使用 mjlab 和 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。只做仿真，GPU 任务由操作者手动启动。
 
+## 继续训练与步态检查
+
+默认启用[足宽、前后跨度与四脚换腿约束](CONTACT_COURSE.md#约束外张和漏踩)，从 16 件开始按[渐进课程](CONTACT_COURSE.md#如何升降级)升降级。用同一步态的无教师权重迁移时，运行 `bash tools/contact_course.sh 86400 /path/to/latest.pt`。脚本新建输出目录，继承 Actor、WM 和 FPM，重建 Critic 和优化器。检查首条记录的 `gait_reward_version=2`、`contact_course=progressive` 和 `init_iteration`。
+
 ## 从头训练自主起步
 
 完成安装后在本分支根目录运行 `bash tools/contact_course.sh 86400`，示例预算 24 小时。不传第二个参数就会创建新目录、从头训练。首行日志应有 `forward_start=true`，训练记录中应有 `exploration_rho=0.85`。见[起步奖励与诊断](CONTACT_COURSE.md#自主起步)。旧实验请保留在原目录，勿用旧版奖励的断点直接续训。

@@ -73,7 +73,9 @@ def train(args, pub, ck, deadline):
     curriculum = success = None
     initial = None
     if args.continue_on_contact:
-        curriculum = ContactCurriculum(**ck["contact_curriculum"]) if ck else ContactCurriculum()
+        curriculum = ContactCurriculum.restore(
+            ck["contact_curriculum"] if ck else None, args.contact_course,
+        )
         if args.init_from:
             initial = load(args.init_from)
             check_checkpoint(initial, args.dr_profile)
@@ -88,8 +90,7 @@ def train(args, pub, ck, deadline):
         elapsed = base + start - begin
         if elapsed >= args.budget:
             break
-        stage = (curriculum.stage(elapsed, args.block_seconds) if curriculum
-                 else success.stage())
+        stage = curriculum.current() if curriculum else success.stage()
         name, toys, seed = stage
         if stage != current:
             if env is not None:
@@ -153,7 +154,7 @@ def train(args, pub, ck, deadline):
             )
             curriculum.observe(episodes)
             metrics.update(
-                **summary, **curriculum.metrics(), continue_on_contact=True,
+                **summary, continue_on_contact=True,
                 forward_start=legs.task.forward_start, exploration_rho=EXPLORATION_RHO,
                 exploration_std=EXPLORATION_STD,
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
@@ -163,6 +164,8 @@ def train(args, pub, ck, deadline):
         losses = agent.update(batch)
         iteration += 1
         now = time.monotonic()
+        if curriculum:
+            metrics.update(curriculum.finish_rollout(base + now - begin, args.block_seconds))
         record = dict(
             iteration=iteration,
             steps=args.num_envs * args.rollout,
@@ -217,7 +220,7 @@ def train(args, pub, ck, deadline):
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
-        elif metrics.get("strict_decision", "collect") != "collect":
+        elif metrics.get("strict_decision", metrics.get("block_decision", "collect")) != "collect":
             print(line, flush=True)
         if final:
             env.close()
@@ -242,6 +245,8 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--rollout", type=int, default=40)
+    parser.add_argument("--contact-course", choices=("classic", "progressive"),
+                        help="Continuing gates (default: progressive, or restore from checkpoint)")
     parser.add_argument("--block-seconds", type=int, default=600,
                         help="Minimum seconds per continuing layout, ignored for strict training")
     parser.add_argument("--success-episodes", type=int,
@@ -254,6 +259,8 @@ def main():
         parser.error("--success-episodes must be positive")
     if args.continue_on_contact and args.success_episodes is not None:
         parser.error("--success-episodes applies only to strict training")
+    if args.contact_course and not args.continue_on_contact:
+        parser.error("--contact-course requires --continue-on-contact")
     if args.init_from and not args.continue_on_contact:
         parser.error("--init-from requires --continue-on-contact")
     if args.continue_on_contact and args.reward_profile != TROT_CLEARANCE:

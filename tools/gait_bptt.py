@@ -143,6 +143,8 @@ def gradient_probe(task, agent, batch, count):
                 swing_forward=info["swing_forward_reward"],
                 push=info["push_reward"],
                 height=info["height_reward"],
+                spread=-info["spread_cost"], phase_match=-info["phase_cost"],
+                **({"approach": -info["approach_cost"]} if task.toy_field is not None else {}),
             )
         else:
             terms = legacy_terms(task, s, s1, phase, c, info)
