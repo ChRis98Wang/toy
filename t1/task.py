@@ -4,8 +4,9 @@ import math
 
 import torch
 
-from . import robot, world_reference
+from . import contact_geometry, gait_cost, robot, world_reference
 from .foothold_safety import footprint_safe
+from .foot_scan import FOOT_SCAN_AXIS, LEGACY_AXIS
 from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
@@ -109,13 +110,17 @@ class Task:
             self.joint_mask[i + 8, j : j + 2] = 1
         self.home = torch.tensor(robot.QPOS0[7:], device=device, dtype=torch.float32)
         self.scale = torch.tensor([0.20, 0.28, 0.32] * 4, device=device)
-        self.patch = self.features._rect((-0.1, 0.1, 9), (-0.1, 0.1, 9), device)
-        self.legacy_patch = self.features._rect((-0.1, 0.1, 5), (-0.1, 0.1, 5), device)
+        self.patch = self.features._rect(FOOT_SCAN_AXIS, FOOT_SCAN_AXIS, device)
+        self.legacy_patch = self.features._rect(LEGACY_AXIS, LEGACY_AXIS, device)
         self.landing_clearance = LandingClearance(self)
         self.nominal = torch.tensor(
             [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
         )
         self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
+        # Measure simultaneous pair widths. In cat gait the nominal touchdown
+        # positions include lateral weight shifts at four different instants.
+        neutral = robot.feet(self.home.new_zeros(3), torch.eye(3, device=device), torch.zeros_like(self.home))
+        self.envelope = gait_cost.GaitEnvelope(self.gait, self.nominal, neutral[:, 1])
         self.footprint = self.features.foot_grid[None].expand(4, -1, -1).clone()
         self.footprint[:2] *= 0.72
         self.footprint[2:, :, 0] *= 1.8
@@ -225,6 +230,8 @@ class Task:
             rim = torch.minimum(self.landing_clearance.field.query(rear + along), self.landing_clearance.field.query(rear - along))
             clearance[..., 2:, :] = torch.minimum(clearance[..., 2:, :], rim)
             score = score - 1.5 * ((0.036 - clearance) / 0.036).clamp(0., 1.)
+        # Prefer natural width among legal footholds, never veto evasive offsets.
+        score = score - self.envelope.candidate_cost(self.candidates)
         legal = footprint_safe(self, candidates, R)
         # Remove the predicted base translation separately for each leg.
         relative = candidates
@@ -258,21 +265,14 @@ class Task:
         return plan
 
     def path_clearance(self, S, S1, *, grouped=False):
-        """Differentiable sweep proxy, independent of the five solver force samples."""
-        _, start, _ = robot.toy_probes(S[0], S[1], S[4], whole_body=grouped)
-        fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4], whole_body=grouped)
-        samples = torch.stack(((start + end) * 0.5, end), dim=-3)
-        gap = self.toy_field.query(samples) - radii
-        if not grouped:
-            return fp, gap.amin(dim=(-2, -1))
-        # The fastest-moving probes can cross a toy between the two samples.
-        a, b = start[..., :6, :], end[..., :6, :]
-        extra = torch.stack((torch.lerp(a, b, 0.25), torch.lerp(a, b, 0.75)), dim=-3)
-        front = torch.minimum(gap[..., :6], self.toy_field.query(extra) - radii[:6])
-        return fp, torch.stack((
-            front[..., :2].amin(dim=(-2, -1)), front[..., 2:].amin(dim=(-2, -1)),
-            gap[..., 6:].amin(dim=(-2, -1)),
-        ), dim=-1)
+        """Keep the two-sample API for baseline diagnostics."""
+        if grouped:
+            fp, _, probes = contact_geometry.sweep(self, S, S1)
+            return fp, contact_geometry.grouped_gaps(probes)
+        _, start, _ = robot.toy_probes(S[0], S[1], S[4])
+        fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4])
+        samples = torch.stack(((start + end) * .5, end), -3)
+        return fp, (self.toy_field.query(samples) - radii).amin((-2, -1))
 
     def reward(
         self, S, S1, action, prev, phase, contact, next_contact, *,
@@ -284,9 +284,13 @@ class Task:
         if return_toy_gaps and not clearance:
             raise ValueError("Toy risk requires trot-clearance")
         stable = clearance or self.reward_profile == STABLE_PROGRESS
+        approach = torch.zeros_like(p[..., 0])
         if stable and self.toy_field is not None:
-            fp, gaps = self.path_clearance(S, S1, grouped=clearance)
-            gap = gaps.amin(-1) if clearance else gaps
+            fp, gap, probes = contact_geometry.sweep(self, S, S1)
+            approach = contact_geometry.approach_cost(probes)
+            if clearance:
+                gaps = contact_geometry.grouped_gaps(probes)
+                gap = gaps.amin(-1)
             # One grid cell of warning before a likely contact, including swing.
             # Bound the slope at 5 reward units/m so a single close probe
             # cannot overwhelm the other feet's clearance gradients.
@@ -333,6 +337,11 @@ class Task:
             # and keeps it on descent. Leave stance and open ground unchanged.
             arc = (wave + 1e-12).sqrt() - 1e-6
             height = (height + 0.020 * arc * (1.0 - support)).clamp_max(0.13)
+            # Do not pull a lifted swing leg back down just before the obstacle.
+            # The clearance plan is held for the whole swing, unlike maxh.
+            extra = plan[..., 6].relu() * target_valid
+            arc_floor = wave * (self.gait.lift + extra)
+            height = torch.maximum(height, arc_floor)
         step_clearance = (fp[..., 2] - height).abs().mean(-1)
         quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
         fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
@@ -384,7 +393,7 @@ class Task:
             - 0.08 * (residual - previous).square().mean(-1)
             - 1.5 * p[..., 1].square()
             + 0.35 * R[..., 0, 0]
-            - proximity
+            - proximity - approach
             + survival
             + progress
         )
@@ -399,7 +408,7 @@ class Task:
         # penalty for an unloaded leg passing over a toy during swing.
         tracking = torch.sqrt(error.square() + 0.005**2) - 0.005
         settling = landing.square() * c
-        placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
+        placement = contact_geometry.placement_cost(tracking, target_valid, rising, settling)
         impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
         reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
         reward = reward - 0.15 * (residual - previous).square().mean(-1)
@@ -407,6 +416,16 @@ class Task:
             landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
             landing_overlap=overlap & td,
         )
+        if stable and self.gait.speed > 0:
+            window_cost = contact_geometry.target_window_cost(self.gait, next_phase, plan, error)
+            reward = reward - window_cost
+            diagnostics["target_window_cost"] = window_cost
+            local = (foot_xy - p[..., None, :2]) @ rot.transpose(-1, -2)
+            spread = self.envelope.cost(local)
+            timing = gait_cost.phase_cost(expected, c, fp[..., 2])
+            coordination = gait_cost.coordination_cost(self.gait, expected, c)
+            reward = reward - spread - timing - coordination
+            diagnostics.update(spread_cost=spread, phase_cost=timing, coordination_cost=coordination)
         if self.reward_profile != "legacy":
             reward = reward + launch_stability_delta(S[0], p, R, w, motion)
         goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
@@ -429,6 +448,7 @@ class Task:
                 outside=outside,
                 sync=sync,
                 proximity_cost=proximity,
+                approach_cost=approach,
                 **({"toy_gaps": gaps} if return_toy_gaps else {}),
                 clock_reward=clock_reward,
                 touchdown_reward=1.6 * touchdown,

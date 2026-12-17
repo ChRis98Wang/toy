@@ -22,10 +22,12 @@ from qyro_t1.registry import env_cfg
 from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
+from t1.foot_scan import scan_metrics
+from t1.gait_cost import local_feet, spans
 from t1.learner import Learner
 from t1.sim import DT
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS
-from t1.train import load
+from t1.train import GEOMETRY, gait_statistics, load, support_rates
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
 
@@ -110,6 +112,9 @@ def evaluate(args, seed, seed_index=0):
         precise_cm = torch.zeros_like(landings)
         overlaps = torch.zeros_like(landings)
         toy_landings = torch.zeros_like(landings)
+        geometry = legs.prev.new_empty(args.steps, n, 3)
+        scheduled = torch.empty(args.steps, n, 4, device=args.device, dtype=torch.bool)
+        loaded = torch.empty_like(scheduled)
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
@@ -137,8 +142,13 @@ def evaluate(args, seed, seed_index=0):
             b, info = legs.transition, legs.info
             physics.finish_step(b, info)
             stop = live.clone() if step == args.steps else live & (terminated | timeout)
-            x = legs.task.feet(b["next_s"])[..., 0]
-            td = info["touchdown"] & (x >= 0.30) & (x <= 2.90)
+            feet = legs.task.feet(b["next_s"])
+            geometry[step - 1] = spans(local_feet(feet[..., :2], *b["next_s"][:2]))
+            stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
+            scheduled[step - 1] = stance
+            loaded[step - 1] = b["next_contact"] >= .5
+            x = feet[..., 0]
+            td = live[:, None] & info["touchdown"] & (x >= 0.30) & (x <= 2.90)
             landings += td.sum(-1)
             safe = td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"]
             precise += (safe & (info["error"] <= 0.05)).sum(-1)
@@ -154,7 +164,6 @@ def evaluate(args, seed, seed_index=0):
                 )
                 support = None
                 if 0 <= body < 12:
-                    stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
                     support = bool(stance[i, body % 4])
                 contact_leg = robot.LEGS[body % 4] if 0 <= body < 12 else "base" if body == 12 else None
                 controller = i // 2
@@ -162,12 +171,15 @@ def evaluate(args, seed, seed_index=0):
                 event = physics.events.get(i, {})
                 row = dict(
                     **metadata,
+                    # Include this lane's terminal interval, never its auto-reset trajectory.
+                    **gait_statistics(geometry[:step, i], scheduled[:step, i], loaded[:step, i]),
                     seed=seed,
                     toys=args.toys,
                     limit_n=args.limit_n,
                     controller=labels[controller],
                     controller_index=controller,
                     controller_mode=mode,
+                    **(scan_metrics(agents[controller - 1]) if mode == "policy" else {}),
                     training_reward_profile=training_profiles[controller] if mode == "policy" else None,
                     reward_profile=legs.task.reward_profile,
                     explicit_targets=mode in ("placement", "both"),
@@ -209,6 +221,26 @@ def evaluate(args, seed, seed_index=0):
         env.close()
 
 
+def _gait_summary(group):
+    """Weight support by valid samples and mean widths by actual control steps."""
+    if "clock_match_steps" not in group[0]:
+        return {}
+    totals = {}
+    for key in ("support_steps", "stance_samples_per_foot", "stance_loaded_steps_per_foot",
+                "swing_unloaded_steps_per_foot"):
+        totals[key] = [sum(col) for col in zip(*(r[key] for r in group))]
+    for key in ("clock_match_steps", "diagonal_steps", "diagonal_match_steps",
+                "handoff_steps", "handoff_under_three_steps"):
+        totals[key] = sum(r[key] for r in group)
+    totals.update(support_rates(totals))
+    # Do not average episode percentiles. P95 is available on each episode.
+    steps = sum(totals["support_steps"])
+    for name in GEOMETRY:
+        key = name + "_cm"
+        totals[key] = sum(r[key] * r["steps"] for r in group) / steps
+    return totals
+
+
 def _summary_groups(rows):
     # Names alone can coincide, e.g. two different runs' latest.pt at the same iteration.
     grouped = defaultdict(list)
@@ -233,6 +265,7 @@ def _summary_groups(rows):
                 )
             yield dict(
                 **extra,
+                **_gait_summary(group),
                 toys=toys,
                 controller_index=index,
                 controller=first["controller"],
