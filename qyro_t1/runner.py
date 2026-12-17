@@ -1,11 +1,14 @@
 """mjlab train/play interface for the four-network TGI learner."""
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 import time
 
 import torch
 
+from t1.gait_cost import TrainingSchedule
+from t1.warmup import TrainingPhases, Warmup
 from t1.domain import pack_checkpoint, write_manifest
 
 
@@ -16,6 +19,7 @@ class TgiRunner:
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
         self.iteration = 0
+        self.warmup = Warmup(**self.cfg.get("warmup", {}))
         if torch.device(device).type != self.agent.device.type:
             raise ValueError("Runner and simulation must share a device")
 
@@ -36,6 +40,7 @@ class TgiRunner:
                 raise ValueError(f"Incompatible gait setting: {key}")
         self.agent.load_state_dict(ck["learner"])
         self.iteration = ck["iteration"]
+        self.warmup = Warmup.resolve(None, ck)
         print(
             f"TGI iteration {self.iteration}, trained with {ck['task']['toys']} toys, "
             f"active course {self.legs.settings['toys']} toys"
@@ -71,18 +76,27 @@ class TgiRunner:
         write_manifest(self.out, self.env.unwrapped, term.cfg.dr_profile, term.settings["seed"], term.settings["toys"])
         digest = source_hash()
         device = self.agent.device
+        phases = TrainingPhases(self.warmup)
         for index in range(num_learning_iterations):
             begin = time.monotonic()
             rows, infos = [], []
-            for _ in range(self.cfg["num_steps_per_env"]):
-                if noise is None:
+            release = index > 0 and self.iteration == self.warmup.wm_only_iters
+            prefill = phases.begin(self.agent, self.iteration + 1, reset=release)
+            warming = phases.warming
+            term.task.schedule = TrainingSchedule.for_update(max(1, self.warmup.policy_iteration(self.iteration + 1)))
+            if release:
+                self.env.reset()
+                if noise is not None:
+                    noise = EXPLORATION_STD * torch.randn_like(term.prev)
+            for _ in range(self.cfg["num_steps_per_env"] + prefill):
+                if noise is None or warming:
                     action = self.agent.act(
-                        term.state(), term.prev, term.phase, remaining=term.remaining, noise_std=0.075,
+                        term.state(), term.prev, term.phase, remaining=term.remaining, noise_std=.10 if warming else .075,
                     )
                 else:
                     action = self.agent.act(term.state(), term.prev, term.phase, remaining=term.remaining, noise=noise)
                 self.env.step(action)
-                if noise is not None:
+                if noise is not None and not warming:
                     noise = advance_exploration(noise, term.transition["done"])
                 rows.append(term.transition)
                 infos.append(term.info)
@@ -98,16 +112,16 @@ class TgiRunner:
             if term.cfg.continue_on_contact:
                 from .episode_log import record_episodes
 
-                summary, _ = record_episodes(
+                summary, _ = ({}, []) if warming else record_episodes(
                     self.out, batch, info, iteration=self.iteration + 1, seed=term.settings["seed"],
                     toys=term.settings["toys"], stage="fixed", limit_n=term.cfg.limit_n,
                 )
                 metrics.update(
                     summary, continue_on_contact=True, contact_cost_scale=term.task.contact_cost_scale,
-                    forward_start=term.task.forward_start, exploration_rho=EXPLORATION_RHO,
-                    exploration_std=EXPLORATION_STD,
+                    forward_start=term.task.forward_start, exploration_rho=0. if warming else EXPLORATION_RHO,
+                    exploration_std=.10 if warming else EXPLORATION_STD,
                 )
-            losses = self.agent.update(batch)
+            losses = phases.update(self.agent, batch)
             self.iteration += 1
             record = dict(
                 iteration=self.iteration,
@@ -135,7 +149,7 @@ class TgiRunner:
                         task=term.settings,
                         toy_limit_n=term.cfg.limit_n,
                         continue_on_contact=term.cfg.continue_on_contact,
-                        learner=self.agent.state_dict(),
+                        learner=self.agent.state_dict(), warmup=asdict(self.warmup),
                         hidden=1024,
                         iteration=self.iteration,
                         wheel_kd=term.kd,

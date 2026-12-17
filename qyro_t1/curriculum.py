@@ -121,24 +121,36 @@ class ContactCurriculum:
         toys = self.levels[self.level]
         return f"continue-{toys}", toys, 2000 + self.layout
 
-    def stage(self, elapsed, block_seconds):
-        # A slow machine or a small batch may need more time to finish 32 runs.
+    def _demotion_reason(self):
+        """Classify the signal before the guard, streak test and level floor."""
         n = self.completed
-        if elapsed >= self.started_s + block_seconds and n >= 32:
+        if self.goals < .25 * n:
+            return "low_goal"
+        # Escape a persistent 16-toy plateau. A recovery layout cannot
+        # itself trigger this rule.
+        if (
+            self.mode == "progressive" and self.levels[self.level] == 16
+            and 100 * self.goals >= 65 * n and 100 * self.gentle < 10 * n
+            and self.events > 4 * n and self.peak_sum > 210 * n
+        ):
+            return "high_impact"
+        return None
+
+    def stage(self, elapsed, block_seconds, *, allow_demote=True):
+        if not allow_demote:
+            # Never carry adverse votes across warm-up, even after restore.
+            self.streak = max(0, self.streak)
+            self.impact_streak = 0
+        # A slow machine or a small batch may need more time to finish 32 runs.
+        if elapsed >= self.started_s + block_seconds and self.completed >= 32:
+            reason = self._demotion_reason() if allow_demote else None
             if self.gate_result() == "pass":
                 self.streak = max(0, self.streak) + 1
-            elif self.goals < 0.25 * n:
+            elif reason == "low_goal":
                 self.streak = min(0, self.streak) - 1
             else:
                 self.streak = 0
-            # Escape a persistent 16-toy plateau without penalizing a single
-            # unlucky seed. A recovery layout cannot itself trigger this rule.
-            stalled = (
-                self.mode == "progressive" and self.levels[self.level] == 16
-                and 100 * self.goals >= 65 * n and 100 * self.gentle < 10 * n
-                and self.events > 4 * n and self.peak_sum > 210 * n
-            )
-            self.impact_streak = self.impact_streak + 1 if stalled else 0
+            self.impact_streak = self.impact_streak + 1 if reason == "high_impact" else 0
             if self.impact_streak == 3:
                 self.level = self.levels.index(8)
                 self.impact_streak = 0
@@ -151,18 +163,21 @@ class ContactCurriculum:
             self.peak_sum = self.dx_m = 0.0
         return self.current()
 
-    def finish_rollout(self, elapsed, block_seconds):
+    def finish_rollout(self, elapsed, block_seconds, *, allow_demote=True):
         """Log the measured block before resetting it. Save the next layout on resume."""
         metrics = self.metrics()
         metrics.update(block_elapsed_s=round(elapsed - self.started_s, 3), block_min_seconds=block_seconds)
         old_level, old_layout = self.level, self.layout
-        _, toys, _ = self.stage(elapsed, block_seconds)
+        reason = self._demotion_reason()
+        _, toys, _ = self.stage(elapsed, block_seconds, allow_demote=allow_demote)
         decision = "collect"
         if self.layout != old_layout:
             decision = "hold"
             if self.level != old_level:
                 decision = "promote" if self.level > old_level else "demote"
         metrics.update(block_decision=decision, block_next_toys=toys,
+                       block_demote_guard=not allow_demote,
+                       block_demotion_reason=reason if decision != "collect" else None,
                        block_streak=self.streak, block_impact_streak=self.impact_streak)
         return metrics
 

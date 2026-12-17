@@ -7,7 +7,7 @@ import torch
 import warp as wp
 
 from t1 import robot
-from t1.eth.rotations import quat_to_mat
+from t1.eth.rotations import quat_to_mat, yaw_mat
 from t1.task import ACTION_CONTRACT
 from tools.probes import BODIES
 
@@ -255,6 +255,14 @@ class EvalPhysics:
         for buffer, i in ((self.controls, lane), (pair, lane % 2)):
             data.update({k: v[:steps, i].cpu().numpy() for k, v in buffer.items()})
         rotation = quat_to_mat(frames["base_quat_wxyz"][:end, lane]).cpu().numpy()
+        fpm_active = "fpm_offset_local_m" in pair
+        if "actor_foothold_xy_m" in pair and not fpm_active:
+            # Fixed-centre scans skip the FPM hook. Preserve the per-foot
+            # offset stream using the effective centres at observation time.
+            d = self.env.cfg.decimation
+            heading = yaw_mat(torch.from_numpy(rotation[::d]))[:, :2, :2].numpy()
+            rel = data["foot_pos_world_m"][..., :2] - data["root_pos_world_m"][::d, None, :2]
+            data["fpm_offset_local_m"] = data["actor_foothold_xy_m"].reshape(steps, 4, 2) - rel @ heading
         rpy = np.stack(
             (
                 np.arctan2(rotation[:, 2, 1], rotation[:, 2, 2]),
@@ -301,6 +309,7 @@ class EvalPhysics:
                 schema_version=5,
                 waypoint_command_fields=("x_heading_m", "y_heading_m", "sin_yaw_error", "cos_yaw_error", "remaining_s"),
                 policy_obs_present="actor_proprio" in pair,
+                fpm_active=fpm_active,
                 reward_profile=self.legs.task.reward_profile,
                 gait=self.legs.task.gait.name,
                 gait_hz=self.legs.task.gait.hz,
@@ -331,7 +340,7 @@ class EvalPhysics:
                 ),
                 obs_proprio_field_widths=(3, 3, 3, 14, 14, 12, 2, 5),
                 obs_terrain_layout=(
-                    f"4 x {side} x {side} samples at yaw-local FPM offsets from foot positions, "
+                    f"4 x {side} x {side} samples at yaw-local offsets from foot positions, "
                     "clamp(root_z - terrain_z - 0.4, -1, 1), m"
                 ),
                 obs_terrain_patch_xy_m=patch.cpu().numpy(),
@@ -339,7 +348,7 @@ class EvalPhysics:
                     "actor_input_normalized = concat(obs_norm(actor_proprio), "
                     "extra_norm(concat(actor_terrain, actor_foothold_xy_m)))"
                 ),
-                obs_foothold_frame="FPM predictions relative to the base in the yaw-aligned frame, metres",
+                obs_foothold_frame="Fixed or FPM scan centres relative to the base in the yaw-aligned frame, metres",
                 projected_gravity=-rotation[:, 2, :],
                 joint_names=robot.ACTUATED_JOINT_NAMES,
                 cmd_t=times,

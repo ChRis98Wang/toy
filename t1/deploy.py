@@ -22,8 +22,13 @@ def _sample(heights: Tensor, xy: Tensor, origin_xy: Tensor, resolution: float) -
 class DeploymentPolicy(nn.Module):
     """Only actor, foothold predictor, normalizers and fixed scan/action constants."""
 
-    def __init__(self, task, policy, fpm):
+    def __init__(self, task, policy, fpm, *, fpm_active=True):
         super().__init__()
+        # Static metadata for the caller supplying phase sin/cos at 50 Hz.
+        self.gait_name = task.gait.name
+        self.gait_hz = float(task.gait.hz)
+        self.fpm_active = fpm_active
+        self.register_buffer("bootstrap_xy", task.envelope.center.detach().clone())
         self.policy = policy
         # Avoid capturing FootholdPredictor.forward's Python module-level NUM_FEET.
         self.fpm = nn.Sequential(fpm.norm, fpm.net, nn.Unflatten(-1, (4, 2)))
@@ -52,11 +57,15 @@ class DeploymentPolicy(nn.Module):
 
         heading = yaw_mat(rotation)[..., :2, :2]
         to_world = heading.transpose(-1, -2)
-        centres = feet_xy + self.fpm(proprio) @ to_world
+        if self.fpm_active:
+            centres = feet_xy + self.fpm(proprio) @ to_world
+            predicted = (centres - base_xyz[:, None, :2]) @ heading
+        else:
+            predicted = self.bootstrap_xy.expand(n, -1, -1)
+            centres = base_xyz[:, None, :2] + predicted @ to_world
         points = centres.unsqueeze(-2) + (self.patch @ to_world).unsqueeze(-3)
         z = _sample(heights, points, origin_xy, resolution)
         scan = (base_xyz[:, 2, None, None] - z - 0.4).clamp(-1., 1.)
-        predicted = (centres - base_xyz[:, None, :2]) @ heading
         extra = torch.cat((scan.flatten(-2), predicted.flatten(-2)), dim=-1)
         action = self.policy(proprio, extra).clamp(self.action_low, self.action_high)
         return action, self.action_home + self.scale * action
