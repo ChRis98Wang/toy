@@ -21,6 +21,10 @@
 
 两组都用 [碰撞后继续行走的新课程](CONTACT_COURSE.md#启动)。在各自的工作树内执行 `bash tools/contact_course.sh 86400` 即可分别启动 24 小时预算的实验。脚本沿用同一奖励配置名 `trot-clearance`，实际步态由各分支的时钟决定。两组都从 16 个玩具开始，按整程表现升降级，发生碰撞时记录并扣分，继续行走。
 
+## 继续训练与步态检查
+
+默认启用[足宽、前后跨度与四脚换腿约束](CONTACT_COURSE.md#约束外张和漏踩)，从 16 件开始按[渐进课程](CONTACT_COURSE.md#如何升降级)升降级。用同一步态的无教师权重迁移时，运行 `bash tools/contact_course.sh 86400 /path/to/latest.pt`。脚本新建输出目录，继承 Actor、WM 和 FPM，重建 Critic 和优化器。检查首条记录的 `gait_reward_version=2`、`contact_course=progressive` 和 `init_iteration`。
+
 ## 从头训练自主起步
 
 完成安装后在本分支根目录运行 `bash tools/contact_course.sh 86400`，示例预算 24 小时。不传第二个参数就会创建新目录、从头训练。首行日志应有 `forward_start=true`，训练记录中应有 `exploration_rho=0.85`。见[起步奖励与诊断](CONTACT_COURSE.md#自主起步)。旧实验请保留在原目录，勿用旧版奖励的断点直接续训。

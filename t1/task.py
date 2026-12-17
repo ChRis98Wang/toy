@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from . import forward_reward, robot, world_reference
+from . import forward_reward, gait_cost, robot, world_reference
 from .foothold_safety import footprint_safe
 from .course import FINISH, HALF_WIDTH, fields, layout
 from .eth.field import GeometryField
@@ -127,6 +127,9 @@ class Task:
         self.patch = self.features._rect((-0.1, 0.1, side), (-0.1, 0.1, side), device)
         hip_xy = self.home.new_tensor(robot._HIP_OFFSETS)[:, :2]
         self.nominal = hip_xy + self.gait.touchdown_offsets()
+        # Simultaneous zero-roll widths from FK, independent of the cat's weight transfer.
+        neutral = robot.feet(self.home.new_zeros(3), torch.eye(3, device=device), torch.zeros_like(self.home))
+        self.envelope = gait_cost.GaitEnvelope(self.gait, self.nominal, neutral[:, 1])
         self.footprint = self.features.foot_grid[None].expand(4, -1, -1).clone()
         self.footprint[:2] *= 0.72
         self.footprint[2:, :, 0] *= 1.8
@@ -134,6 +137,7 @@ class Task:
         # Use the same 49 candidates for footprint checks and landing IK.
         self.candidates = self.features._rect((-0.09, 0.09, 7), (-0.075, 0.075, 7), device)
 
+        self.lateral_preference = self.envelope.candidate_cost(self.candidates)
         self.landing_clearance = LandingClearance(self) if precision else None
 
     def advance(self, phase):
@@ -246,6 +250,8 @@ class Task:
             rim = torch.minimum(self.landing_clearance.field.query(rear + along), self.landing_clearance.field.query(rear - along))
             clearance[..., 2:, :] = torch.minimum(clearance[..., 2:, :], rim)
             score = score - 1.5 * ((0.036 - clearance) / 0.036).clamp(0., 1.)
+        if self.forward_start:
+            score = score - self.lateral_preference
         legal = footprint_safe(self, candidates, R)
         # Remove the predicted base translation separately for each leg.
         relative = candidates
@@ -310,8 +316,8 @@ class Task:
         if sweep and (not clearance or self.toy_field is None):
             raise ValueError("Swept contact costs need trot-clearance and a nonempty toy field")
         if stable and self.toy_field is not None:
-            fp, gaps = self.path_clearance(S, S1, grouped=clearance, per_probe=sweep)
-            if sweep:
+            fp, gaps = self.path_clearance(S, S1, grouped=clearance, per_probe=sweep or forward)
+            if sweep or forward:
                 probes = gaps
                 gaps = torch.stack([x.amin(-1) for x in (probes[..., :2], probes[..., 2:6], probes[..., 6:])], -1)
             gap = gaps.amin(-1) if clearance else gaps
@@ -435,8 +441,14 @@ class Task:
             move = move.masked_fill(failed, 0.)
             push = push.masked_fill(failed, 0.)
             stall = forward_reward.stall_reward(net_vx).masked_fill(failed, 0.)
-            reward = reward + stall + move + push
+            # Use the same post-step geometry for physical rollouts and BPTT.
+            local = (foot_xy - p[..., None, :2]) @ rot.transpose(-1, -2)
+            spread = self.envelope.cost(local)
+            phase_error = gait_cost.phase_cost(expected, c, fp[..., 2])
+            approach = gait_cost.approach_cost(probes) if self.toy_field is not None else torch.zeros_like(dx)
+            reward = reward + stall + move + push - spread - phase_error - approach
             diagnostics.update(
+                spread_cost=spread, phase_cost=phase_error, approach_cost=approach,
                 net_vx=net_vx, stall_reward=stall, swing_forward_reward=move,
                 push_reward=push, height_reward=-7.0 * step_clearance,
             )
@@ -446,11 +458,13 @@ class Task:
             sustained = contact[..., :2].float() * c[..., :2]
             speed = velocity[..., :2, :2].norm(dim=-1)
             slip = (sustained * speed).sum(-1) / sustained.sum(-1).clamp_min(1.)
-            # Track the locked point at load onset and during settling. No XY
-            # penalty for an unloaded leg passing over a toy during swing.
             tracking = torch.sqrt(error.square() + 0.005**2) - 0.005
-            settling = landing.square() * c
-            placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
+            if forward:
+                # Keep the spatial gradient beyond 12.5 cm, even without a contact edge.
+                placement = gait_cost.landing_cost(self.gait, next_phase, tracking, target_valid)
+            else:
+                settling = landing.square() * c
+                placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
             impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
             reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
             reward = reward - 0.15 * (action - prev).square().mean(-1)

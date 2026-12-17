@@ -17,13 +17,15 @@ from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
 
 from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import DEFAULT_LIMIT_N
+from qyro_t1.curriculum import gentle_goal
 from qyro_t1.registry import env_cfg
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
+from t1.gait_cost import REWARD_VERSION, local_feet, spans
 from t1.learner import Learner
 from t1.sim import DT
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE
-from t1.train import load
+from t1.train import gait_counts, gait_statistics, load
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
 
@@ -65,8 +67,8 @@ def train(args):
             raise ValueError("Resume requires the same --limit-n for contact scoring")
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
-        if continuing and not ck.get("record", {}).get("forward_start", False):
-            raise ValueError("Older reward checkpoint. Start a fresh continuing run without --resume.")
+        if continuing and ck.get("record", {}).get("gait_reward_version") != REWARD_VERSION:
+            raise ValueError("Older reward checkpoint. Use tools/contact_course.sh SECONDS CHECKPOINT to warm start.")
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
@@ -133,6 +135,9 @@ def evaluate(args, seed, seed_index=0):
         precise_cm = torch.zeros_like(landings)
         overlaps = torch.zeros_like(landings)
         toy_landings = torch.zeros_like(landings)
+        if continuing:
+            geometry = legs.prev.new_empty(args.steps, n, 3)
+            counts = legs.prev.new_zeros(n, 6, 4)
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
@@ -162,8 +167,15 @@ def evaluate(args, seed, seed_index=0):
             b, info = legs.transition, legs.info
             physics.finish_step(b, info)
             stop = live.clone() if step == args.steps else live & (terminated | timeout)
-            x = legs.task.feet(b["next_s"])[..., 0]
+            feet = legs.task.feet(b["next_s"])
+            x = feet[..., 0]
             td = live[:, None] & info["touchdown"] & (x >= 0.30) & (x <= 2.90)
+            if continuing:
+                # Only include the first episode, up to and including its terminal transition.
+                geometry[step - 1] = spans(local_feet(feet[..., :2], *b["next_s"][:2]))
+                stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
+                samples = gait_counts(stance, b["next_contact"] >= .5, td, info)
+                counts += samples * live[:, None, None]
             landings += td.sum(-1)
             safe = td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"]
             precise += (safe & (info["error"] <= 0.05)).sum(-1)
@@ -220,6 +232,7 @@ def evaluate(args, seed, seed_index=0):
                                toy_landings=int(toy_landings[i]))
                 if continuing:
                     count = int(info["episode_toy_events"][i])
+                    row.update(gait_statistics(counts[i], geometry[:step, i]))
                     row.update(
                         continue_on_contact=True,
                         toy_events=count,
@@ -260,10 +273,17 @@ def _contact_summary(group):
     goals = sum(r["reason"] == "goal" for r in group)
     net_m = sum(r["dx_m"] for r in group)
     touched_goals = sum(r["contact_goal"] for r in group)
+    gentle = sum(gentle_goal(r["reason"] == "goal", r["toy_events"], r["peak_force_n"]) for r in group)
+    geometry = {}
+    for key in ("front_width_cm", "rear_width_cm", "fore_hind_span_cm"):
+        if key in group[0]:
+            geometry[key] = fmean(r[key] for r in group)
     return dict(
         continue_on_contact=True,
         goals=goals,
         goal_rate=goals / len(group),
+        gentle_goal_rate=gentle / len(group),
+        **geometry,
         contact_goals=touched_goals,
         contact_goal_rate=touched_goals / len(group),
         episodes_with_contact=sum(r["toy_events"] > 0 for r in group),

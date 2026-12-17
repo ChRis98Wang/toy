@@ -80,7 +80,7 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 - `--seconds` 和 `--budget` 只限定运行时长，`--block-seconds` 不影响首碰终止课程。查看 `metrics.jsonl` 的 `strict_episodes`、`strict_pending`、`strict_window` 和 `strict_success_rate`。未完成回合时成功率为 `null`。以 `strict_decision` 的 `hold`、`promote`、`demote` 行读取本布局最终结果和 `strict_next_toys`，`collect` 表示仍在采样。
 - 原按时间升级的 strict 存档请在原版本续训。切换成功率课程时使用新目录从头训练。同版续训保留档位、布局、连续次数和已完成回合的统计，未结束的回合在新仿真中补采。省略 `--success-episodes` 会沿用存档值。
 
-以上规则仅用于默认的首碰终止课程。使用 `tools/contact_course.sh` 时仍按原有的[碰撞后继续行走课程](CONTACT_COURSE.md)训练。
+以上规则仅用于默认的首碰终止课程。使用 `tools/contact_course.sh` 时默认按[渐进课程](CONTACT_COURSE.md#如何升降级)训练。
 
 ### 起步、步态和密集场
 
