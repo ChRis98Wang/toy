@@ -193,7 +193,7 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
         right.append(f"{leg}    {a}/{b}        " + "     ".join(f"{val:+.2f}" for val in angles))
     text += "\n" + "\n".join(right)
     if (layers.fpm or layers.grid) and "TGI" in title:
-        text += "\nPink FPM    navy / yellow scan"
+        text += "\nPink scan centre    navy / yellow scan"
     if layers.bodies or layers.forces:
         text += "\nLime body    cyan WM    orange mjlab"
     grid = mujoco.mjtGridPos

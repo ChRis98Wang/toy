@@ -24,7 +24,8 @@ from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.foot_scan import scan_metrics
 from t1.gait_cost import local_feet, spans
-from t1.learner import Learner
+from t1.learner import Learner, WHEEL_WM_VERSION
+from t1.warmup import Warmup
 from t1.sim import DT
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS
 from t1.train import GEOMETRY, gait_statistics, load, support_rates
@@ -48,6 +49,8 @@ def train(args):
     check_toy_risk(args.toy_risk, args.reward_profile, args.limit_n, ck)
     if ck is not None:
         check_checkpoint(ck, args.dr_profile)
+        if ck["learner"].get("wheel_wm_version") != WHEEL_WM_VERSION:
+            raise ValueError("Use tools.strict_timed --init-from to transfer an old policy to the wheel WM")
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
     cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile)
@@ -55,6 +58,7 @@ def train(args):
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
+    opts["warmup"] = asdict(Warmup.resolve(args, ck))
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=None)
     try:
         legs = env.unwrapped.action_manager.get_term("legs")
@@ -336,6 +340,7 @@ def main():
     training.add_argument("--rollout", type=int, default=40)
     training.add_argument("--seed", type=int, default=7)
     training.add_argument("--start-line-only", action="store_true")
+    Warmup.add_options(training)
     add_toy_risk_option(training)
     training.add_argument("--out", type=Path, required=True)
     testing.add_argument(

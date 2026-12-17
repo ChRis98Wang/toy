@@ -25,14 +25,25 @@ def test_transfer_only_shared_networks_and_require_matching_contract():
     state = source.state_dict()
     ck = dict(task=TASK, hidden=1024, wheel_kd=KD, learner=state)
     critic_before = target.critic.net[0].weight.detach().clone()
-    strict_timed.init_from(target, legs, ck)
+    assert strict_timed.init_from(target, legs, ck)
     for key in ("policy", "wm", "fpm"):
         torch.testing.assert_close(target.models[key].state_dict(), source.models[key].state_dict())
     torch.testing.assert_close(target.critic.net[0].weight, critic_before)
     assert target.models["toy_risk"].positives.item() == 0
     assert all(not opt.state for opt in target.optimizers.values())
 
+    old = dict(state)
+    old.pop("wheel_wm_version")
+    old["wm"] = {"net.0.weight": torch.zeros(1)}
+    with torch.no_grad():
+        target.wm.net[0].weight.zero_()
+        target.policy.net[0].weight.zero_()
+    assert not strict_timed.init_from(target, legs, {**ck, "learner": old})
+    assert not target.wm.net[0].weight.any()
+    torch.testing.assert_close(target.policy.state_dict(), source.policy.state_dict())
+
     for bad in (
+        dict(learner=dict(state, wheel_wm_version=-1)),
         dict(learner=dict(state, action_contract="direct_joint_v1")),
         dict(task=dict(TASK, gait="cat")), dict(task=dict(TASK, lift=.1)),
         dict(wheel_kd=KD + .1), dict(hidden=128),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import hashlib
 import json
 import math
@@ -97,6 +98,40 @@ def gait_statistics(geometry, stance, loaded):
     return result
 
 
+@torch.no_grad()
+def wheel_statistics(batch):
+    """Solver measurements per RL/RR wheel over all environment control steps.
+
+    Sectors are bottom, top, front and back. A hit can last one substep even
+    when the 20 ms force average vanishes. Supported means bottom support in
+    this step and sustained requires support in the preceding step as well.
+    Both joint rates still use all steps as their denominator.
+    """
+    if not {"wheel_forces", "wheel_toy_forces", "wheel_toy_hit"} <= batch.keys():
+        return {}
+    hits = batch["wheel_toy_hit"]
+    stumble = hits[..., 2:].any(-1)
+    supported = stumble & (batch["next_contact"][..., 2:] >= .5)
+    sustained = supported & (batch["contact"][..., 2:] >= .5)
+    toy = batch["wheel_toy_forces"]
+    ground_z = batch["wheel_forces"][..., 0, 2] - toy[..., 0, 2]
+    # Keep vertical signs and avoid cancelling front and back impacts.
+    side_xy = toy[..., 2:, :2].norm(dim=-1).sum(-1)
+    values = dict(
+        wheel_stumble_rate=stumble,
+        wheel_supported_stumble_rate=supported,
+        wheel_sustained_stumble_rate=sustained,
+        wheel_ground_bottom_fz_n=ground_z,
+        wheel_toy_bottom_fz_n=toy[..., 0, 2],
+        wheel_toy_top_fz_n=toy[..., 1, 2],
+        wheel_toy_side_fxy_n=side_xy,
+    )
+    # A single device read for the entire rollout.
+    rows = torch.cat((hits, torch.stack(tuple(values.values()), -1)), -1)
+    summary = rows.flatten(0, -3).mean(0).T.tolist()
+    return dict(zip(values, summary[4:]), wheel_toy_hit_rate_by_sector=[list(col) for col in zip(*summary[:4])])
+
+
 def statistics(task, batch, info):
     td = info["touchdown"]
     fp = task.feet(batch["next_s"])
@@ -152,6 +187,7 @@ def statistics(task, batch, info):
         goals=int(info["goal"].sum()),
         outside=int(info["outside"].sum()),
         gait_agreement=info["sync"].mean().item(),
+        **wheel_statistics(batch),
         forward_mps=batch["next_s"][2][..., 0].mean().item(),
         **precision,
         **gait,
@@ -188,6 +224,8 @@ def options():
     p.add_argument("--out", type=Path, default=Path("runs"))
     p.add_argument("--resume", type=Path)
     p.add_argument("--start-line-only", action="store_true")
+    from t1.warmup import Warmup
+    Warmup.add_options(p)
     args = p.parse_args()
     if min(args.num_envs, args.iters, args.rollout, args.save_every, args.horizon, args.hidden) < 1:
         p.error("counts and intervals must be positive")
@@ -204,6 +242,7 @@ def load(path):
 
 
 def main():
+    from t1.warmup import TrainingPhases, Warmup
     args = options()
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable. Select a GPU runtime.")
@@ -211,6 +250,8 @@ def main():
     torch.manual_seed(args.seed)
     args.out.mkdir(parents=True, exist_ok=True)
     ck = load(args.resume) if args.resume else None
+    warmup = Warmup.resolve(args, ck)
+    phases = TrainingPhases(warmup)
     if (args.out / "latest.pt").exists() and not ck:
         # Preserve the last checkpoint and log from a prior independent run.
         archive = args.out / f"previous-{time.time_ns()}"
@@ -242,21 +283,25 @@ def main():
     digest = source_hash()
     for it in range(start + 1, start + args.iters + 1):
         begin = time.monotonic()
+        switch = it == warmup.wm_only_iters + 1 and it > start + 1
+        if switch:
+            env.reset()
+        prefill = phases.begin(agent, it, reset=switch)
         rows, infos = [], []
-        for _ in range(args.rollout):
+        for _ in range(args.rollout + prefill):
             a = agent.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining, noise_std=args.noise)
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)
         batch = stack(rows)
         metrics = statistics(task, batch, stack(infos))
-        losses = agent.update(batch)
-        if not all(math.isfinite(v) for v in losses.values()):
+        losses = phases.update(agent, batch)
+        if not all(math.isfinite(v) for v in losses.values() if isinstance(v, (int, float))):
             raise FloatingPointError(f"nonfinite training metrics: {losses}")
         record = dict(
             iteration=it,
             elapsed_s=round(time.monotonic() - begin, 3),
-            steps=args.rollout * args.num_envs,
+            steps=len(rows) * args.num_envs,
             source=digest,
             **metrics,
             **losses,
@@ -271,7 +316,7 @@ def main():
                 dict(
                     format="qyro_t1_tgi_v1",
                     task=cfg,
-                    learner=agent.state_dict(),
+                    learner=agent.state_dict(), warmup=asdict(warmup),
                     hidden=args.hidden,
                     iteration=it,
                     wheel_kd=args.wheel_kd,

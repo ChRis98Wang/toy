@@ -77,7 +77,7 @@ class TestTask(unittest.TestCase):
             self.assertTrue(
                 any(not torch.equal(x, y) for x, y in zip(before[name], model.parameters())), name
             )
-        self.assertEqual(self.task.wm_dim, 122)
+        self.assertEqual(self.task.wm_dim, 246)
         self.assertEqual(self.task.joint_mask.shape, (13, 14))
         self.assertEqual(int(self.task.joint_mask[:, [9, 13]].sum()), 2)
         self.assertEqual(b["forces"].shape, (40, 4, 13, 3))

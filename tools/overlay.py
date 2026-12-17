@@ -134,8 +134,13 @@ def scene_layers(scene, frame, layers):
                 link(scene, G.mjGEOM_CYLINDER, center - axis, center + axis, RAD[j] + 0.002, color)
             else:
                 shape(scene, G.mjGEOM_SPHERE, (RAD[j] + 0.002,) * 3, center, color)
-            point = frame.point[j]
-            shape(scene, G.mjGEOM_SPHERE, (0.010 if focus else 0.0055,) * 3, point, LIME)
+            points = [frame.point[j]]
+            if j in (2, 3):
+                mask = frame.wheel_gap[j - 2] <= .025
+                mask[0] = True
+                points = frame.wheel_point[j - 2, mask]
+            for point in points:
+                shape(scene, G.mjGEOM_SPHERE, (0.010 if focus else 0.0055,) * 3, point, LIME)
             if focus:
                 end = center + [0, 0, RAD[j] + 0.064]
                 link(scene, G.mjGEOM_LINE, center, end, 2.0, LIME)
@@ -150,13 +155,17 @@ def scene_layers(scene, frame, layers):
             ):
                 if forces is None:
                     continue
-                vector = forces[j]
-                norm = np.linalg.norm(vector)
-                if not np.isfinite(norm) or norm < 0.5:
-                    continue
-                origin = origins[j] + [0, sign * 0.009, 0.005]
-                end = origin + vector * min(layers.scale, 0.45 / norm)
-                link(scene, G.mjGEOM_ARROW, origin, end, 0.008 if focus else 0.005, color)
+                if j in (2, 3) and forces is frame.predicted:
+                    patches = zip(frame.wheel_force[j - 2], frame.wheel_point[j - 2])
+                else:
+                    patches = [(forces[j], origins[j])]
+                for vector, point in patches:
+                    norm = np.linalg.norm(vector)
+                    if not np.isfinite(norm) or norm < 0.5:
+                        continue
+                    origin = point + [0, sign * 0.009, 0.005]
+                    end = origin + vector * min(layers.scale, 0.45 / norm)
+                    link(scene, G.mjGEOM_ARROW, origin, end, 0.008 if focus else 0.005, color)
 
 
 class Layers:
@@ -282,7 +291,8 @@ def physics_panel(f, layers):
         side = f.scan.shape[-1]
         cell = min(12, 65 // side)
         pitch = np.linalg.norm(f.xyz[0, 1, :2] - f.xyz[0, 0, :2]) * 100
-        label(d, (14, 346), f"FPM  /  {side}x{side}  /  {pitch:.3g} cm pitch", PINK, 15, True)
+        source = "FPM" if f.fpm_active else "Fixed"
+        label(d, (14, 346), f"{source}  /  {side}x{side}  /  {pitch:.3g} cm pitch", PINK, 15, True)
         for leg, pts in enumerate(f.xyz):
             x = 18 + 82 * leg
             label(d, (x + 17, 369), LEGS[leg], INK, 13, True)

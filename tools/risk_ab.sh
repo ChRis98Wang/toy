@@ -21,7 +21,7 @@ for mode in "${modes[@]}"; do
   echo "Training $mode"
   "$py" -m tools.strict train "${common[@]}" --toys 16 --seed 7 --start-line-only \
     --num-envs 16 --rollout 40 --iters "$iters" --reward-profile trot-clearance \
-    --toy-risk "$mode" --out "$out/$mode" >"$out/$mode.log" 2>&1
+    --wm-only-iters 0 --fpm-bootstrap 0 --toy-risk "$mode" --out "$out/$mode" >"$out/$mode.log" 2>&1
   checkpoints+=("$out/$mode/latest.pt")
 done
 echo "Comparing all policies on paired phases"

@@ -7,7 +7,7 @@ import torch
 import warp as wp
 
 from t1 import robot
-from t1.eth.rotations import quat_to_mat
+from t1.eth.rotations import quat_to_mat, yaw_mat
 from tools.probes import BODIES
 
 
@@ -237,6 +237,12 @@ class EvalPhysics:
         for buffer, i in ((self.controls, lane), (pair, lane % 2)):
             data.update({k: v[:steps, i].cpu().numpy() for k, v in buffer.items()})
         rotation = quat_to_mat(frames["base_quat_wxyz"][:end, lane]).cpu().numpy()
+        fpm_active = "fpm_offset_local_m" in pair
+        if "actor_foothold_xy_m" in pair and not fpm_active:
+            d = self.env.cfg.decimation
+            heading = yaw_mat(torch.from_numpy(rotation[::d]))[:, :2, :2].numpy()
+            rel = data["foot_pos_world_m"][..., :2] - data["root_pos_world_m"][::d, None, :2]
+            data["fpm_offset_local_m"] = data["actor_foothold_xy_m"].reshape(steps, 4, 2) - rel @ heading
         rpy = np.stack(
             (
                 np.arctan2(rotation[:, 2, 1], rotation[:, 2, 2]),
@@ -286,6 +292,7 @@ class EvalPhysics:
                 **data,
                 schema_version=4,
                 waypoint_command_fields=("x_heading_m", "y_heading_m", "sin_yaw_error", "cos_yaw_error", "remaining_s"),
+                fpm_active=fpm_active,
                 policy_obs_present="actor_proprio" in pair,
                 reward_profile=self.legs.task.reward_profile,
                 control_t=times[::self.env.cfg.decimation],

@@ -79,6 +79,8 @@ def evaluate_seed(args, ck, seed):
         legs = env.action_manager.get_term("legs")
         agent = Learner(legs.task, args.device, ck["hidden"])
         agent.load_state_dict(ck["learner"])
+        if not getattr(agent, "wheel_wm_available", True):
+            raise ValueError("WM calibration requires a wheel_wm_version=1 checkpoint")
         for model in agent.models.values():
             model.eval()
         env.reset()

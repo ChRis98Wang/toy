@@ -1,11 +1,13 @@
 """mjlab train/play interface for TGI and the optional toy collision model."""
 
+from dataclasses import asdict
 import json
 from pathlib import Path
 import time
 
 import torch
 
+from t1.warmup import TrainingPhases, Warmup
 from t1.domain import pack_checkpoint, write_manifest
 
 
@@ -45,6 +47,7 @@ class TgiRunner:
         self.legs = env.unwrapped.action_manager.get_term("legs")
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
+        self.warmup = Warmup(**self.cfg.get("warmup", {}))
         self.iteration = 0
         self._pending_resume = None
         if torch.device(device).type != self.agent.device.type:
@@ -75,6 +78,7 @@ class TgiRunner:
         self.agent.load_state_dict(ck["learner"])
         self._pending_resume = None
         self.iteration = ck["iteration"]
+        self.warmup = Warmup.resolve(None, ck)
         print(
             f"TGI iteration {self.iteration}, trained with {ck['task']['toys']} toys, "
             f"active course {self.legs.settings['toys']} toys"
@@ -98,18 +102,26 @@ class TgiRunner:
         term = self.legs
         if self._pending_resume is not None:
             check_toy_risk(self.agent.toy_risk_mode, term.task.reward_profile, term.cfg.limit_n, self._pending_resume)
+        if not self.agent.wheel_wm_available:
+            raise ValueError("Legacy WM is inference-only. Transfer with tools.strict_timed --init-from.")
+        phases = TrainingPhases(self.warmup)
         self.out.mkdir(parents=True, exist_ok=True)
         self.env.reset()
         write_manifest(self.out, self.env.unwrapped, term.cfg.dr_profile, term.settings["seed"], term.settings["toys"])
         digest = source_hash()
         device = self.agent.device
         for index in range(num_learning_iterations):
-            term.task.schedule = TrainingSchedule.for_update(self.iteration + 1)
+            next_it = self.iteration + 1
+            reset = self.iteration == self.warmup.wm_only_iters and index > 0
+            if reset:
+                self.env.reset()
+            prefill = phases.begin(self.agent, next_it, reset=reset)
+            term.task.schedule = TrainingSchedule.for_update(max(1, self.warmup.policy_iteration(next_it)))
             begin = time.monotonic()
             rows, infos = [], []
-            for _ in range(self.cfg["num_steps_per_env"]):
+            for _ in range(self.cfg["num_steps_per_env"] + prefill):
                 action = self.agent.act(
-                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=0.075,
+                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=.10 if phases.warming else .075,
                 )
                 self.env.step(action)
                 rows.append(term.transition)
@@ -123,7 +135,7 @@ class TgiRunner:
                     toy_terminations=int(info["toy_termination"].sum()),
                     max_toy_force_n=float(info["peak_toy_force_n"].max()),
                 )
-            losses = self.agent.update(batch)
+            losses = phases.update(self.agent, batch)
             self.iteration += 1
             record = dict(
                 iteration=self.iteration,
@@ -151,7 +163,7 @@ class TgiRunner:
                         format="qyro_t1_tgi_v1",
                         task=term.settings,
                         toy_limit_n=term.cfg.limit_n,
-                        learner=self.agent.state_dict(),
+                        learner=self.agent.state_dict(), warmup=asdict(self.warmup),
                         hidden=1024,
                         iteration=self.iteration,
                         wheel_kd=term.kd,
