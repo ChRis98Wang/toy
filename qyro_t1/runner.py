@@ -1,6 +1,7 @@
 """mjlab train/play interface for the four-network TGI learner."""
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 import time
 
@@ -8,6 +9,7 @@ import torch
 
 from t1.domain import pack_checkpoint, write_manifest
 from t1.gait import gait_key
+from t1.warmup import TrainingPhases, Warmup
 
 
 class TgiRunner:
@@ -21,6 +23,7 @@ class TgiRunner:
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
         self.iteration = 0
+        self.warmup = Warmup(**self.cfg.get("warmup", {}))
         if torch.device(device).type != self.agent.device.type:
             raise ValueError("Runner and simulation must share a device")
 
@@ -37,6 +40,7 @@ class TgiRunner:
         if gait_key(ck["task"]) != gait_key(self.legs.settings):
             raise ValueError("Incompatible checkpoint gait settings")
         self.agent.load_state_dict(ck["learner"])
+        self.warmup = Warmup(**ck["warmup"]) if "warmup" in ck else Warmup(0, 0, 0)
         self.iteration = ck["iteration"]
         print(
             f"TGI iteration {self.iteration}, trained with {ck['task']['toys']} toys, "
@@ -58,6 +62,9 @@ class TgiRunner:
 
         if self.out is None:
             raise ValueError("Training requires a log directory")
+        if not self.agent.wm_available:
+            raise ValueError("A single-contact archive requires tools.strict_timed --init-from")
+        phases = TrainingPhases(self.warmup)
         self.out.mkdir(parents=True, exist_ok=True)
         self.env.reset()
         term = self.legs
@@ -65,12 +72,16 @@ class TgiRunner:
         digest = source_hash()
         device = self.agent.device
         for index in range(num_learning_iterations):
-            term.task.schedule = TrainingSchedule.for_update(self.iteration + 1)
+            switch = self.iteration == self.warmup.wm_only_iters and index > 0
+            if switch:
+                self.env.reset()
+            prefill = phases.begin(self.agent, self.iteration + 1, reset=switch)
+            term.task.schedule = TrainingSchedule.for_update(max(1, self.warmup.policy_iteration(self.iteration + 1)))
             begin = time.monotonic()
             rows, infos = [], []
-            for _ in range(self.cfg["num_steps_per_env"]):
+            for _ in range(self.cfg["num_steps_per_env"] + prefill):
                 action = self.agent.act(
-                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=0.075,
+                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=.10 if phases.warming else .075,
                 )
                 self.env.step(action)
                 rows.append(term.transition)
@@ -84,7 +95,7 @@ class TgiRunner:
                     toy_terminations=int(info["toy_termination"].sum()),
                     max_toy_force_n=float(info["peak_toy_force_n"].max()),
                 )
-            losses = self.agent.update(batch)
+            losses = phases.update(self.agent, batch)
             self.iteration += 1
             record = dict(
                 iteration=self.iteration,
@@ -112,7 +123,7 @@ class TgiRunner:
                         format="qyro_t1_tgi_v1",
                         task=term.settings,
                         toy_limit_n=term.cfg.limit_n,
-                        learner=self.agent.state_dict(),
+                        learner=self.agent.state_dict(), warmup=asdict(self.warmup),
                         hidden=1024,
                         iteration=self.iteration,
                         wheel_kd=term.kd,

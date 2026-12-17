@@ -17,7 +17,8 @@ from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manif
 from t1.gait import GAITS
 from t1.foot_scan import FOOT_SCAN_DIM
 from t1.gait_cost import TrainingSchedule
-from t1.learner import PROPRIO_DIM, Learner
+from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION, Learner
+from t1.warmup import TrainingPhases, Warmup
 from t1.task import DEFAULT_REWARD, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
 from t1.world_reference import CONTRACT
@@ -48,8 +49,13 @@ def init_from(agent, legs, ck):
         or state["policy"]["extra_norm.mean"].numel() != FOOT_SCAN_DIM + 16
     ):
         raise ValueError("--init-from requires a 396D policy with matching gait and damping")
-    for key in ("policy", "wm", "fpm"):
+    version = state.get("wheel_wm_version")
+    if version not in (None, WHEEL_WM_VERSION):
+        raise ValueError("--init-from requires a compatible wheel model")
+    keys = ("policy", "fpm") if version is None else ("policy", "wm", "fpm")
+    for key in keys:
         agent.models[key].load_state_dict(state[key])
+    return version == WHEEL_WM_VERSION
 
 
 def train(args, pub, ck, deadline):
@@ -65,16 +71,21 @@ def train(args, pub, ck, deadline):
     iteration = ck["iteration"] if ck else 0
     if ck and (
         ck.get("runner") != runner
+        or ck["learner"].get("wheel_wm_version") != WHEEL_WM_VERSION
         or ck.get("source") != source
         or ck.get("toy_limit_n") != args.limit_n
         or ck.get("budget_s") != args.budget
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("Only a matching strict curriculum can be continued")
+    warmup = Warmup.resolve(args, ck)
+    phases = TrainingPhases(warmup)
+    warmup_s = ck["record"]["warmup_s"] if ck else 0.
     success = StrictCourse.restore(ck, args.success_episodes, args.num_envs, args.strict_course)
     initial = load(args.init_from) if args.init_from else None
     check_checkpoint(initial, args.dr_profile)
     init_iteration = initial["iteration"] if initial else (ck or {}).get("init_iteration")
+    init_wm_transferred = (ck or {}).get("init_wm_transferred", False)
     begin = time.monotonic()
     publish_at = begin
     env = agent = current = None
@@ -85,7 +96,14 @@ def train(args, pub, ck, deadline):
             break
         stage = success.stage()
         name, toys, seed = stage
-        if stage != current:
+        next_it = iteration + 1
+        warming = next_it <= warmup.wm_only_iters
+        policy_it = warmup.policy_iteration(next_it)
+        # A fresh environment prevents partially completed mixed-start episodes
+        # and their auto-reset state from entering the first scored layout.
+        scene = (stage, warming)
+        reset = scene != current
+        if reset:
             if env is not None:
                 env.close()
                 env = legs = None
@@ -99,7 +117,7 @@ def train(args, pub, ck, deadline):
             if agent is None:
                 agent = Learner(legs.task, device)
                 if initial:
-                    init_from(agent, legs, initial)
+                    init_wm_transferred = init_from(agent, legs, initial)
                     initial = None
                 if ck:
                     agent.load_state_dict(ck["learner"])
@@ -111,31 +129,39 @@ def train(args, pub, ck, deadline):
             legs.agent = agent
             env.reset()
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
-            current = stage
+            current = scene
+        prefill = phases.begin(agent, next_it, reset=reset)
         # Re-apply on every update, including the first after rebuilding a layout.
-        schedule = TrainingSchedule.for_update(iteration + 1)
+        schedule = TrainingSchedule.for_update(max(1, policy_it))
         legs.task.schedule = schedule
-        actor_lr = success.actor_lr()
+        actor_lr = 0. if warming else success.actor_lr()
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
-        for _ in range(args.rollout):
+        for _ in range(args.rollout + prefill):
             state = legs.state()
             action = agent.act(state, legs.prev, legs.phase, legs.held,
-                               remaining=legs.remaining, noise_std=.05)
+                               remaining=legs.remaining, noise_std=.10 if warming else .05)
             env.step(action)
             rows.append(legs.transition)
             infos.append(legs.info)
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
-        metrics.update(success.observe(batch, info, allow_demote=schedule.allow_demote))
-        losses = agent.update(batch)
+        if warming:
+            metrics.update(warmup_episodes=int(batch["done"].sum()), strict_decision="warmup")
+        else:
+            metrics.update(success.observe(batch, info, allow_demote=schedule.allow_demote))
+        losses = phases.update(agent, batch)
         iteration += 1
         now = time.monotonic()
+        run_s = base + now - begin
+        if warming:
+            warmup_s = run_s
         record = dict(
             iteration=iteration,
             init_iteration=init_iteration,
-            steps=args.num_envs * args.rollout,
+            init_wm_transferred=init_wm_transferred,
+            steps=args.num_envs * len(rows),
             stage=name,
             toys=toys,
             seed=seed,
@@ -143,7 +169,7 @@ def train(args, pub, ck, deadline):
             source=source,
             runner=runner,
             elapsed_s=round(now - start, 3),
-            run_s=round(base + now - begin, 3),
+            run_s=round(run_s, 3), warmup_s=round(warmup_s, 3), policy_s=round(run_s - warmup_s, 3),
             action_contract=CONTRACT,
             dr_profile=args.dr_profile,
             gait=gait,
@@ -158,7 +184,9 @@ def train(args, pub, ck, deadline):
         with (args.out / "metrics.jsonl").open("a") as f:
             f.write(line + "\n")
         final = now + max(1.0, now - start) >= deadline or record["run_s"] >= args.budget
-        if final or now >= publish_at:
+        boundary = iteration in (warmup.wm_only_iters, warmup.wm_only_iters + 1,
+                                 warmup.fpm_bootstrap, warmup.fpm_bootstrap + 1)
+        if final or boundary or now >= publish_at:
             save(
                 args.out,
                 dict(
@@ -172,7 +200,8 @@ def train(args, pub, ck, deadline):
                     init_iteration=init_iteration,
                     wheel_kd=legs.kd,
                     rng=torch.get_rng_state(),
-                    budget_s=args.budget,
+                    budget_s=args.budget, warmup=asdict(warmup),
+                    init_wm_transferred=init_wm_transferred,
                     strict_course=asdict(success),
                     cuda_rng=torch.cuda.get_rng_state(device)
                     if device.startswith("cuda")
@@ -185,7 +214,7 @@ def train(args, pub, ck, deadline):
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
-        elif metrics.get("strict_decision", "collect") != "collect":
+        elif not warming and metrics.get("strict_decision", "collect") != "collect":
             print(line, flush=True)
         if final:
             env.close()
@@ -203,7 +232,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", type=Path)
-    source.add_argument("--init-from", type=Path, help="Start a fresh course with matching actor, WM and FPM")
+    source.add_argument("--init-from", type=Path, help="Start a fresh course with matching actor, FPM and compatible wheel WM")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-envs", type=int, default=64)
@@ -217,6 +246,7 @@ def main():
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--gait", choices=GAITS, help="Default to the checkpoint gait, otherwise trot")
     parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD, TROT_CLEARANCE), default=DEFAULT_REWARD)
+    Warmup.add_options(parser)
     add_option(parser)
     args = parser.parse_args()
     if args.resume is None and args.strict_course is None:

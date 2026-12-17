@@ -33,7 +33,7 @@ nvidia-smi
 bash tools/local.sh test
 ```
 
-先用固定的 16 玩具、相同起点和相同样本数验证训练与评估。旧版和新版的输出各用新目录。一轮只验证入口。
+先用固定的 16 玩具、相同起点和相同样本数验证训练与评估。旧版和新版的输出各用新目录。一轮只验证预热入口，不能用于比较奖励效果。
 
 ```bash
 RUN="runs/trot-ab-$(date +%Y%m%d-%H%M%S)"
@@ -44,6 +44,20 @@ for PROFILE in stable-progress trot-clearance; do
     --iters 1 --out "$RUN/$PROFILE"
 done
 ```
+
+## 模型预热与轮端接触
+
+默认沿用 [TGI ANYmal 的训练时序](https://github.com/leggedrobotics/terrain-grounded-imagination/blob/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal/src/tgi_anymal/training/trainer.py)，保留本分支的世界坐标 IK、策略残差、四足 9×9 高程和首碰终止课程。
+
+| 全局轮次 | `training_phase` | WM / FPM 每轮最多更新次数 | 策略、价值与课程 |
+| --- | --- | --- | --- |
+| 1–300 | `model_warmup` | 8 / 8 | 冻结 Actor、Critic 及其归一化，`bptt_steps=0`，`strict_decision=warmup` |
+| 301–1500 | `fixed_scan` | 1 / 8 | 重置场景后开始更新，按 `policy_iteration` 计算奖励和降级保护，扫描中心仍固定在航向坐标系下 |
+| 1501 起 | `learned_scan` | 1 / 1 | 实采和想象同时改用 FPM 预测中心，`fpm_active=true` |
+
+首次预热额外采集 64 步，默认首轮每环境共 104 步。前 1500 轮保留同一布局最近 200 步。仅前 300 轮要求缓存超过 100 步才训练 FPM，此后新布局只要有有效标签即可更新。为避免第 1501 轮切换时放大坐标变化，固定扫描中心分量的归一化标准差下限为 5 cm。每轮用真实触地数据重算标签，忽略无效足。换布局和恢复存档都会清空短缓存，预热中恢复会重新预采，轮次沿用存档。用 `wm_updates`、`fpm_updates` 和 `fpm_label_share` 核对实际训练。计时预算包含预热时间，`policy_s` 单独记录策略训练时长。
+
+每个后轮使用半径 7 cm、宽 3 cm 的有限圆柱，每个轮子独立计算地面支撑，以及玩具作用于轮子底部、顶部、前侧、后侧的四组接触。轮端可同时受地面支撑和障碍侧向力。各点根据滑移和摩擦上限计算切向力，共同决定被动轮轴的转速和力矩。监督信号来自每个控制步的 5 个 4 ms 物理子步，力与轮轴力矩取均值，首碰判断仍按单个子步的 0.5 N 阈值。每扇区只能表示一个等效接触点。可运行 `.venv/bin/python -m tools.wheel_probe --device cpu` 检查独立布局上的轮速、轮矩和碰撞力误差。
 
 ## 手动启动成功率课程
 
@@ -60,6 +74,8 @@ OUT="runs/trot-clearance-$(date +%Y%m%d-%H%M%S)"
   --reward-profile trot-clearance --strict-course progressive --dr-profile off --limit-n 0.5 \
   --num-envs 512 --rollout 40 --seconds "$BUDGET" --budget "$BUDGET" --out "$OUT"
 ```
+
+可用 `--wm-only-iters`、`--fpm-bootstrap`、`--warmup-steps`、`--warmup-wm-batches` 和 `--warmup-fpm-steps` 设置预热参数。同版续训继承这些参数。
 
 分段运行时，`--seconds` 填本段时长，`--budget` 保持原总预算。续训用同版 `--resume "$OUT/latest.pt"`，另设全新输出目录。升级依据训练布局上的成功率。泛化能力需另用留出布局评估。
 

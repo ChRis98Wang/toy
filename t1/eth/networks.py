@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from ..wheel_dynamics import solve_wheels, substitute_spins
 from .rotations import mat_to_6d, so3_exp, so3_log, yaw_mat
 
 
@@ -81,11 +82,15 @@ class ImpulseWorldModel(nn.Module):
         self.in_dim = self.dyn_dim + terrain_dim + 2 * NUM_ACTIONS + 2
         self.nb, n_joints = joint_mask.shape
         self.nq = 6 + n_joints
-        output_dim = self.dyn_dim + 4 * self.nb + self.dyn_dim * self.nq
+        # The two rear heads now describe floor contact. Each of the eight
+        # object slots adds a 4-value head plus an interval impact logit.
+        output_dim = self.dyn_dim + 4 * self.nb + self.dyn_dim * self.nq + 8 * 5
         self.net = mlp(self.in_dim, hidden, output_dim, act=nn.SiLU, layer_norm=True)
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
-        self.register_buffer("jmask", joint_mask.float())
+        # Internal order: front feet, nine other bodies, then two sets of five.
+        wheel_mask = joint_mask[2:4].repeat_interleave(5, dim=0)
+        self.register_buffer("jmask", torch.cat((joint_mask[:2], joint_mask[4:], wheel_mask)).float())
         self.in_norm = RunningNorm(self.in_dim)
         self.out_norm = RunningNorm(self.dyn_dim, eps=1e-4)
 
@@ -109,16 +114,26 @@ class ImpulseWorldModel(nn.Module):
             q1 - q, qd1 - qd,
         ), dim=-1)
 
-    def step_full(self, S, terrain, action, previous_action, phase, geo):
+    def step_full(self, S, terrain, action, previous_action, phase, geo, return_wheels=False):
         """Return the successor state, foot logits, world forces and per-body load probabilities."""
         p, R, v, w, q, qd = S
         y = self.net(self.in_norm(self.inputs(S, terrain, action, previous_action, phase)))
-        free, contact, mapping = y.split((self.dyn_dim, 4 * self.nb, self.dyn_dim * self.nq), dim=-1)
+        free, contact, mapping, objects = y.split(
+            (self.dyn_dim, 4 * self.nb, self.dyn_dim * self.nq, 40), dim=-1
+        )
         contact = contact.unflatten(-1, (self.nb, 4))
+        objects = objects.unflatten(-1, (2, 4, 5))
+        wheel_params = torch.cat((contact[..., 2:4, None, :], objects[..., :4]), -2)
+        wheel = solve_wheels(geo["wheel"], wheel_params, objects[..., 4], .020, self.F0)
         mapping = mapping.unflatten(-1, (self.dyn_dim, self.nq))
         H = yaw_mat(R)
 
-        phi, normal, point = geo["phi"], geo["n"], geo["x"]
+        def nonwheel(t):
+            return torch.cat((t[..., :2, :], t[..., 4:, :]), -2)
+
+        contact = nonwheel(contact)
+        phi = torch.cat((geo["phi"][..., :2], geo["phi"][..., 4:]), -1)
+        normal, point = nonwheel(geo["n"]), nonwheel(geo["x"])
         gate = torch.sigmoid((self.GATE_EPS - phi) / self.GATE_TAU)
         load = gate * contact[..., 0].sigmoid()
         magnitude = load * nn.functional.softplus(contact[..., 1]) * self.F0
@@ -127,6 +142,14 @@ class ImpulseWorldModel(nn.Module):
         tangent = direction - (direction * normal).sum(-1, keepdim=True) * normal
         norm = (tangent.square().sum(-1, keepdim=True) + 1e-8).sqrt()
         force = magnitude.unsqueeze(-1) * (normal + self.MU * norm.tanh() * tangent / norm)
+
+        # Preserve individual lever arms until after J^T F. Opposing forces
+        # at different points may cancel in translation but still apply torque.
+        body_force = torch.cat((force[..., :2, :], wheel["force"].sum(-2), force[..., 2:, :]), -2)
+        support = 1. - (1. - wheel["load"][..., :2]).prod(-1)
+        body_load = torch.cat((load[..., :2], support, load[..., 2:]), -1)
+        point = torch.cat((point, geo["wheel"]["point"].flatten(-3, -2)), -2)
+        force = torch.cat((force, wheel["force"].flatten(-3, -2)), -2)
 
         # Generalized force J(s)^T F, in the base frame for the floating-base coordinates.
         force_w = force.sum(-2)
@@ -148,8 +171,13 @@ class ImpulseWorldModel(nn.Module):
         R1 = R @ so3_exp(dth)
         v1 = v + (R @ dv.unsqueeze(-1)).squeeze(-1)
         w1 = w + (R @ dw.unsqueeze(-1)).squeeze(-1)
-        logits = torch.logit(load[..., :NUM_FEET].clamp(1e-5, 1.0 - 1e-5))
-        return (p1, R1, v1, w1, q + dq, qd + dqd), logits, force, load
+        # The passive spin is integrated by the contact module.
+        # Mapping handles base and leg coupling without adding the axle torque twice.
+        q1 = substitute_spins(q + dq, q[..., (9, 13)] + wheel["angle"])
+        qd1 = substitute_spins(qd + dqd, wheel["speed"])
+        logits = torch.logit(body_load[..., :NUM_FEET].clamp(1e-5, 1.0 - 1e-5))
+        result = (p1, R1, v1, w1, q1, qd1), logits, body_force, body_load
+        return (*result, wheel) if return_wheels else result
 
 
 class Policy(nn.Module):

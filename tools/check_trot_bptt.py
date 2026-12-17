@@ -5,10 +5,12 @@ load-weighted landing cost to earlier actions. This is a sensitivity probe only.
 """
 import argparse
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
+from t1.eth.returns import event_return
 from t1.eth.rotations import quat_to_mat
 from t1.learner import Learner
 from t1.task import Task
@@ -46,20 +48,22 @@ def probe(ck, trace):
         batch = dict(s=state, prev_action=tensor('action_previous'), phase=tensor('control_phase'),
                      contact=tensor('contact_before'), done=torch.zeros(1, agent.policy_batch, dtype=torch.bool))
 
-    costs, events, dones, acts = [], [], [], []
+    costs, acts = [], []
     original = task.reward
 
     def read_reward(*args, **kwargs):
         ret = original(*args, **kwargs)
         costs.append(ret[-1]['landing_toy_cost'])
-        events.append(ret[2])
-        dones.append(ret[1])
         return ret
 
     task.reward = read_reward
     hook = agent.policy.register_forward_hook(lambda module, inputs, out: acts.append(out))
     try:
-        loss = agent._imagine(batch)[0]
+        # The learner adds rolling-wheel impacts after computing task rewards.
+        # Read the masks actually applied to the objective, including these cuts.
+        with patch("t1.learner.event_return", wraps=event_return) as objective:
+            loss = agent._imagine(batch)[0]
+            d, e = objective.call_args.args[1:3]
     finally:
         task.reward = original
         hook.remove()
@@ -67,7 +71,6 @@ def probe(ck, trace):
     assert len(costs) == len(acts) == 32
     # Obtain the true derivatives of the full loss, including its own event cuts.
     coeff = torch.stack(torch.autograd.grad(loss, costs, retain_graph=True))
-    d, e = map(torch.stack, (dones, events))
     alive = torch.cat((torch.ones(1, n), (~(d | e))[:-1].float().cumprod(0)))
     expected = (agent.gamma**torch.arange(32))[:, None] * alive / n
     torch.testing.assert_close(coeff, expected)

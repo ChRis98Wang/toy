@@ -4,7 +4,7 @@
 
 ## TGI 32 步训练
 
-新策略请用新目录从头训练。续训或迁移初始化要求匹配的 `learner.action_contract = world_ik_v1` 和 56 维本体与指令。旧 54 维版本只用于回放与评估。真实 rollout 默认 40 步，BPTT 固定 32 步，每批 2048 条想象轨迹，WM 监督窗口最多 8 步。
+新策略请用新目录从头训练。续训或迁移初始化要求匹配的 `learner.action_contract = world_ik_v1` 和 56 维本体与指令。旧 54 维版本只用于回放与评估。[模型预热](TROT_PROGRESS.md#模型预热与轮端接触)期间先更新 WM 和 FPM，第 301 轮开始更新策略，第 1501 轮使用 FPM 预测扫描中心。真实 rollout 默认 40 步，BPTT 固定 32 步，每批 2048 条想象轨迹，WM 监督窗口最多 8 步。
 
 新训练使用 396 维 Actor、453 维 Critic 和 56 维 FPM 输入。新策略和 FPM 使用[五维终点指令](README.md#世界坐标落足与五维终点指令)，包括航向系相对 XY、偏航误差的正弦和余弦、当前回合剩余秒数。改变评估步数也会改变倒计时，配对比较时保持 `--steps` 一致。
 
@@ -65,7 +65,7 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 
 ### 首碰终止课程如何升降级
 
-前 1000 轮结算的窗口可以晋级，低分不会累计或降级。第 1001 轮起恢复下述降级规则。查看 `strict_demote_guard` 和 `strict_demotion_reason`。
+预热后前 1000 次策略更新结算的窗口可以晋级，低分不会累计或降级。第 1001 次策略更新起恢复下述降级规则。查看 `strict_demote_guard` 和 `strict_demotion_reason`。
 
 `tools.strict_timed` 默认从 16 个玩具开始，保留混合起点和首次超限接触终止。仅统计从起跑线出发的回合。成功指在回合结束时到达终点且未发生超限碰撞。同一步过线和碰撞记失败。摔倒、出界、显式引导无解、未过线超时都计入分母。
 
@@ -90,7 +90,7 @@ mjlab 自带命令行也能直接训练。该入口固定使用 112 个玩具。
 
 参考动作和两种起步相位保持兼容。1.65 Hz 对角小跑和 60% 支撑占空比不变。接触奖励允许约 30 ms 的跟踪延迟，在支撑交接时平滑过渡，正落地奖励按落地时间窗衰减。持续不变的接触概率不会重复得分。玩具附近的摆腿目标在抬腿和下降时更高。用前足、前小腿、后轮下缘和后腿轮轴附近的采样球，在一步的中点与终点估计玩具间隙。该近似仅用于训练提示，落足目标按足底轮廓和 IK 可达性硬筛，碰撞仍逐个 4 ms 子步检查。
 
-同协议小样本对照可在 CPU 上执行。三组都从相同起点、初始化和布局开始，每组 16 × 40 × 16 个控制步。正式训练按实际预算设置。先检查空场两相位，再看 16 个玩具和更密集场地。
+同协议小样本流程检查可在 CPU 上执行。三组都从相同起点、初始化和布局开始。为在 16 轮内覆盖三个阶段，下例临时缩短预热时间。正式训练按实际预算设置。先检查空场两相位，再看 16 个玩具和更密集场地。
 
 ```bash
 set -e
@@ -98,7 +98,7 @@ OUT="runs/toy-ab-$(date +%Y%m%d-%H%M%S)"
 for profile in legacy launch-stability stable-progress; do
   .venv/bin/python -m tools.strict train --device cpu --seed 7 --toys 16 \
     --dr-profile off --limit-n 0.5 --start-line-only --num-envs 16 --rollout 40 \
-    --iters 16 --reward-profile "$profile" --out "$OUT/$profile"
+    --iters 16 --wm-only-iters 3 --fpm-bootstrap 10 --reward-profile "$profile" --out "$OUT/$profile"
 done
 
 weights=("$OUT/legacy/latest.pt" "$OUT/launch-stability/latest.pt" "$OUT/stable-progress/latest.pt")

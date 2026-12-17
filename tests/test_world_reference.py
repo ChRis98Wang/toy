@@ -33,7 +33,7 @@ def test_waypoint_yaw_clip_and_network_dimensions():
     assert agent.fpm.net[0].in_features == 56
     assert agent.policy.net[0].in_features == 56 + 4 * len(t.patch) + 16
     assert agent.critic.net[0].in_features == agent.policy.net[0].in_features + 57
-    assert agent.wm.in_dim == 188 and agent.wm.net[-1].out_features == 892
+    assert agent.wm.in_dim == 312 and agent.wm.net[-1].out_features == 932
 
 
 def test_locked_target_survives_base_motion_and_full_rotation():
