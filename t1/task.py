@@ -83,6 +83,8 @@ class Task:
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
         self.reward_profile = reward_profile
+        # Unscheduled evaluations retain the full objective.
+        self.schedule = gait_cost.TrainingSchedule()
         self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.toys = layout(seed, toys, dr_profile)
         self.toy_footprint = ToyFootprint(self.toys, device)
@@ -391,7 +393,7 @@ class Task:
             - 0.08 * (residual - previous).square().mean(-1)
             - 1.5 * p[..., 1].square()
             + 0.35 * R[..., 0, 0]
-            - proximity - approach
+            - proximity - self.schedule.approach * approach
             + survival
             + progress
         )
@@ -418,13 +420,13 @@ class Task:
             )
         if stable and self.gait.speed > 0:
             window_cost = contact_geometry.target_window_cost(self.gait, next_phase, plan, error)
-            reward = reward - window_cost
+            reward = reward - self.schedule.target * window_cost
             diagnostics["target_window_cost"] = window_cost
             local = (foot_xy - p[..., None, :2]) @ rot.transpose(-1, -2)
             spread = self.envelope.cost(local)
             timing = gait_cost.phase_cost(expected, c, fp[..., 2])
             coordination = gait_cost.coordination_cost(self.gait, expected, c)
-            reward = reward - spread - timing - coordination
+            reward = reward - self.schedule.gait * (spread + timing + coordination)
             diagnostics.update(spread_cost=spread, phase_cost=timing, coordination_cost=coordination)
         if self.reward_profile != "legacy":
             reward = reward + launch_stability_delta(S[0], p, R, w, motion)

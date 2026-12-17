@@ -17,6 +17,7 @@ from qyro_t1.episode_log import record_episodes
 from qyro_t1.registry import env_cfg, resolve_gait
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.gait import GAITS, gait_key
+from t1.gait_cost import TrainingSchedule
 from t1.learner import Learner
 from t1.task import DEFAULT_REWARD
 from t1.train import load, save, source_hash, stack, statistics
@@ -129,6 +130,9 @@ def train(args, pub, ck, deadline):
             env.reset()
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = stage
+        # Re-apply on every update, including the first after rebuilding a layout.
+        schedule = TrainingSchedule.for_update(iteration + 1)
+        legs.task.schedule = schedule
         if curriculum:
             legs.task.contact_cost_scale = penalty_scale(elapsed, args.budget)
             actor_lr = 3e-5 if elapsed < 0.55 * args.budget else 1e-5
@@ -157,12 +161,14 @@ def train(args, pub, ck, deadline):
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
             )
         else:
-            metrics.update(success.observe(batch, info))
+            metrics.update(success.observe(batch, info, allow_demote=schedule.allow_demote))
         losses = agent.update(batch)
         iteration += 1
         now = time.monotonic()
         if curriculum:
-            metrics.update(curriculum.finish_rollout(base + now - begin, args.block_seconds))
+            metrics.update(curriculum.finish_rollout(
+                base + now - begin, args.block_seconds, allow_demote=schedule.allow_demote,
+            ))
         record = dict(
             iteration=iteration,
             steps=args.num_envs * args.rollout,

@@ -28,6 +28,8 @@ bash tools/contact_course.sh 86400 /path/to/cat-smooth/latest.pt
 
 ## 如何升降级
 
+前 1000 轮正常评估和晋级，低到达率和高碰撞信号只记日志，不累计降级次数。第 1001 轮起恢复下述降级规则。查看 `block_demote_guard`、`block_demotion_reason` 与 `block_decision`。
+
 `tools/contact_course.sh` 和新开的 `tools.strict_timed --continue-on-contact` 默认用 `progressive`。从 16 件开始，每个布局至少运行 600 秒且完成至少 32 个回合。每个布局都从起跑线开始，起始相位随机取 0 或 0.5。**连续两个布局达标才升一级**。统计分母为所有已结束回合，包含跌倒、出界和超时。
 
 每个布局的到达率必须至少为 65%。单个回合同时满足到达、碰撞次数 ≤ 2、峰值力 ≤ 60 N，才计为轻碰达标，零碰撞到达也计入。早期允许先达到下表中的三项条件。达到原有 50% 轻碰标准的布局仍直接通过碰撞考核。
