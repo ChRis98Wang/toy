@@ -98,3 +98,40 @@ def test_strict_params_follow_level_and_saved_window():
         StrictCourse.restore({}, None, 8)
     with pytest.raises(ValueError):
         StrictCourse(window=0)
+
+
+def test_progressive_uses_intermediate_levels_and_same_strict_gates():
+    course = StrictCourse.restore(None, 20, 4, mode="progressive")
+    assert course.stage() == ("strict-16", 16, 2000)
+    for toys in (12, 8, 6, 4, 2, 2):
+        assert layout(course, 4)["strict_decision"] == "hold"
+        before = course.stage()[1]
+        result = layout(course, 4)
+        assert result["strict_course"] == "progressive"
+        assert result["strict_next_toys"] == toys
+        assert result["strict_decision"] == ("hold" if toys == before else "demote")
+    for toys in (4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 112):
+        assert layout(course, 13)["strict_decision"] == "hold"
+        assert layout(course, 13)["strict_decision"] == "promote"
+        assert course.stage()[1] == toys
+        assert course.actor_lr() == (1e-5 if toys == 112 else 3e-5)
+    layout(course, 13)
+    assert layout(course, 13)["strict_decision"] == "promote"
+    assert sorted(layout(course, 5)["strict_next_toys"] for _ in range(4)) == [96, 112, 112, 128]
+
+
+def test_saved_modes_cannot_be_silently_reindexed():
+    import pytest
+
+    course = StrictCourse(window=20, mode="progressive")
+    layout(course, 13)
+    ck = {"strict_course": asdict(course)}
+    restored = StrictCourse.restore(ck, None, 512)
+    assert restored.mode == "progressive" and restored.window == 20
+    assert layout(restored, 13)["strict_next_toys"] == 24
+    with pytest.raises(ValueError, match="strict-course"):
+        StrictCourse.restore(ck, None, 512, mode="classic")
+    old = {"strict_course": {"window": 20, "level": 2, "streak": 1}}
+    assert layout(StrictCourse.restore(old, None, 4), 13)["strict_next_toys"] == 32
+    with pytest.raises(ValueError, match="strict-course"):
+        StrictCourse.restore(old, None, 4, mode="progressive")

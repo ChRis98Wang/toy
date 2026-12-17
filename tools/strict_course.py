@@ -5,24 +5,37 @@ from dataclasses import dataclass
 import torch
 
 
-LEVELS = (4, 8, 16, 32, 64, 96, 112)
+LEVELS = {
+    "classic": (4, 8, 16, 32, 64, 96, 112),
+    "progressive": (2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 112),
+}
 MIXED = (96, 112, 128, 112)
 
 
 @dataclass
 class StrictCourse:
     window: int
-    level: int = LEVELS.index(16)
+    level: int | None = None
     layout: int = 0
     streak: int = 0
     completed: int = 0
     goals: int = 0
+    # Pre-mode snapshots numbered their levels using the classic schedule.
+    mode: str = "classic"
 
     def __post_init__(self):
-        if not (0 <= self.level <= len(LEVELS) and self.layout >= 0 and abs(self.streak) <= 1
+        if self.mode not in LEVELS:
+            raise ValueError("Unknown strict course")
+        if self.level is None:
+            self.level = self.levels.index(16)
+        if not (0 <= self.level <= len(self.levels) and self.layout >= 0 and abs(self.streak) <= 1
                 and 0 <= self.goals <= self.completed < self.window):
             raise ValueError("Invalid strict curriculum state")
         self._reset_lanes()
+
+    @property
+    def levels(self):
+        return LEVELS[self.mode]
 
     def _reset_lanes(self):
         # The simulator is rebuilt on resume. Only completed episodes are persisted.
@@ -30,25 +43,27 @@ class StrictCourse:
         self._active = 0
 
     @classmethod
-    def restore(cls, ck, window, num_envs):
+    def restore(cls, ck, window, num_envs, mode=None):
         if ck is None:
-            return cls(window if window is not None else max(128, 2 * num_envs))
+            return cls(window if window is not None else max(128, 2 * num_envs), mode=mode or "classic")
         if "strict_course" not in ck:
             raise ValueError("Start a fresh strict run for the success-based curriculum")
         course = cls(**ck["strict_course"])
+        if mode is not None and mode != course.mode:
+            raise ValueError("--strict-course must match the checkpoint")
         if window is not None and window != course.window:
             raise ValueError("--success-episodes must match the checkpoint")
         return course
 
     def stage(self):
-        if self.level == len(LEVELS):
+        if self.level == len(self.levels):
             toys = MIXED[self.layout % len(MIXED)]
         else:
-            toys = LEVELS[self.level]
+            toys = self.levels[self.level]
         return f"strict-{toys}", toys, 2000 + self.layout
 
     def actor_lr(self):
-        return 3e-5 if self.level < LEVELS.index(112) else 1e-5
+        return 3e-5 if self.level < self.levels.index(112) else 1e-5
 
     def _advance(self):
         if 100 * self.goals >= 65 * self.window:
@@ -59,7 +74,7 @@ class StrictCourse:
             self.streak = 0
         old = self.level
         if abs(self.streak) == 2:
-            self.level = min(len(LEVELS), max(0, old + self.streak // 2))
+            self.level = min(len(self.levels), max(0, old + self.streak // 2))
             self.streak = 0
         self.layout += 1
         self.completed = self.goals = 0
@@ -96,7 +111,7 @@ class StrictCourse:
             strict_window=self.window, strict_episodes=self.completed,
             strict_successes=self.goals, strict_pending=self._active,
             strict_success_rate=self.goals / self.completed if self.completed else None,
-            strict_level=self.level,
+            strict_course=self.mode, strict_level=self.level,
         )
         decision = self._advance() if self.completed == self.window else "collect"
         stats.update(strict_decision=decision, strict_streak=self.streak,

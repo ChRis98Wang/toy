@@ -47,13 +47,17 @@ done
 
 ## 手动启动成功率课程
 
-每轮 512 × 40 个样本，保留混合起点，按[起跑线回合的无碰撞到达率](START_HERE.md#首碰终止课程如何升降级)调整密度。人工确定总预算，单位为秒，最大 86400。日志应显示 `gait=trot` 与 `reward_profile=trot-clearance`。新实验从头启动，旧的 stable-progress 权重仅用于对照评估。等预算的奖励对照只需换成 `--reward-profile stable-progress` 并更换输出目录。
+每轮 512 × 40 个样本，保留混合起点，按[起跑线回合的无碰撞到达率](START_HERE.md#首碰终止课程如何升降级)调整密度。人工确定总预算，单位为秒，最大 86400。新训练从 16 件起步，低密度增加 2、6、12 件，高密度增加 24、48 件。成功率门槛和首碰终止条件保持不变。
+
+在本分支工作树执行 `bash tools/progress_timed.sh 预算秒数`，脚本每次新建输出目录并从头训练。日志应显示 `gait=trot`、`reward_profile=trot-clearance` 和 `strict_course=progressive`。可用环境变量 `DEVICE`、`NUM_ENVS` 改设备和并行环境数，或用 `STRICT_COURSE=classic` 对照原档位。
+
+下方为等价的手动命令。等预算的奖励对照只需换成 `--reward-profile stable-progress` 并更换输出目录。
 
 ```bash
 read -r -p '本次课程总预算（秒） ' BUDGET
 OUT="runs/trot-clearance-$(date +%Y%m%d-%H%M%S)"
 .venv/bin/python -m tools.strict_timed --device cuda:0 --gait trot \
-  --reward-profile trot-clearance --dr-profile off --limit-n 0.5 \
+  --reward-profile trot-clearance --strict-course progressive --dr-profile off --limit-n 0.5 \
   --num-envs 512 --rollout 40 --seconds "$BUDGET" --budget "$BUDGET" --out "$OUT"
 ```
 

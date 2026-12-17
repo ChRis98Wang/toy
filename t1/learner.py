@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import robot, world_reference
+from .foot_scan import scan_metrics
 from .sim import DT
 from .eth.foothold import FootholdPredictor, foothold_labels
 from .eth.networks import NUM_FEET, NUM_JOINTS, Critic, ImpulseWorldModel, Policy
@@ -317,6 +318,7 @@ class Learner:
         """Update from time-major real transitions whose successors precede simulator resets."""
         if not self.world_ik:
             raise ValueError("Old action contracts are evaluation-only. Start a fresh world IK run.")
+        scan = scan_metrics(self, training=True)
         if batch["done"].numel() == 0:
             raise ValueError("The learner requires at least one transition")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
@@ -332,7 +334,7 @@ class Learner:
             self.policy.obs_norm.update(obs)
             self.policy.extra_norm.update(self._scan(batch["s"], obs, batch.get("held"), phase=batch["phase"]))
         stats.update(self._update_policy_and_critic(batch))
-        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
+        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()), **scan)
 
     def state_dict(self):
         state = {name: model.state_dict() for name, model in self.models.items()}

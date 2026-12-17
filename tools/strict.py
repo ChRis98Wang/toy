@@ -22,10 +22,12 @@ from qyro_t1.registry import env_cfg, resolve_gait
 from t1 import robot
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.gait import GAITS
+from t1.foot_scan import scan_metrics
+from t1.gait_cost import local_feet, spans
 from t1.learner import Learner
 from t1.sim import DT
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES, TROT_CLEARANCE
-from t1.train import load
+from t1.train import GEOMETRY, gait_statistics, load, support_rates
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
 
@@ -114,10 +116,9 @@ def evaluate(args, seed, seed_index=0):
         precise_cm = torch.zeros_like(landings)
         overlaps = torch.zeros_like(landings)
         toy_landings = torch.zeros_like(landings)
-        # Count loaded legs from solver forces, independently of the commanded clock.
-        support_steps = landings.new_zeros((n, 5))
-        swing_samples = torch.zeros_like(landings)
-        unloaded = torch.zeros_like(landings)
+        geometry = legs.prev.new_empty(args.steps, n, 3)
+        scheduled = torch.empty(args.steps, n, 4, device=args.device, dtype=torch.bool)
+        loaded = torch.empty_like(scheduled)
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
@@ -147,14 +148,13 @@ def evaluate(args, seed, seed_index=0):
             # mjlab rounds durations up. E.g. (14 * 0.02) / 0.02 can exceed 14,
             # so close every remaining lane at the requested integer step count.
             stop = live.clone() if step == args.steps else live & (terminated | timeout)
+            feet = legs.task.feet(b["next_s"])
+            geometry[step - 1] = spans(local_feet(feet[..., :2], *b["next_s"][:2]))
             stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
-            loaded = b["next_contact"].bool()
-            support_steps.scatter_add_(1, loaded.sum(1, keepdim=True), live.long()[:, None])
-            swing = ~stance & live[:, None]
-            swing_samples += swing.sum(1)
-            unloaded += (swing & ~loaded).sum(1)
-            x = legs.task.feet(b["next_s"])[..., 0]
-            td = info["touchdown"] & (x >= 0.30) & (x <= 2.90)
+            scheduled[step - 1] = stance
+            loaded[step - 1] = b["next_contact"] >= .5
+            x = feet[..., 0]
+            td = live[:, None] & info["touchdown"] & (x >= 0.30) & (x <= 2.90)
             landings += td.sum(-1)
             safe = td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"]
             precise += (safe & (info["error"] <= 0.05)).sum(-1)
@@ -177,20 +177,20 @@ def evaluate(args, seed, seed_index=0):
                 event = physics.events.get(i, {})
                 row = dict(
                     **metadata,
+                    # Include this lane's terminal interval, never its auto-reset trajectory.
+                    **gait_statistics(geometry[:step, i], scheduled[:step, i], loaded[:step, i]),
                     seed=seed,
                     toys=args.toys,
                     limit_n=args.limit_n,
                     controller=labels[controller],
                     controller_index=controller,
                     controller_mode=mode,
+                    **(scan_metrics(agents[controller - 1]) if mode == "policy" else {}),
                     training_reward_profile=training_profiles[controller] if mode == "policy" else None,
                     reward_profile=legs.task.reward_profile,
                     gait=gait,
                     gait_hz=legs.task.gait.hz,
                     stance_duty=legs.task.gait.duty,
-                    support_steps=support_steps[i].tolist(),
-                    swing_samples=int(swing_samples[i]),
-                    swing_unloaded=int(unloaded[i]),
                     explicit_targets=mode in ("placement", "both"),
                     checkpoint_index=controller - 1 if mode == "policy" else None,
                     phase=0.5 * (i % 2),
@@ -250,6 +250,33 @@ def _first_contacts(group):
     )
 
 
+def _gait_summary(group):
+    """Weight support by valid samples and mean widths by actual control steps."""
+    if "clock_match_steps" not in group[0]:
+        # Old episode records did not track leg-specific denominators.
+        support = [sum(col) for col in zip(*(r.get("support_steps", []) for r in group))]
+        swings = sum(r.get("swing_samples", 0) for r in group)
+        return dict(
+            support_steps=support,
+            three_plus_rate=sum(support[3:]) / sum(support) if sum(support) else None,
+            swing_unloaded_rate=sum(r["swing_unloaded"] for r in group) / swings if swings else None,
+        )
+    totals = {}
+    for key in ("support_steps", "stance_samples_per_foot", "stance_loaded_steps_per_foot",
+                "swing_unloaded_steps_per_foot"):
+        totals[key] = [sum(col) for col in zip(*(r[key] for r in group))]
+    for key in ("clock_match_steps", "diagonal_steps", "diagonal_match_steps",
+                "handoff_steps", "handoff_under_three_steps"):
+        totals[key] = sum(r[key] for r in group)
+    totals.update(support_rates(totals))
+    # Do not average episode percentiles. P95 is available on each episode.
+    steps = sum(totals["support_steps"])
+    for name in GEOMETRY:
+        key = name + "_cm"
+        totals[key] = sum(r[key] * r["steps"] for r in group) / steps
+    return totals
+
+
 def _summary_groups(rows):
     # Names alone can coincide, e.g. two different runs' latest.pt at the same iteration.
     grouped = defaultdict(list)
@@ -265,8 +292,6 @@ def _summary_groups(rows):
             distances = [r["first_distance_m"] for r in group if r["first_distance_m"] is not None]
             landings = sum(r["field_landings"] for r in group)
             precise = sum(r["precise"] for r in group)
-            support = [sum(col) for col in zip(*(r.get("support_steps", []) for r in group))]
-            swings = sum(r.get("swing_samples", 0) for r in group)
             # Strict evaluation starts every base at X=0. Pool all terminal X
             # displacements over total time rather than averaging episode speeds.
             elapsed = DT * sum(r["steps"] for r in group) if all("steps" in r for r in group) else None
@@ -279,6 +304,7 @@ def _summary_groups(rows):
                 )
             yield dict(
                 **extra,
+                **_gait_summary(group),
                 toys=toys,
                 controller_index=index,
                 controller=first["controller"],
@@ -287,9 +313,6 @@ def _summary_groups(rows):
                 checkpoint_index=first["checkpoint_index"],
                 phase=phase,
                 episodes=len(group),
-                support_steps=support,
-                three_plus_rate=sum(support[3:]) / sum(support) if sum(support) else None,
-                swing_unloaded_rate=sum(r["swing_unloaded"] for r in group) / swings if swings else None,
                 clean_goals=reasons["goal"],
                 clean_goal_rate=reasons["goal"] / len(group),
                 mean_x_m=fmean(r["x_m"] for r in group),

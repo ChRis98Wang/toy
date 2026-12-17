@@ -19,7 +19,7 @@ from t1.learner import Learner
 from t1.task import DEFAULT_REWARD, TROT_CLEARANCE
 from t1.train import load, save, source_hash, stack, statistics
 from t1.world_reference import CONTRACT
-from tools.strict_course import StrictCourse
+from tools.strict_course import LEVELS, StrictCourse
 from tools.timed_train import Publisher
 
 
@@ -52,7 +52,7 @@ def train(args, pub, ck, deadline):
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("Only a matching strict curriculum can be continued")
-    success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
+    success = StrictCourse.restore(ck, args.success_episodes, args.num_envs, args.strict_course)
     begin = time.monotonic()
     publish_at = begin
     env = agent = current = None
@@ -180,11 +180,15 @@ def main():
                         help="Ignored for strict training, retained for compatibility")
     parser.add_argument("--success-episodes", type=int,
                         help="Start-line episodes per strict layout (default: max(128, 2 * num_envs))")
+    parser.add_argument("--strict-course", choices=tuple(LEVELS),
+                        help="Toy density schedule (default: progressive, or the saved mode on resume)")
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--gait", choices=GAITS, help="Default to the checkpoint gait, otherwise trot")
     parser.add_argument("--reward-profile", choices=("legacy", DEFAULT_REWARD, TROT_CLEARANCE), default=DEFAULT_REWARD)
     add_option(parser)
     args = parser.parse_args()
+    if args.resume is None and args.strict_course is None:
+        args.strict_course = "progressive"
     if args.success_episodes is not None and args.success_episodes < 1:
         parser.error("--success-episodes must be positive")
     if (
