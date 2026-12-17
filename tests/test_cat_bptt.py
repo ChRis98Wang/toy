@@ -11,6 +11,11 @@ def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
         torch.manual_seed(71)
         task = Task("cpu", seed=101, toys=16, gait="cat-smooth")
         agent = Learner(task, "cpu", hidden=32)
+    # The synthetic displacement is sub-micrometre. Evaluate only the map's
+    # bilinear coordinates in double precision, keeping WM, actor and loss float32.
+    field = task.landing_clearance.field
+    query = field.query
+    monkeypatch.setattr(field, "query", lambda xy: query(xy.double()).to(xy))
     agent.policy_batch = 3
     wm = agent.wm
     # The initial WM output layer is zero. Give the actual WM a small lateral
@@ -93,7 +98,7 @@ def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
     assert not first[1:].any()
 
     # Recompute the whole rollout, including selected landing positions.
-    eps = 5e-3
+    eps = 1e-2
     with torch.no_grad():
         finite_difference = (run(eps) - run(-eps)) / (2 * eps)
     torch.testing.assert_close(first[0, 0], finite_difference, rtol=0.03, atol=1e-6)

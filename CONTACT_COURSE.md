@@ -15,7 +15,7 @@ bash tools/contact_course.sh 86400 /path/to/cat-smooth/latest.pt
 
 启动脚本接受 1 到 86400 的整数秒数，可以用 `NUM_ENVS=64` 或 `DEVICE=cuda:1` 覆盖默认设置。输出写入新建的 `runs/cat-contact-*` 目录。首次编译和最后一次完整更新会占用额外时间。建议先在较少的环境中验证显存。
 
-脚本的第二个参数自动传入 `--init-from`。存档须有 `learner.action_contract = world_ik_v1` 和 56 维本体与指令。仅迁移兼容的 396 维 `cat-smooth` Actor、1024 宽 WM 和 FPM，步态、阻尼、DR 配置须一致。重建 Critic 和优化器，课程从 16 个玩具开始。小跑权重和旧版 394、170 或 154 维策略不能用来初始化这套课程。不要用旧 strict 权重直接 `--resume`。原实验需要用对应的旧版代码续训。
+脚本的第二个参数自动传入 `--init-from`。存档须有 `learner.action_contract = world_ik_v1` 和 56 维本体与指令。迁移兼容的 396 维 `cat-smooth` Actor 和 FPM，步态、阻尼、DR 配置须一致。仅当存档含同版 `wheel_wm_version=1` 时迁移 1024 宽的 WM。旧版单接触 WM 需重新训练。重建 Critic 和优化器，课程从 16 个玩具开始。小跑权重和旧版 394、170 或 154 维策略不能用来初始化这套课程。不要用旧 strict 权重直接 `--resume`。原实验需要用对应的旧版代码续训。
 
 同版继续课程断点可按下面的方式恢复，保留原预算、布局进度、晋级记录和已完成回合的汇总。重建仿真环境时，未结束的回合不计入统计。示例适用于脚本启动的 86400 秒实验。
 
@@ -26,9 +26,23 @@ bash tools/contact_course.sh 86400 /path/to/cat-smooth/latest.pt
   --out "runs/cat-contact-resume-$(date +%Y%m%d-%H%M%S)"
 ```
 
+## 模型预热和后轮建模
+
+训练按 [TGI ANYmal 上游训练器](https://github.com/leggedrobotics/terrain-grounded-imagination/blob/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal/src/tgi_anymal/training/trainer.py) 的阶段划分。此分支保留世界系落点、IK 参考及策略补偿，不监督教师动作。
+
+| 轮次 | 扫描中心 | 默认每轮更新 |
+| --- | --- | --- |
+| 1–300 | 航向系固定中心 | WM 8 次，FPM 最多 8 次。冻结 Actor、Critic 和两者的归一化统计 |
+| 301–1500 | 航向系固定中心 | WM 1 次，FPM 最多 8 次，启动策略和价值更新，BPTT 32 步 |
+| 1501 起 | FPM 预测中心 | WM 1 次，FPM 最多 1 次，策略和价值继续更新 |
+
+前 300 轮使用混合起步，首次采样或预热中途恢复会先补采 64 步，默认首轮共 104 步。纯模型预热阶段累计超过 100 个时间步后才用有效触地标签更新 FPM。缺少标签会跳过更新。前两个阶段的模型回放保留当前场地最近 200 步，切换场地和恢复断点时清空。第 301 轮重建场地，正式从起跑线统计。预热计入总训练预算，课程计时、奖惩调度和升降级统计从策略训练开始。用 `training_phase`、`policy_iteration`、`wm_updates`、`fpm_updates`、`fpm_active` 和 `policy_s` 核对。计时入口 `tools.strict_timed` 可用 `--wm-only-iters`、`--fpm-bootstrap`、`--warmup-steps`、`--warmup-wm-batches`、`--warmup-fpm-steps` 调整。续训继承原配置和已完成轮次。
+
+每个后轮分别建模地面支撑和玩具底部、顶部、前缘、后缘四个区域，允许同轮同时支撑和撞击。WM 根据接触点相对速度、法向力、摩擦上限和轴阻尼更新被动轮速，用仿真子步采集的力、力矩、碰撞和轮速监督。前足仍为点接触。查看 `wheel_stumble_rate`、`wheel_supported_stumble_rate`、`wheel_torque_mae_nm`、`wheel_speed_mae_rad_s`，并结合 `wheel_toy_hit_rate_by_sector` 判断是否采到了碰撞。没有碰撞样本时，零误差无法说明撞击预测的精度。
+
 ## 如何升降级
 
-按 16 → 32 → 64 → 96 → 112 个玩具分级。全部从起跑线开始，两个初始相位随机。每个布局至少运行 600 秒且完成至少 32 个回合才换种子。连续两个布局均满足以下两项才升级。
+按 16 → 32 → 64 → 96 → 112 个玩具分级。正式计分回合全部从起跑线开始，两个初始相位随机。每个布局至少运行 600 秒且完成至少 32 个回合才换种子。连续两个布局均满足以下两项才升级。
 
 - 所有结束的回合中至少 65% 到达终点。
 - 所有结束的回合中至少 50% 到达终点，且碰撞不超过 2 次、回合峰值不超过 60 N。零碰撞到达也满足此项。
@@ -50,7 +64,7 @@ w × [2.5 × 碰撞次数 + 1.5 × Σ log(1 + 每次峰值力 / 20 N)
 
 ## 查看结果
 
-核对 `gait=cat-smooth`、`reward_profile=stable-progress`、`continue_on_contact=true` 和初始阶段 `stage=continue-16`。每次更新写入 `metrics.jsonl`。每个完成的回合在 `episodes.jsonl` 占一行，跨 40 步采样窗口累计。尚未完成回合时，回合均值为 null。计时训练的每个 `part-*.zip` 只含上次打包后新增的日志行。
+核对 `gait=cat-smooth`、`reward_profile=stable-progress`、`continue_on_contact=true` 和初始阶段 `stage=continue-16`。每次更新写入 `metrics.jsonl`。每个完成的正式计分回合在 `episodes.jsonl` 占一行，跨 40 步采样窗口累计。尚未完成回合时，回合均值为 null。计时训练的每个 `part-*.zip` 只含上次打包后新增的日志行。
 
 | 关注的问题 | 指标 |
 | --- | --- |

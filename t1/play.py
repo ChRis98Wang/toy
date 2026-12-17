@@ -40,7 +40,7 @@ def main():
     task = Task(opts.device, **cfg)
     env = Simulator(task, 1, opts.device, ck["wheel_kd"], mixed_start=opts.mixed_start, episode_steps=opts.steps)
     learner = Learner(task, opts.device, ck["hidden"])
-    learner.load_state_dict(ck["learner"])
+    learner.load_state_dict(ck["learner"], inference=True)
     display = nullcontext()
     if opts.viewer:
         from mujoco import viewer

@@ -248,7 +248,7 @@ def run(args):
     tag = "Clock + IK"
     if not args.reference:
         learner = Learner(task, "cpu", ck["hidden"])
-        learner.load_state_dict(ck["learner"])
+        learner.load_state_dict(ck["learner"], inference=True)
         tag = f"TGI iter {ck['iteration']}"
     title = f"T1   {tag}    {cfg.get('gait', 'trot')}    {cfg['toys']} toys   seed {cfg['seed']}"
     if env.dynamics is not None:

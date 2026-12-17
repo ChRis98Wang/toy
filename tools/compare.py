@@ -21,7 +21,7 @@ def compare(ck, seed, steps):
     env = Simulator(task, 4, "cpu", ck["wheel_kd"], episode_steps=steps)
     env.phase[:] = torch.tensor([0.0, 0.0, 0.5, 0.5])
     learner = Learner(task, "cpu", ck["hidden"])
-    learner.load_state_dict(ck["learner"])
+    learner.load_state_dict(ck["learner"], inference=True)
     rows, infos = [], []
     for _ in range(steps):
         action = learner.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining)

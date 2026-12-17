@@ -13,6 +13,7 @@ from . import robot
 from .course import scene_xml
 from .dynamics import EpisodeDynamics
 from .eth.rotations import quat_to_mat
+from .wheel_labels import WheelLabels
 from .world_reference import WIDTH, limit_action
 
 LEGS = ("FL", "FR", "RL", "RR")
@@ -53,6 +54,7 @@ class Simulator:
         *, replay_dynamics_seed=None,
     ):
         self.task, self.n, self.device = task, num_envs, device
+        self.task.wheel_kd = wheel_kd
         self.max_steps = episode_steps
         self.toy_contacts = None  # Optional strict guard used during interactive replay.
         self.model, cfg = create_model(task.toys, wheel_kd, dynamics=replay_dynamics_seed is not None)
@@ -85,6 +87,7 @@ class Simulator:
         self.wp_ids = wp.from_torch(self.ids)
         self.raw = wp.zeros(len(self.geom), dtype=wp.spatial_vector, device=device)
         self.wrench = wp.to_torch(self.raw)
+        self.wheel_labels = WheelLabels(self.groups, self.model.jnt_bodyid[0], self.n)
         self.contact = torch.ones(num_envs, 4, device=device)
         self.spawns = self.find_spawns() if mixed_start and task.toys else None
         self.reset()
@@ -139,6 +142,8 @@ class Simulator:
     def forces(self):
         """Decode real contact solver forces and sum them on the robot, in world coordinates."""
         mjw.contact_force(self.sim.wp_model, self.sim.wp_data, self.wp_ids, True, self.raw)
+        limit = self.toy_contacts.limit_n if self.toy_contacts is not None else 0.5
+        self.wheel_labels.sample(self.sim.wp_data, self.raw, limit)
         valid = self.ids < self.count[0]
         pair = self.groups[self.geom.long().clamp(0, len(self.groups) - 1)]
         g0, g1 = pair.unbind(-1)
@@ -158,6 +163,7 @@ class Simulator:
         phase1 = self.task.advance(phase)
         a = limit_action(self.task, phase1, a)
         self.ctrl[:] = self.task.targets(phase1, a).clamp(self.ctrl_lo, self.ctrl_hi)
+        self.wheel_labels.begin_step()
         acc = 0.0
         for _ in range(SUBSTEPS):
             if self.dynamics is not None:
@@ -167,7 +173,7 @@ class Simulator:
         force = acc[..., :3] / SUBSTEPS
         toy = acc[..., 3] > 0
         s1 = self.state()
-        c1 = (force[:, :4, 2] > 2.0).float()
+        c1, wheel = self.wheel_labels.finish_step(force, SUBSTEPS)
         reward, done, bad, info = self.task.reward(
             s, s1, a, prev, phase, contact, c1,
             prev_residual=self.prev_residual, remaining=remaining, held=self.held,
@@ -190,6 +196,7 @@ class Simulator:
             contact=contact,
             next_contact=c1,
             forces=force,
+            **wheel,
             reward=reward,
             done=done,
         )

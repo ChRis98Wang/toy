@@ -48,6 +48,13 @@ def probe(ck, trace):
 
     costs, events, dones, acts = [], [], [], []
     original = task.reward
+    wheel_hits = []
+    step = agent.wm.step_full
+
+    def read_step(*args, **kwargs):
+        result = step(*args, **kwargs)
+        wheel_hits.append(result[-1]["hit"].detach() >= .5)
+        return result
 
     def read_reward(*args, **kwargs):
         ret = original(*args, **kwargs)
@@ -57,17 +64,24 @@ def probe(ck, trace):
         return ret
 
     task.reward = read_reward
+    agent.wm.step_full = read_step
     hook = agent.policy.register_forward_hook(lambda module, inputs, out: acts.append(out))
     try:
         loss = agent._imagine(batch)[0]
     finally:
         task.reward = original
+        agent.wm.step_full = step
         hook.remove()
     n = agent.policy_batch
     assert len(costs) == len(acts) == 32
     # Obtain the true derivatives of the full loss, including its own event cuts.
     coeff = torch.stack(torch.autograd.grad(loss, costs, retain_graph=True))
     d, e = map(torch.stack, (dones, events))
+    # These synthetic starts have no pre-existing toy contacts. A new wheel
+    # sector cuts the return even when the support label remains true.
+    hits = torch.stack(wheel_hits)
+    previous = torch.cat((torch.zeros_like(hits[:1]), hits[:-1]))
+    e = e | (hits & ~previous).any((-2, -1))
     alive = torch.cat((torch.ones(1, n), (~(d | e))[:-1].float().cumprod(0)))
     expected = (agent.gamma**torch.arange(32))[:, None] * alive / n
     torch.testing.assert_close(coeff, expected)
