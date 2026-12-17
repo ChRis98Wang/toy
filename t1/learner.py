@@ -7,7 +7,10 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import robot, world_reference
+from .foot_scan import scan_metrics
 from .contact_cost import body_gaps, imagined_cost
+from .contact_geometry import grouped_gaps
+from .contact_risk import ContactRisk, hit_cost
 from .sim import DT
 from .eth.foothold import FootholdPredictor, foothold_labels
 from .eth.networks import NUM_FEET, NUM_JOINTS, Critic, ImpulseWorldModel, Policy
@@ -152,7 +155,7 @@ class Learner:
                 chunks = probes.reshape(-1, probes.shape[-2], 3).split(1024)
                 gap = torch.cat([self.task.toy_field.query(x) for x in chunks])
                 gap = gap.reshape(probes.shape[:-1]) - radii
-                gaps = torch.stack([x.amin(-1) for x in (gap[..., :2], gap[..., 2:6], gap[..., 6:])], -1)
+                gaps = grouped_gaps(gap)
             parts.append(gaps.clamp(-0.2, 0.2))
         return torch.cat(parts, dim=-1)
 
@@ -228,6 +231,36 @@ class Learner:
         return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * valid).sum() / valid.sum(),
                     fpm_label_share=valid.sum() / label[..., 0].numel())
 
+    def _add_contact_risk(self):
+        # Strict and old evaluation checkpoints retain their four-network state.
+        if "contact_risk" not in self.models:
+            head = ContactRisk().to(self.device)
+            self.models["contact_risk"] = head
+            self.optimizers["contact_risk"] = torch.optim.Adam(head.parameters(), lr=.01)
+        return self.models["contact_risk"]
+
+    def _fit_contact_risk(self, batch):
+        """Fit every real interval, with its original frequency and no resampling."""
+        labels = batch["toy_hit"].float()
+        gaps = batch["toy_gaps"]
+        if labels.shape != batch["done"].shape or gaps.shape != (*labels.shape, 3):
+            raise ValueError("Expected one hit label and three swept gaps per interval")
+        head = self._add_contact_risk()
+        logits = head(gaps)
+        # Pre-update probabilities avoid scoring the fit on its own update.
+        predicted = logits.detach().sigmoid()
+        loss = F.binary_cross_entropy_with_logits(logits, labels)
+        self._step("contact_risk", loss)
+        hits = batch["toy_hit"].long().sum()
+        head.positives.add_(hits)
+        head.negatives.add_(labels.numel() - hits)
+        return dict(
+            risk_bce=loss.detach(), risk_brier=(predicted - labels).square().mean(),
+            real_toy_rate=labels.mean(), predicted_toy_rate=predicted.mean(),
+            risk_positives=head.positives.float(), risk_negatives=head.negatives.float(),
+            risk_mix=head.mix(), contact_risk_cost=hit_cost(labels.mean(), self.task.contact_cost_scale),
+        )
+
     def _imagine(self, batch):
         if not self.world_ik:
             raise ValueError("Old action contracts are evaluation-only. Start a fresh world IK run.")
@@ -249,8 +282,11 @@ class Learner:
         features = [self._critic_features(S, prev, phase, contact, scan, remaining=remaining)]
         rewards, dones, events = [], [], []
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
+        risk = self.models.get("contact_risk") if use_cost else None
+        if risk is not None:
+            mix = risk.mix()
         previous_occupancy = 0.0
-        costs = []
+        costs, risk_costs = [], []
         for _ in range(self.horizon):
             residual = self.policy(obs, scan)
             action, valid, base = world_reference.compose(
@@ -271,6 +307,13 @@ class Learner:
                 cost = self.task.contact_cost_scale * cost
                 reward = reward - cost
                 costs.append(cost.detach())
+                if risk is not None:
+                    # Keep the action -> swept geometry derivative. A hit has
+                    # no effect on survival, event cuts or the bootstrap discount.
+                    probability = risk(grouped_gaps(info["probe_gaps"])).sigmoid()
+                    risk_cost = hit_cost(mix * probability, self.task.contact_cost_scale)
+                    reward = reward - risk_cost
+                    risk_costs.append(risk_cost.detach())
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
             held, last = decision, info["residual"]
             remaining = (remaining - DT).clamp_min(0.)
@@ -298,6 +341,9 @@ class Learner:
             metrics["imagined_toy_cost"] = (
                 (torch.stack(costs) * alive).sum() / alive.sum() if costs else rewards.new_zeros(())
             )
+            metrics["imagined_contact_risk_cost"] = (
+                (torch.stack(risk_costs) * alive).sum() / alive.sum() if risk_costs else rewards.new_zeros(())
+            )
         return -objective.mean(), X[:-1].detach(), target, alive, metrics
 
     def _update_policy_and_critic(self, batch):
@@ -317,6 +363,8 @@ class Learner:
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
         frozen = (self.wm, critic, self.fpm)
+        if "contact_risk" in self.models:
+            frozen += (self.models["contact_risk"],)
         for module in frozen:
             module.requires_grad_(False)
         try:
@@ -337,6 +385,7 @@ class Learner:
         """Update from time-major real transitions whose successors precede simulator resets."""
         if not self.world_ik:
             raise ValueError("Old action contracts are evaluation-only. Start a fresh world IK run.")
+        scan = scan_metrics(self, training=True)
         if batch["done"].numel() == 0:
             raise ValueError("The learner requires at least one transition")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
@@ -345,6 +394,8 @@ class Learner:
         batch["contact"] = batch["contact"].float()
         batch["next_contact"] = batch["next_contact"].float()
         stats = self._update_world_model(batch)
+        if self.task.contact_cost_scale > 0 and self.task.toy_field is not None:
+            stats.update(self._fit_contact_risk(batch))
         with torch.no_grad():
             obs = self.proprio(batch["s"], batch["prev_action"], batch["phase"], batch.get("remaining"))
         stats.update(self._update_footholds(batch, obs))
@@ -352,7 +403,7 @@ class Learner:
             self.policy.obs_norm.update(obs)
             self.policy.extra_norm.update(self._scan(batch["s"], obs, batch.get("held"), phase=batch["phase"]))
         stats.update(self._update_policy_and_critic(batch))
-        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
+        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()), **scan)
 
     def state_dict(self):
         state = {name: model.state_dict() for name, model in self.models.items()}
@@ -373,6 +424,11 @@ class Learner:
         if legacy != self.legacy or dim != self.proprio_dim:
             self._build(state["wm"]["net.0.weight"].shape[0], 3e-4, legacy=legacy,
                         old_command=dim == OLD_PROPRIO_DIM)
+        if "contact_risk" in state:
+            self._add_contact_risk()
+        else:
+            self.models.pop("contact_risk", None)
+            self.optimizers.pop("contact_risk", None)
         for name, model in self.models.items():
             model.load_state_dict(state[name])
             self.optimizers[name].load_state_dict(state["optimizers"][name])

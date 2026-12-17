@@ -72,4 +72,11 @@ class LandingClearance:
         sideways = yaw_mat(R)[..., None, None, None, :2, 1]
         strip = path.unsqueeze(-2) + self.lateral * sideways
         peak = task.hm.query(strip).amax(dim=(-1, -2))
+        # A wheel can clip the near or far edge even with a clear centre line.
+        # Sample both edges along the motion, respecting the base heading.
+        ends = .055 * yaw_mat(R)[..., None, None, :2, 0]
+        wheel = path[..., 2:, :, :]
+        edges = torch.cat((wheel - ends, wheel + ends), -2)
+        rim_height = task.hm.query(edges).amax(-1)
+        peak[..., 2:] = torch.maximum(peak[..., 2:], rim_height)
         return peak.clamp(0., task.gait.extra_lift)

@@ -106,7 +106,10 @@ def compose(task, S, phase, plan, residual, *, return_base=False):
     bump = (4. * t * (1. - t)).square()
     start = plan[..., 3:6]
     xy = torch.lerp(start[..., :2], plan[..., :2], blend[..., None])
-    z = start[..., 2] * (1. - blend) + (g.lift + plan[..., 6]) * bump
+    # Broaden only the obstacle-dependent arc. Its peak and both endpoint
+    # slopes stay unchanged, including on the rear wheels. Flat gait is intact.
+    extra = plan[..., 6].relu() * (1.75 - .75 * bump)
+    z = start[..., 2] * (1. - blend) + (g.lift + extra) * bump
     feet = torch.cat((xy, z[..., None]), -1)
     ik, feasible, _ = leg_ik.solve(p, R, feet)
     # Ease back into the branch-specific support stroke after touchdown.

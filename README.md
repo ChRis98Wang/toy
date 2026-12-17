@@ -6,6 +6,23 @@
 
 逐回合动力学随机化使用 `--dr-profile dynamics`，覆盖训练、配对评估和本地回放。默认关闭。[参数范围与完整命令](DOMAIN_RANDOMIZATION.md)包括质量、惯量、质心、关节增益、地面接触和机身扰动。
 
+## Waypoint Trot 训练检查
+
+```bash
+read -r -p '训练预算秒数（1 至 86400） ' BUDGET
+bash tools/contact_course.sh "$BUDGET"
+```
+
+[继续行走课程](CONTACT_COURSE.md)从 16 件开始，默认使用 `progressive`。按 `block_decision` 和 `block_next_toys` 核对升降级，`block_gate_result` 显示未达标原因。第二个参数可以传同一步态、同配置的 396 维 `world_ik_v1` 权重，使用 `--init-from` 在新目录重建 Critic、风险模型和优化器。 旧版本的计时断点不能直接用 `--resume` 接续。每次启动脚本都会创建新目录。
+
+新训日志应显示 `gait_reward_version=3`、`foot_scan_side=9`、`foot_scan_spacing_m=0.025`、`foot_scan_dim=324` 和 `actor_input_dim=396`。每足以 FPM 预测的落点为中心，沿机身航向覆盖 20 × 20 cm，中心和四条边都参与采样。实采与 32 步想象共用高程输入。选点的 7×7 候选和世界模型的局部接触网格保持独立。
+
+对角小跑的前宽、后宽和前后跨度免罚范围分别为 33.23 ± 3 cm、26.84 ± 3 cm 和 36 ± 6 cm。支撑时检查每个对角组中承重更弱的腿，摆动时检查拖地更严重的腿。看 `diagonal_match_rate`，只在时钟要求两脚对角支撑时检查实际支撑的四腿组合。
+
+四足宽度按同一帧、机身水平航向计算。训练和单回合评估报告 `front_width_cm`、`rear_width_cm`、`fore_hind_span_cm` 及对应的 `_p95_cm`。同时看 `stance_loaded_per_foot` 和 `swing_unloaded_per_foot`，顺序为 FL、FR、RL、RR。缺少对应相位时该项为 null。
+
+前足、后轮和小腿分别提供接近玩具的梯度。每步在 25%、50%、75%、100% 处采样这些部位的扫掠轨迹。遇到障碍时加宽抬脚弧线，保留平地抬脚高度。计划落地前后最多各 80 ms 跟踪有效的锁定目标，未承重也有纠偏信号。实际落地误差超过约 12.5 cm 后保留线性惩罚。评估时同时比较无碰撞到达率、速度和步态，按相同种子、密度和起始相位配对。
+
 ## 世界坐标落足与五维终点指令
 
 新策略每 20 ms 读取一次终点指令 `[x^h, y^h, sin(ψ_goal − yaw), cos(ψ_goal − yaw), T_remaining]`。任务只有一个世界坐标目标，默认 `(x, y, ψ_goal) = (3.12 m, 0 m, 0 rad)`，朝向世界 +X。前两项是从机身指向终点的水平向量，转到当前航向坐标系后按向量长度限幅至 5 m。最后一项是本回合还剩多少秒，默认时限 18 s。想象轨迹从采样时刻继承倒计时，每步扣除 0.02 s。步态和速度奖励仍使用 0.20 m/s 的前进目标。
