@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Manual simulation launch. Usage: bash tools/risk_timed.sh BUDGET_SECONDS [expected|shadow|off]
+# Manual simulation launch. Usage: bash tools/risk_timed.sh BUDGET_SECONDS [expected|shadow|off] [CHECKPOINT.pt]
 # For a short CPU check: DEVICE=cpu NUM_ENVS=16 bash tools/risk_timed.sh 30
 set -euo pipefail
-cd "$(dirname "$0")/.."
-if (( $# < 1 || $# > 2 )); then
-  echo "Usage: bash tools/risk_timed.sh BUDGET_SECONDS [expected|shadow|off]" >&2
+if (( $# < 1 || $# > 3 )); then
+  echo "Usage: bash tools/risk_timed.sh BUDGET_SECONDS [expected|shadow|off] [CHECKPOINT.pt]" >&2
   exit 2
 fi
 budget=$1
@@ -18,6 +17,12 @@ if ! [[ "$budget" =~ ^[1-9][0-9]{0,4}$ ]] || (( budget > 86400 )); then
   exit 2
 fi
 device=${DEVICE:-cuda:0}
+init=()
+if (( $# == 3 )); then
+  [[ -f "$3" && -s "$3" ]] || { echo "Missing checkpoint $3" >&2; exit 2; }
+  init=(--init-from "$(realpath -- "$3")")
+fi
+cd "$(dirname "$0")/.."
 envs=${NUM_ENVS:-512}
 if [[ ! -x .venv/bin/python || ! -s assets/t1.xml ]]; then
   echo "Check .venv/bin/python and assets/t1.xml in the Toy worktree" >&2
@@ -29,4 +34,4 @@ echo "Output: $out"
 exec .venv/bin/python -m tools.strict_timed \
   --device "$device" --num-envs "$envs" --rollout 40 \
   --toy-risk "$mode" --reward-profile trot-clearance \
-  --dr-profile off --limit-n 0.5 --seconds "$budget" --budget "$budget" --out "$out"
+  --dr-profile off --limit-n 0.5 --seconds "$budget" --budget "$budget" --out "$out" "${init[@]}"

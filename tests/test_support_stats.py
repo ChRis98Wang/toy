@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from t1.gait_cost import TrainingSchedule
 from t1.train import gait_statistics, statistics
 from tools import strict
 
@@ -14,6 +15,7 @@ def test_heading_frame_and_cat_handoff_with_missing_leg():
     stance = torch.tensor([[[True, True, False, True]], [[True, True, True, True]]])
     loaded = torch.tensor([[[True, True, False, True]], [[True, False, False, True]]])
     task = SimpleNamespace(
+        schedule=TrainingSchedule.for_update(1),
         gait=SimpleNamespace(clock=lambda u: (stance, None, None)),
         advance=lambda u: u, feet=lambda state: state[3],
     )
@@ -42,7 +44,9 @@ def test_heading_frame_and_cat_handoff_with_missing_leg():
     assert row["handoff_under_three_rate"] == 1.
     assert row["stance_loaded_per_foot"] == [1., .5, 0., 1.]
     assert row["swing_unloaded_per_foot"] == [None, None, 1., None]
-    assert row["gait_reward_version"] == 3
+    assert row["gait_reward_version"] == 4
+    assert (row["gait_cost_scale"], row["target_window_scale"], row["approach_cost_scale"]) == (.2, .1, .2)
+    assert row["weighted_aux_cost"] == pytest.approx(.2 * (.1 + .2 + .3 + .4))
     for i, key in enumerate(("spread_cost", "phase_cost", "coordination_cost", "approach_cost"), 1):
         assert row[key] == pytest.approx(i / 10)
 

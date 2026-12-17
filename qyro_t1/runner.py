@@ -90,6 +90,7 @@ class TgiRunner:
         return policy
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
+        from t1.gait_cost import TrainingSchedule
         from t1.train import save, source_hash, stack, statistics
 
         if self.out is None:
@@ -103,6 +104,7 @@ class TgiRunner:
         digest = source_hash()
         device = self.agent.device
         for index in range(num_learning_iterations):
+            term.task.schedule = TrainingSchedule.for_update(self.iteration + 1)
             begin = time.monotonic()
             rows, infos = [], []
             for _ in range(self.cfg["num_steps_per_env"]):

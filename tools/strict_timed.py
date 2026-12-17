@@ -1,4 +1,4 @@
-"""Time-bounded strict TGI curriculum. The first segment never imports a checkpoint."""
+"""Time-bounded strict TGI curriculum. Weight transfer is separate from exact resume."""
 
 import argparse
 import gc
@@ -15,7 +15,9 @@ from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.registry import env_cfg
 from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
-from t1.learner import Learner
+from t1.foot_scan import FOOT_SCAN_DIM
+from t1.gait_cost import TrainingSchedule
+from t1.learner import PROPRIO_DIM, Learner
 from t1.task import DEFAULT_REWARD, STABLE_PROGRESS
 from t1.train import load, save, source_hash, stack, statistics
 from t1.world_reference import CONTRACT
@@ -31,6 +33,23 @@ def digest(continuing=False):
     if not continuing:
         h.update((root / "tools/strict_course.py").read_bytes())
     return h.hexdigest()
+
+
+def init_from(agent, legs, ck):
+    """Transfer the shared networks only. Keep fresh value, risk and optimizer states."""
+    state, task = ck["learner"], ck["task"]
+    if state.get("action_contract") != CONTRACT:
+        raise ValueError("--init-from requires a world IK waypoint checkpoint")
+    if (
+        ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
+        or task.get("gait", "trot") != legs.settings.get("gait", "trot")
+        or any(task[k] != legs.settings[k] for k in ("frequency", "duty", "speed", "lift"))
+        or state["policy"]["obs_norm.mean"].numel() != PROPRIO_DIM
+        or state["policy"]["extra_norm.mean"].numel() != FOOT_SCAN_DIM + 16
+    ):
+        raise ValueError("--init-from requires a 396D policy with matching gait and damping")
+    for key in ("policy", "wm", "fpm"):
+        agent.models[key].load_state_dict(state[key])
 
 
 def train(args, pub, ck, deadline):
@@ -51,6 +70,9 @@ def train(args, pub, ck, deadline):
     ):
         raise ValueError("Only a matching strict curriculum can be continued")
     success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
+    initial = load(args.init_from) if args.init_from else None
+    check_checkpoint(initial, args.dr_profile)
+    init_iteration = initial["iteration"] if initial else (ck or {}).get("init_iteration")
     begin = time.monotonic()
     publish_at = begin
     env = agent = current = None
@@ -75,6 +97,9 @@ def train(args, pub, ck, deadline):
             if agent is None:
                 agent = Learner(legs.task, device)
                 agent.configure_toy_risk(args.toy_risk)
+                if initial:
+                    init_from(agent, legs, initial)
+                    initial = None
                 if ck:
                     agent.load_state_dict(ck["learner"])
                     torch.set_rng_state(ck["rng"])
@@ -86,6 +111,9 @@ def train(args, pub, ck, deadline):
             env.reset()
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = stage
+        # Re-apply on every update, including the first after rebuilding a layout.
+        schedule = TrainingSchedule.for_update(iteration + 1)
+        legs.task.schedule = schedule
         actor_lr = success.actor_lr()
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
@@ -99,12 +127,13 @@ def train(args, pub, ck, deadline):
             infos.append(legs.info)
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
-        metrics.update(success.observe(batch, info))
+        metrics.update(success.observe(batch, info, allow_demote=schedule.allow_demote))
         losses = agent.update(batch)
         iteration += 1
         now = time.monotonic()
         record = dict(
             iteration=iteration,
+            init_iteration=init_iteration,
             steps=args.num_envs * args.rollout,
             stage=name,
             toys=toys,
@@ -139,6 +168,7 @@ def train(args, pub, ck, deadline):
                     toy_limit_n=args.limit_n,
                     learner=agent.state_dict(),
                     iteration=iteration,
+                    init_iteration=init_iteration,
                     wheel_kd=legs.kd,
                     rng=torch.get_rng_state(),
                     budget_s=args.budget,
@@ -170,7 +200,9 @@ def main():
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--budget", type=float, default=86400)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--resume", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", type=Path)
+    source.add_argument("--init-from", type=Path, help="Start a fresh course with matching actor, WM and FPM")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-envs", type=int, default=64)
