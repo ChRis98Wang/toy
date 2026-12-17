@@ -55,6 +55,8 @@ class Learner:
         self.proprio_dim = PROPRIO_DIM
         self.wm = ImpulseWorldModel(task.wm_dim, (hidden,) * 3, task.joint_mask).to(self.device)
         self.policy, self.fpm = build_actor_fpm(task)
+        # Controls perception only. Supervised FPM training is independent.
+        self.fpm_active = True
         extra = self.policy.extra_norm.mean.numel()
         critic_dim = PROPRIO_DIM + CRITIC_SCAN_DIM + NUM_FEET + extra + 2 * NUM_FEET + 3
         self.critic = Critic(critic_dim, (512, 256)).to(self.device)
@@ -79,14 +81,19 @@ class Learner:
 
     def _scan(self, S, obs, held=None, *, phase=None):
         """Terrain patches and predicted landing XY. No privileged targets."""
-        # ETH detaches the predicted scan centers while retaining the terrain lookup gradients.
-        local = self.fpm(obs).detach()
-        heading = yaw_mat(S[1])[..., :2, :2]
-        offsets = local @ heading.transpose(-1, -2)
-        heights = self.task.scan(S, offsets)
-        p = S[0]
-        world = self.task.feet(S)[..., :2] + offsets
-        predicted = (world - p[..., None, :2]) @ heading
+        p, R = S[:2]
+        heading = yaw_mat(R)[..., :2, :2]
+        if self.fpm_active:
+            # ETH detaches the FPM output while retaining terrain lookup gradients.
+            local = self.fpm(obs).detach()
+            world = self.task.feet(S)[..., :2] + local @ heading.transpose(-1, -2)
+            predicted = (world - p[..., None, :2]) @ heading
+        else:
+            # T1's neutral stance in the yaw frame. Keep XY exactly constant,
+            # independent of the current feet, phase, toy layout and reward plan.
+            predicted = self.task.envelope.center.expand(*p.shape[:-1], -1, -1)
+            world = p[..., None, :2] + predicted @ heading.transpose(-1, -2)
+        heights = self.task.scan_at(S, world)
         return torch.cat((heights, predicted.flatten(-2)), -1)
 
     def _critic_features(self, S, previous, phase, contact, scan=None, held=None, remaining=None, *, decision=None):
@@ -224,7 +231,7 @@ class Learner:
                     wheel_force_error_n=we.detach(), wheel_hit_brier=brier.detach(),
                     contact_accuracy=contact_acc.detach(), force_error_n=force_err.detach())
 
-    def _update_footholds(self, batch, obs):
+    def _update_footholds(self, batch, obs, steps=1):
         with torch.no_grad():
             S, S1 = batch["s"], batch["next_s"]
             label, valid = foothold_labels(
@@ -235,14 +242,23 @@ class Learner:
             self.fpm.norm.update(states)
         if states.shape[0] == 0:
             zero = obs.new_zeros(())
-            return dict(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero)
-        valid = valid[mask]
-        error = self.fpm(states) - label[mask]
-        huber = F.huber_loss(error, torch.zeros_like(error), reduction="none", delta=0.01).mean(-1)
-        loss = (huber * valid).sum() / valid.sum()
-        self._step("fpm", loss)
-        return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * valid).sum() / valid.sum(),
-                    fpm_label_share=valid.sum() / label[..., 0].numel())
+            return dict(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero, fpm_updates=zero)
+        valid, targets = valid[mask], label[mask]
+        updates = obs.new_zeros(())
+        for _ in range(steps):
+            # The same real labels can supervise several independently sampled
+            # minibatches. Never treat an unobserved foot as a zero target.
+            if steps > 1 and len(states) > 4096:
+                ids = torch.randint(len(states), (4096,), device=obs.device)
+                x, y, weight = states[ids], targets[ids], valid[ids]
+            else:
+                x, y, weight = states, targets, valid
+            error = self.fpm(x) - y
+            huber = F.huber_loss(error, torch.zeros_like(error), reduction="none", delta=0.01).mean(-1)
+            loss = (huber * weight).sum() / weight.sum()
+            updates += torch.isfinite(self._step("fpm", loss))
+        return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * weight).sum() / weight.sum(),
+                    fpm_label_share=valid.sum() / label[..., 0].numel(), fpm_updates=updates)
 
     def _starts(self, batch):
         size = batch["done"].numel()
@@ -371,6 +387,11 @@ class Learner:
                 held=batch.get("next_held"), remaining=next_remaining,
             )
             critic.norm.update(X)
+            if not self.fpm_active:
+                # The last 8 scan coordinates are constant during bootstrap.
+                # Keep a 5 cm scale for the first predicted centres at handover.
+                end = PROPRIO_DIM + CRITIC_SCAN_DIM + NUM_FEET + self.policy.extra_norm.mean.numel()
+                critic.norm.var[end - 8:end].clamp_min_(.05**2)
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
         frozen = (self.wm, critic, self.fpm)
@@ -391,30 +412,47 @@ class Learner:
         self._step("critic", critic_loss)
         return dict(**stats, policy_loss=policy_loss.detach(), critic_loss=critic_loss.detach())
 
-    def update(self, batch) -> dict[str, float]:
-        """Update from time-major real transitions whose successors precede simulator resets."""
-        if batch["done"].numel() == 0:
-            raise ValueError("The learner requires at least one transition")
+    def update(self, batch, *, model_only=False, replay=None, wm_batches=1, fpm_steps=1):
+        """Fit models from real transitions. Keep policy starts on the live rollout."""
+        if batch["done"].numel() == 0 or min(wm_batches, fpm_steps) < 1:
+            raise ValueError("The learner requires real transitions and positive update counts")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
                  for key, value in batch.items()}
-        # Contacts arrive either as boolean flags or floating-point indicators.
         batch["contact"] = batch["contact"].float()
         batch["next_contact"] = batch["next_contact"].float()
-        stats = self._update_world_model(batch)
-        with torch.no_grad():
-            obs = self.proprio(batch["s"], batch["prev_action"], batch["phase"], batch.get("remaining"))
-        stats.update(self._update_footholds(batch, obs))
-        with torch.no_grad():
-            self.policy.obs_norm.update(obs)
-            self.policy.extra_norm.update(self._scan(batch["s"], obs))
-        stats.update(self._update_policy_and_critic(batch))
-        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()))
+        data = batch if replay is None else replay
+        wm_updates = batch["phase"].new_zeros(())
+        for _ in range(wm_batches):
+            stats = self._update_world_model(data)
+            wm_updates += torch.isfinite(stats["wm_grad"])
+        stats["wm_updates"] = wm_updates
+        zero = wm_updates.new_zeros(())
+        if model_only and replay is not None and len(data["done"]) <= 100:
+            stats.update(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero, fpm_updates=zero)
+        else:
+            with torch.no_grad():
+                states = self.proprio(data["s"], data["prev_action"], data["phase"], data.get("remaining"))
+            stats.update(self._update_footholds(data, states, fpm_steps))
+        if model_only:
+            # Neither optimizer nor running statistics of Actor/Critic change.
+            stats.update(bptt_steps=zero, imagination_batch=zero,
+                         wm_window=zero.new_tensor(min(self.wm_window, len(data["done"]))))
+        else:
+            with torch.no_grad():
+                obs = self.proprio(batch["s"], batch["prev_action"], batch["phase"], batch.get("remaining"))
+                self.policy.obs_norm.update(obs)
+                self.policy.extra_norm.update(self._scan(batch["s"], obs))
+                if not self.fpm_active:
+                    self.policy.extra_norm.var[-8:].clamp_min_(.05**2)
+            stats.update(self._update_policy_and_critic(batch))
+        return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()), wheel_wm_version=WHEEL_WM_VERSION)
 
     def state_dict(self):
         state = {name: model.state_dict() for name, model in self.models.items()}
         state["action_contract"] = ACTION_CONTRACT
         state["gait"] = self.task.gait.name
         state["wheel_wm_version"] = WHEEL_WM_VERSION
+        state["fpm_active"] = self.fpm_active
         state["optimizers"] = {name: optimizer.state_dict() for name, optimizer in self.optimizers.items()}
         return state
 
@@ -429,6 +467,7 @@ class Learner:
             raise ValueError("Checkpoint scan size differs from this policy")
         if state.get("wheel_wm_version") != WHEEL_WM_VERSION:
             raise ValueError("Wheel WM revision differs. Use --init-from for an older direct Cat policy.")
+        self.fpm_active = state.get("fpm_active", True)
         for name, model in self.models.items():
             model.load_state_dict(state[name])
             self.optimizers[name].load_state_dict(state["optimizers"][name])

@@ -313,7 +313,7 @@ def main():
     task.forward_start = rec.get("forward_start", False)
     task.contact_cost_scale = rec["contact_cost_scale"]
     if "wheel_cost_scale" in rec:
-        task.schedule = TrainingSchedule.for_update(ck["iteration"])
+        task.schedule = TrainingSchedule.for_update(max(1, rec.get("policy_iteration", ck["iteration"])))
     agent = Learner(task, "cpu", hidden=ck["hidden"])
     agent.load_state_dict(ck["learner"])
     keys = (

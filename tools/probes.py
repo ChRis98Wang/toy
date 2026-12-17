@@ -31,11 +31,9 @@ class PlayTask(Task):
         self.observed = super().proprio(state, prev, phase, remaining=remaining)
         return self.observed
 
-    def scan(self, state, offsets):
-        values = super().scan(state, offsets)
+    def scan_at(self, state, xy):
+        values = super().scan_at(state, xy)
         self.scan_values = values
-        # Offsets have already been rotated from yaw-local to world XY by Learner._scan.
-        xy = self.feet(state)[..., :2] + offsets
         rotation = yaw_mat(state[1])[..., :2, :2].transpose(-1, -2)
         self.foothold_xy = (xy - state[0][..., None, :2]) @ rotation.transpose(-1, -2)
         points = xy.unsqueeze(-2) + (self.patch @ rotation).unsqueeze(-3)
@@ -108,6 +106,7 @@ class Frame:
     measured_point: np.ndarray | None = None
     errors: np.ndarray | None = None
     foothold_xy: np.ndarray | None = None
+    fpm_active: bool = True
     remaining_s: float = 0.
     wheel_point: np.ndarray | None = None
     wheel_gap: np.ndarray | None = None
@@ -142,7 +141,8 @@ class Frame:
             actor_command=None if self.scan is None else self.obs[51:].tolist(),
             actor_foothold_xy_m=None if self.foothold_xy is None else self.foothold_xy.tolist(),
             remaining_s=self.remaining_s,
-            fpm_xyz_m=None if self.fpm is None else self.fpm.tolist(),
+            fpm_active=self.fpm_active,
+            fpm_xyz_m=None if not self.fpm_active or self.fpm is None else self.fpm.tolist(),
             scan_xyz_m=None if self.xyz is None else self.xyz.tolist(),
             scan_input=None if self.scan is None else self.scan.tolist(),
             bodies=list(BODIES),
@@ -207,6 +207,7 @@ def predict(env, model, state):
         load,
         successor,
         foothold_xy=array(task.foothold_xy) if model is not None else None,
+        fpm_active=model is not None and model.fpm_active,
         remaining_s=float(env.remaining[0]),
         wheel_point=wheel_point, wheel_gap=wheel_gap, wheel_force=wheel_force, wheel_torque=wheel_torque,
     )

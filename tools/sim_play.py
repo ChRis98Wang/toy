@@ -189,7 +189,7 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
         right.append(f"{leg}    {a}/{b}        " + "     ".join(f"{val:+.2f}" for val in angles))
     text += "\n" + "\n".join(right)
     if (layers.fpm or layers.grid) and "TGI" in title:
-        text += "\nPink FPM    navy / yellow scan"
+        text += "\nPink scan centres    navy / yellow grid"
     if layers.bodies or layers.forces:
         text += "\nLime body    cyan WM    orange mjlab"
     grid = mujoco.mjtGridPos
@@ -239,6 +239,7 @@ def run(args):
         learner = Learner(task, "cpu", ck["hidden"])
         learner.load_state_dict(ck["learner"])
         tag = f"TGI iter {ck['iteration']}"
+        tag += "   FPM" if learner.fpm_active else "   fixed scans"
     title = f"T1   {task.gait.name}   {tag}    {cfg['toys']} toys   seed {cfg['seed']}"
     if env.dynamics is not None:
         dr = env.dynamics

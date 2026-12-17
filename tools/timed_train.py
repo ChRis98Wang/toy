@@ -1,6 +1,7 @@
 """Time-budgeted T1 curriculum, with immutable snapshots for Colab downloads."""
 
 import argparse
+from dataclasses import asdict
 import gc
 import hashlib
 import json
@@ -83,11 +84,14 @@ def train(args, publisher, ck, deadline):
     from t1.learner import Learner
     from t1.task import Task
     from t1.sim import Simulator
+    from t1.warmup import TrainingPhases, Warmup
 
     device = args.device
     torch.set_num_threads(2)
     torch.manual_seed(7)
     cfg = ck["task"].copy()
+    warmup = Warmup.resolve(args, ck)
+    phases = TrainingPhases(warmup)
     agent = env = current = None
     digest = source_hash()
     runner = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -96,11 +100,16 @@ def train(args, publisher, ck, deadline):
     budget = deadline - begin
     if budget <= 0:
         raise TimeoutError("No time left for training")
-    next_publish = begin
+    next_publish = policy_begin = begin
     while time.monotonic() < deadline:
         started = time.monotonic()
-        stage = course(started - begin, budget, args.block_seconds)
-        if current != stage:
+        warming = it < warmup.wm_only_iters
+        if warming:
+            policy_begin = started
+        stage = course(started - policy_begin, deadline - policy_begin, args.block_seconds)
+        scene = (stage, warming)
+        reset = current != scene
+        if reset:
             name, toys, seed = stage
             cfg.update(toys=toys, seed=seed)
             print("course", name, cfg, flush=True)
@@ -125,25 +134,28 @@ def train(args, publisher, ck, deadline):
                     torch.cuda.set_rng_state(ck["cuda_rng"], device)
             else:
                 agent.task = task
-            current = stage
+            current = scene
+        prefill = phases.begin(agent, it + 1, reset=reset)
         # Slow the actor while the dynamics model catches up with the new course.
-        actor_lr = 1e-5 if name == "flat" else 3e-5
+        actor_lr = 0. if warming else (1e-5 if name == "flat" else 3e-5)
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
-        for _ in range(args.rollout):
+        for _ in range(args.rollout + prefill):
             action = agent.act(env.state(), env.prev, env.phase, remaining=env.remaining, noise_std=.075)
             row, info = env.step(action)
             rows.append(row)
             infos.append(info)
         batch = stack(rows)
         metrics = statistics(task, batch, stack(infos))
-        losses = agent.update(batch)
-        if not all(math.isfinite(v) for v in losses.values()):
+        losses = phases.update(agent, batch)
+        if not all(math.isfinite(v) for v in losses.values() if isinstance(v, (int, float))):
             raise FloatingPointError(f"Nonfinite loss at {it + 1}")
         it += 1
         now = time.monotonic()
-        record = dict(iteration=it, steps=args.rollout * args.num_envs, stage=name,
+        if warming:
+            policy_begin = now
+        record = dict(iteration=it, steps=len(rows) * args.num_envs, stage=name,
                       toys=toys, seed=seed, actor_lr=actor_lr, source=digest, runner=runner,
                       elapsed_s=round(now - started, 3), run_s=round(now - begin, 2),
                       **metrics, **losses)
@@ -156,7 +168,7 @@ def train(args, publisher, ck, deadline):
         publish = final or now >= next_publish
         if publish or it % 60 == 0:
             save(args.out, dict(
-                format=ck["format"], task=cfg, learner=agent.state_dict(), hidden=ck["hidden"],
+                format=ck["format"], task=cfg, learner=agent.state_dict(), warmup=asdict(warmup), hidden=ck["hidden"],
                 iteration=it, wheel_kd=ck["wheel_kd"], rng=torch.get_rng_state(),
                 cuda_rng=torch.cuda.get_rng_state(device) if device.startswith("cuda") else None,
                 source=digest, runner=runner, record=record,
@@ -184,6 +196,8 @@ def main():
     p.add_argument("--horizon", type=int, choices=(32,), default=32)
     p.add_argument("--sync-seconds", type=int, default=300)
     p.add_argument("--block-seconds", type=int, default=600)
+    from t1.warmup import Warmup
+    Warmup.add_options(p)
     args = p.parse_args()
     if not 0 < args.seconds <= 36000 or min(args.sync_seconds, args.num_envs,
             args.rollout, args.horizon, args.block_seconds) < 1:

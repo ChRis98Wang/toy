@@ -220,9 +220,11 @@ class Task:
         )
 
     def scan(self, S, offsets):
-        # Four yaw-aligned FPM scans, as in tgi_anymal/mdp/interface.py.
+        return self.scan_at(S, self.feet(S)[..., :2] + offsets)
+
+    def scan_at(self, S, xy):
+        """Four yaw-aligned patches around fixed or predicted world XY centres."""
         p, R = S[:2]
-        xy = self.feet(S)[..., :2] + offsets
         pts = xy.unsqueeze(-2) + (self.patch @ yaw_mat(R)[..., :2, :2].transpose(-1, -2)).unsqueeze(-3)
         h = self.hm.query(pts)
         return (p[..., 2, None, None] - h - 0.4).clamp(-1.0, 1.0).flatten(-2)

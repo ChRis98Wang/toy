@@ -21,6 +21,7 @@ from t1.gait import SmoothCat
 from t1.gait_cost import TrainingSchedule
 from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION, Learner
 from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
+from t1.warmup import TrainingPhases, Warmup
 from t1.train import load, save, source_hash, stack, statistics
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
 from tools.timed_train import Publisher
@@ -83,6 +84,9 @@ def train(args, pub, ck, deadline):
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("--resume requires the same wheel WM, source, course and budget. Use --init-from to transfer a Cat policy.")
+    warmup = Warmup.resolve(args, ck)
+    phases = TrainingPhases(warmup)
+    warmup_s = ck["record"]["warmup_s"] if ck else 0.
     curriculum = success = None
     initial = None
     if args.continue_on_contact:
@@ -106,7 +110,14 @@ def train(args, pub, ck, deadline):
             break
         stage = curriculum.current() if curriculum else success.stage()
         name, toys, seed = stage
-        if stage != current:
+        next_it = iteration + 1
+        warming = next_it <= warmup.wm_only_iters
+        policy_it = warmup.policy_iteration(next_it)
+        # A fresh environment prevents partially completed mixed-start episodes
+        # and their auto-reset state from entering the first scored layout.
+        scene = (stage, warming)
+        reset = scene != current
+        if reset:
             if env is not None:
                 env.close()
                 env = legs = None
@@ -116,7 +127,7 @@ def train(args, pub, ck, deadline):
                 continue_on_contact=args.continue_on_contact,
             )
             if curriculum:
-                cfg.actions["legs"].mixed_start = False
+                cfg.actions["legs"].mixed_start = warming
             cfg.scene.num_envs = args.num_envs
             cfg.seed = seed
             env = ManagerBasedRlEnv(cfg, device=device)
@@ -137,23 +148,28 @@ def train(args, pub, ck, deadline):
             legs.agent = agent
             env.reset()
             # The noise belongs to each live simulation, across rollout boundaries.
-            noise = EXPLORATION_STD * torch.randn_like(legs.prev) if curriculum else None
+            noise = EXPLORATION_STD * torch.randn_like(legs.prev) if curriculum and not warming else None
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
-            current = stage
+            current = scene
+        prefill = phases.begin(agent, next_it, reset=reset)
+        policy_elapsed = 0. if warming else max(0., elapsed - warmup_s)
+        policy_budget = max(1., args.budget - warmup_s)
         if curriculum:
-            schedule = TrainingSchedule.for_update(iteration + 1)
+            schedule = TrainingSchedule.for_update(max(1, policy_it))
             legs.task.schedule = schedule
-            legs.task.contact_cost_scale = penalty_scale(elapsed, args.budget)
-            actor_lr = 3e-5 if elapsed < 0.55 * args.budget else 1e-5
+            legs.task.contact_cost_scale = penalty_scale(policy_elapsed, policy_budget)
+            actor_lr = 3e-5 if policy_elapsed < 0.55 * policy_budget else 1e-5
         else:
             actor_lr = success.actor_lr()
+        if warming:
+            actor_lr = 0.
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
-        for _ in range(args.rollout):
+        for _ in range(args.rollout + prefill):
             state = legs.state()
             if noise is None:
-                action = agent.act(state, legs.prev, legs.phase, remaining=legs.remaining, noise_std=.05)
+                action = agent.act(state, legs.prev, legs.phase, remaining=legs.remaining, noise_std=.10 if warming else .05)
             else:
                 action = agent.act(state, legs.prev, legs.phase, remaining=legs.remaining, noise=noise)
             env.step(action)
@@ -164,32 +180,41 @@ def train(args, pub, ck, deadline):
         batch, info = stack(rows), stack(infos)
         metrics = statistics(legs.task, batch, info)
         if curriculum:
-            summary, episodes = record_episodes(
-                args.out, batch, info, iteration=iteration + 1, seed=seed, toys=toys,
-                stage=name, limit_n=args.limit_n,
-            )
-            curriculum.observe(episodes)
+            summary = {}
+            if not warming:
+                summary, episodes = record_episodes(
+                    args.out, batch, info, iteration=next_it, seed=seed, toys=toys,
+                    stage=name, limit_n=args.limit_n,
+                )
+                curriculum.observe(episodes)
             metrics.update(
                 **summary, continue_on_contact=True,
-                forward_start=legs.task.forward_start, exploration_rho=EXPLORATION_RHO,
-                exploration_std=EXPLORATION_STD,
+                forward_start=legs.task.forward_start, exploration_rho=0. if warming else EXPLORATION_RHO,
+                exploration_std=.10 if warming else EXPLORATION_STD,
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
-                init_wm_transferred=init_wm_transferred, wheel_wm_version=WHEEL_WM_VERSION,
+                init_wm_transferred=init_wm_transferred,
                 gait_cost_scale=schedule.gait, target_window_scale=schedule.target,
                 approach_cost_scale=schedule.approach, wheel_cost_scale=schedule.wheel,
             )
-        else:
+        elif not warming:
             metrics.update(success.observe(batch, info))
-        losses = agent.update(batch)
+        losses = phases.update(agent, batch)
         iteration += 1
         now = time.monotonic()
-        if curriculum:
+        run_s = base + now - begin
+        if warming:
+            warmup_s = run_s
+            metrics.update(warmup_episodes=int(batch["done"].sum()))
+            if curriculum:
+                metrics.update(**curriculum.metrics(), block_decision="warmup", block_elapsed_s=0.,
+                               block_demote_guard=True, block_next_toys=toys)
+        elif curriculum:
             metrics.update(curriculum.finish_rollout(
-                base + now - begin, args.block_seconds, allow_demote=schedule.allow_demote,
+                run_s - warmup_s, args.block_seconds, allow_demote=schedule.allow_demote,
             ))
         record = dict(
             iteration=iteration,
-            steps=args.num_envs * args.rollout,
+            steps=args.num_envs * len(rows),
             stage=name,
             toys=toys,
             seed=seed,
@@ -197,7 +222,7 @@ def train(args, pub, ck, deadline):
             source=source,
             runner=runner,
             elapsed_s=round(now - start, 3),
-            run_s=round(base + now - begin, 3),
+            run_s=round(run_s, 3), warmup_s=round(warmup_s, 3), policy_s=round(run_s - warmup_s, 3),
             dr_profile=args.dr_profile,
             reward_profile=legs.task.reward_profile,
             toy_limit_n=args.limit_n,
@@ -210,7 +235,9 @@ def train(args, pub, ck, deadline):
         with (args.out / "metrics.jsonl").open("a") as f:
             f.write(line + "\n")
         final = now + max(1.0, now - start) >= deadline or record["run_s"] >= args.budget
-        if final or now >= publish_at:
+        boundary = iteration in (warmup.wm_only_iters, warmup.wm_only_iters + 1,
+                                 warmup.fpm_bootstrap, warmup.fpm_bootstrap + 1)
+        if final or boundary or now >= publish_at:
             save(
                 args.out,
                 dict(
@@ -223,7 +250,7 @@ def train(args, pub, ck, deadline):
                     iteration=iteration,
                     wheel_kd=legs.kd,
                     rng=torch.get_rng_state(),
-                    budget_s=args.budget,
+                    budget_s=args.budget, warmup=asdict(warmup),
                     **({"strict_course": asdict(success)} if success else {}),
                     continue_on_contact=args.continue_on_contact,
                     block_seconds=args.block_seconds,
@@ -241,7 +268,7 @@ def train(args, pub, ck, deadline):
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
-        elif metrics.get("strict_decision", metrics.get("block_decision", "collect")) != "collect":
+        elif not warming and metrics.get("strict_decision", metrics.get("block_decision", "collect")) != "collect":
             print(line, flush=True)
         if final:
             env.close()
@@ -275,6 +302,7 @@ def main():
                         help="Start-line episodes per strict layout (default: max(128, 2 * num_envs))")
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--reward-profile", choices=("legacy", STABLE_PROGRESS, DEFAULT_REWARD), default=DEFAULT_REWARD)
+    Warmup.add_options(parser)
     add_option(parser)
     args = parser.parse_args()
     if args.success_episodes is not None and args.success_episodes < 1:

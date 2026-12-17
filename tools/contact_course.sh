@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 course="${CONTACT_COURSE:-progressive}"
 mkdir -p runs
 out=$(mktemp -d "runs/direct-cat-wheel-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-echo "Cat (cat-smooth) | wheel WM | direct_joint_v1 | continue-on-contact | $course | forward_start=true | $PWD/$out"
+echo "Cat (cat-smooth) | wheel WM | WM+FPM 300 / fixed scans 1500 | direct_joint_v1 | continue-on-contact | $course | forward_start=true | $PWD/$out"
 exec .venv/bin/python -m tools.strict_timed \
   --continue-on-contact --contact-course "$course" --reward-profile trot-clearance --dr-profile off --limit-n 0.5 \
   --device "${DEVICE:-cuda:0}" --num-envs "${NUM_ENVS:-512}" --rollout 40 \

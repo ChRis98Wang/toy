@@ -25,6 +25,7 @@ from t1.gait_cost import REWARD_VERSION, local_feet, spans
 from t1.learner import Learner
 from t1.sim import DT
 from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE
+from t1.warmup import Warmup
 from t1.train import gait_counts, gait_statistics, load
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
@@ -73,6 +74,7 @@ def train(args):
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
+    opts["warmup"] = asdict(Warmup.resolve(args, ck if args.resume else None))
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=None)
     try:
         env.unwrapped.action_manager.get_term("legs").task.reward_profile = args.reward_profile
@@ -396,6 +398,7 @@ def main():
             help="Score over-limit toy contacts throughout the episode instead of ending on first contact",
         )
         mode.add_argument("--device", default="cpu" if mode is testing else "cuda:0")
+    Warmup.add_options(training)
     training.add_argument("--toys", type=int, default=112)
     training.add_argument("--resume", type=Path)
     training.add_argument("--iters", type=int, default=10)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import hashlib
 import json
 import math
@@ -221,6 +222,8 @@ def options():
     p.add_argument("--out", type=Path, default=Path("runs"))
     p.add_argument("--resume", type=Path)
     p.add_argument("--start-line-only", action="store_true")
+    from t1.warmup import Warmup
+    Warmup.add_options(p)
     args = p.parse_args()
     if min(args.num_envs, args.iters, args.rollout, args.save_every, args.horizon, args.hidden) < 1:
         p.error("counts and intervals must be positive")
@@ -241,6 +244,7 @@ def load(path):
 
 
 def main():
+    from t1.warmup import TrainingPhases, Warmup
     args = options()
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable. Select a GPU runtime.")
@@ -248,6 +252,8 @@ def main():
     torch.manual_seed(args.seed)
     args.out.mkdir(parents=True, exist_ok=True)
     ck = load(args.resume) if args.resume else None
+    warmup = Warmup.resolve(args, ck)
+    phases = TrainingPhases(warmup)
     if (args.out / "latest.pt").exists() and not ck:
         # Preserve the last checkpoint and log from a prior independent run.
         archive = args.out / f"previous-{time.time_ns()}"
@@ -282,21 +288,25 @@ def main():
     digest = source_hash()
     for it in range(start + 1, start + args.iters + 1):
         begin = time.monotonic()
+        switch = it == warmup.wm_only_iters + 1 and it > start + 1
+        if switch:
+            env.reset()
+        prefill = phases.begin(agent, it, reset=switch)
         rows, infos = [], []
-        for _ in range(args.rollout):
+        for _ in range(args.rollout + prefill):
             a = agent.act(env.state(), env.prev, env.phase, remaining=env.remaining, noise_std=args.noise)
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)
         batch = stack(rows)
         metrics = statistics(task, batch, stack(infos))
-        losses = agent.update(batch)
-        if not all(math.isfinite(v) for v in losses.values()):
+        losses = phases.update(agent, batch)
+        if not all(math.isfinite(v) for v in losses.values() if isinstance(v, (int, float))):
             raise FloatingPointError(f"nonfinite training metrics: {losses}")
         record = dict(
             iteration=it,
             elapsed_s=round(time.monotonic() - begin, 3),
-            steps=args.rollout * args.num_envs,
+            steps=len(rows) * args.num_envs,
             source=digest,
             **metrics,
             **losses,
@@ -311,7 +321,7 @@ def main():
                 dict(
                     format="qyro_t1_tgi_v1",
                     task=cfg,
-                    learner=agent.state_dict(),
+                    learner=agent.state_dict(), warmup=asdict(warmup),
                     hidden=args.hidden,
                     iteration=it,
                     wheel_kd=args.wheel_kd,

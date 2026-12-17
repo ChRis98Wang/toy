@@ -53,7 +53,9 @@ def test_fixed_course_noise_crosses_rollout_boundary_and_resets_at_timeout(monke
     cfg.episode_length_s = .06  # Episode ends one tick into the second rollout.
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device="cpu"), clip_actions=None)
     try:
-        runner = TgiRunner(env, dict(num_steps_per_env=2, save_interval=10), tmp_path)
+        # Exercise the policy-stage AR(1) sampler without a preceding model rollout.
+        runner = TgiRunner(env, dict(num_steps_per_env=2, save_interval=10,
+                                     warmup=dict(wm_only_iters=0, fpm_bootstrap=0)), tmp_path)
         seen = []
 
         def capture(noise, done):
@@ -62,7 +64,7 @@ def test_fixed_course_noise_crosses_rollout_boundary_and_resets_at_timeout(monke
             return following
 
         monkeypatch.setattr(exploration, "advance_exploration", capture)
-        monkeypatch.setattr(runner.agent, "update", lambda batch: {})
+        monkeypatch.setattr(runner.agent, "update", lambda batch, **kwargs: {})
         runner.learn(2)
         assert [done.all().item() for _, done, _ in seen] == [False, False, True, False]
         for previous, current in zip(seen, seen[1:]):

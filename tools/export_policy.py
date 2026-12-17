@@ -30,7 +30,8 @@ def export_policy(checkpoint: Path, output: Path) -> None:
     policy, fpm = build_actor_fpm(task)
     policy.load_state_dict(state["policy"])
     fpm.load_state_dict(state["fpm"])
-    model = DeploymentPolicy(task, policy, fpm).eval().requires_grad_(False)
+    model = DeploymentPolicy(task, policy, fpm, fpm_active=state.get("fpm_active", True))
+    model.eval().requires_grad_(False)
     scripted = torch.jit.script(model)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("xb") as stream:
