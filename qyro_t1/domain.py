@@ -8,7 +8,6 @@ from mjlab.managers.event_manager import EventTermCfg, RecomputeLevel, requires_
 from t1.domain import PROFILES, sub_seed
 from t1.dynamics import DEPLOY_FIELDS, MODEL_FIELDS, DeployDynamics, EpisodeDynamics
 from t1.feedback import Feedback
-from t1.robot import ACTUATED_INDICES
 
 
 @requires_model_fields(*DEPLOY_FIELDS, recompute=RecomputeLevel.set_const)
@@ -19,7 +18,7 @@ def deploy_dynamics(env, env_ids, *, seed, paired):
         legs.dynamics = DeployDynamics(
             env.sim, seed=seed, paired=paired, episode_ticks=env.max_episode_length * env.cfg.decimation
         )
-        home = legs.initial[7:][list(ACTUATED_INDICES)]
+        home = legs.initial[7:].index_select(0, legs.actuated)
         legs.feedback = Feedback(home, env.num_envs, env.device, seed, paired)
     legs.dynamics.reset(ids)
     legs.feedback.reset(ids, legs.dynamics.intensity)
