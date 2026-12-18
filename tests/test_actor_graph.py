@@ -79,16 +79,18 @@ def test_oom_retries_same_starts_once_before_optimizer(monkeypatch):
     assert calls == [8, 4]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph needs actual hardware")
-def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
-    monkeypatch.setenv("TOY_CUDA_GRAPH", "1")
-    monkeypatch.setenv("IMAGINATION_BATCH", "8")
-    monkeypatch.setenv("IMAGINATION_MICROBATCH", "8")
-    torch.manual_seed(994)
-    d = torch.device("cuda:0")
-    agent = Learner(Task(device=d, toys=8), d, hidden=32)
-    for module in (agent.wm, agent.critic, agent.fpm):
-        module.requires_grad_(False)
+def _actor_case(d):
+    from t1.waypoints import FanSampler
+
+    task = Task(device=d, toys=8, dr_profile="deploy", waypoint_mode="fan",
+                reward_profile="stable-progress", gait="cat-smooth")
+    task.contact_cost_scale = .5
+    agent = Learner(task, d, hidden=32)
+    agent._add_contact_risk()
+    agent.fpm_active = False
+    for module in agent.models.values():
+        if module is not agent.policy:
+            module.requires_grad_(False)
     p = torch.tensor([[[.0, .0, .38]]], device=d).repeat(1, 8, 1)
     s = (p, torch.eye(3, device=d).expand(1, 8, 3, 3), p*0, p*0,
          agent.task.home.repeat(1, 8, 1), torch.zeros(1, 8, 14, device=d))
@@ -97,6 +99,25 @@ def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
                  contact=torch.ones(1, 8, 4, device=d), remaining=torch.ones(1, 8, device=d)*8.,
                  done=torch.zeros(1, 8, device=d, dtype=torch.bool))
     ids = torch.arange(8, device=d)
+    batch.update(route=FanSampler(1, False, d).initial(s),
+                 dr_previous=torch.cat([t.flatten(2) for t in s], -1),
+                 dr_bias=torch.zeros(1, 8, 17, device=d),
+                 dr_intensity=torch.ones(1, 8, device=d),
+                 dr_obs_delay=torch.zeros(1, 8, device=d, dtype=torch.bool))
+    schedule_inputs(task, d)
+    return agent, batch, ids
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph needs actual hardware")
+def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
+    monkeypatch.setenv("TOY_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGINATION_BATCH", "8")
+    monkeypatch.setenv("IMAGINATION_MICROBATCH", "8")
+    torch.manual_seed(994)
+    d = torch.device("cuda:0")
+    agent, batch, ids = _actor_case(d)
+    p = batch["s"][0]
+
     def sample():
         x, y, mask, stats = agent._actor_chunks(batch, ids)
         grads = torch.cat([par.grad.flatten() for par in agent.policy.parameters()])
@@ -107,16 +128,22 @@ def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
         ids = ids.roll(1)
         p[..., 0].add_(.05)
         agent.actor_graph.enabled = False
+        before = torch.cuda.get_rng_state(d)
         expected = sample()
+        after = torch.cuda.get_rng_state(d)
+        assert not torch.equal(before, after)
+        torch.cuda.set_rng_state(before, d)
         agent.actor_graph.enabled = True
         actual = sample()
+        assert torch.equal(after, torch.cuda.get_rng_state(d))
         assert agent.actor_graph.replays == i + 1
         torch.testing.assert_close(actual, expected, atol=2e-4, rtol=1e-4)
         torch.nn.utils.clip_grad_norm_(agent.policy.parameters(), 1.)
         agent.optimizers["policy"].step()
-    agent.fpm_active = False
+    agent.fpm_active = True
     sample()
     assert agent.actor_graph.status == "warming" and agent.actor_graph.graph is None
+
 
 def test_cuda_timed_defaults_never_leak(monkeypatch):
     for key in ("WM_BATCH", "IMAGINATION_BATCH", "TOY_COMPILE"):
@@ -131,3 +158,125 @@ def test_cuda_timed_defaults_never_leak(monkeypatch):
     with timed_defaults(False):
         assert "WM_BATCH" not in os.environ and "IMAGINATION_BATCH" not in os.environ
         assert "TOY_COMPILE" not in os.environ and os.environ["TOY_CUDA_GRAPH"] == "0"
+
+
+@pytest.mark.parametrize("channels", [2, 3, 4])
+def test_contact_probability_and_gradient_at_certain_hits(channels):
+    from t1.wheel_dynamics import any_contact
+
+    p = torch.rand(8, 2, channels, dtype=torch.double)
+    p[0].zero_()
+    p[1, :, 0] = 1.
+    p[2, :, :2] = 1.
+    p.requires_grad_()
+    expected = 1. - (1. - p).prod(-1)
+    actual = any_contact(p)
+    torch.testing.assert_close(actual, expected)
+    weights = torch.randn_like(expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, p, weights),
+                               torch.autograd.grad(expected, p, weights))
+
+
+def test_imagination_has_no_hidden_scalar_reads():
+    # Profiler, not TorchDispatchMode: tensor subclasses take a different
+    # prod_backward path that masks the synchronizing item() in Torch 2.9.
+    agent, batch, ids = _actor_case(torch.device("cpu"))
+    agent.horizon = 2  # profile a recurrent slice, including the backward pass
+    for active in (False, True):
+        agent.fpm_active = active
+        with torch.autograd.profiler.profile(use_kineto=False) as prof:
+            agent._actor_chunks(batch, ids)
+        blocked = {"aten::item", "aten::_local_scalar_dense", "aten::nonzero"}
+        assert not blocked.intersection(e.name for e in prof.function_events)
+        del prof
+
+
+def test_invalidated_capture_restores_rng_before_eager_retry(monkeypatch):
+    from contextlib import contextmanager
+    from t1 import actor_graph
+
+    closed = []
+    gen = torch.Generator().manual_seed(71)
+    clean = gen.clone_state()
+    pool = (0, 19)
+    cuda = torch.cuda
+    monkeypatch.setattr(cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(cuda, "default_generators", (None, SimpleNamespace(
+        clone_state=gen.clone_state, graphsafe_set_state=lambda g: gen.set_state(g.get_state()))))
+    monkeypatch.setattr(cuda, "graph_pool_handle", lambda: pool)
+    monkeypatch.setattr(cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(cuda, "CUDAGraph", object)
+    monkeypatch.setattr(actor_graph, "_end_invalid_pool", lambda dev, h: closed.append((dev, h)))
+
+    @contextmanager
+    def invalidated(*args, **kwargs):
+        assert kwargs["pool"] == pool
+        try:
+            yield
+        finally:
+            raise RuntimeError("cudaErrorStreamCaptureInvalidated")
+
+    monkeypatch.setattr(cuda, "graph", invalidated)
+    policy = torch.nn.Linear(1, 1, bias=False)
+    starts = torch.arange(5)
+    calls = []
+
+    def imagine(data, ids):
+        calls.append(ids.clone())
+        noise = torch.randn(5, 1, generator=gen)
+        if len(calls) == 1:
+            policy.weight.grad = torch.full_like(policy.weight, 1e6)
+            raise RuntimeError("original operator")
+        assert policy.weight.grad is None
+        return policy(noise).sum(), noise, noise, noise, {}
+
+    agent = SimpleNamespace(policy=policy, optimizers={"policy": policy}, _imagine=imagine)
+    graph = ActorGraph(torch.device("cpu"))
+    graph.enabled = True
+    with pytest.warns(RuntimeWarning, match="original operator"):
+        noise, *_ = graph._replay(agent, {}, starts)
+    assert not graph.enabled and graph.graph is None and graph.status == "capture_failed"
+    assert graph.replays == 0 and closed == [(1, pool)]
+    torch.testing.assert_close(calls, [starts, starts])
+    torch.testing.assert_close(noise, torch.randn(5, 1, generator=clean))
+    torch.testing.assert_close(policy.weight.grad, noise.sum().reshape(1, 1))
+    policy.zero_grad(set_to_none=True)  # The caller clears gradients before the next update.
+    graph.run(agent, {}, starts)
+    torch.randn(5, 1, generator=clean)
+    assert torch.equal(gen.get_state(), clean.get_state())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA stream invalidation")
+def test_cuda_capture_failure_allows_subsequent_random_draws():
+    from t1.actor_graph import _capture
+
+    d = torch.device("cuda", torch.cuda.current_device())
+    stream = torch.cuda.Stream(device=d)
+    torch.randn(8, device=d)
+    before = torch.cuda.get_rng_state(d)
+    with torch.cuda.stream(stream), pytest.raises(RuntimeError, match="(?i)captur"):
+        with _capture(torch.cuda.CUDAGraph(), stream):
+            torch.randn(8, device=d).sum().item()  # invalidate on purpose
+    assert torch.equal(torch.cuda.get_rng_state(d), before)
+    assert torch.isfinite(torch.randn(8, device=d)).all()
+
+
+def test_cleanup_is_limited_to_unfinished_private_pool(monkeypatch):
+    from t1.actor_graph import _end_invalid_pool
+
+    closed = []
+    pool = (0, 7)
+    monkeypatch.setattr(torch, "__version__", "2.9.0+cu128")
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
+
+    def end(device, handle):
+        if closed:
+            raise RuntimeError("endAllocatePool: not currently recording to mempool_id")
+        closed.append(("end", device, handle))
+
+    monkeypatch.setattr(torch._C, "_cuda_endAllocateToPool", end, raising=False)
+    monkeypatch.setattr(torch._C, "_cuda_releasePool",
+                        lambda d, p: closed.append(("release", d, p)), raising=False)
+    _end_invalid_pool(1, pool)
+    _end_invalid_pool(1, pool)
+    assert closed == [("end", 1, pool), ("release", 1, pool)]
