@@ -15,6 +15,7 @@ from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
 from qyro_t1.registry import env_cfg
+from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.exploration import EXPLORATION_RHO, EXPLORATION_STD, advance_exploration
@@ -65,6 +66,7 @@ def init_from(agent, legs, ck):
 
 def train(args, pub, ck, deadline):
     device = args.device
+    check_toy_risk(args.toy_risk, args.reward_profile, args.limit_n, ck, continuing=args.continue_on_contact)
     check_checkpoint(ck, args.dr_profile)
     if ck and ck.get("waypoint_mode", "straight") != args.waypoint_mode:
         raise ValueError("Resume requires the original waypoint mode")
@@ -137,6 +139,7 @@ def train(args, pub, ck, deadline):
             legs.task.reward_profile = args.reward_profile
             if agent is None:
                 agent = Learner(legs.task, device)
+                agent.configure_toy_risk(args.toy_risk)
                 if initial:
                     init_wm_transferred = init_from(agent, legs, initial)
                     initial = None
@@ -227,6 +230,7 @@ def train(args, pub, ck, deadline):
             run_s=round(run_s, 3), warmup_s=round(warmup_s, 3), policy_s=round(run_s - warmup_s, 3),
             dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
             reward_profile=legs.task.reward_profile,
+            toy_risk=agent.toy_risk_mode,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
             max_toy_force_n=float(info["peak_toy_force_n"].max()),
@@ -306,9 +310,12 @@ def main():
     parser.add_argument("--sync-seconds", type=int, default=300)
     parser.add_argument("--reward-profile", choices=("legacy", STABLE_PROGRESS, DEFAULT_REWARD), default=DEFAULT_REWARD)
     Warmup.add_options(parser)
+    add_toy_risk_option(parser)
     add_option(parser)
     waypoints.add_option(parser)
     args = parser.parse_args()
+    if args.continue_on_contact and args.toy_risk != "off":
+        parser.error("--toy-risk requires strict training without --continue-on-contact")
     if args.success_episodes is not None and args.success_episodes < 1:
         parser.error("--success-episodes must be positive")
     if args.continue_on_contact and args.success_episodes is not None:

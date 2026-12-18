@@ -309,12 +309,14 @@ class Task:
 
     def reward(
         self, S, S1, action, prev, phase, contact, next_contact, *,
-        external_failure=None, sweep=False, held=None,
+        external_failure=None, sweep=False, return_toy_gaps=False, held=None,
         remaining=None, decision=None, net_vx=None,
         route=None,
     ):
         p, R, v, w, q, qd = S1
         clearance = self.reward_profile == TROT_CLEARANCE
+        if return_toy_gaps and not clearance:
+            raise ValueError("Toy risk requires trot-clearance")
         stable = clearance or self.reward_profile == STABLE_PROGRESS
         forward = self.forward_start and clearance and self.gait.speed > 0
         if sweep and (not clearance or self.toy_field is None):
@@ -336,6 +338,8 @@ class Task:
         else:
             fp = self.feet(S1)
             proximity = torch.zeros_like(p[..., 0])
+            if return_toy_gaps:
+                gaps = p.new_full((*p.shape[:-1], 3), 0.6)
         foot_xy = fp[..., :2]
         rot = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
         footprint = foot_xy.unsqueeze(-2) + self.footprint @ rot.unsqueeze(-3)
@@ -538,5 +542,6 @@ class Task:
                 support=support,
                 **diagnostics,
                 **({"probe_gaps": probes} if sweep else {}),
+                **({"toy_gaps": gaps} if return_toy_gaps else {}),
             ),
         )

@@ -1,6 +1,8 @@
 # Toy T1 Agent 交接
 
-`experiment/tgi-no-teacher` 只覆盖 toy 原生 TGI 的 T1 小跑避障仿真，使用 mjlab 和 MuJoCo Warp。与 Shoumen 守门分开维护奖励、控制器和权重。公司 GPU 由操作者手动启动。不要自动开 Colab、长训或改真机。
+`experiment/tgi-no-teacher-risk` 只覆盖 toy 原生 TGI 的 T1 小跑避障仿真，使用 mjlab 和 MuJoCo Warp。与 Shoumen 守门分开维护奖励、控制器和权重。公司 GPU 由操作者手动启动。不要自动开 Colab、长训或改真机。
+
+[无教师 Trot + Risk](README.md#无教师-trot--risk) 使用严格课程、`trot-clearance` 和 `--toy-risk expected`。省略此选项会关闭 Risk。不得同时传 `--continue-on-contact`。恢复训练需匹配风险模式与超限阈值。
 
 ## 首次运行
 

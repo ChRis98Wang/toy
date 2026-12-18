@@ -9,7 +9,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import robot, wheel_dynamics
-from .task import ACTION_CONTRACT
+from .task import ACTION_CONTRACT, TROT_CLEARANCE
+from .toy_risk import RISK_MODES, ToyRisk, expected_reward
 from .contact_cost import body_gaps, imagined_cost
 from .feedback import delay_state, noisy_state
 from .sim import DT
@@ -86,6 +87,25 @@ class Learner:
         self.critic = Critic(critic_dim, (512, 256)).to(self.device)
         self.models = {"wm": self.wm, "fpm": self.fpm, "policy": self.policy, "critic": self.critic}
         self.optimizers = {name: torch.optim.Adam(model.parameters(), lr=lr) for name, model in self.models.items()}
+        self.toy_risk_mode = "off"
+
+    def _add_risk_head(self):
+        if "toy_risk" not in self.models:
+            head = ToyRisk().to(self.device)
+            self.models["toy_risk"] = head
+            self.optimizers["toy_risk"] = torch.optim.Adam(head.parameters(), lr=0.01)
+
+    def configure_toy_risk(self, mode):
+        if mode not in RISK_MODES:
+            raise ValueError(f"Unknown toy risk mode: {mode}")
+        if mode != "off":
+            if self.task.reward_profile != TROT_CLEARANCE:
+                raise ValueError("Toy risk requires trot-clearance")
+            self._add_risk_head()
+        else:
+            self.models.pop("toy_risk", None)
+            self.optimizers.pop("toy_risk", None)
+        self.toy_risk_mode = mode
 
     def _step(self, name, loss):
         opt = self.optimizers[name]
@@ -292,6 +312,33 @@ class Learner:
         return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * weight).sum() / weight.sum(),
                     fpm_label_share=valid.sum() / label[..., 0].numel(), fpm_updates=updates)
 
+    def _fit_risk(self, batch):
+        if "toy_gaps" not in batch or "toy_termination" not in batch:
+            raise ValueError("Toy risk requires strict contact labels and swept gaps")
+        head = self.models["toy_risk"]
+        labels = batch["toy_termination"]
+        gaps = batch["toy_gaps"]
+        if labels.shape != batch["done"].shape or gaps.shape != (*labels.shape, 3):
+            raise ValueError("Expected one contact label and three gaps per transition")
+        # Report pre-update probabilities on the natural, unbalanced sample.
+        # Empty scenes have exactly zero hazard and provide no fit data.
+        if self.task.toys:
+            logits = head(gaps)
+            loss = F.binary_cross_entropy_with_logits(logits, labels.float())
+            predicted = logits.detach().sigmoid()
+            self._step("toy_risk", loss)
+            hits = labels.long().sum()
+            head.positives.add_(hits)
+            head.negatives.add_(labels.numel() - hits)
+        else:
+            predicted = torch.zeros_like(labels, dtype=torch.float32)
+            loss = predicted.new_zeros(())
+        return dict(
+            risk_bce=loss.detach(), risk_brier=(predicted - labels.float()).square().mean(),
+            real_toy_rate=labels.float().mean(), predicted_toy_rate=predicted.mean(),
+            risk_positives=head.positives.float(), risk_negatives=head.negatives.float(),
+        )
+
     def _starts(self, batch):
         size = batch["done"].numel()
         if size < self.policy_batch:
@@ -320,7 +367,7 @@ class Learner:
         obs = self.proprio(S, prev, phase, remaining, route=route)
         scan = self._scan(S, obs)
         features = [self._critic_features(S, prev, phase, contact, scan, remaining=remaining, route=route, decision=decision)]
-        rewards, dones, events = [], [], []
+        rewards, dones, events, hazards = [], [], [], []
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
         previous_occupancy = 0.0
         # A replay seed may start midway through a scrape. Read only past labels.
@@ -331,6 +378,10 @@ class Learner:
             previous_hit = batch["wheel_toy_hit"][prior, env] & valid[..., None, None]
         wheel_events, stumbles = [], []
         costs = []
+        use_risk = self.toy_risk_mode == "expected" and bool(self.task.toys)
+        if use_risk:
+            head = self.models["toy_risk"]
+            mix = head.mix()
         window = {}
         for _ in range(self.horizon):
             measured = _observed(S, dr, previous_state)
@@ -350,12 +401,17 @@ class Learner:
                 window["net_vx"], history = advance_history(history, S1[0][..., 0] - S[0][..., 0])
             reward, done, event, info = self.task.reward(
                 S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held,
-                decision=decision, remaining=remaining, route=route, **window,
+                decision=decision, remaining=remaining, route=route, return_toy_gaps=use_risk, **window,
             )
             done = done | (remaining <= DT + 1e-6)
             wheel_event, previous_hit = wheel_dynamics.rolling_impact(wheel["hit"], previous_hit)
             wheel_events.append(wheel_event)
             event = event | wheel_event
+            if use_risk:
+                # Freeze head weights, not the path through geometry to the action.
+                h = mix * head(info["toy_gaps"]).sigmoid()
+                reward = expected_reward(reward, info, h)
+                hazards.append(h)
             if use_cost:
                 cost, previous_occupancy = imagined_cost(
                     body_gaps(info["probe_gaps"]), force, previous_occupancy, DT, wheel=wheel,
@@ -380,8 +436,9 @@ class Learner:
         X = torch.stack(features)
         rewards, dones, events = torch.stack(rewards), torch.stack(dones), torch.stack(events)
         values = self.critic(X[1:])
-        objective = event_return(rewards, dones, events, values, self.gamma)
-        target = lambda_returns(rewards, dones, values, self.gamma, self.lam)
+        hazard = torch.stack(hazards) if use_risk else None
+        objective = event_return(rewards, dones, events, values, self.gamma, hazard=hazard)
+        target = lambda_returns(rewards, dones, values, self.gamma, self.lam, hazard=hazard)
         alive = torch.cat((torch.ones_like(dones[:1]), (~dones[:-1]).cumprod(0).bool()), dim=0)
         metrics = dict(bptt_steps=rewards.new_tensor(len(dones)),
                        imagination_batch=rewards.new_tensor(len(idx)),
@@ -398,6 +455,14 @@ class Learner:
             metrics["imagined_toy_cost"] = (
                 (torch.stack(costs) * alive).sum() / alive.sum() if costs else rewards.new_zeros(())
             )
+        metrics["imagined_alive_steps"] = alive.sum()
+        if hazard is not None:
+            # Weight the imagined critic by survival to the START of each step.
+            h = hazard.detach()
+            alive = alive * torch.cat((torch.ones_like(h[:1]), (1.0 - h[:-1]).cumprod(0)))
+            metrics.update(risk_mix=mix, imagined_hazard=(h * alive).sum() / alive.sum())
+        elif self.toy_risk_mode == "expected":
+            metrics.update(risk_mix=rewards.new_zeros(()), imagined_hazard=rewards.new_zeros(()))
         return -objective.mean(), X[:-1].detach(), target, alive, metrics
 
     def _actor_backward(self, batch):
@@ -410,11 +475,15 @@ class Learner:
             (loss * (len(ids) / len(starts))).backward()
             chunks.append((x, target, alive, metrics))
         features, targets, masks, reports = zip(*chunks)
-        n = torch.stack([m.sum() for m in masks])
+        # Only the hazard metric and critic loss use soft survival weights.
+        # Other rates use the unweighted count of live transitions.
+        n = torch.stack([r.pop("imagined_alive_steps") for r in reports])
         sizes = n.new_tensor([m.shape[1] for m in masks])
         stats = {}
         for k in reports[0]:
             weights = sizes if k in ("imagined_return", "bptt_steps", "wm_window") else n
+            if k == "imagined_hazard":
+                weights = torch.stack([m.sum() for m in masks])
             stats[k] = (torch.stack([r[k] for r in reports]) * weights).sum() / weights.sum()
         stats["imagination_batch"] = sizes.sum().float()
         stats["imagination_microbatch"] = sizes.max().float()
@@ -443,6 +512,8 @@ class Learner:
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
         frozen = (self.wm, critic, self.fpm)
+        if self.toy_risk_mode == "expected":
+            frozen += (self.models["toy_risk"],)
         for module in frozen:
             module.requires_grad_(False)
         try:
@@ -462,6 +533,9 @@ class Learner:
 
     def update(self, batch, *, model_only=False, replay=None, wm_batches=1, fpm_steps=1):
         """Fit models from real transitions. Keep policy starts on the live rollout."""
+        if self.toy_risk_mode == "off" and "toy_risk" in self.models:
+            # A risk checkpoint may have been loaded for inference by a legacy runner.
+            raise ValueError("Resume a toy-risk checkpoint with its original strict --toy-risk mode")
         if batch["done"].numel() == 0 or min(wm_batches, fpm_steps) < 1:
             raise ValueError("The learner requires real transitions and positive update counts")
         batch = {key: tuple(x.detach() for x in value) if isinstance(value, tuple) else value.detach()
@@ -474,6 +548,10 @@ class Learner:
             stats = self._update_world_model(data)
             wm_updates += torch.isfinite(stats["wm_grad"])
         stats["wm_updates"] = wm_updates
+        # The auxiliary hazard consumes fresh solver labels only. Replaying
+        # old positives here would invalidate its calibration and mix count.
+        if self.toy_risk_mode != "off":
+            stats.update(self._fit_risk(batch))
         zero = wm_updates.new_zeros(())
         if model_only and replay is not None and len(data["done"]) <= 100:
             stats.update(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero, fpm_updates=zero)
@@ -514,6 +592,13 @@ class Learner:
             raise ValueError("Checkpoint scan size differs from this policy")
         if state.get("wheel_wm_version") != WHEEL_WM_VERSION:
             raise ValueError("Wheel WM revision differs. Use --init-from for an older direct Trot policy.")
+        # Evaluation can inspect a trained head without turning on training logic.
+        if "toy_risk" in state:
+            self._add_risk_head()
+        elif self.toy_risk_mode != "off":
+            raise ValueError("Active toy risk requires a matching risk checkpoint")
+        else:
+            self.configure_toy_risk("off")
         self.fpm_active = state.get("fpm_active", True)
         for name, model in self.models.items():
             model.load_state_dict(state[name])

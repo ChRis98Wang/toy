@@ -1,6 +1,6 @@
 # T1 无教师小跑和轮端世界模型的继续行走课程
 
-`experiment/tgi-no-teacher` 训练对角小跑。每 4 ms 检查一次接触。任一机器人部位与玩具的单点三维力模长超过 0.5 N 就计入统计和惩罚，继续执行下一步。到达终点、跌倒、出界或超时结束回合。策略直接输出相对固定 home 的 12 维归一化动作。详见[五维指令与动作](README.md#五维终点指令与动作)。
+`experiment/tgi-no-teacher-risk` 的继续行走对照使用 `--toy-risk off`。首碰风险实验请用 [Risk 训练命令](README.md#无教师-trot--risk)。每 4 ms 检查一次接触。任一机器人部位与玩具的单点三维力模长超过 0.5 N 就计入统计和惩罚，继续执行下一步。到达终点、跌倒、出界或超时结束回合。策略直接输出相对固定 home 的 12 维归一化动作。详见[五维指令与动作](README.md#五维终点指令与动作)。
 
 ## WM 与 FPM 预热
 
@@ -83,12 +83,12 @@ FPM 接管后，每只脚在预测位置周围查询 9×9 个高程点。间距 
   ROOT=$(pwd -P)
   test -x "$ROOT/.venv/bin/python"
   test -s "$ROOT/assets/t1.xml"
-  work="../toy-trot-wheel-wm"
-  git fetch origin experiment/tgi-no-teacher
+  work="../toy-trot-wheel-wm-continue"
+  git fetch origin experiment/tgi-no-teacher-risk
   git worktree add --detach "$work" FETCH_HEAD
   ln -s "$ROOT/.venv" "$work/.venv"
   ln -s "$ROOT/assets/t1.xml" "$work/assets/t1.xml"
-) && cd ../toy-trot-wheel-wm
+) && cd ../toy-trot-wheel-wm-continue
 ```
 
 确认首条 `metrics.jsonl` 的 `gait` 为 `trot`、`action_contract` 为 `direct_joint_v1`、`continue_on_contact` 为 `true`。日志里的 `trot-clearance` 是奖励配置名。每次启动都创建独立的 `runs/direct-trot-wheel-*` 目录。

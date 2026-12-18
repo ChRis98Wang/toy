@@ -19,6 +19,7 @@ from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.curriculum import gentle_goal
 from qyro_t1.registry import env_cfg
+from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1 import robot
 from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, manifest
@@ -56,12 +57,9 @@ def train(args):
     continuing = getattr(args, "continue_on_contact", False)
     if continuing and args.reward_profile != TROT_CLEARANCE:
         raise ValueError("--continue-on-contact training requires --reward-profile trot-clearance")
-    cfg = env_cfg(
-        limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"),
-        continue_on_contact=continuing,
-    )
-    if args.resume:
-        ck = load(args.resume)
+    ck = load(args.resume) if args.resume else None
+    check_toy_risk(args.toy_risk, args.reward_profile, args.limit_n, ck, continuing=continuing)
+    if ck is not None:
         check_checkpoint(ck, args.dr_profile)
         if ck.get("waypoint_mode", "straight") != getattr(args, "waypoint_mode", "straight"):
             raise ValueError("Resume requires the original waypoint mode")
@@ -73,17 +71,23 @@ def train(args):
             raise ValueError("Resume requires the same --reward-profile as the training run")
         if continuing and ck.get("record", {}).get("gait_reward_version") != REWARD_VERSION:
             raise ValueError("Older reward checkpoint. Use tools/contact_course.sh SECONDS CHECKPOINT to warm start.")
+    cfg = env_cfg(
+        limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"),
+        continue_on_contact=continuing,
+    )
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
-    opts["warmup"] = asdict(Warmup.resolve(args, ck if args.resume else None))
+    opts["warmup"] = asdict(Warmup.resolve(args, ck))
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=None)
     try:
-        env.unwrapped.action_manager.get_term("legs").task.reward_profile = args.reward_profile
+        legs = env.unwrapped.action_manager.get_term("legs")
+        legs.task.reward_profile = args.reward_profile
+        legs.agent.configure_toy_risk(args.toy_risk)
         runner = load_runner_cls(STRICT_ID)(env, opts, args.out, args.device)
-        if args.resume:
-            runner.load(args.resume)
+        if ck is not None:
+            runner.load_checkpoint(ck)
         runner.learn(args.iters)
     finally:
         env.close()
@@ -420,6 +424,7 @@ def main():
         )
         mode.add_argument("--device", default="cpu" if mode is testing else "cuda:0")
     Warmup.add_options(training)
+    add_toy_risk_option(training)
     training.add_argument("--toys", type=int, default=112)
     training.add_argument("--resume", type=Path)
     training.add_argument("--iters", type=int, default=10)
@@ -461,6 +466,8 @@ def main():
         args.waypoint_mode = next(iter(modes), "straight")
     torch.set_num_threads(2)
     if args.mode == "train":
+        if args.continue_on_contact and args.toy_risk != "off":
+            parser.error("--toy-risk requires strict training without --continue-on-contact")
         if min(args.iters, args.num_envs, args.rollout) < 1:
             parser.error("iterations, environments and rollout length must be positive")
         return train(args)

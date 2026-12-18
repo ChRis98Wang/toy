@@ -1,8 +1,10 @@
 # QYRO T1 精准落足实验交接
 
-本指南针对 `experiment/tgi-no-teacher`。默认从头训练 388 维 Actor。用[碰撞后继续行走课程](CONTACT_COURSE.md)按整程到达率、碰撞次数和峰值力逐级增加玩具。下文 strict 命令默认在首碰超限时终止。两个入口都保留五维 waypoint，动作执行都不依赖 Teacher。
+本指南针对 `experiment/tgi-no-teacher-risk`。默认从头训练 388 维 Actor。用[碰撞后继续行走课程](CONTACT_COURSE.md)按整程到达率、碰撞次数和峰值力逐级增加玩具。下文 strict 命令默认在首碰超限时终止。两个入口都保留五维 waypoint，动作执行都不依赖 Teacher。
 
 在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。
+
+[无教师 Trot + Risk](README.md#无教师-trot--risk) 使用严格课程、`trot-clearance` 和 `--toy-risk expected`。省略此选项会关闭 Risk。不得同时传 `--continue-on-contact`。恢复训练需匹配风险模式与超限阈值。
 
 ## TGI 32 步训练
 

@@ -1,37 +1,50 @@
-# QYRO T1 玩具避障 · 无教师小跑与多接触轮端世界模型
+# QYRO T1 玩具避障 · 无教师 Trot + Risk 与多接触轮端世界模型
 
-`experiment/tgi-no-teacher` 是 toy 原生 TGI 的对角小跑仿真实验。**最终策略只需 FPM、Actor 和观测处理。** 它根据本体、五维 waypoint 和高度图直接给出 12 个关节目标。几何落点用于训练奖励、Critic 和评测，策略不接收安全点偏移，也不调用规划器、IK 或名义步态生成器。此版本没有 Teacher 动作模仿损失。
+`experiment/tgi-no-teacher-risk` 在无教师 Trot 上加入训练期的首碰风险估计。**最终策略只需 FPM、Actor 和观测处理。** 它根据本体、五维 waypoint 和高度图直接给出 12 个关节目标。几何落点用于训练奖励、Critic 和评测，策略不接收安全点偏移，也不调用规划器、IK 或名义步态生成器。此版本没有 Teacher 动作模仿损失。
 
 在独立目录中从头训练或迁移兼容的 Trot 无教师策略。本分支的存档采用 `direct_joint_v1` 动作和 `trot` 步态。小跑与猫步各自训练、恢复、评估和导出。旧版 IK 残差权重留在原版本使用。模型效果与真机适用性尚未验证。
 
 1. 按[本地资产说明](assets/README.md)准备受许可的 `assets/t1.xml`，按[安装指南](START_HERE.md)检查环境。
-2. 用[碰撞后继续行走课程](CONTACT_COURSE.md)训练，或用 [strict](START_HERE.md) 做首碰终止实验。`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。
+2. 按下文使用首碰终止课程和 `--toy-risk expected`。训练与评测都固定 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点，便于做同场对照。
 3. 评估从起点出发的无碰撞到达率、碰撞次数和峰值力，再[导出策略](#导出策略)。
 
 仿真使用 mjlab 和 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。只做仿真，GPU 任务由操作者手动启动。
+
+## 无教师 Trot + Risk
+
+在已安装 GPU 环境和本地模型的独立工作目录中，由操作者手动从零训练。示例使用物理卡 1，进程内可见设备为 `cuda:0`。
+
+```bash
+CUDA_VISIBLE_DEVICES=1 IMAGINATION_MICROBATCH=512 .venv/bin/python -m tools.strict_timed \
+  --device cuda:0 --num-envs 512 --rollout 40 --seconds 86400 --budget 86400 \
+  --reward-profile trot-clearance --limit-n 0.5 --toy-risk expected \
+  --waypoint-mode fan --dr-profile deploy --out "runs/trot-risk-$(date +%Y%m%d-%H%M%S)"
+```
+
+从 16 件玩具开始，任一物理子步的玩具接触力超过 0.5 N 即终止。512 个环境下，每个布局统计 1024 个从起点出发的回合。连续两次到达率至少 65% 升级，连续两次低于 25% 降级。预热回合不计入升降级。
+
+- `--toy-risk off` 是默认值，复用无教师 Trot 的严格课程。保持其他参数相同可对照 Risk 的效果。
+- `--toy-risk shadow` 用每个新仿真步的首碰标签训练风险模型。输入是前脚、前小腿和其余身体三组的最小扫掠间隙。三组共同预测一次超限概率。缓存里的旧样本不重复计数。
+- `--toy-risk expected` 同时将该概率用于想象回报。按碰撞和未碰撞两种结果加权当步奖励，并按存活概率折扣后续回报。Actor 更新时冻结风险模型参数，动作梯度仍能通过扫掠间隙和轮端 WM 回传。真实回报使用仿真结果。推理时只需原有策略。
+
+检查日志中的 `toy_risk`、`risk_positives`、`risk_negatives`、`risk_brier` 和 `imagined_hazard`。正负样本数的较小值从 16 增到 64 时，`risk_mix` 从 0 线性增到 1。这个系数只反映样本数量，校准效果还需在新布局上评估。恢复训练时保留相同的风险模式和碰撞阈值。
 
 ## 两组无教师实验
 
 | 训练分支 | 摆腿顺序（起始相位 0） | 每腿周期频率 | 支撑占比 | 平地抬脚奖励目标 |
 | --- | --- | --- | --- | --- |
 | `experiment/cat-wheel-wm` | 左后 → 左前 → 右后 → 右前 | 0.86 Hz | 79.3% | 85 mm |
-| 本分支 [experiment/tgi-no-teacher](https://github.com/ChRis98Wang/toy/tree/experiment/tgi-no-teacher) | 左前与右后 → 右前与左后 | 1.65 Hz | 60% | 79 mm |
+| 本分支 `experiment/tgi-no-teacher-risk` | 左前与右后 → 右前与左后 | 1.65 Hz | 60% | 79 mm |
 
 时钟决定各腿期望的支撑、摆动和落地时间。Actor 通过相位观测与奖励学习关节控制。训练无需外部动作文件，也不会给关节叠加时钟轨迹。
-
-本分支沿用奖励配置名 `trot-clearance`，实际步态为小跑。新课程从 16 个玩具开始，按整程表现升降级。发生碰撞时记录并扣分，继续行走。策略训练前 1000 轮可以升级，暂缓降级。
 
 ## TGI 预热
 
 默认先用仿真数据更新 WM 与 FPM。前 300 轮冻结 Actor 和 Critic，第 301 轮开始策略训练，第 1501 轮改用 FPM 预测的扫描中心。详见[阶段、缓存和续训](CONTACT_COURSE.md#wm-与-fpm-预热)。
 
-## 继续训练与步态检查
+## 可选的继续行走课程
 
-默认启用[足宽、前后跨度与四脚换腿约束](CONTACT_COURSE.md#约束外张和漏踩)，从 16 件开始按[渐进课程](CONTACT_COURSE.md#如何升降级)升降级。用同一步态的无教师权重迁移时，运行 `bash tools/contact_course.sh 86400 /path/to/latest.pt`。脚本新建输出目录，迁移 Actor 和 FPM，仅在轮端 WM 版本一致时额外迁移 WM。重建 Critic 和优化器。检查首条记录的 `gait_reward_version=4`、`wheel_wm_version=1`、`contact_course=progressive`、`init_wm_transferred` 和 `init_iteration`。
-
-## 从头训练自主起步
-
-完成安装后在本分支根目录运行 `bash tools/contact_course.sh 86400`，示例预算 24 小时。不传第二个参数就会创建新目录、从头训练。首行日志应有 `forward_start=true`，预热阶段 `training_phase=model_warmup`，策略启动后 `exploration_rho=0.85`。见[起步奖励与诊断](CONTACT_COURSE.md#自主起步)。旧实验请保留在原目录，勿用旧版奖励的断点直接续训。
+[继续行走课程](CONTACT_COURSE.md) 通过 `--continue-on-contact` 启用独立的步态约束和碰撞代价，只支持 `--toy-risk off`。`tools/contact_course.sh` 进入这一课程。首碰风险实验使用上方的严格训练命令。
 
 ## 五维终点指令与动作
 

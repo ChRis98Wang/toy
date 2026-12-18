@@ -1,6 +1,7 @@
-"""mjlab train/play interface for the four-network TGI learner."""
+"""mjlab train/play interface for direct-joint TGI and optional collision risk."""
 
 import json
+import math
 from dataclasses import asdict
 from pathlib import Path
 import time
@@ -12,6 +13,36 @@ from t1.warmup import TrainingPhases, Warmup
 from t1.domain import pack_checkpoint, write_manifest
 
 
+def add_toy_risk_option(parser):
+    from t1.toy_risk import RISK_MODES
+
+    parser.add_argument(
+        "--toy-risk", choices=RISK_MODES, default="off",
+        help="Strict trot-clearance only. Shadow fits collision risk. Expected also adjusts imagined returns.",
+    )
+
+
+def check_toy_risk(mode, reward_profile, limit_n, checkpoint, *, continuing=False):
+    """Check the training contract without requiring a risk head for inference."""
+    from t1.task import TROT_CLEARANCE
+
+    active = mode != "off"
+    if active and (continuing or limit_n is None):
+        raise ValueError("--toy-risk requires strict training without --continue-on-contact")
+    if active and (not math.isfinite(limit_n) or limit_n < 0):
+        raise ValueError("--toy-risk requires a finite nonnegative --limit-n")
+    if active and reward_profile != TROT_CLEARANCE:
+        raise ValueError(f"--toy-risk {mode} requires --reward-profile {TROT_CLEARANCE}")
+    if checkpoint is None:
+        return
+    if checkpoint.get("record", {}).get("toy_risk", "off") != mode:
+        raise ValueError("Resume requires the original --toy-risk mode")
+    if ("toy_risk" in checkpoint.get("learner", {})) != active:
+        raise ValueError("Checkpoint risk head does not match --toy-risk")
+    if active and checkpoint.get("toy_limit_n") != limit_n:
+        raise ValueError("The risk model requires the original --limit-n for its collision labels")
+
+
 class TgiRunner:
     def __init__(self, env, agent_cfg, log_dir=None, device="cpu"):
         self.env, self.cfg = env, agent_cfg
@@ -19,6 +50,7 @@ class TgiRunner:
         self.agent = self.legs.agent
         self.out = Path(log_dir) if log_dir is not None else None
         self.iteration = 0
+        self._pending_resume = None
         self.warmup = Warmup(**self.cfg.get("warmup", {}))
         if torch.device(device).type != self.agent.device.type:
             raise ValueError("Runner and simulation must share a device")
@@ -30,7 +62,10 @@ class TgiRunner:
     def load(self, path, **kwargs):
         from t1.train import load
 
-        ck = load(path)
+        self.load_checkpoint(load(path))
+
+    def load_checkpoint(self, ck):
+        """Apply the same snapshot that was validated before creating the environment."""
         if ck.get("waypoint_mode", "straight") != self.legs.cfg.waypoint_mode:
             print("Waypoint mode differs from checkpoint. Using the configured evaluation mode.")
         if ck.get("continue_on_contact", False) != self.legs.cfg.continue_on_contact:
@@ -42,6 +77,11 @@ class TgiRunner:
                 raise ValueError(f"Incompatible gait setting: {key}")
         self._resume_waypoint_mode = ck.get("waypoint_mode", "straight")
         self.agent.load_state_dict(ck["learner"])
+        # mjlab also calls load() for play. Defer training-only checks to learn()
+        # and avoid retaining optimizer or model tensors.
+        self._pending_resume = dict(
+            record=ck.get("record", {}), learner=set(ck["learner"]), toy_limit_n=ck.get("toy_limit_n"),
+        )
         self.iteration = ck["iteration"]
         self.warmup = Warmup.resolve(None, ck)
         print(
@@ -75,9 +115,13 @@ class TgiRunner:
             raise ValueError("Resume requires the original waypoint mode")
         if self.out is None:
             raise ValueError("Training requires a log directory")
+        term = self.legs
+        check_toy_risk(
+            self.agent.toy_risk_mode, term.task.reward_profile, term.cfg.limit_n,
+            self._pending_resume, continuing=term.cfg.continue_on_contact,
+        )
         self.out.mkdir(parents=True, exist_ok=True)
         self.env.reset()
-        term = self.legs
         noise = EXPLORATION_STD * torch.randn_like(term.prev) if term.cfg.continue_on_contact else None
         write_manifest(self.out, self.env.unwrapped, term.cfg.dr_profile, term.settings["seed"], term.settings["toys"])
         digest = source_hash()
@@ -137,6 +181,7 @@ class TgiRunner:
                 runner="mjlab-manager",
                 dr_profile=term.cfg.dr_profile, waypoint_mode=term.cfg.waypoint_mode,
                 reward_profile=term.task.reward_profile,
+                toy_risk=self.agent.toy_risk_mode,
                 **metrics,
                 **losses,
             )

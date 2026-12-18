@@ -223,9 +223,12 @@ class LegAction(ActionTerm):
         force, toy = acc[..., :3] / SUBSTEPS, acc[..., 3] > 0
         after = self.state()
         contact, wheel = self.wheel_labels.finish_step(force, SUBSTEPS)
-        # The solver has now sampled all five substeps. Suppress the two new
-        # bonuses even on a simultaneous goal without changing failure priority.
+        # The solver has sampled all five substeps. Suppress survival, progress
+        # and clock credit on a strict collision, even on a simultaneous goal.
         strict = self.toy_contacts is not None and self.episodes is None
+        risk = self.agent.toy_risk_mode != "off"
+        if risk and not strict:
+            raise ValueError("Toy risk requires strict solver contact labels")
         collision = self.toy_contacts.first > 0 if strict else False
         failed = self.target_blocked | collision
         window = {}
@@ -235,7 +238,7 @@ class LegAction(ActionTerm):
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
             remaining=self.before_remaining,
-            external_failure=failed, route=self.route, held=self.held, **window,
+            external_failure=failed, route=self.route, held=self.held, return_toy_gaps=risk, **window,
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -286,6 +289,12 @@ class LegAction(ActionTerm):
             done=done | timeout,
             **wheel,
         )
+        if risk:
+            # Snapshot the actual force-threshold crossing before auto-reset.
+            # Timeouts, blocked targets and ordinary floor contacts are not hits.
+            self.transition.update(
+                toy_gaps=self.info["toy_gaps"], toy_termination=self.info["toy_termination"],
+            )
         if self.task.forward_start:
             # Store the pre-action window so an imagined rollout can branch here.
             self.transition["forward_history"] = self.forward_history
