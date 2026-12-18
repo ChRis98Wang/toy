@@ -13,6 +13,7 @@ from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
 from .gait import SmoothCat
+from .compile_utils import compile_cuda
 from .sim import DT
 from .precision import LandingClearance
 
@@ -348,6 +349,30 @@ class Task:
         maxh = self.hm.query(footprint).amax(-1)
         # The locked world XY is privileged supervision for landing quality only.
         plan = decision if decision is not None else self.aim(S[0], S[1], phase, held)
+        before = self.feet(S) if forward or self.precision else None
+        margin = self.landing_clearance.gap(fp, R) if self.precision else None
+        # Pass the changing weights as graph inputs, never specialize on update number.
+        schedule = getattr(self, "_reward_schedule", None) or self.schedule
+        approach_probes = probes if forward and self.toy_field is not None else None
+        reward, done, bad, info = self._reward_terms(
+            p, R, v, w, S[0], action, prev, phase, contact, next_contact,
+            external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
+            stable, clearance, forward, net_vx, approach_probes, schedule.gait, schedule.target, schedule.approach,
+        )
+        if return_endpoint and endpoint is not None:
+            info["endpoint_gaps"] = endpoint
+        if sweep:
+            info["probe_gaps"] = probes
+        return reward, done, bad, info
+
+    @compile_cuda
+    def _reward_terms(
+        self, p, R, v, w, p0, action, prev, phase, contact, next_contact,
+        external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
+        stable, clearance, forward, net_vx, probes, gait_scale, target_scale, approach_scale,
+    ):
+        """Fuse dense tensor arithmetic after FK, terrain lookup and target selection."""
+        foot_xy = fp[..., :2]
         safe_xy, target_valid = plan[..., :2], plan[..., 2] > 0
         safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
         error = (foot_xy - safe_xy).norm(dim=-1)
@@ -357,7 +382,6 @@ class Task:
         td = (contact < 0.5) & (c >= 0.5)
         hit = maxh > 0.006
         if self.precision:
-            margin = self.landing_clearance.gap(fp, R)
             overlap = margin <= 0.
             hit = hit | overlap
         bad = (td & (hit | (support < 0.35))).any(-1)
@@ -376,7 +400,7 @@ class Task:
         quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
         fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
         outside = (p[..., 1].abs() > self.half_width - 0.14) | (p[..., 0] < -0.3)
-        dx = p[..., 0] - S[0][..., 0]
+        dx = p[..., 0] - p0[..., 0]
         along, across = v[..., 0], v[..., 1]
         lateral, alignment = p[..., 1], R[..., 0, 0]
         if route is not None:
@@ -384,7 +408,7 @@ class Task:
             # after this transition, so there is no reset bonus or distance jump.
             goal_xy, yaw, origin = route[..., :2], route[..., 2], route[..., 3:5]
             distance = (goal_xy - p[..., :2]).norm(dim=-1)
-            closing = (goal_xy - S[0][..., :2]).norm(dim=-1) - distance
+            closing = (goal_xy - p0[..., :2]).norm(dim=-1) - distance
             # Signed progress cancels out-and-back motion. Retain a share of
             # course progress towards the fixed finish line even during turns.
             dx = 0.8 * closing + 0.2 * dx
@@ -454,17 +478,17 @@ class Task:
         )
         diagnostics = {}
         if forward or self.precision:
-            velocity = (fp - self.feet(S)) / DT
+            velocity = (fp - before) / DT
         if forward:
             # A single transition has only its own displacement available.
             # Collectors and imagination supply the causal rolling estimate.
             if net_vx is None:
-                net_vx = (p[..., 0] - S[0][..., 0]) / DT
+                net_vx = (p[..., 0] - p0[..., 0]) / DT
             stride_speed, stride_velocity = dx / DT, velocity
             if route is not None:
                 # Keep anti-stall history in world X, but measure swing and
                 # push in the segment frame. Rotate both body and feet.
-                delta = p[..., :2] - S[0][..., :2]
+                delta = p[..., :2] - p0[..., :2]
                 stride_speed = (delta[..., 0] * co + delta[..., 1] * si) / DT
                 fx, fy, fz = velocity.unbind(-1)
                 stride_velocity = torch.stack((
@@ -481,9 +505,9 @@ class Task:
             local = (foot_xy - p[..., None, :2]) @ rot.transpose(-1, -2)
             spread = self.envelope.cost(local)
             phase_error = gait_cost.phase_cost(expected, c, fp[..., 2])
-            approach = gait_cost.approach_cost(probes) if self.toy_field is not None else torch.zeros_like(dx)
+            approach = gait_cost.approach_cost(probes) if probes is not None else torch.zeros_like(dx)
             reward = reward + stall + move + push
-            reward = reward - self.schedule.gait * (spread + phase_error) - self.schedule.approach * approach
+            reward = reward - gait_scale * (spread + phase_error) - approach_scale * approach
             diagnostics.update(
                 spread_cost=spread, phase_cost=phase_error, approach_cost=approach,
                 net_vx=net_vx, stall_reward=stall, swing_forward_reward=move,
@@ -503,14 +527,14 @@ class Task:
                 settling = landing.square() * c
                 placement = ((rising + settling) * target_valid * (tracking / 0.04).clamp_max(3.)).sum(-1)
             impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
-            reward = reward - foot_cost - 0.55 * (self.schedule.target if forward else 1.) * placement - 0.8 * slip - 0.4 * impact
+            reward = reward - foot_cost - 0.55 * (target_scale if forward else 1.) * placement - 0.8 * slip - 0.4 * impact
             reward = reward - 0.15 * (action - prev).square().mean(-1)
             diagnostics.update(
                 landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
                 landing_overlap=overlap & td,
             )
         if self.reward_profile != "legacy":
-            reward = reward + launch_stability_delta(S[0], p, R, w, motion)
+            reward = reward + launch_stability_delta(p0, p, R, w, motion)
         if route is not None:
             side = R[..., 1, 0] * co - R[..., 0, 0] * si
             diagnostics.update(
@@ -542,7 +566,5 @@ class Task:
                 progress_reward=progress,
                 support=support,
                 **diagnostics,
-                **({"endpoint_gaps": endpoint} if return_endpoint and endpoint is not None else {}),
-                **({"probe_gaps": probes} if sweep else {}),
             ),
         )

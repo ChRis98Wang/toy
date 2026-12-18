@@ -24,6 +24,8 @@ from t1.gait_cost import TrainingSchedule
 from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION, Learner
 from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.timing import StepTimer
+from t1.actor_graph import schedule_inputs, timed_defaults
+from t1.compile_utils import compile_report
 from t1.warmup import TrainingPhases, Warmup
 from t1.train import load, save, source_hash, stack, statistics
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
@@ -124,6 +126,7 @@ def train(args, pub, ck, deadline):
         reset = scene != current
         if reset:
             if env is not None:
+                agent.actor_graph.reset()
                 env.close()
                 env = legs = None
                 gc.collect()
@@ -172,6 +175,8 @@ def train(args, pub, ck, deadline):
             actor_lr = success.actor_lr()
         if warming:
             actor_lr = 0.
+        if agent.device.type == "cuda":
+            schedule_inputs(legs.task, agent.device)
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
@@ -214,6 +219,7 @@ def train(args, pub, ck, deadline):
         losses = phases.update(agent, batch)
         if agent.timing:
             metrics.update(agent.timing.report())
+            metrics.update(compile_report())
             agent.timing = None
         iteration += 1
         now = time.monotonic()
@@ -239,7 +245,12 @@ def train(args, pub, ck, deadline):
             runner=runner,
             elapsed_s=round(now - start, 3),
             steps_per_s=round(args.num_envs * len(rows) / max(now - start, 1e-6), 1),
+            num_envs=args.num_envs, rollout=args.rollout, wm_batch=agent.wm_batch,
+            configured_imagination_batch=agent.policy_batch,
             configured_microbatch=agent.imagination_microbatch,
+            net_precision=agent.net_precision, actor_graph=agent.actor_graph.status,
+            graph_captures=agent.actor_graph.captures, graph_replays=agent.actor_graph.replays,
+            compile_requested=torch.device(device).type == "cuda" and os.getenv("TOY_COMPILE") == "1",
             fused_wm=torch.device(device).type == "cuda" and os.environ.get("TOY_FUSED_WM", "1") != "0",
             run_s=round(run_s, 3), warmup_s=round(warmup_s, 3), policy_s=round(run_s - warmup_s, 3),
             dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
@@ -312,7 +323,7 @@ def main():
                         help="Measure contacts without terminating and promote using whole episodes")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--num-envs", type=int, default=64)
+    parser.add_argument("--num-envs", type=int, help="CUDA default 2048, CPU default 64")
     parser.add_argument("--rollout", type=int, default=40)
     parser.add_argument("--contact-course", choices=("classic", "progressive"),
                         help="Continuing gates (default: progressive, or restore from checkpoint)")
@@ -326,6 +337,9 @@ def main():
     add_option(parser)
     waypoints.add_option(parser)
     args = parser.parse_args()
+    cuda = torch.device(args.device).type == "cuda"
+    if args.num_envs is None:
+        args.num_envs = int(os.getenv("NUM_ENVS", "2048" if cuda else "64"))
     if args.success_episodes is not None and args.success_episodes < 1:
         parser.error("--success-episodes must be positive")
     if args.continue_on_contact and args.success_episodes is not None:
@@ -347,7 +361,8 @@ def main():
     ck = load(args.resume) if args.resume else None
     pub = Publisher(args.out, ck["iteration"] if ck else 0)
     try:
-        train(args, pub, ck, time.monotonic() + args.seconds)
+        with timed_defaults(cuda):
+            train(args, pub, ck, time.monotonic() + args.seconds)
     except BaseException as exc:
         pub.progress("error", error=str(exc)[:500])
         raise

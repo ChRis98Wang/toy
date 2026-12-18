@@ -2,12 +2,15 @@
 
 from functools import cache
 import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import mujoco
 import torch
+
+from .compile_utils import compile_cuda
 
 
 MJCF_PATH = Path(__file__).resolve().parents[1] / "assets" / "t1.xml"
@@ -100,6 +103,8 @@ def _geometry(device, dtype):
     radii = (RADII[0],) * 2 + (0.030,) * 4 + (0.040,) * 2 + (0.015,) * 10
     return SimpleNamespace(
         actuated=indices(ACTUATED_INDICES), rows=indices(_JOINT_ROWS),
+        upper=tensor((_KNEE_OFFSETS, _THIGH_COLLIDERS)),
+        lower=tensor((_CENTER_OFFSETS, _SHIN_COLLIDERS, _ANKLE_OFFSETS)),
         front_knees=indices((2, 5)), wheels=indices(WHEEL_INDICES),
         hip=tensor(_HIP_OFFSETS), knee=tensor(_KNEE_OFFSETS), ankle=tensor(_ANKLE_OFFSETS),
         center=tensor(_CENTER_OFFSETS), shin=tensor(_SHIN_COLLIDERS),
@@ -163,6 +168,33 @@ def feet(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     return _sole_points(p, R, g, roll, shin, g.hip, knees)
 
 
+def _pitch_group(angle, offsets):
+    """Rotate several four-leg offset tables with one shared sine/cosine pair."""
+    x, y, z = offsets.unbind(-1)
+    c, s = angle.cos().unsqueeze(-2), angle.sin().unsqueeze(-2)
+    rx = c * x + s * z
+    return torch.stack((rx, y.expand_as(rx), -s * x + c * z), dim=-1).unbind(-3)
+
+
+@compile_cuda
+def _packed_kinematics(p, R, q, g):
+    """Batched link rotations and one world translation for all 27 points."""
+    roll, pitch, shin = _leg_angles(q, g)
+    knees, thigh = _pitch_group(pitch, g.upper)
+    sole, shank, ankle = _pitch_group(shin, g.lower)
+    hips = g.hip.expand_as(knees)
+    parts = torch.stack((knees + sole, knees + shank, thigh, knees,
+                         knees + ankle, g.y.expand_as(knees)), -3)
+    foot, shank, thigh, knee, ankle, pitch_axis = _rotate_roll(roll.unsqueeze(-2), parts).unbind(-3)
+    origins = torch.stack((hips, hips, hips + knee, hips + ankle), dim=-2).flatten(-3, -2)
+    axes = torch.stack((g.x.expand_as(hips), pitch_axis, pitch_axis, pitch_axis), dim=-2).flatten(-3, -2)
+    chassis = g.chassis.expand(*q.shape[:-1], 1, 3)
+    points = torch.cat((hips + foot, hips + shank, hips + thigh, chassis, origins[..., g.rows, :]), -2)
+    soles, centers, joints = _to_world(points, p, R).split((4, 9, 14), dim=-2)
+    world_axes = axes[..., g.rows, :] @ R.transpose(-1, -2)
+    return soles - g.down, centers, joints, world_axes.expand_as(joints)
+
+
 def kinematics(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor):
     """Return soles, body collision centers, joint origins and joint axes in world space.
 
@@ -170,6 +202,8 @@ def kinematics(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor):
     uses FL, FR, RL, RR order. Joint origins and axes follow JOINT_NAMES.
     """
     g = _geometry(q.device, q.dtype)
+    if q.is_cuda and q.dtype == torch.float32 and os.environ.get("TOY_FUSED_WM", "1") != "0":
+        return _packed_kinematics(p, R, q, g)
     roll, pitch, shin = _leg_angles(q, g)
     knees = _rotate_pitch(pitch, g.knee)
     hips = g.hip.expand_as(knees)

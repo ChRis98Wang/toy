@@ -67,16 +67,51 @@ def gait_counts(stance, loaded, landed, info):
     return torch.stack((stance & loaded, stance, ~stance & ~loaded, ~stance, error_cm, valid), -2)
 
 
-def gait_statistics(counts, geometry):
-    """Reduce one rollout or one lane. Keep missing phase/foot measurements null."""
-    metrics = {}
+def _host_metrics(values, rates=None):
+    """Copy small reductions together, preserving integer counters and nested shapes.
+
+    Collect every reduction before reading any of them. A normal rollout has
+    two packed buffers (float32 and int64), independent of the number of keys.
+    """
+    grouped = {}
+    for key, value in {**values, **(rates or {})}.items():
+        grouped.setdefault(value.dtype, {})[key] = value
+    packed = []
+    for group in grouped.values():
+        packed.append(torch.cat([x.reshape(-1) for x in group.values()]))
+    result = {}
+    for group, buffer in zip(grouped.values(), packed):
+        pieces = buffer.cpu().split([x.numel() for x in group.values()])
+        for (key, value), piece in zip(group.items(), pieces):
+            result[key] = piece.view(value.shape).tolist()
+    for key in rates or ():
+        mean, n = result[key]
+        result[key] = mean if n else None
+    return result
+
+
+def _masked_mean(x, mask, count=None):
+    """Fixed-size reduction. Exclude masked NaNs and keep empty distinct from zero."""
+    n = mask.sum() if count is None else count
+    total = torch.where(mask, x.float(), 0.).sum()
+    return torch.stack((total / n.clamp_min(1), n))
+
+
+def _gait_totals(counts, geometry):
+    values = dict(_gait_counts=counts.reshape(3, 2, 4))
     if geometry is not None:
         cm = 100 * geometry.reshape(-1, 3)
-        mean, p95 = torch.stack((cm.mean(0), cm.quantile(.95, dim=0))).tolist()
+        values["_geometry"] = torch.stack((cm.mean(0), cm.quantile(.95, dim=0)))
+    return values
+
+
+def _format_gait(metrics):
+    if "_geometry" in metrics:
+        mean, p95 = metrics.pop("_geometry")
         for key, avg, tail in zip(("front_width", "rear_width", "fore_hind_span"), mean, p95):
             metrics[key + "_cm"] = avg
             metrics[key + "_p95_cm"] = tail
-    pairs = counts.reshape(3, 2, 4).tolist()
+    pairs = metrics.pop("_gait_counts")
     for key, (total, n) in zip(("stance_loaded", "swing_unloaded", "field_target_error_cm"), pairs):
         metrics[key + "_per_foot"] = [v / k if k else None for v, k in zip(total, n)]
         if key != "field_target_error_cm":
@@ -84,8 +119,13 @@ def gait_statistics(counts, geometry):
     return metrics
 
 
+def gait_statistics(counts, geometry):
+    """Reduce one rollout or one lane. Keep missing phase/foot measurements null."""
+    return _format_gait(_host_metrics(_gait_totals(counts, geometry)))
+
+
 @torch.no_grad()
-def wheel_statistics(batch):
+def _wheel_means(batch):
     """Solver measurements per RL/RR wheel over all environment control steps.
 
     Sectors are bottom, top, front and back. A hit can last one substep even
@@ -112,106 +152,114 @@ def wheel_statistics(batch):
         wheel_toy_top_fz_n=toy[..., 1, 2],
         wheel_toy_side_fxy_n=side_xy,
     )
-    # A single device read for the entire rollout.
     rows = torch.cat((hits, torch.stack(tuple(values.values()), -1)), -1)
-    summary = rows.flatten(0, -3).mean(0).T.tolist()
-    return dict(zip(values, summary[4:]), wheel_toy_hit_rate_by_sector=[list(col) for col in zip(*summary[:4])])
+    summary = rows.flatten(0, -3).mean(0)
+    return dict(zip(values, summary[:, 4:].unbind(-1)), wheel_toy_hit_rate_by_sector=summary[:, :4])
 
 
+def wheel_statistics(batch):
+    return _host_metrics(_wheel_means(batch))
+
+
+@torch.no_grad()
 def statistics(task, batch, info):
     td = info["touchdown"]
     fp = task.feet(batch["next_s"])
     field = (fp[..., 0] >= START) & (fp[..., 0] <= FINISH)
     landed = td & field
     good = landed & info["target_valid"] & ~info["foot_toy"] & ~info["unsafe"] & (info["error"] <= 0.05)
-
-    def rate(x, mask):
-        return x[mask].float().mean().item() if mask.any().item() else None
-
-    forward = {}
+    n_landed = landed.sum()
+    values = dict(
+        reward=batch["reward"].mean(),
+        plan_valid_rate=info["target_valid"].float().mean(),
+        action_rms=batch["action"].square().mean().sqrt(),
+        proximity_cost=info["proximity_cost"].mean(),
+        survival_reward=info["survival_reward"].mean(),
+        progress_reward=info["progress_reward"].mean(),
+        clock_reward=info["clock_reward"].mean(),
+        touchdown_reward=info["touchdown_reward"].mean(),
+        per_foot=td.sum((0, 1)),
+        field_landings=n_landed,
+        toy_contact_steps=info["toy_hit"].sum(dtype=torch.long),
+        falls=info["fall"].sum(dtype=torch.long),
+        goals=info["goal"].sum(dtype=torch.long),
+        outside=info["outside"].sum(dtype=torch.long),
+        gait_agreement=info["sync"].mean(),
+        forward_mps=batch["next_s"][2][..., 0].mean(),
+        **_wheel_means(batch),
+    )
+    rates = dict(
+        field_target_error_cm=_masked_mean(100 * info["error"], landed & info["target_valid"]),
+        field_precise_rate=_masked_mean(good, landed, n_landed),
+        field_toy_rate=_masked_mean(info["foot_toy"], landed, n_landed),
+    )
+    if "target_blocked" in info:
+        values["target_guard_stops"] = info["target_blocked"].sum(dtype=torch.long)
     if "net_vx" in info:
         speed = info["net_vx"]
         stance, _, _ = task.gait.clock(task.advance(batch["phase"]))
         loaded = batch["next_contact"] >= 0.5
         dx_cm, complete = _completed_steps(batch, td, task.feet(batch["s"])[..., 0], fp)
-        completed = complete.sum((0, 1)).tolist()
         p, R = batch["next_s"][:2]
         geometry = spans(local_feet(fp[..., :2], p, R)) if R is not None else None
-        forward = gait_statistics(gait_counts(stance, loaded, landed, info).sum((0, 1)), geometry)
-        costs = [key for key in ("spread_cost", "phase_cost", "approach_cost", "wheel_stumble_cost") if key in info]
-        if costs:
-            forward.update(zip(costs, torch.stack([info[key].mean() for key in costs]).tolist()))
-        forward.update(
-            gait_reward_version=REWARD_VERSION,
-            net_forward_mps=speed.mean().item(),
-            stall_rate=(speed < 0.02).float().mean().item(),
-            reverse_rate=(speed < -0.02).float().mean().item(),
-            completed_step_count=sum(completed),
-            completed_steps_per_foot=completed,
-            step_length_cm=rate(dx_cm, complete),
-            stall_reward=info["stall_reward"].mean().item(),
-            swing_forward_reward=info["swing_forward_reward"].mean().item(),
-            push_reward=info["push_reward"].mean().item(),
+        values.update(_gait_totals(gait_counts(stance, loaded, landed, info).sum((0, 1)), geometry))
+        for key in ("spread_cost", "phase_cost", "approach_cost", "wheel_stumble_cost"):
+            if key in info:
+                values[key] = info[key].mean()
+        values.update(
+            net_forward_mps=speed.mean(),
+            stall_rate=(speed < 0.02).float().mean(),
+            reverse_rate=(speed < -0.02).float().mean(),
+            completed_steps_per_foot=complete.sum((0, 1)),
+            stall_reward=info["stall_reward"].mean(),
+            swing_forward_reward=info["swing_forward_reward"].mean(),
+            push_reward=info["push_reward"].mean(),
         )
-    precision = {}
+        rates["step_length_cm"] = _masked_mean(dx_cm, complete)
     if "landing_toy_cost" in info:
-        precision = {key: info[key].mean().item() for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost")}
-        precision.update(
-            field_precise_1cm_rate=rate(good & (info["error"] <= 0.01), landed),
-            field_landing_overlap_rate=rate(info["landing_overlap"], landed),
+        for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost"):
+            values[key] = info[key].mean()
+        rates.update(
+            field_precise_1cm_rate=_masked_mean(good & (info["error"] <= 0.01), landed, n_landed),
+            field_landing_overlap_rate=_masked_mean(info["landing_overlap"], landed, n_landed),
         )
-    extra_stats = {}
     if "route" in batch:
         route = batch["route"]
         # A switch is a new command, not necessarily a successful waypoint hit.
         changed = route[..., 5] != batch["next_route"][..., 5]
-        extra_stats.update(
-            field_width_m=2 * task.half_width, waypoint_switches=int(changed.sum()),
-            waypoint_abs_y_m=float(route[..., 1].abs().mean()),
-            waypoint_left_share=float((route[..., 1] > route[..., 4]).float().mean()),
-            waypoint_hit_count=int((changed & (info["route_distance_m"] < REACHED)).sum()),
-            **{k: float(v.mean()) for k, v in info.items() if k.startswith("route_")},
+        values.update(
+            waypoint_switches=changed.sum(),
+            waypoint_abs_y_m=route[..., 1].abs().mean(),
+            waypoint_left_share=(route[..., 1] > route[..., 4]).float().mean(),
+            waypoint_hit_count=(changed & (info["route_distance_m"] < REACHED)).sum(),
+            **{k: v.mean() for k, v in info.items() if k.startswith("route_")},
         )
     if "wheel_params" in batch:
         params = batch["wheel_params"]
-        extra_stats.update(
-            floor_mu_mean=float(params[..., 2].mean()),
-            floor_rolling_lever_mm=float(params[..., 3].mean() * 1000),
-            command_delay_ms=float(20 * batch["dr_delay"].mean()),
-            observation_delay_ms=float(20 * batch["dr_obs_delay"].float().mean()),
+        values.update(
+            floor_mu_mean=params[..., 2].mean(),
+            floor_rolling_lever_mm=params[..., 3].mean() * 1000,
+            command_delay_ms=20 * batch["dr_delay"].mean(),
+            observation_delay_ms=20 * batch["dr_obs_delay"].float().mean(),
         )
-    return dict(
-        **extra_stats,
+
+    metrics = _host_metrics(values, rates)
+    metrics.update(
         action_contract=ACTION_CONTRACT,
         gait=task.gait.name,
         gait_hz=task.gait.hz,
         stance_duty=task.gait.duty,
         actor_input_dim=56 + 4 * (len(task.patch) + 2),
-        reward=batch["reward"].mean().item(),
-        plan_valid_rate=info["target_valid"].float().mean().item(),
-        action_rms=batch["action"].square().mean().sqrt().item(),
-        proximity_cost=info["proximity_cost"].mean().item(),
-        survival_reward=info["survival_reward"].mean().item(),
-        progress_reward=info["progress_reward"].mean().item(),
-        clock_reward=info["clock_reward"].mean().item(),
-        touchdown_reward=info["touchdown_reward"].mean().item(),
-        touchdown_count=int(td.sum()),
-        per_foot=td.sum((0, 1)).tolist(),
-        field_landings=int(landed.sum()),
-        field_target_error_cm=rate(100 * info["error"], landed & info["target_valid"]),
-        target_guard_stops=int(info["target_blocked"].sum()) if "target_blocked" in info else 0,
-        field_precise_rate=rate(good, landed),
-        field_toy_rate=rate(info["foot_toy"], landed),
-        toy_contact_steps=int(info["toy_hit"].sum()),
-        falls=int(info["fall"].sum()),
-        goals=int(info["goal"].sum()),
-        outside=int(info["outside"].sum()),
-        gait_agreement=info["sync"].mean().item(),
-        forward_mps=batch["next_s"][2][..., 0].mean().item(),
-        **wheel_statistics(batch),
-        **precision,
-        **forward,
+        touchdown_count=sum(metrics["per_foot"]),
     )
+    metrics.setdefault("target_guard_stops", 0)
+    if "route" in batch:
+        metrics["field_width_m"] = 2 * task.half_width
+    if "net_vx" in info:
+        _format_gait(metrics)
+        metrics["gait_reward_version"] = REWARD_VERSION
+        metrics["completed_step_count"] = sum(metrics["completed_steps_per_foot"])
+    return metrics
 
 
 def save(out, state):
