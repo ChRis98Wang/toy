@@ -304,6 +304,19 @@ def rolling_impact(hit, previous):
     return (active & ~previous).any((-2, -1)), active
 
 
+def any_contact(probabilities):
+    """Union of the 2 support, 3 stumble or 4 toy channels of each wheel.
+
+    PyTorch 2.9 prod(dim) backward counts zeros with a synchronizing item().
+    The slot count is static. Multiply complements without division so even
+    one or several certain contacts have the correct derivative at p=1.
+    """
+    miss, *rest = (1. - probabilities).unbind(-1)
+    for other in rest:
+        miss = miss * other
+    return 1. - miss
+
+
 def stumble_cost(hit):
     """Per wheel, charge top/side strikes once per interval even across two sectors."""
-    return .40 * (1. - (1. - hit[..., 1:].float()).prod(-1)).sum(-1)
+    return .40 * any_contact(hit[..., 1:].float()).sum(-1)

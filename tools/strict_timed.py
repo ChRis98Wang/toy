@@ -27,6 +27,7 @@ from t1.warmup import TrainingPhases, Warmup
 from t1.task import DEFAULT_REWARD, STABLE_PROGRESS
 from t1.train import load, save, source_hash, stack, statistics
 from t1.world_reference import CONTRACT
+from tools.graph_resume import graph_resume
 from tools.strict_course import StrictCourse
 from tools.timed_train import Publisher
 
@@ -71,11 +72,11 @@ def train(args, pub, ck, deadline):
     torch.set_num_threads(2)
     torch.manual_seed(7)
     source, runner = source_hash(), digest()
+    same_code = ck and ck.get("source") == source and ck.get("runner") == runner
     if ck and (
-        ck.get("runner") != runner
+        (not same_code and not graph_resume(ck, runner))
         or ck["learner"].get("wheel_wm_version") != WHEEL_WM_VERSION
         or "run_s" not in ck["record"]
-        or ck.get("source") != source
         or ck.get("toy_limit_n") != args.limit_n
         or ck.get("budget_s") != args.budget
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile

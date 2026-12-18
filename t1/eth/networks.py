@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from ..precision_mode import MLPLinear
-from ..wheel_dynamics import solve_wheels, substitute_spins
+from ..wheel_dynamics import any_contact, solve_wheels, substitute_spins
 from .rotations import mat_to_6d, so3_exp, so3_log, yaw_mat
 
 
@@ -161,7 +161,7 @@ class ImpulseWorldModel(nn.Module):
         # Preserve individual lever arms until after J^T F. Opposing forces
         # at different points may cancel in translation but still apply torque.
         body_force = torch.cat((force[..., :2, :], wheel["force"].sum(-2), force[..., 2:, :]), -2)
-        support = 1. - (1. - wheel["load"][..., :2]).prod(-1)
+        support = any_contact(wheel["load"][..., :2])
         body_load = torch.cat((load[..., :2], support, load[..., 2:]), -1)
         point = torch.cat((point, geo["wheel"]["point"].flatten(-3, -2)), -2)
         force = torch.cat((force, wheel["force"].flatten(-3, -2)), -2)
