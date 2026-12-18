@@ -4,6 +4,7 @@ import argparse
 from collections import deque
 from contextlib import contextmanager, nullcontext
 import json
+import secrets
 from pathlib import Path
 import time
 import threading
@@ -16,6 +17,7 @@ from t1.course import START, FINISH
 from t1.learner import Learner
 from t1.robot import LEGS
 from t1.sim import DT, replay_waypoint_mode
+from t1.waypoints import FanSampler
 from tools.probes import BODIES, PlaySimulator, PlayTask, predict
 from tools.overlay import GOAL_X, Layers, draw_waypoint, scene_layers, waypoint_status
 from t1.train import load, stack, statistics
@@ -24,9 +26,46 @@ from t1.visual import display_model
 CAMERAS = ("full", "follow", "top")
 VIEWS = {"full": (2.9, 68.0, -37.0), "follow": (1.52, 115.0, -23.0), "top": (2.9, 90.0, -89.9)}
 HELP = (
-    "Space run/pause   Right step   R reset   V camera   W waypoint   M feet   I HUD\n"
+    "Space run/pause   Right step   R replay   N new fan   V camera   W waypoint   M feet   I HUD\n"
     "1 FPM   2 scan   3 bodies   4 forces   5 solo   [ ] select   O obs   P panel"
 )
+
+
+def waypoint_seed(value):
+    if value in ("random", "layout"):
+        return value
+    if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) >= 2**31:
+        raise argparse.ArgumentTypeError("expected random, layout or an integer in [0, 2^31)")
+    return int(value)
+
+
+def route_options(args, ck, layout_seed):
+    """Keep headless paired evaluations stable and interactive routes independent of terrain."""
+    mode = replay_waypoint_mode(ck, args.waypoint_mode)
+    if mode != "fan":
+        return mode, None, False
+    seed = args.waypoint_seed
+    if seed is None:
+        seed = "layout" if args.headless else "random"
+    if seed == "random":
+        return mode, secrets.randbelow(2**31), True
+    return mode, layout_seed if seed == "layout" else seed, False
+
+
+def reset_play(env, seed, *, resample, spawn_rng=None):
+    # Use the simulator reset so the initial target uses the actual post-DR pose.
+    # Explicitly reseed once per displayed episode, independent of physics auto-resets.
+    if seed is not None and resample:
+        seed = secrets.randbelow(2**31)
+        env.sampler = FanSampler(seed, paired=True, device=env.device)
+    if spawn_rng is None:
+        env.reset()
+    else:
+        # A mixed start must not change on N or R, even after a simulator auto-reset.
+        with torch.random.fork_rng(devices=[]):
+            torch.set_rng_state(spawn_rng)
+            env.reset()
+    return seed
 
 
 def options(argv=None):
@@ -35,6 +74,9 @@ def options(argv=None):
                    help="Use the paired DR sample from strict eval with the same seed and steps")
     p.add_argument("--waypoint-mode", choices=("straight", "fan"),
                    help="Override the checkpoint waypoint mode (older checkpoints use straight)")
+    p.add_argument("--waypoint-seed", type=waypoint_seed, metavar="random|layout|N",
+                   help="Fan route only. GUI defaults to random per episode, headless to layout. "
+                        "An integer fixes a route stream without changing toys or dynamics.")
     p.add_argument("--limit-n", type=float, help="Terminate on toy contact above this force in N")
     p.add_argument("--checkpoint", type=Path, help="Default is the latest received Colab weights")
     p.add_argument(
@@ -82,6 +124,10 @@ def options(argv=None):
         "--headless", action="store_true", help="No GUI, one episode at full compute speed"
     )
     args = p.parse_args(argv)
+    if args.waypoint_seed is not None:
+        if args.waypoint_mode == "straight":
+            p.error("--waypoint-seed cannot be combined with --waypoint-mode straight")
+        args.waypoint_mode = "fan"
     if not 0 < args.speed <= 10 or not 1 <= args.steps <= 900 or args.commands < 0:
         p.error("speed must be in (0, 10], steps in 1..900 and commands nonnegative")
     if not 0 < args.force_scale <= 0.1 or args.diagnostics < 0:
@@ -185,7 +231,9 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
         text += f"\nGoal  ({GOAL_X:.2f}, 0.00) m    {status}"
         if "target_xy_m" in waypoint and not waypoint["reached"]:
             x, y = waypoint["target_xy_m"]
-            text += f"\nFan waypoint  ({x:.2f}, {y:+.2f}) m    {np.degrees(waypoint['target_yaw_rad']):+.0f} deg"
+            distance = np.hypot(x - pos[0], y - pos[1])
+            text += f"\nWP ({x:.2f}, {y:+.2f}) m    {distance:.2f} m away    yaw {np.degrees(waypoint['target_yaw_rad']):+.0f} deg"
+            text += f"\nRoute seed {waypoint['seed']}    N new route    R replay"
     if marks:
         text += "\nWhite target    green precise    red toy hit    amber miss"
     right = ["Leg targets (rad)     roll     pitch     knee", "Clock / contact"]
@@ -231,18 +279,21 @@ def run(args):
     torch.set_num_threads(2)
     ck, cfg = configuration(args)
     torch.manual_seed(cfg["seed"])
-    mode = replay_waypoint_mode(ck, args.waypoint_mode)
+    mode, fan_seed, shuffle = route_options(args, ck, cfg["seed"])
     cfg.update(waypoint_mode=mode, dr_profile=args.dr_profile)
     task = PlayTask("cpu", **cfg)
     half_gate = task.half_width - 0.14
     kd = ck["wheel_kd"] if ck else 0.5
     limit_n = args.limit_n
+    keep_walking = False
     if limit_n is None and ck:
         limit_n = ck.get("toy_limit_n")
+        keep_walking = ck.get("continue_on_contact", False)
     dynamics_seed = cfg["seed"] if args.dr_profile != "off" else None
+    spawn_rng = torch.get_rng_state() if args.mixed_start and mode == "fan" else None
     env = PlaySimulator(
         task, kd, args.mixed_start, limit_n, dynamics_seed=dynamics_seed,
-        dr_profile=args.dr_profile, fan_seed=cfg["seed"] if mode == "fan" else None, steps=args.steps,
+        dr_profile=args.dr_profile, fan_seed=fan_seed, steps=args.steps, continue_on_contact=keep_walking,
     )
     layers = Layers(args)
     learner = None
@@ -258,7 +309,7 @@ def run(args):
         mu = dr.sim.model.geom_friction[0, dr.floor, 0].item()
         title += f"   {args.dr_profile}   mu {mu:.3f}   pulse {int(dr.start[0]) * dr.sim.mj_model.opt.timestep:.3f}s"
     if limit_n is not None:
-        title += f"   toy stop > {limit_n:g} N"
+        title += f"   toy {'log' if keep_walking else 'stop'} > {limit_n:g} N"
     print(title, flush=True)
     events = deque()
     display = nullcontext()
@@ -274,11 +325,13 @@ def run(args):
     show_hud = True
     with display as window:
         camera_layout = None
-        first = True
+        reset = False
+        resample = False
         while not window or window.is_running():
-            if not first:
-                env.reset()
-            first = False
+            if reset:
+                fan_seed = reset_play(env, fan_seed, resample=resample, spawn_rng=spawn_rng)
+            reset = True
+            resample = shuffle
             env.phase.fill_(phase)
             env.ctrl[:] = task.gait.reference(env.phase)
             if env.feedback is not None:
@@ -292,6 +345,9 @@ def run(args):
             action, frame = predict(env, learner, state)
             pos = env.qpos[0].numpy().copy()
             waypoint = waypoint_status(pos, route=env.route, half_width=half_gate)
+            if fan_seed is not None:
+                waypoint["seed"] = fan_seed
+                print(f"Route seed {fan_seed}   first WP {waypoint['target_xy_m']}", flush=True)
             target = env.ctrl[0].numpy().copy()
             control = commands(
                 t,
@@ -313,7 +369,8 @@ def run(args):
                     elif key == 262:  # GLFW_KEY_RIGHT
                         paused = advance_one = True
                         layers.next_refresh = 0.0
-                    elif key == ord("R"):
+                    elif key == ord("R") or (key == ord("N") and fan_seed is not None):
+                        resample = key == ord("N")
                         restart = True
                     elif key == ord("M"):
                         marks = not marks
@@ -345,6 +402,8 @@ def run(args):
                     waypoint = waypoint_status(
                         pos, info["goal"][0], route=row.get("route"), half_width=half_gate,
                     )
+                    if fan_seed is not None:
+                        waypoint["seed"] = fan_seed
                     if args.diagnostics and t % args.diagnostics == 0:
                         print(
                             json.dumps(dict(step=t + 1, waypoint=waypoint, **frame.report()), allow_nan=False),
@@ -430,18 +489,19 @@ def run(args):
             if rows:
                 stats = statistics(task, stack(rows), stack(infos))
                 if limit_n is not None:
-                    j = int(info["first_toy_body"][0])
+                    first_hit = next((i for i in infos if i["first_toy_substep"][0]), infos[-1])
+                    j = int(first_hit["first_toy_body"][0])
                     stats.update(
-                        toy_limit_n=limit_n,
-                        toy_termination=bool(info["toy_termination"][0]),
+                        toy_limit_n=limit_n, continue_on_contact=keep_walking,
+                        toy_termination=bool(infos[-1]["toy_termination"][0]),
                         first_body=BODIES[j] if j >= 0 else None,
-                        first_force_n=float(info["first_toy_force_n"][0]),
-                        first_substep=int(info["first_toy_substep"][0]) or None,
+                        first_force_n=float(first_hit["first_toy_force_n"][0]),
+                        first_substep=int(first_hit["first_toy_substep"][0]) or None,
                     )
                 print(
                     json.dumps(
                         dict(
-                            controller=tag, dr_profile=args.dr_profile, waypoint_mode=mode,
+                            controller=tag, dr_profile=args.dr_profile, waypoint_mode=mode, waypoint_seed=fan_seed,
                             steps=t,
                             x_m=float(pos[0]),
                             waypoint=waypoint,
