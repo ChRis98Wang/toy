@@ -15,7 +15,7 @@
 在已安装 GPU 环境和本地模型的独立工作目录中，由操作者手动从零训练。示例使用物理卡 1，进程内可见设备为 `cuda:0`。
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 IMAGINATION_MICROBATCH=512 .venv/bin/python -m tools.strict_timed \
+CUDA_VISIBLE_DEVICES=1 IMAGINATION_MICROBATCH=2048 .venv/bin/python -m tools.strict_timed \
   --device cuda:0 --num-envs 512 --rollout 40 --seconds 86400 --budget 86400 \
   --reward-profile trot-clearance --limit-n 0.5 --toy-risk expected \
   --waypoint-mode fan --dr-profile deploy --out "runs/trot-risk-$(date +%Y%m%d-%H%M%S)"

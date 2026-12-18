@@ -22,7 +22,7 @@ OUT="runs/toy-pilot-$(date +%Y%m%d-%H%M%S)"
   --limit-n 0.5 --dr-profile pilot --num-envs 64 --rollout 40 --iters 1 --out "$OUT"
 ```
 
-`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=512`，即可复现脚本的随机域、航点与分组设置。
+`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=2048`，即可复现脚本的随机域、航点与分组设置。
 
 `--dr-profile pilot` 开启小范围几何/动力学随机化，省略则关闭。`holdout` 只能做评估。详见 [DOMAIN_RANDOMIZATION.md](DOMAIN_RANDOMIZATION.md)。需要长时课程时才改用 `tools.strict_timed`，并先人工确定预算。续训会检查源码、runner、原预算和阈值。
 

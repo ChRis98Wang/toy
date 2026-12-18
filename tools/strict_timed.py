@@ -4,6 +4,7 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -22,6 +23,7 @@ from t1.exploration import EXPLORATION_RHO, EXPLORATION_STD, advance_exploration
 from t1.gait_cost import TrainingSchedule
 from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION, Learner
 from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
+from t1.timing import StepTimer
 from t1.warmup import TrainingPhases, Warmup
 from t1.train import load, save, source_hash, stack, statistics
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
@@ -127,6 +129,7 @@ def train(args, pub, ck, deadline):
                 env = legs = None
                 gc.collect()
             cfg = env_cfg(
+                collect_only=True,
                 limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
                 continue_on_contact=args.continue_on_contact,
             )
@@ -156,6 +159,9 @@ def train(args, pub, ck, deadline):
             noise = EXPLORATION_STD * torch.randn_like(legs.prev) if curriculum and not warming else None
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = scene
+        # Sample at phase handovers and at regular intervals. Exclude scene creation.
+        sample_time = next_it in (1, warmup.wm_only_iters + 1, warmup.fpm_bootstrap + 1) or next_it % 25 == 0
+        agent.timing = StepTimer(device) if sample_time else None
         prefill = phases.begin(agent, next_it, reset=reset)
         policy_elapsed = 0. if warming else max(0., elapsed - warmup_s)
         policy_budget = max(1., args.budget - warmup_s)
@@ -183,6 +189,8 @@ def train(args, pub, ck, deadline):
             rows.append(legs.transition)
             infos.append(legs.info)
         batch, info = stack(rows), stack(infos)
+        if agent.timing:
+            agent.timing.mark("collect")
         metrics = statistics(legs.task, batch, info)
         if curriculum:
             summary = {}
@@ -203,7 +211,12 @@ def train(args, pub, ck, deadline):
             )
         elif not warming:
             metrics.update(success.observe(batch, info))
+        if agent.timing:
+            agent.timing.mark("metrics")
         losses = phases.update(agent, batch)
+        if agent.timing:
+            metrics.update(agent.timing.report())
+            agent.timing = None
         iteration += 1
         now = time.monotonic()
         run_s = base + now - begin
@@ -227,6 +240,9 @@ def train(args, pub, ck, deadline):
             source=source,
             runner=runner,
             elapsed_s=round(now - start, 3),
+            steps_per_s=round(args.num_envs * len(rows) / max(now - start, 1e-6), 1),
+            configured_microbatch=agent.imagination_microbatch,
+            fused_wm=torch.device(device).type == "cuda" and os.environ.get("TOY_FUSED_WM", "1") != "0",
             run_s=round(run_s, 3), warmup_s=round(warmup_s, 3), policy_s=round(run_s - warmup_s, 3),
             dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
             reward_profile=legs.task.reward_profile,

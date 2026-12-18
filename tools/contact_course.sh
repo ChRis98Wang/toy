@@ -16,7 +16,7 @@ course="${CONTACT_COURSE:-progressive}"
 mkdir -p runs
 out=$(mktemp -d "runs/direct-trot-wheel-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Trot (trot) | wheel WM | WM+FPM 300 / fixed scans 1500 | direct_joint_v1 | continue-on-contact | $course | forward_start=true | $PWD/$out"
-export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-512}"
+export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-2048}"
 echo "DR_PROFILE=${DR_PROFILE:-deploy} WAYPOINT_MODE=${WAYPOINT_MODE:-fan} IMAGINATION_MICROBATCH=$IMAGINATION_MICROBATCH"
 exec .venv/bin/python -m tools.strict_timed \
   --waypoint-mode "${WAYPOINT_MODE:-fan}" \
