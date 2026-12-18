@@ -16,9 +16,10 @@ from mjlab.envs import ManagerBasedRlEnv
 
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.registry import KD, TASK, env_cfg
+from t1 import wheel_dynamics
 from t1.domain import add_option, manifest
 from t1.learner import Learner
-from t1.sim import DT, SUBSTEPS
+from t1.sim import DT, SUBSTEPS, replay_waypoint_mode
 from t1.train import load
 from t1.world_reference import limit_action
 from tools.probes import BODIES
@@ -71,7 +72,11 @@ def _score(agent, state, successor):
 
 @torch.no_grad()
 def evaluate_seed(args, ck, seed):
-    cfg = env_cfg(play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile)
+    mode = replay_waypoint_mode(ck, getattr(args, "waypoint_mode", None))
+    cfg = env_cfg(
+        play=True, limit_n=args.limit_n, seed=seed, toys=args.toys,
+        dr_profile=args.dr_profile, waypoint_mode=mode,
+    )
     cfg.scene.num_envs = 2
     cfg.episode_length_s = math.nextafter(args.steps * DT, 0.)
     env = ManagerBasedRlEnv(cfg, device=args.device)
@@ -87,6 +92,8 @@ def evaluate_seed(args, ck, seed):
         domain = (manifest(env, args.dr_profile, seed, args.toys, evaluation=True)
                   if args.dr_profile != "off" else None)
         legs.phase[:] = legs.phase.new_tensor([0., .5])
+        if args.dr_profile == "deploy":
+            legs.sync_target()
         live = torch.ones(2, dtype=torch.bool, device=args.device)
         samples, episodes = [], []
         for step in range(1, args.steps + 1):
@@ -95,11 +102,20 @@ def evaluate_seed(args, ck, seed):
             if args.controller == "reference":
                 action = torch.zeros_like(legs.prev)
             else:
-                action = agent.act(state, legs.prev, legs.phase, legs.held, remaining=legs.remaining)
+                observed = legs.policy_state() if args.dr_profile == "deploy" else state
+                route = {"route": legs.route} if mode == "fan" else {}
+                action = agent.act(observed, legs.prev, legs.phase, legs.held, remaining=legs.remaining, **route)
             action = limit_action(legs.task, legs.task.advance(legs.phase), action)
             if args.toys:
                 terrain, geo = legs.task.wm_inputs(state)
-                predicted, *_ = agent.wm.step_full(state, terrain, action, legs.prev, legs.phase, geo)
+                wm_action = action
+                if args.dr_profile == "deploy":
+                    geo = wheel_dynamics.with_episode(geo, legs.dynamics.wheel_params())
+                    wm_action = wheel_dynamics.effective_action(
+                        legs.task, action, legs.phase, legs.feedback.previous_target,
+                        legs.feedback.cmd_ticks[:, None] / SUBSTEPS,
+                    )
+                predicted, *_ = agent.wm.step_full(state, terrain, wm_action, legs.prev, legs.phase, geo)
                 forecast = _score(agent, state, predicted)
             else:
                 forecast = (legs.phase.new_full((2,), -torch.inf), torch.zeros_like(legs.phase))
@@ -143,6 +159,8 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=[101, 102, 103])
     parser.add_argument("--steps", type=int, default=900)
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
+    parser.add_argument("--waypoint-mode", choices=("straight", "fan"),
+                        help="Override the checkpoint waypoint mode")
     add_option(parser, evaluation=True)
     args = parser.parse_args()
     if not 0 <= args.toys <= 128 or not 1 <= args.steps <= 900 or len(args.seeds) != len(set(args.seeds)):
@@ -168,6 +186,7 @@ def main():
         training_negatives=int(ck["learner"]["toy_risk"]["negatives"]),
         training_risk_mix=ck["record"].get("risk_mix", 0.0),
         toys=args.toys, seeds=args.seeds, limit_n=args.limit_n, max_steps=args.steps,
+        waypoint_mode=replay_waypoint_mode(ck, args.waypoint_mode),
         dr_profile=args.dr_profile, domains=domains, episodes=episodes,
         mean_x_m=fmean(e["x_m"] for e in episodes), mean_first_time_s=fmean(times) if times else None,
         forward_mps=sum(e["x_m"] for e in episodes) / (DT * len(labels)),

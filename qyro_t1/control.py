@@ -5,7 +5,7 @@ import torch
 import warp as wp
 from mjlab.managers.action_manager import ActionTerm
 
-from t1 import robot
+from t1 import robot, waypoints
 from t1.learner import Learner
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import Task
@@ -24,11 +24,16 @@ class LegAction(ActionTerm):
     def __init__(self, cfg, env, settings, kd):
         super().__init__(cfg, env)
         self.settings, self.kd = settings, kd
-        self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile)
+        self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile, waypoint_mode=cfg.waypoint_mode)
         self.task.wheel_kd = kd
         self.agent = Learner(self.task, self.device)
         self.n, self.sim = env.num_envs, env.sim
-        self.dynamics = None
+        self.dynamics = self.feedback = self._observed = None
+        if cfg.waypoint_mode not in ("straight", "fan"):
+            raise ValueError(f"Unknown waypoint mode: {cfg.waypoint_mode}")
+        self.fan = (waypoints.FanSampler(cfg.layout_seed, cfg.paired, self.device)
+                    if cfg.waypoint_mode == "fan" else None)
+        self.route = None
         self.model, _ = create_model(self.task.toys, kd)
         # mjlab prefixes names with 'robot/'. Confirm indices before using the
         # unprefixed model to assign ground, toy and 13 robot contact groups.
@@ -98,25 +103,58 @@ class LegAction(ActionTerm):
             inside = torch.rand(n, 1, device=self.device) < 0.65
             self.qpos[ids, :2] = torch.where(inside, starts, 0.0)
         self.phase[ids] = torch.randint(0, 2, (n,), device=self.device).float() * 0.5
+        if self.feedback is not None:
+            # mjlab reset events run before the nominal pose is installed.
+            self.dynamics.initialise(ids)
+            if self._observed is not None and n < self.n:
+                self.feedback.refresh_reset(self.state(), ids, self._observed)
+            else:
+                self._observed = None
+        if self.fan is not None and n:
+            if self.route is None:
+                self.route = self.phase.new_zeros(self.n, 6)
+            self.route[ids] = self.fan.initial(tuple(x[ids] for x in self.state()))
+        self.sync_target(ids)
+
+    def sync_target(self, ids=None):
+        """Synchronize the delay line after choosing the episode's start phase."""
+        if ids is None:
+            ids = torch.arange(self.n, device=self.device)
         targets = self._entity.data.joint_pos_target
         targets[ids[:, None], list(robot.ACTUATED_INDICES)] = self.task.gait.reference(
             self.phase[ids]
         )
 
+        if self.feedback is not None:
+            self.feedback.previous_target[ids] = targets[ids[:, None], list(robot.ACTUATED_INDICES)]
+
+    @torch.no_grad()
+    def policy_state(self):
+        """Reuse the same sensor sample for mjlab observations and the rollout."""
+        if self.feedback is None:
+            return self.state()
+        if self._observed is None:
+            self._observed = self.feedback.observe(self.state())
+        return self._observed
+
     @torch.no_grad()
     def actor_obs(self):
-        state = self.state()
-        obs = self.agent.proprio(state, self.prev, self.phase, remaining=self.remaining)
+        state = self.policy_state()
+        obs = self.agent.proprio(state, self.prev, self.phase, route=self.route, remaining=self.remaining)
         return torch.cat((obs, self.agent._scan(state, obs, self.held, phase=self.phase)), -1)
 
     @torch.no_grad()
     def critic_obs(self):
         return self.agent._critic_features(
-            self.state(), self.prev, self.phase, self.contact, held=self.held, remaining=self.remaining,
+            self.state(), self.prev, self.phase, self.contact, held=self.held, route=self.route, remaining=self.remaining,
         )
 
     def process_actions(self, actions):
         self.before = self.state()
+        if self.feedback is not None:
+            self.policy_state()
+            self.previous_target = self.feedback.previous_target.clone()
+            self._observed = None
         # mjlab increments episode_length_buf before finish_step.
         self.before_remaining = self.remaining
         self.next_phase = self.task.advance(self.phase)
@@ -155,7 +193,9 @@ class LegAction(ActionTerm):
         self.substep += 1
         if self.dynamics is not None:
             self.dynamics.apply(self.qpos[:, 3:7])
-        self._entity.data.joint_pos_target[:, list(robot.ACTUATED_INDICES)] = self.target
+        sent = (self.target if self.feedback is None
+                else self.feedback.command(self.target, self.substep - 1))
+        self._entity.data.joint_pos_target[:, list(robot.ACTUATED_INDICES)] = sent
 
     def finish_step(self):
         acc = self.accum + self.sample_forces()
@@ -169,7 +209,7 @@ class LegAction(ActionTerm):
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
             prev_residual=self.prev_residual, remaining=self.before_remaining,
-            external_failure=failed, held=self.held,
+            external_failure=failed, route=self.route, held=self.held,
             return_toy_gaps=self.agent.toy_risk_mode != "off",
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
@@ -209,6 +249,19 @@ class LegAction(ActionTerm):
             # Latch before automatic reset. A timeout or blocked target is not a hit.
             self.transition.update(
                 toy_gaps=self.info["toy_gaps"], toy_termination=self.info["toy_termination"]
+            )
+        if self.route is not None:
+            # Snapshot both sides of a switch before any lane auto-resets.
+            next_route = waypoints.advance(self.route, after)
+            self.transition.update(route=self.route, next_route=next_route)
+            self.route = next_route.clone()
+        if self.feedback is not None:
+            fb = self.feedback
+            self.transition.update(
+                wheel_params=self.dynamics.wheel_params(), dr_prev_target=self.previous_target,
+                dr_delay=fb.cmd_ticks[:, None] / SUBSTEPS, dr_obs_delay=fb.obs_ticks.bool(),
+                dr_bias=fb.bias.clone(), dr_intensity=fb.intensity.clone(),
+                dr_previous=torch.cat([part.flatten(1) for part in fb.sensed], -1),
             )
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()
         return end

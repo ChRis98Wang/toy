@@ -166,3 +166,230 @@ class EpisodeDynamics:
                 "sensor delay/noise",
             ],
         }
+
+
+# Broader, uncalibrated simulation priors. Keep the v2 draws above reproducible.
+DEPLOY_SCALE = (0.8, 1.2)
+BASE_PAYLOAD_KG = (-0.5, 1.0)
+MOTOR_SCALE = (0.9, 1.2)
+PD_OFFSET_RAD = 0.01
+DEPLOY_COM_M = 0.010
+# Additive terms keep nominally zero MJCF coefficients randomizable. Units
+# are N m s/rad, kg m² (reflected to the joint) and N m, respectively.
+LEG_ADDITIONS = {"dof_damping": 0.05, "dof_armature": 0.002, "dof_frictionloss": 0.10}
+DEPLOY_FIELDS = MODEL_FIELDS + tuple(LEG_ADDITIONS)
+LOW_MU = (0.1, 1.5)
+HIGH_MU = (1.5, 4.5)
+LOW_MU_SHARE = 0.75
+ROLLING_RATIO = (0.005, 0.03)
+WEAK_SHARE = 0.25
+WEAK_SCALE = 0.2
+PULSE_PERIOD_S = (3.0, 6.0)
+INITIAL_LEG_RAD = 0.2
+INITIAL_WHEEL_RAD_S = 2.0
+
+
+class DeployDynamics(EpisodeDynamics):
+    """Randomize the real solver per reset. Keep the two wheel joints passive."""
+
+    def __init__(self, sim, *, seed, paired, episode_ticks):
+        from . import robot
+        from .domain import DEPLOY_VERSION
+
+        super().__init__(sim, seed=seed, paired=paired, episode_ticks=episode_ticks)
+        self.seed = sub_seed(seed, "paired-deploy" if paired else "train-deploy",
+                             version=DEPLOY_VERSION)
+        self.rng.manual_seed(self.seed)
+        m = sim.mj_model
+        if m.geom_condim[self.floor] != 6:
+            raise ValueError("Deploy needs a condim=6 floor for rolling friction")
+        self.radius = robot.RADII[2]
+        self.leg_dofs = [6 + i for i in robot.ACTUATED_INDICES]
+        self.wheel_dofs = [6 + i for i in robot.WHEEL_INDICES]
+        self.wheel_links = m.dof_bodyid[self.wheel_dofs].tolist()
+        if m.body_mass[self.base] * DEPLOY_SCALE[0] + BASE_PAYLOAD_KG[0] <= 0:
+            raise ValueError("Base too light for the deploy payload range")
+        # The wheel is a leaf. Scaling its mass and principal inertias by a
+        # common factor scales all of M_ii except the fixed rotor armature.
+        inertia = sim.mj_data.qM[m.dof_Madr[self.wheel_dofs]]
+        self.fixed_share = torch.as_tensor(
+            m.dof_armature[self.wheel_dofs] / inertia, dtype=torch.float32, device=self.device
+        )
+        self.intensity = torch.ones_like(self.restitution)
+        self.payload = torch.zeros_like(self.restitution)
+        self.motor = self.pulse.new_ones(sim.num_envs, 12)
+        self.offset = torch.zeros_like(self.motor)
+        self.init_leg = torch.zeros_like(self.motor)
+        self.init_wheel = self.pulse.new_zeros(sim.num_envs, 2)
+        self.init_lift = torch.zeros_like(self.restitution)
+        self.period = torch.ones_like(self.tick)
+        self.period_bounds = tuple(round(s / m.opt.timestep) for s in PULSE_PERIOD_S)
+        toy = [i for i in range(m.ngeom) if m.geom(i).name.split("/")[-1].startswith("toy_")]
+        self.toy_xyz = self.pulse.new_tensor(m.geom_pos[toy])
+        self.toy_radius = self.pulse.new_tensor(m.geom_rbound[toy])
+
+    def reset(self, ids):
+        if not len(ids):
+            return
+        rows = 1 if self.paired else len(ids)
+        if self.paired:
+            self.rng.manual_seed(self.seed)
+
+        def uniform(bounds=(0., 1.), *shape):
+            return torch.empty((rows, *shape), device=self.rng.device).uniform_(
+                *bounds, generator=self.rng
+            ).to(self.device)
+
+        strength = torch.where(uniform() < WEAK_SHARE, WEAK_SCALE, 1.)
+        self.intensity[ids] = strength
+        scale = strength[:, None]
+        default = self.sim.get_default_field
+        model = self.sim.model
+        count = self.sim.mj_model.nbody - 1
+        mass = 1 + scale * (uniform(DEPLOY_SCALE, count) - 1)
+        inertia = 1 + scale * (uniform(DEPLOY_SCALE, count) - 1)
+        com = scale[..., None] * uniform((-DEPLOY_COM_M, DEPLOY_COM_M), count, 3)
+        wheel = [i - 1 for i in self.wheel_links]
+        mass[:, wheel] = inertia[:, wheel]
+        com[:, wheel] = 0  # Do not introduce an eccentric spinning mass.
+        payload = strength * uniform(BASE_PAYLOAD_KG)
+        self.payload[ids] = payload
+        link_mass = default("body_mass")[1:] * mass
+        link_mass[:, self.base - 1] += payload
+        model.body_mass[ids, 1:] = link_mass
+        model.body_inertia[ids, 1:] = default("body_inertia")[1:] * inertia[..., None]
+        model.body_ipos[ids, 1:] = default("body_ipos")[1:] + com
+
+        # Position servo effort = motor * (kp * (ctrl - q + offset) - kd * qdot).
+        # The bias goes inside the PD error, separate from sensor zero offsets.
+        motor = 1 + scale * (uniform(MOTOR_SCALE, 12) - 1)
+        kp, kd = (1 + scale[:, None] * (uniform(GAIN_SCALE, 2, 12) - 1)).unbind(1)
+        offset = scale * uniform((-PD_OFFSET_RAD, PD_OFFSET_RAD), 12)
+        self.motor[ids], self.offset[ids] = motor, offset
+        gain = default("actuator_gainprm")[:, 0] * kp * motor
+        model.actuator_gainprm[ids, :, 0] = gain
+        model.actuator_biasprm[ids, :, 0] = gain * offset
+        model.actuator_biasprm[ids, :, 1] = -gain
+        model.actuator_biasprm[ids, :, 2] = default("actuator_biasprm")[:, 2] * kd * motor
+        for field, upper in LEG_ADDITIONS.items():
+            nominal = default(field)[self.leg_dofs]
+            varied = nominal * uniform(DEPLOY_SCALE, 12) + uniform((0., upper), 12)
+            getattr(model, field)[ids[:, None], self.leg_dofs] = nominal + scale * (varied - nominal)
+
+        mu = torch.where(uniform() < LOW_MU_SHARE, uniform(LOW_MU), uniform(HIGH_MU))
+        model.geom_friction[ids, self.floor, 0] = 1 + strength * (mu - 1)
+        # MuJoCo's rolling coefficient has units of length (torque / load).
+        # Treat the reference range as a dimensionless prior, not a measured match.
+        rolling = ROLLING_RATIO[0] + strength * (uniform(ROLLING_RATIO) - ROLLING_RATIO[0])
+        model.geom_friction[ids, self.floor, 2] = rolling * self.radius
+        e = strength * uniform(GROUND_RESTITUTION)
+        self.restitution[ids] = e
+        model.geom_solref[ids, self.floor, 1] = damping_ratio(e)
+
+        self.init_leg[ids] = scale * uniform((-INITIAL_LEG_RAD, INITIAL_LEG_RAD), 12)
+        self.init_wheel[ids] = scale * uniform((-INITIAL_WHEEL_RAD_S, INITIAL_WHEEL_RAD_S), 2)
+        self.tick[ids] = 0
+        self.wrench[ids] = 0
+        lo, hi = self.period_bounds
+        period = torch.randint(lo, hi + 1, (rows,), device=self.rng.device, generator=self.rng)
+        period = period.to(self.device)
+        self.period[ids] = period
+        self.start[ids] = (uniform() * period.clamp_max(self.latest_start + 1)).long()
+        self.pulse[ids] = scale * uniform((-1., 1.), 6) * self.bounds
+
+    def apply(self, base_quat):
+        super().apply(base_quat)
+        # Only advance this lane's schedule once its 50 ms pulse has ended.
+        self.start.add_(self.period * (self.tick == self.start + math.ceil(self.pulse_ticks)))
+
+    def initialise(self, ids):
+        """Called after nominal spawn selection. Avoid burying a tilted rim at reset."""
+        from . import robot
+
+        if not len(ids):
+            return
+        data = self.sim.data
+        pose = data.qpos[ids]
+        leg = [d + 1 for d in self.leg_dofs]
+        home = pose[:, leg]
+        from .leg_ik import limits
+        lo, hi = limits(pose)
+        pose[:, leg] = (home + self.init_leg[ids]).clamp(lo.flatten(), hi.flatten())
+        pos, rot, q = pose[:, :3], quat_to_mat(pose[:, 3:7]), pose[:, 7:]
+        feet, _, _, axes = robot.kinematics(pos, rot, q)
+        z = feet[..., 2].clone()
+        # Support of a finite cylinder along world -Z, including both rim edges.
+        az = axes[:, list(robot.WHEEL_INDICES), 2].abs().clamp_max(1)
+        z[:, 2:] += robot.RADII[2] * (1 - (1 - az.square()).sqrt()) - 0.015 * az
+        lift = (0.001 - z.amin(-1)).clamp_min(0)
+        pose[:, 2] += lift
+        if self.toy_xyz.numel():
+            # Mixed starts were collision-checked at the nominal pose. Keep
+            # that pose when the jittered limb probes might enter a toy.
+            _, probes, radii = robot.toy_probes(pos, rot, q, whole_body=True)
+            distance = torch.cdist(probes, self.toy_xyz, compute_mode="donot_use_mm_for_euclid_dist")
+            near = (distance <= radii[:, None] + self.toy_radius + 0.005).any(dim=(1, 2))
+            pose = torch.where(near[:, None], data.qpos[ids], pose)
+            lift = torch.where(near, 0., lift)
+        data.qpos[ids] = pose
+        data.qvel[ids[:, None], self.wheel_dofs] = self.init_wheel[ids]
+        self.init_leg[ids] = pose[:, leg] - home
+        self.init_lift[ids] = lift
+
+    def wheel_params(self):
+        """WM inputs [RL, RR effective inertia ratios, floor mu, rolling lever in m]."""
+        m = self.sim.model
+        factor = m.body_inertia[:, self.wheel_links, 0] / self.sim.get_default_field(
+            "body_inertia"
+        )[self.wheel_links, 0]
+        ratio = self.fixed_share + (1 - self.fixed_share) * factor
+        return torch.cat((ratio, m.geom_friction[:, self.floor, [0, 2]]), -1)
+
+    def report(self):
+        data = super().report()
+        data["domains"].update({
+            "weak_episode_share": WEAK_SHARE,
+            "weak_scale_about_nominal": WEAK_SCALE,
+            "mass_scale": DEPLOY_SCALE,
+            "base_added_mass_kg_after_scale": BASE_PAYLOAD_KG,
+            "principal_inertia_scale": DEPLOY_SCALE,
+            "com_offset_m_per_axis": (-DEPLOY_COM_M, DEPLOY_COM_M),
+            "wheels": "mass and inertia scaled together, COM and passive joint properties fixed",
+            "leg_motor_scale": MOTOR_SCALE,
+            "leg_pd_offset_rad": (-PD_OFFSET_RAD, PD_OFFSET_RAD),
+            "leg_passive_scale": DEPLOY_SCALE,
+            "leg_passive_add_uniform_zero_to_si": LEG_ADDITIONS,
+            "floor_friction": (LOW_MU[0], HIGH_MU[1]),
+            "floor_friction_mixture": ((LOW_MU_SHARE, LOW_MU), (1 - LOW_MU_SHARE, HIGH_MU)),
+            "floor_priority": 1,
+            "floor_condim": 6,
+            "floor_torsion_lever_m": float(self.sim.mj_model.geom_friction[self.floor, 1]),
+            "floor_rolling_ratio_prior": ROLLING_RATIO,
+            "floor_rolling_lever_m": tuple(x * self.radius for x in ROLLING_RATIO),
+            "rolling_model": "ratio times rear radius, weak draws shrink to lower limit. Applies to all floor contacts",
+            "pulse_period_s": PULSE_PERIOD_S,
+            "initial_leg_offset_rad": (-INITIAL_LEG_RAD, INITIAL_LEG_RAD),
+            "initial_wheel_speed_rad_s": (-INITIAL_WHEEL_RAD_S, INITIAL_WHEEL_RAD_S),
+            "initial_pose_guard": "joint limits, floor lift, nominal pose near toys",
+        })
+        m = self.sim.model
+        samples = {
+            "intensity": self.intensity,
+            "base_added_mass_kg": self.payload,
+            "leg_motor_scale": self.motor,
+            "leg_pd_offset_rad": self.offset,
+            "leg_servo_bias_nm": m.actuator_biasprm[..., 0],
+            **{name: getattr(m, name)[:, self.leg_dofs] for name in LEG_ADDITIONS},
+            "wheel_damping": m.dof_damping[:, self.wheel_dofs],
+            "floor_rolling_lever_m": m.geom_friction[:, self.floor, 2],
+            "wheel_inertia_ratios": self.wheel_params()[:, :2],
+            "initial_leg_offset_rad": self.init_leg,
+            "initial_wheel_speed_rad_s": self.init_wheel,
+            "initial_base_lift_m": self.init_lift,
+            "pulse_period_ticks": self.period,
+        }
+        data["readback_first_lanes"].update({
+            name: value[:4].detach().cpu().tolist() for name, value in samples.items()
+        })
+        data["unmodeled"] = ["physical depth/ToF", "explicit WM torsion about the floor normal"]
+        return data

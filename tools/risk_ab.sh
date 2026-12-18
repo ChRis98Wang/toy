@@ -14,7 +14,7 @@ mkdir -p runs
 out="$(mktemp -d runs/risk-ab-XXXXXXXX)"
 echo "Output: $out"
 trap 'echo "Check $out/*.log for details" >&2' ERR
-common=(--device cpu --limit-n 0.5 --dr-profile off)
+common=(--device cpu --limit-n 0.5 --dr-profile "${DR_PROFILE:-off}" --waypoint-mode "${WAYPOINT_MODE:-straight}")
 modes=(off shadow expected)
 checkpoints=()
 for mode in "${modes[@]}"; do

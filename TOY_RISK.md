@@ -24,6 +24,8 @@
 
 新训练使用[五维终点指令和世界坐标 IK 参考](README.md#世界坐标落足与五维终点指令)。Actor 输入 396 维，Critic 输入 453 维，FPM 输入 56 维。训练取消 Teacher 动作监督，Actor 输出 12 维关节补偿。WM 窗口 8 步，每批 2048 条想象轨迹，BPTT 固定 32 步。旧 154 和 394 维存档只用于回放和评估。新结构需要从头训练。回归检查使用 `tests/test_landing_bptt.py` 验证末步落地惩罚向首步动作传导、概率折扣及事件截断。训练日志中关注 `field_precise_1cm_rate`、`field_landing_overlap_rate`、`field_toy_rate` 和 `stance_slip_mps`。实测碰撞和到达情况由独立回合评估。
 
+`tools/risk_timed.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=512`，即可复现脚本的随机域、航点与分组设置。每次仍采样 2048 条想象轨迹。
+
 手动启动首碰终止课程时，先确定总预算。脚本默认为 expected，指定 shadow 或 off 可做同参数对照。
 
 ```bash
@@ -54,7 +56,7 @@ bash tools/risk_ab.sh
 | `--toy-risk shadow` | 是 | 否 | 检查概率预测及训练隔离 |
 | `--toy-risk expected` | 是 | 是 | 测量概率加权对控制的影响 |
 
-完整脚本固定 16 个玩具、起点、布局种子 7、关闭随机化、0.5 N 阈值。短对照显式用 `--wm-only-iters 0 --fpm-bootstrap 0` 跳过两段预热，每组从头训练 24 轮，每轮 16 个环境各 40 步，共 15,360 个控制步。脚本检查 `off` 与 `shadow` 的 Actor、Critic、WM、FPM 权重与归一化统计量完全一致。
+`risk_ab.sh` 是独立的 CPU 对照，固定 16 个玩具、起点、布局种子 7 和 0.5 N 阈值，默认关闭随机化。默认使用直行航点。设置 `DR_PROFILE=deploy WAYPOINT_MODE=fan` 后，训练和配对评估同时启用随机化和扇形航点。短对照显式用 `--wm-only-iters 0 --fpm-bootstrap 0` 跳过两段预热，每组从头训练 24 轮，每轮 16 个环境各 40 步，共 15,360 个控制步。脚本检查 `off` 与 `shadow` 的 Actor、Critic、WM、FPM 权重与归一化统计量完全一致。
 
 - `pair.jsonl` 和 `pair-summary.json` 是策略比较依据。每个密度 16、64 分别用种子 101–105、相位 0 和 0.5，每回合最多 900 步。按 `checkpoint_index` 0、1、2 分别识别三组。先看无碰撞到达、碰撞、跌倒、无解、超时，再看平均位移和总位移除以总时长。速度下降和原地停留都可能减少碰撞次数。
 - `shadow-16.json` 和 `expected-16.json` 用各自策略检查逐步概率。它们独立启动两路仿真，轨迹可能与多路配对评估有数值差异。不同策略看到的样本也不同。
