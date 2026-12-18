@@ -20,6 +20,7 @@ from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.guidance import Guidance
 from qyro_t1.registry import env_cfg, resolve_gait
 from t1 import robot
+from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, manifest
 from t1.gait import GAITS
 from t1.foot_scan import scan_metrics
@@ -55,10 +56,12 @@ def train(args):
     ck = load(args.resume) if args.resume else None
     if ck:
         check_checkpoint(ck, args.dr_profile)
+        if ck.get("waypoint_mode", "straight") != getattr(args, "waypoint_mode", "straight"):
+            raise ValueError("Resume requires the original waypoint mode")
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
     gait = _strict_gait(args, [ck] if ck else [])
-    cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile, gait=gait)
+    cfg = env_cfg(limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"), gait=gait)
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
@@ -81,7 +84,7 @@ def evaluate(args, seed, seed_index=0):
     checkpoints = [load(path) for path in args.checkpoint]
     gait = _strict_gait(args, checkpoints)
     cfg = env_cfg(
-        play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile, gait=gait
+        play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"), gait=gait
     )
     modes = GUIDANCE_MODES if args.guidance else ()
     cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
@@ -108,6 +111,12 @@ def evaluate(args, seed, seed_index=0):
             "domain": manifest(env, args.dr_profile, seed, args.toys, evaluation=True)
         }
         legs.phase[:] = torch.tensor([0.0, 0.5] * (n // 2), device=args.device)
+        legs.sync_target()
+        metadata.update(waypoint_mode=legs.cfg.waypoint_mode, field_width_m=2 * legs.task.half_width)
+        if legs.route is not None:
+            metadata["first_waypoint_xy_yaw"] = legs.route[0, :3].tolist()
+            switches = legs.phase.new_zeros(n)
+            hits, cross_track = torch.zeros_like(switches), torch.zeros_like(switches)
         trace_dir = getattr(args, "trace_dir", None)
         physics = EvalPhysics(env, legs, args.steps, record=trace_dir is not None)
         for j, agent in enumerate(agents, start=1):
@@ -124,11 +133,12 @@ def evaluate(args, seed, seed_index=0):
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
+            observed = legs.policy_state()
             for j, agent in enumerate(agents, start=1):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = agent.act(
-                    tuple(x[sl] for x in state), legs.prev[sl], legs.phase[sl], legs.held[sl],
-                    remaining=legs.remaining[sl],
+                    tuple(x[sl] for x in observed), legs.prev[sl], legs.phase[sl], legs.held[sl],
+                    route=None if legs.route is None else legs.route[sl], remaining=legs.remaining[sl],
                 )
             for j, (mode, controller) in enumerate(guided.items(), start=1 + len(agents)):
                 sl = slice(2 * j, 2 * j + 2)
@@ -147,6 +157,11 @@ def evaluate(args, seed, seed_index=0):
                 _, _, terminated, timeout, _ = env.step(action)
             b, info = legs.transition, legs.info
             physics.finish_step(b, info)
+            if "route" in b:
+                changed = live & (b["route"][:, 5] != b["next_route"][:, 5])
+                switches += changed
+                hits += changed & (info["route_distance_m"] < waypoints.REACHED)
+                cross_track += info["route_cross_track_m"] * live
             # mjlab rounds durations up. E.g. (14 * 0.02) / 0.02 can exceed 14,
             # so close every remaining lane at the requested integer step count.
             stop = live.clone() if step == args.steps else live & (terminated | timeout)
@@ -177,8 +192,14 @@ def evaluate(args, seed, seed_index=0):
                 controller = i // 2
                 mode = controller_modes[controller]
                 event = physics.events.get(i, {})
+                steering = {}
+                if "route" in b:
+                    steering = dict(
+                        waypoint_switches=int(switches[i]), waypoint_hit_count=int(hits[i]),
+                        mean_cross_track_cm=float(cross_track[i]) * 100 / step,
+                    )
                 row = dict(
-                    **metadata,
+                    **metadata, **steering,
                     # Include this lane's terminal interval, never its auto-reset trajectory.
                     **gait_statistics(geometry[:step, i], scheduled[:step, i], loaded[:step, i]),
                     seed=seed,
@@ -399,7 +420,15 @@ def main():
     )
     add_option(training)
     add_option(testing, evaluation=True)
+    waypoints.add_option(training)
+    waypoints.add_option(testing)
+    testing.set_defaults(waypoint_mode=None)
     args = parser.parse_args()
+    if args.mode == "eval" and args.waypoint_mode is None:
+        modes = {load(path).get("waypoint_mode", "straight") for path in args.checkpoint}
+        if len(modes) > 1:
+            parser.error("For mixed checkpoints select a shared --waypoint-mode fan or straight")
+        args.waypoint_mode = next(iter(modes), "straight")
     torch.set_num_threads(2)
     if args.mode == "train":
         if min(args.iters, args.num_envs, args.rollout) < 1:
@@ -427,7 +456,7 @@ def main():
             limit_n=args.limit_n,
             gait=rows[0]["gait"] if rows else args.gait or "trot",
             reward_profile=args.reward_profile,
-            dr_profile=args.dr_profile,
+            dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"),
             groups=list(_summary_groups(rows)),
         )
         report = json.dumps(summary, indent=2, allow_nan=False) + "\n"

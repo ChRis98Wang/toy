@@ -141,6 +141,11 @@ class EvalPhysics:
         stance, wave, progress = task.gait.clock(command_phase)
         expected, landing = task.gait.contact_clock(command_phase)
         state = transition["s"]
+        if "route" in transition:
+            self._record(self.controls, waypoint_world_xy_yaw=transition["route"][..., :3])
+        if "dr_delay" in transition:
+            self._record(self.controls, command_delay_ms=20 * transition["dr_delay"],
+                         observation_delay_ms=20 * transition["dr_obs_delay"].long())
         # Compare policies with the same diagnostic even if their reward
         # profiles differ. Never feed this post-step estimate to the actor.
         gaps = info.get("toy_gaps")
@@ -155,7 +160,7 @@ class EvalPhysics:
             control_phase=phase,
             command_phase=command_phase,
             remaining_s=transition["remaining"],
-            waypoint_command=task.waypoint(state, transition["remaining"]),
+            waypoint_command=task.waypoint(state, transition["remaining"], route=transition.get("route")),
             clock_stance=stance,
             clock_soft_stance=expected,
             clock_landing=landing,

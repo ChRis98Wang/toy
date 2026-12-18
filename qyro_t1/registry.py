@@ -19,7 +19,7 @@ from mjlab.tasks.registry import register_mjlab_task
 from mjlab.viewer import ViewerConfig
 
 from t1 import robot
-from t1.course import layout, scene_xml
+from t1.course import course_half_width, layout, scene_xml
 from t1.gait import gait_key, gait_settings
 from . import STRICT_ID, TASK_ID
 from .contacts import DEFAULT_LIMIT_N
@@ -46,8 +46,8 @@ def resolve_gait(requested, checkpoints):
     return name
 
 
-def make_spec(seed=7, count=112, dr_profile="off"):
-    toys = layout(seed, count, dr_profile)
+def make_spec(seed=7, count=112, dr_profile="off", waypoint_mode="straight"):
+    toys = layout(seed, count, dr_profile, half_width=course_half_width(waypoint_mode))
     root = ET.fromstring(scene_xml(robot.robot_xml(KD), toys, dr_profile=dr_profile, seed=seed))
     # Scene.attach does not propagate entity options. Set them on MujocoCfg.
     root.remove(root.find("option"))
@@ -61,6 +61,8 @@ class LegActionCfg(ActionTermCfg):
     layout_seed: int = 7
     toy_count: int = 112
     dr_profile: str = "off"
+    waypoint_mode: str = "straight"
+    paired: bool = False
     gait: str = "trot"
 
     def build(self, env):
@@ -91,14 +93,15 @@ def toy_contact(env):
     return env.action_manager.get_term("legs").info["toy_termination"]
 
 
-def env_cfg(play=False, *, limit_n=None, seed=7, toys=112, dr_profile="off", gait="trot"):
+def env_cfg(play=False, *, waypoint_mode="straight", limit_n=None, seed=7, toys=112, dr_profile="off", gait="trot"):
     strict = limit_n is not None
     terminations = {"end": TerminationTermCfg(func=finish_step)}
     if strict:
         terminations["toy_contact"] = TerminationTermCfg(func=toy_contact)
     terminations["time_out"] = TerminationTermCfg(func=mdp.time_out, time_out=True)
     entity = EntityCfg(
-        spec_fn=make_spec if (seed, toys, dr_profile) == (7, 112, "off") else partial(make_spec, seed, toys, dr_profile),
+        spec_fn=make_spec if (seed, toys, dr_profile, waypoint_mode) == (7, 112, "off", "straight")
+        else partial(make_spec, seed, toys, dr_profile, waypoint_mode),
         init_state=EntityCfg.InitialStateCfg(joint_pos=None),
         articulation=EntityArticulationInfoCfg(
             actuators=(XmlActuatorCfg(target_names_expr=robot.ACTUATED_JOINT_NAMES),)
@@ -129,6 +132,8 @@ def env_cfg(play=False, *, limit_n=None, seed=7, toys=112, dr_profile="off", gai
                 layout_seed=seed,
                 toy_count=toys,
                 dr_profile=dr_profile,
+                waypoint_mode=waypoint_mode,
+                paired=play,
                 gait=gait,
             )
         },

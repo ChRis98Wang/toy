@@ -35,10 +35,13 @@ class TgiRunner:
         from t1.train import load
 
         ck = load(path)
+        if ck.get("waypoint_mode", "straight") != self.legs.cfg.waypoint_mode:
+            print("Waypoint mode differs from checkpoint. Using the configured evaluation mode.")
         if ck["wheel_kd"] != self.legs.kd or ck["hidden"] not in (128, 1024):
             raise ValueError("Registered task requires kd=0.5 and a supported world model width")
         if gait_key(ck["task"]) != gait_key(self.legs.settings):
             raise ValueError("Incompatible checkpoint gait settings")
+        self._resume_waypoint_mode = ck.get("waypoint_mode", "straight")
         self.agent.load_state_dict(ck["learner"])
         self.warmup = Warmup(**ck["warmup"]) if "warmup" in ck else Warmup(0, 0, 0)
         self.iteration = ck["iteration"]
@@ -52,7 +55,7 @@ class TgiRunner:
         def policy(obs):
             # World IK needs the current pose and the committed swing snapshot.
             term = self.legs
-            return self.agent.act(term.state(), term.prev, term.phase, term.held, remaining=term.remaining)
+            return self.agent.act(term.policy_state(), term.prev, term.phase, term.held, route=term.route, remaining=term.remaining)
 
         return policy
 
@@ -60,6 +63,9 @@ class TgiRunner:
         from t1.gait_cost import TrainingSchedule
         from t1.train import save, source_hash, stack, statistics
 
+        active = self.legs.cfg.waypoint_mode
+        if getattr(self, "_resume_waypoint_mode", active) != active:
+            raise ValueError("Resume requires the original waypoint mode")
         if self.out is None:
             raise ValueError("Training requires a log directory")
         if not self.agent.wm_available:
@@ -81,7 +87,7 @@ class TgiRunner:
             rows, infos = [], []
             for _ in range(self.cfg["num_steps_per_env"] + prefill):
                 action = self.agent.act(
-                    term.state(), term.prev, term.phase, term.held, remaining=term.remaining, noise_std=.10 if phases.warming else .075,
+                    term.policy_state(), term.prev, term.phase, term.held, route=term.route, remaining=term.remaining, noise_std=.10 if phases.warming else .075,
                 )
                 self.env.step(action)
                 rows.append(term.transition)
@@ -103,6 +109,7 @@ class TgiRunner:
                 source=digest,
                 elapsed_s=round(time.monotonic() - begin, 3),
                 runner="mjlab-manager",
+                dr_profile=term.cfg.dr_profile, waypoint_mode=term.cfg.waypoint_mode,
                 gait=term.settings.get("gait", "trot"),
                 reward_profile=term.task.reward_profile,
                 **metrics,
@@ -120,6 +127,7 @@ class TgiRunner:
                     self.out,
                     dict(
                         **pack_checkpoint(term.cfg.dr_profile),
+                        waypoint_mode=term.cfg.waypoint_mode,
                         format="qyro_t1_tgi_v1",
                         task=term.settings,
                         toy_limit_n=term.cfg.limit_n,

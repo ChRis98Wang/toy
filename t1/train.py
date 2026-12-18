@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 from .course import FINISH, START
+from .waypoints import REACHED
 from .gait_cost import REWARD_VERSION, local_feet, spans
 from .learner import Learner
 from .sim import Simulator
@@ -166,7 +167,28 @@ def statistics(task, batch, info):
             field_precise_1cm_rate=rate(good & (info["error"] <= 0.01), landed),
             field_landing_overlap_rate=rate(info["landing_overlap"], landed),
         )
+    extra_stats = {}
+    if "route" in batch:
+        route = batch["route"]
+        # A switch is a new command, not necessarily a successful waypoint hit.
+        changed = route[..., 5] != batch["next_route"][..., 5]
+        extra_stats.update(
+            field_width_m=2 * task.half_width, waypoint_switches=int(changed.sum()),
+            waypoint_abs_y_m=float(route[..., 1].abs().mean()),
+            waypoint_left_share=float((route[..., 1] > route[..., 4]).float().mean()),
+            waypoint_hit_count=int((changed & (info["route_distance_m"] < REACHED)).sum()),
+            **{k: float(v.mean()) for k, v in info.items() if k.startswith("route_")},
+        )
+    if "wheel_params" in batch:
+        params = batch["wheel_params"]
+        extra_stats.update(
+            floor_mu_mean=float(params[..., 2].mean()),
+            floor_rolling_lever_mm=float(params[..., 3].mean() * 1000),
+            command_delay_ms=float(20 * batch["dr_delay"].mean()),
+            observation_delay_ms=float(20 * batch["dr_obs_delay"].float().mean()),
+        )
     return dict(
+        **extra_stats,
         reward=batch["reward"].mean().item(),
         ik_valid_rate=info["ik_valid"].float().mean().item(),
         residual_rms=info["residual"].square().mean().sqrt().item(),

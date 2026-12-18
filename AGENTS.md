@@ -20,6 +20,8 @@ OUT="runs/toy-pilot-$(date +%Y%m%d-%H%M%S)"
   --limit-n 0.5 --dr-profile pilot --num-envs 64 --rollout 40 --iters 1 --out "$OUT"
 ```
 
+`tools/progress_timed.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=512`，即可复现脚本的随机域、航点与分组设置。
+
 `--dr-profile pilot` 开启小范围几何/动力学随机化，省略则关闭；`holdout` 只能做评估。详见 [DOMAIN_RANDOMIZATION.md](DOMAIN_RANDOMIZATION.md)。需要长时课程时才改用 `tools.strict_timed`，并先人工确定预算。新旧计时课程按源码/runner、既有预算和阈值做兼容检查；旧 #1269 只在原 strict 版本续训，可在本版本评估。
 
 ```bash
@@ -34,7 +36,7 @@ PT=/approved/path/iter-0001269.pt
 
 ## 不变量 / 从哪里改
 
-- `t1/task.py` 的五维指令包含航向坐标系下的相对终点、偏航差的正余弦和剩余秒数。仿真与想象都按 20 ms 推进，想象起点应继承采样时的倒计时与落足计划。
+- `t1/task.py` 的五维指令包含航向坐标系下当前航点的相对位置、偏航差的正余弦和剩余秒数。仿真与想象都按 20 ms 推进，想象起点应继承采样时的航点、倒计时与落足计划。
 - `t1/foothold_safety.py` 和 `t1/leg_ik.py` 排除与玩具重叠、余量不足或不可达的候选。FPM 提供扫描中心。`t1/world_reference.py` 在世界系锁定落点，每步求解 IK。某腿无解时使用该腿的名义步态加策略补偿。显式 Guidance 无解时保持一控制步并以 `target_blocked` 结束。
 - `qyro_t1/contacts.py` 和 `qyro_t1/control.py` 每控制步检查 5 个物理子步。严格模式下实际玩具接触超过 0.5 N 即终止。目标合法不能保证足体轨迹无碰撞。
 - `t1/learner.py`、`t1/task.py` 和 `tools/strict_timed.py` 使用 IK 参考加 12 维策略补偿。仅补偿量限制在 ±1，上一动作和 WM 读取组合动作。训练不再监督 Teacher 动作。改奖励前固定 DR、起点、布局和样本预算，按同一协议比较。
