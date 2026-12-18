@@ -54,6 +54,16 @@ class LegActionCfg(ActionTermCfg):
         return LegAction(self, env, dict(TASK, seed=self.layout_seed, toys=self.toy_count), KD)
 
 
+def collector_phase(env):
+    """Timed training reads transitions directly and discards mjlab's observations."""
+    legs = env.action_manager.get_term("legs")
+    if legs.feedback is not None:
+        # Keep the same post-reset sensor sample and delay history as actor_obs.
+        # The timed policy consumes the cached state on its next call.
+        legs.policy_state()
+    return legs.phase[:, None]
+
+
 def actor_obs(env):
     return env.action_manager.get_term("legs").actor_obs()
 
@@ -75,7 +85,13 @@ def toy_contact(env):
     return env.action_manager.get_term("legs").info["toy_termination"]
 
 
-def env_cfg(play=False, *, waypoint_mode="straight", limit_n=None, seed=7, toys=112, dr_profile="off"):
+def env_cfg(
+    play=False, *, waypoint_mode="straight", limit_n=None, seed=7, toys=112,
+    dr_profile="off", collect_only=False,
+):
+    if collect_only and play:
+        raise ValueError("collect_only is for timed training, not playback")
+    groups = (("collector", collector_phase),) if collect_only else (("actor", actor_obs), ("critic", critic_obs))
     strict = limit_n is not None
     terminations = {"end": TerminationTermCfg(func=finish_step)}
     if strict:
@@ -120,7 +136,7 @@ def env_cfg(play=False, *, waypoint_mode="straight", limit_n=None, seed=7, toys=
         },
         observations={
             name: ObservationGroupCfg(terms={"features": ObservationTermCfg(func=func)})
-            for name, func in (("actor", actor_obs), ("critic", critic_obs))
+            for name, func in groups
         },
         terminations=terminations,
         scale_rewards_by_dt=False,

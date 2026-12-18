@@ -31,7 +31,7 @@ fi
 mkdir -p runs
 out=$(mktemp -d "runs/risk-$mode-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Output: $out"
-export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-512}"
+export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-2048}"
 echo "DR_PROFILE=${DR_PROFILE:-deploy} WAYPOINT_MODE=${WAYPOINT_MODE:-fan} IMAGINATION_MICROBATCH=$IMAGINATION_MICROBATCH"
 exec .venv/bin/python -m tools.strict_timed \
   --waypoint-mode "${WAYPOINT_MODE:-fan}" \

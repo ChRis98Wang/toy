@@ -24,7 +24,7 @@
 
 新训练使用[五维终点指令和世界坐标 IK 参考](README.md#世界坐标落足与五维终点指令)。Actor 输入 396 维，Critic 输入 453 维，FPM 输入 56 维。训练取消 Teacher 动作监督，Actor 输出 12 维关节补偿。WM 窗口 8 步，每批 2048 条想象轨迹，BPTT 固定 32 步。旧 154 和 394 维存档只用于回放和评估。新结构需要从头训练。回归检查使用 `tests/test_landing_bptt.py` 验证末步落地惩罚向首步动作传导、概率折扣及事件截断。训练日志中关注 `field_precise_1cm_rate`、`field_landing_overlap_rate`、`field_toy_rate` 和 `stance_slip_mps`。实测碰撞和到达情况由独立回合评估。
 
-`tools/risk_timed.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=512`，即可复现脚本的随机域、航点与分组设置。每次仍采样 2048 条想象轨迹。
+`tools/risk_timed.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=2048`，即可复现脚本的随机域、航点与分组设置。每次仍采样 2048 条想象轨迹。
 
 手动启动首碰终止课程时，先确定总预算。脚本默认为 expected，指定 shadow 或 off 可做同参数对照。
 

@@ -1,7 +1,9 @@
 """T1-V2 robot MJCF and differentiable forward kinematics."""
 
+from functools import cache
 import math
 from pathlib import Path
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import torch
@@ -51,6 +53,36 @@ _CHASSIS_COLLIDER = (0, 0, 0.006)
 _JOINT_ROWS = (0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15)
 
 
+@cache
+@torch.inference_mode(False)
+def _geometry(device, dtype):
+    """Read-only constants shared by collection and differentiable imagination.
+
+    Cache by tensor device and dtype, never by a state tensor. Allocate ordinary
+    tensors even when the first call is inside an inference-mode rollout.
+    """
+    def tensor(data):
+        return torch.tensor(data, device=device, dtype=dtype)
+
+    def indices(rows):
+        return torch.tensor(rows, device=device, dtype=torch.long)
+
+    angles = tensor((-math.pi / 2, -math.pi / 4, 0, math.pi / 4, math.pi / 2))
+    radii = (RADII[0],) * 2 + (0.030,) * 4 + (0.040,) * 2 + (0.015,) * 10
+    return SimpleNamespace(
+        actuated=indices(ACTUATED_INDICES), rows=indices(_JOINT_ROWS),
+        front_knees=indices((2, 5)), wheels=indices(WHEEL_INDICES),
+        hip=tensor(_HIP_OFFSETS), knee=tensor(_KNEE_OFFSETS), ankle=tensor(_ANKLE_OFFSETS),
+        center=tensor(_CENTER_OFFSETS), shin=tensor(_SHIN_COLLIDERS),
+        thigh=tensor(_THIGH_COLLIDERS), chassis=tensor(_CHASSIS_COLLIDER),
+        x=tensor((1, 0, 0)), y=tensor((0, 1, 0)), up=tensor((0, 0, 1)),
+        down=tensor([(0, 0, r) for r in RADII]),
+        rim_sin=angles.sin()[:, None], rim_cos=angles.cos()[:, None],
+        inward=tensor([[-_ANKLE_OFFSETS[2][1] - 0.015], [-_ANKLE_OFFSETS[3][1] + 0.015]]),
+        radii=tensor(radii), all_radii=tensor(radii + BODY_RADII[2:]),
+    )
+
+
 def robot_xml(wheel_kd: float = 0.5) -> str:
     """Return standalone robot MJCF with the given passive wheel damping."""
     if not math.isfinite(wheel_kd) or wheel_kd < 0:
@@ -74,8 +106,8 @@ def _rotate_roll(angle: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
     return torch.stack((x, c * y - s * z, s * y + c * z), dim=-1)
 
 
-def _leg_angles(q: torch.Tensor):
-    angles = q[..., list(ACTUATED_INDICES)].unflatten(-1, (4, 3))
+def _leg_angles(q: torch.Tensor, geometry):
+    angles = q[..., geometry.actuated].unflatten(-1, (4, 3))
     roll, pitch, knee = angles.unbind(-1)
     return roll, pitch, pitch + knee
 
@@ -84,11 +116,10 @@ def _to_world(local: torch.Tensor, p: torch.Tensor, R: torch.Tensor) -> torch.Te
     return local @ R.transpose(-1, -2) + p[..., None, :]
 
 
-def _sole_points(p, R, q, roll, shin, hips, knees):
-    in_base = hips + _rotate_roll(roll, knees + _rotate_pitch(shin, q.new_tensor(_CENTER_OFFSETS)))
+def _sole_points(p, R, g, roll, shin, hips, knees):
+    in_base = hips + _rotate_roll(roll, knees + _rotate_pitch(shin, g.center))
     centers = _to_world(in_base, p, R)
-    down = q.new_tensor((0, 0, 1)) * q.new_tensor(RADII)[:, None]
-    return centers - down
+    return centers - g.down
 
 
 def feet(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
@@ -97,9 +128,10 @@ def feet(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     Leading dimensions broadcast. The point is the site center minus its radius
     along world Z. Both wheel centers lie on their spin axes.
     """
-    roll, pitch, shin = _leg_angles(q)
-    knees = _rotate_pitch(pitch, q.new_tensor(_KNEE_OFFSETS))
-    return _sole_points(p, R, q, roll, shin, q.new_tensor(_HIP_OFFSETS), knees)
+    g = _geometry(q.device, q.dtype)
+    roll, pitch, shin = _leg_angles(q, g)
+    knees = _rotate_pitch(pitch, g.knee)
+    return _sole_points(p, R, g, roll, shin, g.hip, knees)
 
 
 def kinematics(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor):
@@ -108,52 +140,50 @@ def kinematics(p: torch.Tensor, R: torch.Tensor, q: torch.Tensor):
     Collision centers are four shins, four thighs, and the chassis. Each group
     uses FL, FR, RL, RR order. Joint origins and axes follow JOINT_NAMES.
     """
-    roll, pitch, shin = _leg_angles(q)
-    knees = _rotate_pitch(pitch, q.new_tensor(_KNEE_OFFSETS))
-    hips = q.new_tensor(_HIP_OFFSETS).expand_as(knees)
+    g = _geometry(q.device, q.dtype)
+    roll, pitch, shin = _leg_angles(q, g)
+    knees = _rotate_pitch(pitch, g.knee)
+    hips = g.hip.expand_as(knees)
 
-    foot_points = _sole_points(p, R, q, roll, shin, hips, knees)
-    shin_points = hips + _rotate_roll(roll, knees + _rotate_pitch(shin, q.new_tensor(_SHIN_COLLIDERS)))
-    thigh_points = hips + _rotate_roll(roll, _rotate_pitch(pitch, q.new_tensor(_THIGH_COLLIDERS)))
-    chassis = q.new_tensor(_CHASSIS_COLLIDER).expand(*q.shape[:-1], 1, 3)
+    foot_points = _sole_points(p, R, g, roll, shin, hips, knees)
+    shin_points = hips + _rotate_roll(roll, knees + _rotate_pitch(shin, g.shin))
+    thigh_points = hips + _rotate_roll(roll, _rotate_pitch(pitch, g.thigh))
+    chassis = g.chassis.expand(*q.shape[:-1], 1, 3)
     collision_points = _to_world(torch.cat((shin_points, thigh_points, chassis), dim=-2), p, R)
 
     knee_origins = hips + _rotate_roll(roll, knees)
-    ankle_origins = hips + _rotate_roll(roll, knees + _rotate_pitch(shin, q.new_tensor(_ANKLE_OFFSETS)))
+    ankle_origins = hips + _rotate_roll(roll, knees + _rotate_pitch(shin, g.ankle))
     origins = torch.stack((hips, hips, knee_origins, ankle_origins), dim=-2).flatten(-3, -2)
-    roll_axes = q.new_tensor((1, 0, 0)).expand_as(hips)
-    pitch_axes = _rotate_roll(roll, q.new_tensor((0, 1, 0)))
+    roll_axes = g.x.expand_as(hips)
+    pitch_axes = _rotate_roll(roll, g.y)
     axes = torch.stack((roll_axes, pitch_axes, pitch_axes, pitch_axes), dim=-2).flatten(-3, -2)
 
-    joint_origins = _to_world(origins[..., list(_JOINT_ROWS), :], p, R)
-    joint_axes = axes[..., list(_JOINT_ROWS), :] @ R.transpose(-1, -2)
+    joint_origins = _to_world(origins[..., g.rows, :], p, R)
+    joint_axes = axes[..., g.rows, :] @ R.transpose(-1, -2)
     return foot_points, collision_points, joint_origins, joint_axes.expand_as(joint_origins)
 
 
 def toy_probes(p, R, q, *, whole_body=False):
-    """Spheres for a differentiable proximity cost only, separate from solver contacts."""
+    """Differentiable proximity probes, separate from solver contacts. Radii are read-only."""
     fp, cp, org, axes = kinematics(p, R, q)
-    up = fp.new_tensor((0.0, 0.0, 1.0))
+    g = _geometry(fp.device, fp.dtype)
+    up = g.up
     front = fp[..., :2, :] + RADII[0] * up
     # Sample the distal end as well as the middle of each foreleg cylinder.
     shank = cp[..., :2, :]
-    distal = shank + 0.05 * torch.nn.functional.normalize(shank - org[..., [2, 5], :], dim=-1)
+    distal = shank + 0.05 * torch.nn.functional.normalize(shank - org[..., g.front_knees, :], dim=-1)
     # Wheel width is much smaller than diameter. A single 70 mm sphere would
     # spuriously close narrow lateral gaps. Sample the lower arc in the wheel plane.
-    axle = axes[..., list(WHEEL_INDICES), :]
+    axle = axes[..., g.wheels, :]
     along = torch.nn.functional.normalize(torch.linalg.cross(axle, up.expand_as(axle)), dim=-1)
     down = torch.linalg.cross(axle, along)
-    angles = fp.new_tensor((-math.pi / 2, -math.pi / 4, 0, math.pi / 4, math.pi / 2))
-    arc = angles.sin()[:, None] * along.unsqueeze(-2) + angles.cos()[:, None] * down.unsqueeze(-2)
+    arc = g.rim_sin * along.unsqueeze(-2) + g.rim_cos * down.unsqueeze(-2)
     centers = fp[..., 2:, :] + RADII[2] * up
     rim = centers.unsqueeze(-2) + (RADII[2] - 0.015) * arc
     # The second rear shin collider is inboard of the wheel joint origin.
-    inward = fp.new_tensor([[-_ANKLE_OFFSETS[2][1] - 0.015], [-_ANKLE_OFFSETS[3][1] + 0.015]])
-    hub = org[..., list(WHEEL_INDICES), :] + inward * axle
+    hub = org[..., g.wheels, :] + g.inward * axle
     probes = torch.cat((front, shank, distal, hub, rim.flatten(-3, -2)), dim=-2)
-    radii = fp.new_tensor([RADII[0]] * 2 + [0.030] * 4 + [0.040] * 2 + [0.015] * 10)
     if whole_body:
         # Forefeet, front shanks, then wheels and remaining collision groups.
         probes = torch.cat((probes, cp[..., 2:, :]), dim=-2)
-        radii = torch.cat((radii, fp.new_tensor(BODY_RADII[2:])))
-    return fp, probes, radii
+    return fp, probes, g.all_radii if whole_body else g.radii

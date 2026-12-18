@@ -4,6 +4,7 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -19,6 +20,7 @@ from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manif
 from t1.foot_scan import FOOT_SCAN_DIM
 from t1.gait_cost import TrainingSchedule
 from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION, Learner
+from t1.timing import StepTimer
 from t1.warmup import TrainingPhases, Warmup
 from t1.task import DEFAULT_REWARD, STABLE_PROGRESS
 from t1.train import load, save, source_hash, stack, statistics
@@ -106,7 +108,7 @@ def train(args, pub, ck, deadline):
                 env.close()
                 env = legs = None
                 gc.collect()
-            cfg = env_cfg(limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode)
+            cfg = env_cfg(collect_only=True, limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode)
             cfg.scene.num_envs = args.num_envs
             cfg.seed = seed
             env = ManagerBasedRlEnv(cfg, device=device)
@@ -129,6 +131,9 @@ def train(args, pub, ck, deadline):
             env.reset()
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = scene
+        # Sample at phase handovers and at regular intervals. Exclude scene creation.
+        sample_time = next_it in (1, warmup.wm_only_iters + 1, warmup.fpm_bootstrap + 1) or next_it % 25 == 0
+        agent.timing = StepTimer(device) if sample_time else None
         prefill = phases.begin(agent, next_it, reset=reset)
         # Re-apply on every update, including the first after rebuilding a layout.
         schedule = TrainingSchedule.for_update(max(1, warmup.policy_iteration(next_it)))
@@ -145,12 +150,19 @@ def train(args, pub, ck, deadline):
             rows.append(legs.transition)
             infos.append(legs.info)
         batch, info = stack(rows), stack(infos)
+        if agent.timing:
+            agent.timing.mark("collect")
         metrics = statistics(legs.task, batch, info)
         if warming:
             metrics.update(strict_decision="warmup", warmup_episodes=int(batch["done"].sum()))
         else:
             metrics.update(success.observe(batch, info, allow_demote=schedule.allow_demote))
+        if agent.timing:
+            agent.timing.mark("metrics")
         losses = phases.update(agent, batch)
+        if agent.timing:
+            metrics.update(agent.timing.report())
+            agent.timing = None
         iteration += 1
         now = time.monotonic()
         record = dict(
@@ -165,6 +177,9 @@ def train(args, pub, ck, deadline):
             source=source,
             runner=runner,
             elapsed_s=round(now - start, 3),
+            steps_per_s=round(args.num_envs * len(rows) / max(now - start, 1e-6), 1),
+            configured_microbatch=agent.imagination_microbatch,
+            fused_wm=torch.device(device).type == "cuda" and os.environ.get("TOY_FUSED_WM", "1") != "0",
             run_s=round(base + now - begin, 3),
             action_contract=CONTRACT,
             dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,

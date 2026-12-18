@@ -6,7 +6,12 @@ from . import robot
 
 
 def sweep(task, state, successor):
-    """25 sphere probes, in robot.toy_probes order. Reuse the 3D queries."""
+    """25 sphere probes, in robot.toy_probes order."""
+    return sweep_with_endpoint(task, state, successor)[:3]
+
+
+def sweep_with_endpoint(task, state, successor):
+    """Return the raw successor gaps separately from the swept minima."""
     _, a, _ = robot.toy_probes(state[0], state[1], state[4], whole_body=True)
     feet, b, radii = robot.toy_probes(successor[0], successor[1], successor[4], whole_body=True)
     gap = task.toy_field.query(torch.stack(((a + b) * .5, b), -3)) - radii
@@ -16,7 +21,7 @@ def sweep(task, state, successor):
     a, b = a[..., :20, :], b[..., :20, :]
     mid = torch.stack((torch.lerp(a, b, .25), torch.lerp(a, b, .75)), -3)
     fine = torch.minimum(gap[..., :20], task.toy_field.query(mid) - radii[:20])
-    return feet, coarse, torch.cat((fine.amin(-2), gap[..., 20:].amin(-2)), -1)
+    return feet, coarse, torch.cat((fine.amin(-2), gap[..., 20:].amin(-2)), -1), gap[..., 1, :]
 
 
 def grouped_gaps(probes):

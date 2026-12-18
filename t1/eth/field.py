@@ -10,6 +10,8 @@ the distance to that one column is recomputed with gradient, so the graph holds 
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 
@@ -20,6 +22,9 @@ class GeometryField:
         self.nx, self.ny = tops.shape
         self.ox, self.oy = origin_xy
         self.res, self.clip = res, clip
+        self.window = window
+        self.fused = (tops.is_cuda and tops.dtype == torch.float32
+                      and os.environ.get("TOY_FUSED_WM", "1") != "0")
         k = torch.arange(-window, window + 1, device=tops.device)
         di, dj = torch.meshgrid(k, k, indexing="ij")
         self.di, self.dj = di.flatten(), dj.flatten()
@@ -45,10 +50,15 @@ class GeometryField:
         i0 = ((xd[..., 0] - self.ox) / self.res).round().long()
         j0 = ((xd[..., 1] - self.oy) / self.res).round().long()
         with torch.no_grad():  # which column is nearest
-            I, J = i0.unsqueeze(-1) + self.di, j0.unsqueeze(-1) + self.dj
-            d_all, _ = self._column(xd.unsqueeze(-2), I, J)
-            best = d_all.argmin(-1, keepdim=True)
-            i, j = I.gather(-1, best).squeeze(-1), J.gather(-1, best).squeeze(-1)
+            if self.fused and xd.dtype == torch.float32 and xd.numel():
+                # Avoid materializing 121 candidate cells per swept probe.
+                from .field_select import nearest
+                i, j = nearest(xd, i0, j0, self.h, self.ox, self.oy, self.res, self.window)
+            else:
+                I, J = i0.unsqueeze(-1) + self.di, j0.unsqueeze(-1) + self.dj
+                d_all, _ = self._column(xd.unsqueeze(-2), I, J)
+                best = d_all.argmin(-1, keepdim=True)
+                i, j = I.gather(-1, best).squeeze(-1), J.gather(-1, best).squeeze(-1)
         d, (ex, ey, dx, dy, dz, above, beside) = self._column(x, i, j)
         n = None
         if normal:

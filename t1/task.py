@@ -282,7 +282,7 @@ class Task:
         self, S, S1, action, prev, phase, contact, next_contact, *,
         external_failure=None, return_toy_gaps=False, held=None,
         remaining=None, prev_residual=None, decision=None, reference_action=None, ik_valid=None,
-        route=None,
+        route=None, return_endpoint=False,
     ):
         p, R, v, w, q, qd = S1
         clearance = self.reward_profile == TROT_CLEARANCE
@@ -290,8 +290,9 @@ class Task:
             raise ValueError("Toy risk requires trot-clearance")
         stable = clearance or self.reward_profile == STABLE_PROGRESS
         approach = torch.zeros_like(p[..., 0])
+        endpoint = None
         if stable and self.toy_field is not None:
-            fp, gap, probes = contact_geometry.sweep(self, S, S1)
+            fp, gap, probes, endpoint = contact_geometry.sweep_with_endpoint(self, S, S1)
             approach = contact_geometry.approach_cost(probes)
             if clearance:
                 gaps = contact_geometry.grouped_gaps(probes)
@@ -484,5 +485,6 @@ class Task:
                 progress_reward=progress,
                 support=support,
                 **diagnostics,
+                **({"endpoint_gaps": endpoint} if return_endpoint and endpoint is not None else {}),
             ),
         )
