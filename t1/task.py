@@ -8,7 +8,7 @@ from . import forward_reward, gait_cost, robot, world_reference
 from .foothold_safety import footprint_safe
 from . import wheel_dynamics
 from .wheel_geometry import WheelGeometry
-from .course import FINISH, HALF_WIDTH, fields, layout
+from .course import FINISH, course_half_width, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
@@ -83,7 +83,7 @@ class ToyFootprint:
 class Task:
     def __init__(
         self, device="cpu", seed=7, toys=112, frequency=1.65, duty=0.60, speed=0.20, lift=0.079,
-        *, dr_profile="off", reward_profile=DEFAULT_REWARD, precision=True
+        *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, precision=True
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
@@ -91,10 +91,12 @@ class Task:
         self.precision = precision
         self.forward_start = False  # enabled by the continuing-contact environment
         self.contact_cost_scale = 0.0  # opt in via the mjlab continuation curriculum
-        self.toys = layout(seed, toys, dr_profile)
+        self.waypoint_mode = waypoint_mode
+        self.half_width = course_half_width(waypoint_mode)
+        self.toys = layout(seed, toys, dr_profile, self.half_width)
         self.toy_footprint = ToyFootprint(self.toys, device)
         self.gait = Trot(device, frequency, duty, speed, lift)
-        self.hm, self.field = fields(self.toys, device)
+        self.hm, self.field = fields(self.toys, device, half_width=self.half_width)
         # Keep normal ground support out of the swing-path proximity cost.
         # Height samples are a proxy only. Strict termination still uses MuJoCo forces.
         self.toy_field = GeometryField(
@@ -183,24 +185,30 @@ class Task:
     def critic_scan(self, S):
         return self.features.critic_scan(S[0], S[1])
 
-    def waypoint(self, S, remaining=None):
-        """ETH goal_features convention. The course has one world-frame finish waypoint."""
+    def waypoint(self, S, remaining=None, route=None):
+        """ETH yaw-frame displacement, heading sin/cos and remaining episode seconds."""
         p, R = S[:2]
         yaw = torch.atan2(R[..., 1, 0], R[..., 0, 0])
-        dx, dy = FINISH + 0.22 - p[..., 0], -p[..., 1]
         c, s = yaw.cos(), yaw.sin()
+        if route is None:
+            dx, dy = FINISH + 0.22 - p[..., 0], -p[..., 1]
+            sin_error, cos_error = -s, c
+        else:
+            dx, dy = (route[..., :2] - p[..., :2]).unbind(-1)
+            error = route[..., 2] - yaw
+            sin_error, cos_error = error.sin(), error.cos()
         gain = (5.0 / (dx.square() + dy.square() + 1e-8).sqrt()).clamp_max(1.)
-        # The finish heading is +X. Offline single-state probes start at t=0.
+        # Offline single-state probes start at t=0.
         if remaining is None:
             remaining = torch.full_like(yaw, 18.)
         return torch.stack(((dx * c + dy * s) * gain, (dy * c - dx * s) * gain,
-                            -s, c, remaining.clamp_min(0.).expand_as(yaw)), -1)
+                            sin_error, cos_error, remaining.clamp_min(0.).expand_as(yaw)), -1)
 
-    def proprio(self, S, prev, phase, remaining=None):
+    def proprio(self, S, prev, phase, remaining=None, route=None):
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
         angle = phase * (2 * math.pi)
-        cmd = self.waypoint(S, remaining)
+        cmd = self.waypoint(S, remaining, route=route)
         # No commands to the wheels. Wrap absolute travel angles for proprioception.
         dq = q - self.home
         return torch.cat(
@@ -303,6 +311,7 @@ class Task:
         self, S, S1, action, prev, phase, contact, next_contact, *,
         external_failure=None, sweep=False, held=None,
         remaining=None, decision=None, net_vx=None,
+        route=None,
     ):
         p, R, v, w, q, qd = S1
         clearance = self.reward_profile == TROT_CLEARANCE
@@ -361,8 +370,24 @@ class Task:
             step_clearance = (fp[..., 2] - height).abs().mean(-1)
         quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
         fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
-        outside = (p[..., 1].abs() > HALF_WIDTH - 0.14) | (p[..., 0] < -0.3)
+        outside = (p[..., 1].abs() > self.half_width - 0.14) | (p[..., 0] < -0.3)
         dx = p[..., 0] - S[0][..., 0]
+        along, across = v[..., 0], v[..., 1]
+        lateral, alignment = p[..., 1], R[..., 0, 0]
+        if route is not None:
+            # Score both endpoints against the same waypoint. Switching is done
+            # after this transition, so there is no reset bonus or distance jump.
+            goal_xy, yaw, origin = route[..., :2], route[..., 2], route[..., 3:5]
+            distance = (goal_xy - p[..., :2]).norm(dim=-1)
+            closing = (goal_xy - S[0][..., :2]).norm(dim=-1) - distance
+            # Signed progress cancels out-and-back motion. Retain a share of
+            # course progress towards the fixed finish line even during turns.
+            dx = 0.8 * closing + 0.2 * dx
+            co, si = yaw.cos(), yaw.sin()
+            along, across = along * co + across * si, across * co - along * si
+            offset = p[..., :2] - origin
+            lateral = offset[..., 1] * co - offset[..., 0] * si
+            alignment = R[..., 0, 0] * co + R[..., 1, 0] * si
         if not stable:
             survival = torch.zeros_like(dx)
             progress = 2.0 * dx
@@ -403,7 +428,7 @@ class Task:
         touchdown = (rising * quality).sum(-1)
         risk = (c * (1.0 - support)).mean(-1)
         motion = torch.exp(
-            -((v[..., 0] - self.gait.speed) / 0.23).square() - (v[..., 1] / 0.25).square()
+            -((along - self.gait.speed) / 0.23).square() - (across / 0.25).square()
         )
         posture = (1.0 - R[..., 2, 2]).clamp_min(0.0) + 6.0 * (p[..., 2] - 0.37).square()
         reward = (
@@ -416,8 +441,8 @@ class Task:
             - 0.035 * w.square().sum(-1)
             - 0.1 * action.square().mean(-1)
             - 0.08 * (action - prev).square().mean(-1)
-            - 1.5 * p[..., 1].square()
-            + 0.35 * R[..., 0, 0]
+            - 1.5 * lateral.square()
+            + 0.35 * alignment
             - proximity
             + survival
             + progress
@@ -429,9 +454,20 @@ class Task:
             # A single transition has only its own displacement available.
             # Collectors and imagination supply the causal rolling estimate.
             if net_vx is None:
-                net_vx = dx / DT
+                net_vx = (p[..., 0] - S[0][..., 0]) / DT
+            stride_speed, stride_velocity = dx / DT, velocity
+            if route is not None:
+                # Keep anti-stall history in world X, but measure swing and
+                # push in the segment frame. Rotate both body and feet.
+                delta = p[..., :2] - S[0][..., :2]
+                stride_speed = (delta[..., 0] * co + delta[..., 1] * si) / DT
+                fx, fy, fz = velocity.unbind(-1)
+                stride_velocity = torch.stack((
+                    fx * co[..., None] + fy * si[..., None],
+                    fy * co[..., None] - fx * si[..., None], fz,
+                ), -1)
             move, push = forward_reward.stride_rewards(
-                dx / DT, velocity, fp[..., 2], stance, wave, expected, contact.float(), c,
+                stride_speed, stride_velocity, fp[..., 2], stance, wave, expected, contact.float(), c,
             )
             move = move.masked_fill(failed, 0.)
             push = push.masked_fill(failed, 0.)
@@ -470,6 +506,13 @@ class Task:
             )
         if self.reward_profile != "legacy":
             reward = reward + launch_stability_delta(S[0], p, R, w, motion)
+        if route is not None:
+            side = R[..., 1, 0] * co - R[..., 0, 0] * si
+            diagnostics.update(
+                route_progress_mps=closing / DT, route_along_mps=along,
+                route_cross_track_m=lateral.abs(), route_distance_m=distance,
+                route_yaw_error_rad=torch.atan2(side, alignment).abs(),
+            )
         goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
         done = fall | outside | goal
         reward = reward - 8.0 * (fall | outside).float() + 10.0 * goal.float()

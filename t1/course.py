@@ -24,6 +24,11 @@ COLORS = (
     ".99 .49 .13 1",
 )
 START, FINISH, HALF_WIDTH = 0.30, 2.90, 0.55
+FAN_HALF_WIDTH = 1.10
+
+
+def course_half_width(waypoint_mode):
+    return {"straight": HALF_WIDTH, "fan": FAN_HALF_WIDTH}[waypoint_mode]
 
 
 @dataclass(frozen=True)
@@ -37,16 +42,17 @@ class Toy:
     color: str
 
 
-def layout(seed=7, count=112, dr_profile="off"):
-    """Stratified scatter. 16 x 8 cells, one object at most, no overlaps."""
+def layout(seed=7, count=112, dr_profile="off", half_width=HALF_WIDTH):
+    """Stratified scatter. Keep the original cell size on the wider fan course."""
     rng = random.Random(seed)
-    cells = [(i, j) for i in range(16) for j in range(8)]
-    if not 0 <= count <= len(cells):
+    columns = 16 if half_width == FAN_HALF_WIDTH else 8
+    cells = [(i, j) for i in range(16) for j in range(columns)]
+    if not 0 <= count <= 128:
         raise ValueError("toys must be between 0 and 128")
     toys = []
     for i, j in rng.sample(cells, count):
         x = START + (i + 0.5 + rng.uniform(-0.17, 0.17)) * (FINISH - START) / 16
-        y = -HALF_WIDTH + (j + 0.5 + rng.uniform(-0.16, 0.16)) * 2 * HALF_WIDTH / 8
+        y = -half_width + (j + 0.5 + rng.uniform(-0.16, 0.16)) * 2 * half_width / columns
         kind = rng.choice(("box", "box", "cylinder", "sphere"))
         a, b, h = rng.uniform(0.023, 0.047), rng.uniform(0.019, 0.039), rng.uniform(0.025, 0.067)
         if kind == "sphere":
@@ -55,7 +61,7 @@ def layout(seed=7, count=112, dr_profile="off"):
         if kind == "cylinder":
             a = b = rng.uniform(0.023, 0.039)
         toys.append(Toy(kind, x, y, a, b, h, rng.choice(COLORS)))
-    if dr_profile not in ("off", "dynamics"):
+    if dr_profile not in ("off", "dynamics", "deploy"):
         size_rng = random.Random(sub_seed(seed, "toy-geometry"))
         for i, t in enumerate(toys):
             scale = size_rng.uniform(*PROFILES[dr_profile].toy_scale)
@@ -75,9 +81,12 @@ def scene_xml(robot, toys, *, dr_profile="off", seed=7):
         type="plane",
         size="5 3 .1",
         rgba=".68 .73 .78 1",
-        friction="1 .005 .0001",
+        # Six-dimensional friction also activates spin about the normal.
+        # Leave that arm near zero; only rolling resistance is randomized.
+        friction="1 .00002 .0001" if dr_profile == "deploy" else "1 .005 .0001",
         # Make the sampled floor friction and solref take precedence over each foot.
-        priority="1" if dr_profile == "dynamics" else "0",
+        priority="1" if dr_profile in ("dynamics", "deploy") else "0",
+        **({"condim": "6"} if dr_profile == "deploy" else {}),
     )
     for i, t in enumerate(toys):
         size = {"box": (t.a, t.b, 0.5 * t.h), "cylinder": (t.a, 0.5 * t.h), "sphere": (t.a,)}[t.kind]
@@ -94,10 +103,11 @@ def scene_xml(robot, toys, *, dr_profile="off", seed=7):
     return ET.tostring(root, encoding="unicode")
 
 
-def fields(toys, device, res=0.015):
-    origin = (-1.0, -1.25)
+def fields(toys, device, res=0.015, *, half_width=HALF_WIDTH):
+    margin_y = half_width + 0.70
+    origin = (-1.0, -margin_y)
     xs = np.arange(origin[0], FINISH + 1.1, res)[:, None]
-    ys = np.arange(origin[1], 1.26, res)[None, :]
+    ys = np.arange(origin[1], margin_y + .01, res)[None, :]
     h = np.zeros((len(xs), ys.shape[1]), dtype=np.float32)
     for t in toys:
         x, y = xs - t.x, ys - t.y

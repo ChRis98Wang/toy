@@ -5,6 +5,8 @@ Run from the branch containing the checkpoint's gait and assets/t1.xml:
 
 No training, checkpoint edits, viewer or reference actions. The actor probes
 run the real Learner._imagine graph with its event cuts, before grad clipping.
+Use the saved waypoint mode and nominal physics (DR off), including for deploy
+checkpoints. Only the separate exploration lanes receive action noise.
 """
 
 import argparse
@@ -19,7 +21,7 @@ from t1.exploration import EXPLORATION_STD, EXPLORATION_RHO, advance_exploration
 from t1.forward_history import advance_history, empty_history
 from t1.gait_cost import TrainingSchedule
 from t1.learner import Learner
-from t1.sim import DT, SUBSTEPS, Simulator
+from t1.sim import DT, SUBSTEPS, Simulator, replay_waypoint_mode
 from t1.task import ACTION_CONTRACT, TROT_CLEARANCE, Task
 from t1.train import source_hash, stack
 
@@ -34,16 +36,18 @@ def ratio(a, b):
 
 
 @torch.no_grad()
-def collect(task, agent, steps):
+def collect(task, agent, steps, *, fan_seed=None):
     """First episode from two phases, with paired policy, exploration and home runs."""
-    sim = Simulator(task, 6, "cpu", mixed_start=False)
+    if (task.waypoint_mode == "fan") != (fan_seed is not None):
+        raise ValueError("Provide a paired waypoint seed exactly for fan checkpoints")
+    sim = Simulator(task, 6, "cpu", mixed_start=False, replay_profile="off", replay_fan_seed=fan_seed)
     sim.phase.copy_(torch.tensor([0., .5] * 3))
     history = empty_history(sim.phase)
     noise = torch.zeros_like(sim.prev)
     noise[2:4] = EXPLORATION_STD * torch.randn_like(noise[2:4])
     rows, notes = [], []
     for _ in range(steps):
-        action = agent.act(sim.state(), sim.prev, sim.phase, remaining=sim.remaining, noise=noise)
+        action = agent.act(sim.state(), sim.prev, sim.phase, remaining=sim.remaining, route=sim.route, noise=noise)
         action[4:].zero_()
         row, info = sim.step(action)
         if task.forward_start:
@@ -89,6 +93,13 @@ def collect(task, agent, steps):
             wm_vs_task_contact_label_disagreement=number(
                 ((b["forces"][..., :4, :].norm(dim=-1) > 1.) != (c > .5))[valid].float().mean()),
         )
+        if "route" in b:
+            switches = b["route"][..., 5] != b["next_route"][..., 5]
+            report[mode].update(
+                first_waypoint_xy_yaw=b["route"][0, start, :3].tolist(),
+                waypoint_switches_per_lane=(switches & valid).sum(0)[start:start + 2].tolist(),
+                route_progress_mps=number(info["route_progress_mps"][valid].mean()),
+            )
         if task.forward_start:
             report[mode]["stall_rate"] = number((b["net_vx"][valid] < .02).float().mean())
 
@@ -97,6 +108,9 @@ def collect(task, agent, steps):
         return x[:, :2][live[:, :2]].unsqueeze(1)
 
     keys = ["s", "prev_action", "phase", "contact", "remaining", "held", "done"]
+    if "route" in b:
+        # _imagine advances this seed from predicted poses, never from future labels.
+        keys.append("route")
     if task.forward_start:
         keys.append("forward_history")
     batch = {k: tuple(take(t) for t in b[k]) if k == "s" else take(b[k]) for k in keys}
@@ -107,7 +121,10 @@ def legacy_terms(task, s, s1, phase, c, info):
     """Split the earlier clearance clock by the product rule at the same state."""
     next_phase = task.advance(phase)
     expected, _ = task.gait.contact_clock(next_phase)
-    pace = ((s1[0][..., 0] - s[0][..., 0]) / (task.gait.speed * DT)).clamp(-1., 1.)
+    dx = s1[0][..., 0] - s[0][..., 0]
+    if "route_progress_mps" in info:
+        dx = .8 * info["route_progress_mps"] * DT + .2 * dx
+    pace = (dx / (task.gait.speed * DT)).clamp(-1., 1.)
     factor = (1. + pace) * .5
     agreement = 1.2 * (expected * c + (1. - expected) * (1. - c)).mean(-1)
     agreement = agreement.masked_fill(info["fall"] | info["outside"], 0.)
@@ -303,13 +320,19 @@ def main():
     torch.manual_seed(args.seed)
     ck = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     rec = ck.get("record", {})
+    training_dr = (ck.get("domain") or {}).get("profile", rec.get("dr_profile", "off"))
     if (ck.get("format") != "qyro_t1_tgi_v1" or ck["learner"].get("action_contract") != ACTION_CONTRACT
             or not ck.get("continue_on_contact") or rec.get("reward_profile") != TROT_CLEARANCE
-            or not ck["task"].get("precision") or ck.get("wheel_kd") != .5 or rec.get("dr_profile", "off") != "off"):
-        p.error("Expected direct_joint_v1 checkpoint from tools/contact_course.sh, default DR off")
+            or not ck["task"].get("precision") or ck.get("wheel_kd") != .5 or training_dr not in ("off", "dynamics", "deploy")):
+        p.error("Expected direct_joint_v1 contact-course checkpoint trained with DR off, dynamics or deploy")
     if ck["task"].get("gait", "trot") != Task(toys=0).gait.name:
         p.error("Run in the worktree for the saved gait")
-    task = Task("cpu", **ck["task"])
+    # These three training profiles have the same toy geometry. This probe
+    # deliberately runs without randomized physics, IMU noise or delay buffers.
+    mode = replay_waypoint_mode(ck)
+    config = dict(ck["task"], waypoint_mode=mode, dr_profile="off")
+    task = Task("cpu", **config)
+    fan_seed = config["seed"] if mode == "fan" else None
     task.forward_start = rec.get("forward_start", False)
     task.contact_cost_scale = rec["contact_cost_scale"]
     if "wheel_cost_scale" in rec:
@@ -323,18 +346,21 @@ def main():
         "wheel_torque_mae_nm", "wheel_speed_mae_rad_s", "wheel_hit_brier", "imagined_wheel_cut_share",
     )
     report = dict(
-        iteration=ck["iteration"], gait=task.gait.name, seed=args.seed, task=ck["task"],
+        iteration=ck["iteration"], gait=task.gait.name, seed=args.seed, task=config,
+        training_dr_profile=training_dr, diagnostic_dr_profile="off",
+        waypoint_mode=mode, field_width_m=2 * task.half_width, fan_seed=fan_seed,
         forward_start=task.forward_start, source_and_model_match=ck.get("source") == source_hash(),
         exploration_rho=EXPLORATION_RHO if task.forward_start else 0., exploration_std=EXPLORATION_STD,
         training={k: rec[k] for k in keys if k in rec},
     )
-    report["simulation"], batch = collect(task, agent, args.steps)
+    report["simulation"], batch = collect(task, agent, args.steps, fan_seed=fan_seed)
     report["bptt"] = gradient_probe(task, agent, batch, args.batch)
     if not args.skip_physics:
         report["home_impulse"] = impulse_response(task, agent)
     clock = ("新时钟只经过接触概率，clock_total 与 clock_via_load 相同。" if task.forward_start
              else "旧时钟按乘积法则分成接触概率路径和前进速度因子路径。")
     report["reading_guide"] = {
+        "domain": f"存档训练随机域为 {training_dr}。本次仿真、想象与脉冲诊断均使用 off，不模拟随机动力学、感知噪声或指令和反馈延迟。",
         "simulation": "起点第一回合，两种初相位。policy 为学习策略，policy_with_noise 按该版探索参数加噪声，zero_action 固定 home。"
                       "foot_z 是世界系高度，仅在平地起步时可当作离地高度。",
         "bptt": "用无噪声策略的仿真状态初始化 32 步想象。mean_reward_steps 统计事件或终止前参与回传的奖励步数（含事件步）。",

@@ -5,7 +5,7 @@
 在独立目录中从头训练或迁移兼容的 Trot 无教师策略。本分支的存档采用 `direct_joint_v1` 动作和 `trot` 步态。小跑与猫步各自训练、恢复、评估和导出。旧版 IK 残差权重留在原版本使用。模型效果与真机适用性尚未验证。
 
 1. 按[本地资产说明](assets/README.md)准备受许可的 `assets/t1.xml`，按[安装指南](START_HERE.md)检查环境。
-2. 用[碰撞后继续行走课程](CONTACT_COURSE.md)训练，或用 [strict](START_HERE.md) 做首碰终止实验。[域随机化](DOMAIN_RANDOMIZATION.md)默认关闭。
+2. 用[碰撞后继续行走课程](CONTACT_COURSE.md)训练，或用 [strict](START_HERE.md) 做首碰终止实验。`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。
 3. 评估从起点出发的无碰撞到达率、碰撞次数和峰值力，再[导出策略](#导出策略)。
 
 仿真使用 mjlab 和 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。只做仿真，GPU 任务由操作者手动启动。
@@ -35,7 +35,9 @@
 
 ## 五维终点指令与动作
 
-新策略每 20 ms 读取一次终点指令 `[x^h, y^h, sin(ψ_goal − yaw), cos(ψ_goal − yaw), T_remaining]`。任务只有一个世界坐标目标，默认 `(x, y, ψ_goal) = (3.12 m, 0 m, 0 rad)`，朝向世界 +X。前两项是从机身指向终点的水平向量，转到当前航向坐标系后按向量长度限幅至 5 m。最后一项是本回合还剩多少秒，默认时限 18 s。想象轨迹从采样时刻继承倒计时，每步扣除 0.02 s。步态和速度奖励仍使用 0.20 m/s 的前进目标。
+新策略每 20 ms 读取一次航点指令 `[x^h, y^h, sin(ψ_goal − yaw), cos(ψ_goal − yaw), T_remaining]`。`straight` 的目标固定在 `(3.12 m, 0 m, 0 rad)`。`fan` 依次采样世界坐标下的前方子目标，到达或越过当前子目标后更新，最后一段指向终点线。前两项是从机身指向当前航点的水平向量，转到当前航向坐标系后按向量长度限幅至 5 m。最后一项是本回合还剩多少秒，默认时限 18 s。想象轨迹从采样时刻继承倒计时，每步扣除 0.02 s。步态和速度奖励仍使用 0.20 m/s 的前进目标。
+
+回放沿用存档的航点模式，旧存档按 `straight` 处理。用 `--waypoint-mode fan` 或 `--waypoint-mode straight` 可以覆盖。绿色标记表示终点线，金色 `WP` 和短箭头显示扇形航点及目标朝向。配对评估时显式指定航点模式和随机域，例如 `--waypoint-mode fan --dr-profile deploy`。扇形场地更宽，同一玩具数的单位面积密度更低。比较随机化效果时要固定航点模式、布局种子和玩具数。
 
 Actor 输出 12 维归一化动作。训练采样可在限幅前加探索噪声。无噪声时，`Task.targets` 和导出模型使用以下换算。
 
@@ -141,7 +143,7 @@ PT=runs/check-cpu/latest.pt
 | [ 和 ] | 轮换 13 组接触部位，面板显示当前选中部位的间隙、预测载荷概率、三轴力和最近 2 秒竖直力曲线 |
 | 5 | 只看当前接触组及对应腿的扫描点。选机身时保留四足扫描 |
 | O、P、I | 切换本体及指令观测页和力学页、隐藏右侧面板、隐藏全部文字和面板 |
-| W | 开关终点线、中心标记、方位箭头与剩余距离。可用 `--no-waypoint` 隐藏标记，指令输入不受影响 |
+| W | 开关终点线、当前航点、方位箭头与剩余距离。可用 `--no-waypoint` 隐藏标记，指令输入不受影响 |
 | M | 显示白色安全参考点与最近一次实际落地。绿色为精准落地，红色为碰玩具，橙色为其他偏差 |
 
 ### 如何读图
@@ -165,7 +167,7 @@ PT=runs/check-cpu/latest.pt
 | 23–36 | 14 | 关节速度乘 0.05，含后轮 |
 | 37–48 | 12 | 上一控制周期的归一化动作，复位时为 0 |
 | 49–50 | 2 | 全局相位 sin(2πφ)、cos(2πφ)，小跑每 20 ms 增加 0.033 周期，达到 1 后取余 |
-| 51–52 | 2 | 终点在机身航向坐标系中的相对 XY，向量长度最多 5 m |
+| 51–52 | 2 | 当前航点在机身航向坐标系中的相对 XY，向量长度最多 5 m |
 | 53–54 | 2 | 目标偏航角减当前偏航角的正弦和余弦 |
 | 55 | 1 | 本回合剩余秒数 |
 
@@ -218,7 +220,7 @@ colab usage
 | [gait.py](t1/gait.py) | 对角小跑时钟。频率 1.65 Hz、支撑占比 60%、奖励目标速度 0.20 m/s、平地抬脚奖励目标 79 mm |
 | [leg_ik.py](t1/leg_ik.py) 与 [foothold_safety.py](t1/foothold_safety.py) | 训练与诊断使用的几何目标、轮廓与运动学可达性检查 |
 | [deploy.py](t1/deploy.py) 与 [export_policy.py](tools/export_policy.py) | 独立策略的扫描、推理和动作换算，及 TorchScript 导出入口 |
-| [course.py](t1/course.py) | 默认种子 7，2.6 m × 1.1 m 平地区域放 112 个固定方块、圆柱和球。相同几何产生碰撞体、1.5 cm 高度网格与三维距离查询 |
+| [course.py](t1/course.py) | 场长 2.6 m，`straight` 宽 1.1 m，`fan` 宽 2.2 m。相同几何产生碰撞体、1.5 cm 高度网格与三维距离查询 |
 | [task.py](t1/task.py) 与 [sim.py](t1/sim.py) | 时钟进入观测和奖励。固定 home 加归一化动作换算关节目标。物理步长 4 ms，每 5 步控制一次。用求解器接触力提取落足 |
 | [ETH 模块对应关系](t1/eth/PROVENANCE.md) 与 [learner.py](t1/learner.py) | 复用 ANYmal 地形查询，适配接触冲量世界模型、四足落点预测、策略、价值网络及事件截断回报。预测落足点周围每足查询 9×9 网格 |
 
