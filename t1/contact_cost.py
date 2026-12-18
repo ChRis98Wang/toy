@@ -2,6 +2,8 @@
 
 import torch
 
+from .wheel_dynamics import any_contact
+
 
 def collision_cost(events, severity, duration_s, impulse_ns):
     """Charge each onset and log peak once, plus a drag cost until separation."""
@@ -26,7 +28,7 @@ def imagined_cost(gaps, forces, previous, dt, *, wheel=None):
     if wheel is not None:
         # Keep the closing geometry gradient, including impacts between states.
         # Never bill floor support, even as the wheel rolls into a riser.
-        hit = 1. - (1. - wheel["hit"]).prod(-1)
+        hit = any_contact(wheel["hit"])
         rolling = torch.maximum(occupancy[..., 2:4], hit)
         occupancy = torch.cat((occupancy[..., :2], rolling, occupancy[..., 4:]), -1)
         toy_force = wheel["force"][..., 1:, :].norm(dim=-1).sum(-1)

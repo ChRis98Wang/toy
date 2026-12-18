@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
+import traceback
 from types import SimpleNamespace
 import warnings
 
@@ -86,6 +87,40 @@ def _backward(agent, batch, starts):
     return features, targets, alive, metrics
 
 
+def _end_invalid_pool(device, pool):
+    """Undo only an unfinished native allocation scope on the pinned Torch 2.9."""
+    if not torch.__version__.startswith("2.9.") or torch.cuda.get_allocator_backend() != "native":
+        return
+    # cudaStreamEndCapture can throw before CUDAGraph calls endAllocateToPool.
+    # Use our own handle, never the simulator's or a shared allocator pool.
+    try:
+        torch._C._cuda_endAllocateToPool(device, pool)
+    except RuntimeError as err:
+        if "not currently recording" in str(err):
+            return  # Already closed by the runtime. Never release it twice.
+        raise
+    torch._C._cuda_releasePool(device, pool)
+
+
+@contextmanager
+def _capture(graph, stream):
+    device = torch.cuda.current_device()
+    generator = torch.cuda.default_generators[device]
+    # The default generator is registered even without random ops. A failed
+    # capture_end can leave its state marked as capturing (pytorch#171263).
+    # Saving just the seed/offset, or a reference to that state, is insufficient.
+    backup = generator.clone_state()
+    pool = torch.cuda.graph_pool_handle()
+    try:
+        with torch.cuda.graph(graph, stream=stream, pool=pool):
+            yield
+    except BaseException as exc:
+        generator.graphsafe_set_state(backup)
+        if "cudaErrorStreamCaptureInvalidated" in str(exc) or "previous error during capture" in str(exc):
+            _end_invalid_pool(device, pool)
+        raise
+
+
 class ActorGraph:
     """Replay at fixed addresses, with new starts, live weights, labels and CUDA RNG.
 
@@ -147,7 +182,7 @@ class ActorGraph:
                 self.graph = torch.cuda.CUDAGraph()
                 # The caller cleared .grad to None. Backward writes fresh graph-
                 # owned gradients on each replay, even after clipping last time.
-                with torch.cuda.graph(self.graph, stream=self.stream):
+                with _capture(self.graph, self.stream):
                     self.outputs = _backward(agent, self.batch, self.ids)
                 self.grads = tuple(p.grad for p in params)
                 self.captures += 1
@@ -157,8 +192,14 @@ class ActorGraph:
                 self.reset()
                 agent.optimizers["policy"].zero_grad(set_to_none=True)
                 self.enabled, self.status = False, "capture_failed"
-                warnings.warn(f"Actor graph disabled, using eager execution: {str(exc)[:300]}", RuntimeWarning)
+                if torch.cuda.is_current_stream_capturing():
+                    raise
+                # capture_end often reports only "previous error during capture".
+                # Preserve the original operator and traceback as well.
+                warnings.warn("Actor graph disabled, using eager execution:\n" +
+                              "".join(traceback.format_exception(exc)), RuntimeWarning)
             if self.graph is None:
+                # Outside the exception handler so the failed tape can die.
                 return _backward(agent, inputs, starts)
         else:
             _copy(self.batch, inputs)
