@@ -31,6 +31,8 @@ class TgiRunner:
         from t1.train import load
 
         ck = load(path)
+        if ck.get("waypoint_mode", "straight") != self.legs.cfg.waypoint_mode:
+            print("Waypoint mode differs from checkpoint. Using the configured evaluation mode.")
         if ck.get("continue_on_contact", False) != self.legs.cfg.continue_on_contact:
             raise ValueError("Checkpoint contact mode differs from the training task")
         if ck["wheel_kd"] != self.legs.kd or ck["hidden"] not in (128, 1024):
@@ -38,6 +40,7 @@ class TgiRunner:
         for key in ("gait", "frequency", "duty", "speed", "lift"):
             if ck["task"][key] != self.legs.settings[key]:
                 raise ValueError(f"Incompatible gait setting: {key}")
+        self._resume_waypoint_mode = ck.get("waypoint_mode", "straight")
         self.agent.load_state_dict(ck["learner"])
         self.iteration = ck["iteration"]
         self.warmup = Warmup.resolve(None, ck)
@@ -67,6 +70,9 @@ class TgiRunner:
         from t1.exploration import EXPLORATION_RHO, EXPLORATION_STD, advance_exploration
         from t1.train import save, source_hash, stack, statistics
 
+        active = self.legs.cfg.waypoint_mode
+        if getattr(self, "_resume_waypoint_mode", active) != active:
+            raise ValueError("Resume requires the original waypoint mode")
         if self.out is None:
             raise ValueError("Training requires a log directory")
         self.out.mkdir(parents=True, exist_ok=True)
@@ -91,10 +97,10 @@ class TgiRunner:
             for _ in range(self.cfg["num_steps_per_env"] + prefill):
                 if noise is None or warming:
                     action = self.agent.act(
-                        term.state(), term.prev, term.phase, remaining=term.remaining, noise_std=.10 if warming else .075,
+                        term.policy_state(), term.prev, term.phase, route=term.route, remaining=term.remaining, noise_std=.10 if warming else .075,
                     )
                 else:
-                    action = self.agent.act(term.state(), term.prev, term.phase, remaining=term.remaining, noise=noise)
+                    action = self.agent.act(term.policy_state(), term.prev, term.phase, route=term.route, remaining=term.remaining, noise=noise)
                 self.env.step(action)
                 if noise is not None and not warming:
                     noise = advance_exploration(noise, term.transition["done"])
@@ -129,6 +135,7 @@ class TgiRunner:
                 source=digest,
                 elapsed_s=round(time.monotonic() - begin, 3),
                 runner="mjlab-manager",
+                dr_profile=term.cfg.dr_profile, waypoint_mode=term.cfg.waypoint_mode,
                 reward_profile=term.task.reward_profile,
                 **metrics,
                 **losses,
@@ -145,6 +152,7 @@ class TgiRunner:
                     self.out,
                     dict(
                         **pack_checkpoint(term.cfg.dr_profile),
+                        waypoint_mode=term.cfg.waypoint_mode,
                         format="qyro_t1_tgi_v1",
                         task=term.settings,
                         toy_limit_n=term.cfg.limit_n,

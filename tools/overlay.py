@@ -50,7 +50,7 @@ def link(scene, kind, start, end, width, color):
 
 
 # Mirror the crossing plane in Task.reward. FINISH alone is the last toy row.
-# Only the marker is visual. The goal is also used for the waypoint command.
+# Fan mode adds a moving marker for the current policy command.
 GOAL_X = FINISH + 0.22
 GOAL_HALF_WIDTH = HALF_WIDTH - 0.14
 MINT = (0.04, 0.90, 0.59, 1.0)
@@ -58,19 +58,23 @@ NAVY = (0.02, 0.10, 0.18, 1.0)
 WHITE = (0.96, 1.0, 1.0, 1.0)
 
 
-def waypoint_status(pos, reached=False):
-    """Show the waypoint center. Only the simulator awards a goal."""
-    return dict(
+def waypoint_status(pos, reached=False, *, route=None, half_width=GOAL_HALF_WIDTH):
+    """Keep the finish gate separate from a sampled target. Only physics awards a goal."""
+    result = dict(
         center_xy_m=[GOAL_X, 0.0],
-        half_width_m=GOAL_HALF_WIDTH,
+        half_width_m=half_width,
         remaining_x_m=max(0.0, GOAL_X - float(pos[0])),
         reached=bool(reached),
     )
+    if route is not None:
+        x, y, yaw = route[0, :3].tolist()
+        result.update(target_xy_m=[x, y], target_yaw_rad=yaw)
+    return result
 
 
-def draw_waypoint(scene, pos, reached=False):
+def draw_waypoint(scene, pos, reached=False, *, target=None, yaw=0., half_width=GOAL_HALF_WIDTH):
     """Mark the finish gate, plus a short bearing arrow for close follow shots."""
-    x, w = GOAL_X, GOAL_HALF_WIDTH
+    x, w = GOAL_X, half_width
     shape(scene, G.mjGEOM_BOX, (0.028, w, 0.002), (x, 0, 0.003), NAVY)
     shape(scene, G.mjGEOM_BOX, (0.014, w, 0.002), (x, 0, 0.006), MINT)
     for y in (-w, w):
@@ -84,14 +88,24 @@ def draw_waypoint(scene, pos, reached=False):
         pin.label = "REACHED" if reached else "GOAL"
     link(scene, G.mjGEOM_ARROW, (x, 0, 0.27), (x, 0, 0.035), 0.016, MINT)
 
+    tx, ty = (x, 0.) if target is None else target
+    if target is not None and not reached:
+        pin = shape(scene, G.mjGEOM_SPHERE, (0.025,) * 3, (tx, ty, 0.19), GOLD)
+        if pin is not None:
+            pin.label = "WP"
+        link(scene, G.mjGEOM_CYLINDER, (tx, ty, 0.01), (tx, ty, 0.19), 0.005, GOLD)
+        direction = np.array([np.cos(yaw), np.sin(yaw), 0.])
+        origin = np.array([tx, ty, 0.14])
+        link(scene, G.mjGEOM_ARROW, origin, origin + 0.11 * direction, 0.012, GOLD)
+
     # Keep the bearing short so it never depicts a planned path.
     if not reached and pos[0] < x:
-        direction = np.array([x - pos[0], -pos[1], 0.0])
+        direction = np.array([tx - pos[0], ty - pos[1], 0.0])
         distance = np.linalg.norm(direction)
         if distance > 0.08:
             start = np.asarray(pos[:3]) + [0.0, 0.0, 0.16]
             end = start + direction * min(1.0, 0.24 / distance)
-            link(scene, G.mjGEOM_ARROW, start, end, 0.014, MINT)
+            link(scene, G.mjGEOM_ARROW, start, end, 0.014, GOLD if target is not None else MINT)
 
 
 def scene_layers(scene, frame, layers):

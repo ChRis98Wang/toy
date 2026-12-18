@@ -11,7 +11,9 @@ from torch.nn import functional as F
 from . import robot, wheel_dynamics
 from .task import ACTION_CONTRACT
 from .contact_cost import body_gaps, imagined_cost
+from .feedback import delay_state, noisy_state
 from .sim import DT
+from .waypoints import advance as advance_route
 from .forward_history import advance_history, empty_history
 from .eth.foothold import FootholdPredictor, foothold_labels
 from .eth.networks import NUM_FEET, NUM_JOINTS, Critic, ImpulseWorldModel, Policy
@@ -32,6 +34,28 @@ def build_actor_fpm(task):
     extra = NUM_FEET * (len(task.patch) + 2)
     return (Policy(PROPRIO_DIM, extra, (512, 256, 128)).to(device),
             FootholdPredictor(PROPRIO_DIM, (128, 128)).to(device))
+
+
+def _observed(state, dr, previous=None):
+    """Delay and perturb only the Actor/FPM inputs. Preserve the full BPTT graph."""
+    if "dr_bias" not in dr:
+        return state
+    if previous is None:
+        # At a sampled start the prior frame may precede the rollout, or
+        # belong to a different episode. The collector captures the valid one.
+        p, R, v, w, q, qd = dr["dr_previous"].split((3, 9, 3, 3, 14, 14), -1)
+        previous = p, R.unflatten(-1, (3, 3)), v, w, q, qd
+    sensed = delay_state(state, previous, dr["dr_obs_delay"])
+    return noisy_state(sensed, dr["dr_bias"], dr["dr_intensity"])
+
+
+def _wm_action(task, batch, step, env):
+    action = batch["action"][step, env]
+    if "dr_delay" not in batch:
+        return action
+    return wheel_dynamics.effective_action(
+        task, action, batch["phase"][step, env], batch["dr_prev_target"][step, env], batch["dr_delay"][step, env],
+    )
 
 
 class Learner:
@@ -76,8 +100,8 @@ class Learner:
             opt.step()
         return grad.detach()
 
-    def proprio(self, S, prev, phase, remaining=None):
-        return self.task.proprio(S, prev, phase, remaining)
+    def proprio(self, S, prev, phase, remaining=None, *, route=None):
+        return self.task.proprio(S, prev, phase, remaining, route=route)
 
     def _scan(self, S, obs, held=None, *, phase=None):
         """Terrain patches and predicted landing XY. No privileged targets."""
@@ -96,8 +120,8 @@ class Learner:
         heights = self.task.scan_at(S, world)
         return torch.cat((heights, predicted.flatten(-2)), -1)
 
-    def _critic_features(self, S, previous, phase, contact, scan=None, held=None, remaining=None, *, decision=None):
-        obs = self.proprio(S, previous, phase, remaining)
+    def _critic_features(self, S, previous, phase, contact, scan=None, held=None, remaining=None, *, route=None, decision=None):
+        obs = self.proprio(S, previous, phase, remaining, route=route)
         if scan is None:
             scan = self._scan(S, obs)
         p, R = S[:2]
@@ -139,9 +163,9 @@ class Learner:
         return self.task.clip_action(action)
 
     @torch.no_grad()
-    def act(self, S, prev_action, phase, held=None, *, remaining=None, noise_std=0., noise=None):
+    def act(self, S, prev_action, phase, held=None, *, remaining=None, route=None, noise_std=0., noise=None):
         # Ignore a scorer's snapshot even when supplied by an older caller.
-        obs = self.proprio(S, prev_action, phase, remaining)
+        obs = self.proprio(S, prev_action, phase, remaining, route=route)
         scan = self._scan(S, obs)
         if noise is not None:
             return self._action(obs, scan, noise_std, noise=noise)
@@ -157,7 +181,8 @@ class Learner:
         terrain, geo = self.task.wm_inputs(S)
         with torch.no_grad():
             successors = tuple(x[time, env] for x in batch["next_s"])
-            wm.in_norm.update(wm.inputs(S, terrain, batch["action"][time, env], batch["prev_action"][time, env], batch["phase"][time, env]))
+            a = _wm_action(self.task, batch, time, env)
+            wm.in_norm.update(wm.inputs(S, terrain, a, batch["prev_action"][time, env], batch["phase"][time, env]))
             wm.out_norm.update(wm.targets(S, successors))
         # Keep normalization on uniform transitions. Reserve up to a quarter
         # of WM starts for rare wheel hits from this same layout, without
@@ -174,9 +199,12 @@ class Learner:
         for offset in range(min(self.wm_window, T)):
             step = (time + offset).clamp(max=T - 1)
             valid = valid & (time + offset < T)
-            a, prev, phase = (batch[key][step, env] for key in ("action", "prev_action", "phase"))
+            a = _wm_action(self.task, batch, step, env)
+            prev, phase = (batch[key][step, env] for key in ("prev_action", "phase"))
             if offset:
                 terrain, geo = self.task.wm_inputs(S)
+            if "wheel_params" in batch:
+                geo = wheel_dynamics.with_episode(geo, batch["wheel_params"][step, env])
             S, logits, force, load, wheel = wm.step_full(S, terrain, a, prev, phase, geo, True)
             successors = tuple(x[step, env] for x in batch["next_s"])
             target_force = batch["forces"][step, env]
@@ -231,9 +259,13 @@ class Learner:
                     wheel_force_error_n=we.detach(), wheel_hit_brier=brier.detach(),
                     contact_accuracy=contact_acc.detach(), force_error_n=force_err.detach())
 
-    def _update_footholds(self, batch, obs, steps=1):
+    def _update_footholds(self, batch, steps=1):
         with torch.no_grad():
-            S, S1 = batch["s"], batch["next_s"]
+            # Invert _scan: measure the offset from the sensed foot in
+            # the sensed heading frame to the actual future touchdown.
+            S, S1 = _observed(batch["s"], batch), batch["next_s"]
+            obs = self.proprio(S, batch["prev_action"], batch["phase"], batch.get("remaining"),
+                               route=batch.get("route"))
             label, valid = foothold_labels(
                 self.task.feet(S), self.task.feet(S1), S[1], batch["contact"], batch["next_contact"], batch["done"],
             )
@@ -273,6 +305,11 @@ class Learner:
         time, env = idx // N, idx % N
         S = tuple(x[time, env] for x in batch["s"])
         prev, phase, contact = (batch[key][time, env] for key in ("prev_action", "phase", "contact"))
+        # Bind each imagined trajectory to its sampled episode, including
+        # contact-prioritized replay and split policy batches. No future labels.
+        dr = {k: v[time, env] for k, v in batch.items() if k.startswith("dr_") or k == "wheel_params"}
+        previous_state, previous_target = None, dr.get("dr_prev_target")
+        route = batch["route"][time, env] if "route" in batch else None
         held = batch["held"][time, env] if "held" in batch else None
         if self.task.forward_start:
             # Only the observations preceding the sampled action are available.
@@ -280,9 +317,9 @@ class Learner:
                        else empty_history(phase))
         remaining = batch["remaining"][time, env] if "remaining" in batch else torch.full_like(phase, 18.)
         decision = self.task.aim(S[0], S[1], phase, held)
-        obs = self.proprio(S, prev, phase, remaining)
+        obs = self.proprio(S, prev, phase, remaining, route=route)
         scan = self._scan(S, obs)
-        features = [self._critic_features(S, prev, phase, contact, scan, remaining=remaining, decision=decision)]
+        features = [self._critic_features(S, prev, phase, contact, scan, remaining=remaining, route=route, decision=decision)]
         rewards, dones, events = [], [], []
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
         previous_occupancy = 0.0
@@ -296,15 +333,24 @@ class Learner:
         costs = []
         window = {}
         for _ in range(self.horizon):
+            measured = _observed(S, dr, previous_state)
+            if measured is not S:
+                obs = self.proprio(measured, prev, phase, remaining, route=route)
+                scan = self._scan(measured, obs)
             action = self._action(obs, scan)
             terrain, geo = self.task.wm_inputs(S)
-            S1, logits, force, _, wheel = self.wm.step_full(S, terrain, action, prev, phase, geo, True)
+            geo = wheel_dynamics.with_episode(geo, dr.get("wheel_params"))
+            applied = wheel_dynamics.effective_action(self.task, action, phase, previous_target, dr.get("dr_delay"))
+            previous_state = S
+            if "dr_delay" in dr:
+                previous_target = self.task.targets(self.task.advance(phase), action)
+            S1, logits, force, _, wheel = self.wm.step_full(S, terrain, applied, prev, phase, geo, True)
             next_contact = logits.sigmoid()
             if self.task.forward_start:
                 window["net_vx"], history = advance_history(history, S1[0][..., 0] - S[0][..., 0])
             reward, done, event, info = self.task.reward(
                 S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held,
-                decision=decision, remaining=remaining, **window,
+                decision=decision, remaining=remaining, route=route, **window,
             )
             done = done | (remaining <= DT + 1e-6)
             wheel_event, previous_hit = wheel_dynamics.rolling_impact(wheel["hit"], previous_hit)
@@ -322,10 +368,12 @@ class Learner:
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
             held = decision
             remaining = (remaining - DT).clamp_min(0.)
+            # Use the predicted pose. Recorded arrivals would leak future outcomes.
+            route = advance_route(route, S1)
             decision = self.task.aim(S[0], S[1], phase, held)
-            obs = self.proprio(S, prev, phase, remaining)
+            obs = self.proprio(S, prev, phase, remaining, route=route)
             scan = self._scan(S, obs)
-            features.append(self._critic_features(S, prev, phase, contact, scan, remaining=remaining, decision=decision))
+            features.append(self._critic_features(S, prev, phase, contact, scan, remaining=remaining, route=route, decision=decision))
             rewards.append(reward)
             dones.append(done)
             events.append(event)
@@ -380,11 +428,11 @@ class Learner:
             # Reuse exactly the current-state target scored by the collector.
             X = self._critic_features(
                 batch["s"], batch["prev_action"], batch["phase"], batch["contact"],
-                held=batch.get("held"), remaining=remaining, decision=batch.get("next_held"),
+                held=batch.get("held"), remaining=remaining, route=batch.get("route"), decision=batch.get("next_held"),
             )
             X1 = self._critic_features(
                 batch["next_s"], batch["action"], task.advance(batch["phase"]), batch["next_contact"],
-                held=batch.get("next_held"), remaining=next_remaining,
+                held=batch.get("next_held"), remaining=next_remaining, route=batch.get("next_route"),
             )
             critic.norm.update(X)
             if not self.fpm_active:
@@ -430,18 +478,17 @@ class Learner:
         if model_only and replay is not None and len(data["done"]) <= 100:
             stats.update(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero, fpm_updates=zero)
         else:
-            with torch.no_grad():
-                states = self.proprio(data["s"], data["prev_action"], data["phase"], data.get("remaining"))
-            stats.update(self._update_footholds(data, states, fpm_steps))
+            stats.update(self._update_footholds(data, fpm_steps))
         if model_only:
             # Neither optimizer nor running statistics of Actor/Critic change.
             stats.update(bptt_steps=zero, imagination_batch=zero,
                          wm_window=zero.new_tensor(min(self.wm_window, len(data["done"]))))
         else:
             with torch.no_grad():
-                obs = self.proprio(batch["s"], batch["prev_action"], batch["phase"], batch.get("remaining"))
+                measured = _observed(batch["s"], batch)
+                obs = self.proprio(measured, batch["prev_action"], batch["phase"], batch.get("remaining"), route=batch.get("route"))
                 self.policy.obs_norm.update(obs)
-                self.policy.extra_norm.update(self._scan(batch["s"], obs))
+                self.policy.extra_norm.update(self._scan(measured, obs))
                 if not self.fpm_active:
                     self.policy.extra_norm.var[-8:].clamp_min_(.05**2)
             stats.update(self._update_policy_and_critic(batch))

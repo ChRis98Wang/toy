@@ -15,6 +15,7 @@ from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
 from qyro_t1.registry import env_cfg
+from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
 from t1.exploration import EXPLORATION_RHO, EXPLORATION_STD, advance_exploration
 from t1.gait import SmoothCat
@@ -66,6 +67,8 @@ def init_from(agent, legs, ck):
 def train(args, pub, ck, deadline):
     device = args.device
     check_checkpoint(ck, args.dr_profile)
+    if ck and ck.get("waypoint_mode", "straight") != args.waypoint_mode:
+        raise ValueError("Resume requires the original waypoint mode")
     torch.set_num_threads(2)
     torch.manual_seed(7)
     source, runner = source_hash(), digest(args.continue_on_contact)
@@ -123,7 +126,7 @@ def train(args, pub, ck, deadline):
                 env = legs = None
                 gc.collect()
             cfg = env_cfg(
-                limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile,
+                limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
                 continue_on_contact=args.continue_on_contact,
             )
             if curriculum:
@@ -167,11 +170,11 @@ def train(args, pub, ck, deadline):
             group["lr"] = actor_lr
         rows, infos = [], []
         for _ in range(args.rollout + prefill):
-            state = legs.state()
+            state = legs.policy_state()
             if noise is None:
-                action = agent.act(state, legs.prev, legs.phase, remaining=legs.remaining, noise_std=.10 if warming else .05)
+                action = agent.act(state, legs.prev, legs.phase, route=legs.route, remaining=legs.remaining, noise_std=.10 if warming else .05)
             else:
-                action = agent.act(state, legs.prev, legs.phase, remaining=legs.remaining, noise=noise)
+                action = agent.act(state, legs.prev, legs.phase, route=legs.route, remaining=legs.remaining, noise=noise)
             env.step(action)
             if noise is not None:
                 noise = advance_exploration(noise, legs.transition["done"])
@@ -223,7 +226,7 @@ def train(args, pub, ck, deadline):
             runner=runner,
             elapsed_s=round(now - start, 3),
             run_s=round(run_s, 3), warmup_s=round(warmup_s, 3), policy_s=round(run_s - warmup_s, 3),
-            dr_profile=args.dr_profile,
+            dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
             reward_profile=legs.task.reward_profile,
             toy_limit_n=args.limit_n,
             toy_terminations=int(info["toy_termination"].sum()),
@@ -242,6 +245,7 @@ def train(args, pub, ck, deadline):
                 args.out,
                 dict(
                     **pack_checkpoint(args.dr_profile),
+                    waypoint_mode=args.waypoint_mode,
                     format="qyro_t1_tgi_v1",
                     task=legs.settings,
                     hidden=1024,
@@ -304,6 +308,7 @@ def main():
     parser.add_argument("--reward-profile", choices=("legacy", STABLE_PROGRESS, DEFAULT_REWARD), default=DEFAULT_REWARD)
     Warmup.add_options(parser)
     add_option(parser)
+    waypoints.add_option(parser)
     args = parser.parse_args()
     if args.success_episodes is not None and args.success_episodes < 1:
         parser.error("--success-episodes must be positive")

@@ -6,7 +6,23 @@ import torch
 from mjlab.managers.event_manager import EventTermCfg, RecomputeLevel, requires_model_fields
 
 from t1.domain import PROFILES, sub_seed
-from t1.dynamics import MODEL_FIELDS, EpisodeDynamics
+from t1.dynamics import DEPLOY_FIELDS, MODEL_FIELDS, DeployDynamics, EpisodeDynamics
+from t1.feedback import Feedback
+from t1.robot import ACTUATED_INDICES
+
+
+@requires_model_fields(*DEPLOY_FIELDS, recompute=RecomputeLevel.set_const)
+def deploy_dynamics(env, env_ids, *, seed, paired):
+    legs = env.action_manager.get_term("legs")
+    ids = torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids
+    if legs.dynamics is None:
+        legs.dynamics = DeployDynamics(
+            env.sim, seed=seed, paired=paired, episode_ticks=env.max_episode_length * env.cfg.decimation
+        )
+        home = legs.initial[7:][list(ACTUATED_INDICES)]
+        legs.feedback = Feedback(home, env.num_envs, env.device, seed, paired)
+    legs.dynamics.reset(ids)
+    legs.feedback.reset(ids, legs.dynamics.intensity)
 
 
 @requires_model_fields(*MODEL_FIELDS, recompute=RecomputeLevel.set_const)
@@ -43,10 +59,11 @@ def tangential_contact(env, env_ids, *, profile, seed, paired):
 def events(profile, seed, play):
     if profile == "off":
         return {}
-    if profile == "dynamics":
+    if profile in ("dynamics", "deploy"):
         return {
             "t1_dynamics": EventTermCfg(
-                func=episode_dynamics, mode="reset", params={"seed": seed, "paired": play}
+                func=deploy_dynamics if profile == "deploy" else episode_dynamics,
+                mode="reset", params={"seed": seed, "paired": play}
             )
         }
     return {

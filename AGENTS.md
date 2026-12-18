@@ -20,6 +20,8 @@ OUT="runs/toy-pilot-$(date +%Y%m%d-%H%M%S)"
   --limit-n 0.5 --dr-profile pilot --num-envs 64 --rollout 40 --iters 1 --out "$OUT"
 ```
 
+`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=512`，即可复现脚本的随机域、航点与分组设置。
+
 `--dr-profile pilot` 开启小范围几何/动力学随机化，省略则关闭。`holdout` 只能做评估。详见 [DOMAIN_RANDOMIZATION.md](DOMAIN_RANDOMIZATION.md)。需要长时课程时才改用 `tools.strict_timed`，并先人工确定预算。续训会检查源码、runner、原预算和阈值。
 
 ```bash
@@ -34,7 +36,7 @@ PT="$OUT/latest.pt"
 
 ## 不变量 / 从哪里改
 
-- `t1/task.py` 的五维指令包含航向坐标系下的相对终点、偏航差的正余弦和剩余秒数。仿真与想象都按 20 ms 推进，想象起点应继承采样时的倒计时与落足计划。
+- `t1/task.py` 的五维指令包含航向坐标系下当前航点的相对位置、偏航差的正余弦和剩余秒数。仿真与想象都按 20 ms 推进，想象起点应继承采样时的航点、倒计时与落足计划。
 - `t1/learner.py` 的 Actor 输入为 56 维含指令的本体观测、324 维局部高程和 8 维 FPM 预测落点。Critic 可额外读取几何安全目标偏移。该偏移不得进入 Actor 或 FPM。训练不提供 Teacher 动作标签或动作 MSE。
 - `t1/task.py` 将策略输出的 12 维归一化动作换算到固定 home，在关节与执行器限位内执行。仿真、想象和导出的动作定义必须一致。相位是观测特征，不能叠加相位步态、IK 参考或回退控制器。
 - `t1/foothold_safety.py` 和 `t1/leg_ik.py` 用于训练与诊断的几何筛选。正常策略评估不混入对照动作。仅用显式 `--reference`、`--guidance` 做独立对照。用 [TorchScript 导出](README.md#导出策略)检查独立推理，调用方仍须提供状态、指令和地形图。

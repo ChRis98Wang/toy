@@ -141,7 +141,13 @@ class ImpulseWorldModel(nn.Module):
         direction = (H.unsqueeze(-3) @ direction.unsqueeze(-1)).squeeze(-1)
         tangent = direction - (direction * normal).sum(-1, keepdim=True) * normal
         norm = (tangent.square().sum(-1, keepdim=True) + 1e-8).sqrt()
-        force = magnitude.unsqueeze(-1) * (normal + self.MU * norm.tanh() * tangent / norm)
+        mu = self.MU
+        if "floor_mu" in geo:
+            # The nearest surface is x - phi*n. Distinguish the z=0 plane
+            # from upward-facing toy tops before assigning floor friction.
+            floor = (normal[..., 2] > .9999) & ((point[..., 2] - phi).abs() < 1e-5)
+            mu = torch.where(floor, geo["floor_mu"], self.MU).unsqueeze(-1)
+        force = magnitude.unsqueeze(-1) * (normal + mu * norm.tanh() * tangent / norm)
 
         # Preserve individual lever arms until after J^T F. Opposing forces
         # at different points may cancel in translation but still apply torque.
@@ -157,6 +163,13 @@ class ImpulseWorldModel(nn.Module):
         lever = point.unsqueeze(-2) - geo["org"].unsqueeze(-3)
         moment = torch.cross(lever, force.unsqueeze(-2).expand_as(lever), dim=-1)
         joint_torque = ((geo["ax"].unsqueeze(-3) * moment).sum(-1) * self.jmask).sum(-2)
+        if "rolling_moment" in wheel:
+            # A pure contact moment contributes once per wheel to the
+            # base and to the same joint chain as its floor contact.
+            rolling = wheel["rolling_moment"]
+            moment_w = moment_w + rolling.sum(-2)
+            projected = (geo["ax"].unsqueeze(-3) * rolling.unsqueeze(-2)).sum(-1)
+            joint_torque = joint_torque + (projected * self.jmask[-10::5]).sum(-2)
         Rt = R.transpose(-1, -2)
         fs, ms, ts = self.Q_SCALE
         generalized_force = torch.cat((
