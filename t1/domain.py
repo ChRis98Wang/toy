@@ -19,10 +19,11 @@ PROFILES = {
     "pilot": Profile((0.93, 1.00), (0.97, 1.03), (0.90, 1.10)),
     "holdout": Profile((0.85, 0.92), (1.04, 1.07), (0.80, 0.89)),
 }
-TRAIN_PROFILES = ("off", "pilot", "dynamics")
-EVAL_PROFILES = ("off", *PROFILES, "dynamics")
+TRAIN_PROFILES = ("off", "pilot", "dynamics", "deploy")
+EVAL_PROFILES = ("off", *PROFILES, "dynamics", "deploy")
 DR_VERSION = 1
 DYNAMICS_VERSION = 2
+DEPLOY_VERSION = 1
 
 
 def sub_seed(seed, domain, *, version=DR_VERSION):
@@ -42,7 +43,7 @@ def add_option(parser, *, evaluation=False):
 
 
 def compile_robot(root, name, seed):
-    if name in ("off", "dynamics"):
+    if name in ("off", "dynamics", "deploy"):
         return
     rng = random.Random(sub_seed(seed, "density"))
     for inertial in root.iter("inertial"):
@@ -53,6 +54,8 @@ def compile_robot(root, name, seed):
 
 
 def checkpoint_config(name):
+    if name == "deploy":
+        return {"profile": name, "version": DEPLOY_VERSION}
     if name == "dynamics":
         return {"profile": name, "version": DYNAMICS_VERSION}
     return None if name == "off" else {"profile": name, "version": DR_VERSION}
@@ -80,6 +83,8 @@ def manifest(env, name, seed, toys, *, evaluation=False, stage=None):
     data = {
         **checkpoint_config(name),
         "task": "Toy T1 strict",
+        "waypoint_mode": legs.cfg.waypoint_mode,
+        "field_width_m": 2 * legs.task.half_width,
         "asset_sha256": hashlib.sha256(
             (Path(__file__).resolve().parents[1] / "assets/t1.xml").read_bytes()
         ).hexdigest(),
@@ -98,6 +103,8 @@ def manifest(env, name, seed, toys, *, evaluation=False, stage=None):
     }
     if name == "dynamics":
         return {**data, **legs.dynamics.report()}
+    if name == "deploy":
+        return {**data, **legs.dynamics.report(), "feedback": legs.feedback.report()}
     profile = PROFILES[name]
     return {
         **data,

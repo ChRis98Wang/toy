@@ -9,22 +9,28 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from t1.learner import Learner
-from t1.sim import Simulator
+from t1.sim import Simulator, replay_waypoint_mode
 from t1.task import Task
 from t1.train import load, stack, statistics
 
 
-def compare(ck, seed, steps):
+def compare(ck, seed, steps, *, waypoint_mode=None):
     torch.manual_seed(seed)
-    task = Task("cpu", **dict(ck["task"], seed=seed))
+    mode = replay_waypoint_mode(ck, waypoint_mode)
+    task = Task("cpu", **dict(ck["task"], seed=seed, waypoint_mode=mode))
     # One pair per initial diagonal. Only the first episode counts for each.
-    env = Simulator(task, 4, "cpu", ck["wheel_kd"], episode_steps=steps)
+    env = Simulator(
+        task, 4, "cpu", ck["wheel_kd"], episode_steps=steps,
+        replay_fan_seed=seed if mode == "fan" else None,
+    )
     env.phase[:] = torch.tensor([0.0, 0.0, 0.5, 0.5])
     learner = Learner(task, "cpu", ck["hidden"])
     learner.load_state_dict(ck["learner"], inference=True)
     rows, infos = [], []
     for _ in range(steps):
-        action = learner.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining)
+        action = learner.act(
+            env.state(), env.prev, env.phase, env.held, remaining=env.remaining, route=env.route
+        )
         action[::2] = 0
         transition, info = env.step(action)
         rows.append(transition)
@@ -44,7 +50,7 @@ def compare(ck, seed, steps):
         }
         metrics = statistics(task, b, {k: select(v) for k, v in info.items()})
         yield dict(
-            seed=seed,
+            seed=seed, waypoint_mode=mode,
             phase=0 if i < 2 else 0.5,
             controller="policy" if i % 2 else "reference",
             iteration=ck["iteration"],
@@ -57,6 +63,7 @@ def compare(ck, seed, steps):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", default="runs/latest.pt")
+    p.add_argument("--waypoint-mode", choices=("straight", "fan"), help="Override the checkpoint waypoint mode")
     p.add_argument("--seeds", nargs="+", type=int, default=[101, 102, 103])
     p.add_argument("--steps", type=int, default=900)
     p.add_argument("--toys", type=int, help="Override checkpoint density for matched comparisons")
@@ -70,7 +77,7 @@ def main():
             p.error("toys must be between 0 and 128")
         ck["task"] = dict(ck["task"], toys=opts.toys)
     for seed in opts.seeds:
-        for row in compare(ck, seed, opts.steps):
+        for row in compare(ck, seed, opts.steps, waypoint_mode=opts.waypoint_mode):
             print(json.dumps(dict(row, toys=ck["task"]["toys"]), allow_nan=False), flush=True)
 
 

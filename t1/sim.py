@@ -9,10 +9,11 @@ import warp as wp
 from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.sim import Simulation, SimulationCfg, MujocoCfg
 
-from . import robot
+from . import robot, waypoints
 from .course import scene_xml
-from .dynamics import EpisodeDynamics
+from .dynamics import DeployDynamics, EpisodeDynamics
 from .eth.rotations import quat_to_mat
+from .feedback import Feedback
 from .wheel_labels import WheelLabels
 from .world_reference import WIDTH, limit_action
 
@@ -21,9 +22,17 @@ DT = 0.02
 SUBSTEPS = 5
 
 
-def create_model(toys, wheel_kd=0.5, *, dynamics=False):
+def replay_waypoint_mode(checkpoint, override=None):
+    """A missing mode denotes the original straight course."""
+    ck = checkpoint or {}
+    return override or ck.get("waypoint_mode", ck.get("task", {}).get("waypoint_mode", "straight"))
+
+
+def create_model(toys, wheel_kd=0.5, *, dr_profile=None, dynamics=False):
+    if dr_profile is None:
+        dr_profile = "dynamics" if dynamics else "off"
     model = mujoco.MjModel.from_xml_string(
-        scene_xml(robot.robot_xml(wheel_kd), toys, dr_profile="dynamics" if dynamics else "off")
+        scene_xml(robot.robot_xml(wheel_kd), toys, dr_profile=dr_profile)
     )
     cfg = MujocoCfg(timestep=DT / SUBSTEPS, iterations=12, ls_iterations=8, ccd_iterations=32)
     cfg.apply(model)
@@ -51,21 +60,36 @@ def contact_groups(m):
 class Simulator:
     def __init__(
         self, task, num_envs, device, wheel_kd=0.5, episode_steps=900, mixed_start=False,
-        *, replay_dynamics_seed=None,
+        *, replay_dynamics_seed=None, replay_profile=None, replay_fan_seed=None,
     ):
         self.task, self.n, self.device = task, num_envs, device
         self.task.wheel_kd = wheel_kd
         self.max_steps = episode_steps
         self.toy_contacts = None  # Optional strict guard used during interactive replay.
-        self.model, cfg = create_model(task.toys, wheel_kd, dynamics=replay_dynamics_seed is not None)
+        if replay_profile is None:
+            replay_profile = "dynamics" if replay_dynamics_seed is not None else "off"
+        if replay_profile not in ("off", "dynamics", "deploy"):
+            raise ValueError(f"Unsupported replay profile {replay_profile}")
+        if (replay_profile == "off") != (replay_dynamics_seed is None):
+            raise ValueError("Supply a dynamics seed exactly when replay DR is enabled")
+        self.model, cfg = create_model(task.toys, wheel_kd, dr_profile=replay_profile)
         self.sim = Simulation(
             num_envs, SimulationCfg(mujoco=cfg, nconmax=64, njmax=256), model=self.model, device=device
         )
-        self.dynamics = None
+        self.sampler = self.route = None
+        if replay_fan_seed is not None:
+            self.sampler = waypoints.FanSampler(seed=replay_fan_seed, paired=True, device=device)
+        self.dynamics = self.feedback = None
         if replay_dynamics_seed is not None:
             if num_envs != 1:
                 raise ValueError("For batched dynamics use the registered mjlab task")
-            self.dynamics = EpisodeDynamics(
+            dynamics = EpisodeDynamics
+            if replay_profile == "deploy":
+                dynamics = DeployDynamics
+                self.feedback = Feedback(
+                    task.home[list(robot.ACTUATED_INDICES)], num_envs, device, replay_dynamics_seed, paired=True
+                )
+            self.dynamics = dynamics(
                 self.sim, seed=replay_dynamics_seed, paired=True, episode_ticks=episode_steps * SUBSTEPS
             )
         self.steps = torch.zeros(num_envs, dtype=torch.long, device=device)
@@ -103,9 +127,11 @@ class Simulator:
         groups = contact_groups(self.model)
         d.qpos[:] = robot.QPOS0
         points = []
+        # Cover both sides of the wider training field during mixed-start warm-up.
+        spacing = .15 if self.task.waypoint_mode == "fan" else .039
         for i in range(56):
             for j in range(-4, 5):
-                d.qpos[:2] = (0.38 + i * 0.034, j * 0.039)
+                d.qpos[:2] = (0.38 + i * 0.034, j * spacing)
                 mujoco.mj_forward(self.model, d)
                 if not any(groups[g] == -2 for pair in d.contact.geom for g in pair):
                     points.append(d.qpos[:2].tolist())
@@ -116,7 +142,8 @@ class Simulator:
     def reset(self, ids=None):
         self.sim.reset(ids)
         if self.dynamics is not None:
-            self.dynamics.reset(torch.arange(self.n, device=self.device) if ids is None else ids)
+            lanes = torch.arange(self.n, device=self.device) if ids is None else ids
+            self.dynamics.reset(lanes)
             self.sim.recompute_constants(RecomputeLevel.set_const)
         idx = slice(None) if ids is None else ids
         self.held[idx] = 0.
@@ -133,6 +160,16 @@ class Simulator:
             self.qpos[idx, :2] = torch.where(inside, starts, 0.0)
         self.phase[idx] = torch.randint(0, 2, (n,), device=self.device).float() * 0.5
         self.ctrl[idx] = self.task.gait.reference(self.phase[idx])
+        if self.feedback is not None:
+            self.dynamics.initialise(lanes)
+            self.feedback.reset(lanes, self.dynamics.intensity)
+            self.feedback.previous_target[lanes] = self.ctrl[lanes]
+        if self.sampler is not None:
+            route = self.sampler.initial(tuple(x[idx] for x in self.state()))
+            if self.route is None:
+                self.route = route
+            else:
+                self.route[idx] = route
 
     def state(self):
         pos, vel = self.qpos.clone(), self.qvel.clone()
@@ -162,10 +199,16 @@ class Simulator:
         remaining = self.remaining
         phase1 = self.task.advance(phase)
         a = limit_action(self.task, phase1, a)
-        self.ctrl[:] = self.task.targets(phase1, a).clamp(self.ctrl_lo, self.ctrl_hi)
+        target = self.task.targets(phase1, a).clamp(self.ctrl_lo, self.ctrl_hi)
+        if self.feedback is None:
+            self.ctrl[:] = target
+        else:
+            previous_target = self.feedback.previous_target.clone()
         self.wheel_labels.begin_step()
         acc = 0.0
-        for _ in range(SUBSTEPS):
+        for tick in range(SUBSTEPS):
+            if self.feedback is not None:
+                self.ctrl[:] = self.feedback.command(target, tick)
             if self.dynamics is not None:
                 self.dynamics.apply(self.qpos[:, 3:7])
             self.sim.step()
@@ -178,6 +221,7 @@ class Simulator:
             s, s1, a, prev, phase, contact, c1,
             prev_residual=self.prev_residual, remaining=remaining, held=self.held,
             external_failure=self.toy_contacts.first > 0 if self.toy_contacts is not None else None,
+            route=self.route,
         )
         info["qpos"] = self.qpos.clone()
         self.steps += 1
@@ -201,6 +245,18 @@ class Simulator:
             done=done,
         )
         batch.update(held=self.held, next_held=info["landing_plan"])
+        if self.feedback is not None:
+            fb = self.feedback
+            batch.update(
+                wheel_params=self.dynamics.wheel_params(), dr_prev_target=previous_target,
+                dr_delay=fb.cmd_ticks[:, None] / SUBSTEPS, dr_obs_delay=fb.obs_ticks.bool(),
+                dr_bias=fb.bias.clone(), dr_intensity=fb.intensity.clone(),
+                dr_previous=torch.cat([x.flatten(1) for x in (fb.sensed or s)], -1),
+            )
+        if self.route is not None:
+            batch["route"] = self.route
+            self.route = waypoints.advance(self.route, s1)
+            batch["next_route"] = self.route.clone()
         self.held = info["landing_plan"].clone()
         self.prev_residual = info["residual"].clone()
         self.prev, self.phase, self.contact = a.clone(), phase1.clone(), c1.clone()

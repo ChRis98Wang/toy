@@ -12,7 +12,7 @@ import mujoco
 import torch
 
 from .learner import Learner
-from .sim import Simulator, DT
+from .sim import Simulator, DT, replay_waypoint_mode
 from .task import Task
 from .train import load, stack, statistics
 
@@ -21,6 +21,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, default=Path("runs/latest.pt"))
     p.add_argument("--steps", type=int, default=240)
+    p.add_argument("--waypoint-mode", choices=("straight", "fan"), help="Override the checkpoint waypoint mode")
+    p.add_argument("--dr-profile", choices=("off", "dynamics", "deploy"), default="off")
     p.add_argument("--device", default="cpu")
     p.add_argument("--viewer", action="store_true")
     p.add_argument("--seed", type=int, help="Override the training layout seed")
@@ -33,12 +35,17 @@ def main():
         p.error("steps must be positive")
     torch.set_num_threads(2)
     ck = load(opts.checkpoint)
-    cfg = ck["task"].copy()
+    mode = replay_waypoint_mode(ck, opts.waypoint_mode)
+    cfg = dict(ck["task"], waypoint_mode=mode, dr_profile=opts.dr_profile)
     if opts.seed is not None:
         cfg["seed"] = opts.seed
     torch.manual_seed(cfg["seed"])
     task = Task(opts.device, **cfg)
-    env = Simulator(task, 1, opts.device, ck["wheel_kd"], mixed_start=opts.mixed_start, episode_steps=opts.steps)
+    env = Simulator(
+        task, 1, opts.device, ck["wheel_kd"], mixed_start=opts.mixed_start, episode_steps=opts.steps,
+        replay_fan_seed=cfg["seed"] if mode == "fan" else None, replay_profile=opts.dr_profile,
+        replay_dynamics_seed=cfg["seed"] if opts.dr_profile != "off" else None,
+    )
     learner = Learner(task, opts.device, ck["hidden"])
     learner.load_state_dict(ck["learner"], inference=True)
     display = nullcontext()
@@ -57,7 +64,12 @@ def main():
             window.cam.elevation = -26
         for _ in range(opts.steps):
             tic = time.monotonic()
-            a = env.prev * 0 if opts.reference else learner.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining)
+            state = env.state()
+            if env.feedback is not None:
+                state = env.feedback.observe(state)
+            a = torch.zeros_like(env.prev) if opts.reference else learner.act(
+                state, env.prev, env.phase, env.held, remaining=env.remaining, route=env.route
+            )
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)
@@ -75,7 +87,7 @@ def main():
         json.dumps(
             dict(
                 iteration=ck["iteration"],
-                seed=cfg["seed"],
+                seed=cfg["seed"], waypoint_mode=mode, dr_profile=opts.dr_profile,
                 steps=len(rows),
                 displacement_m=float(rows[-1]["next_s"][0][0, 0] - rows[0]["s"][0][0, 0]),
                 **statistics(task, stack(rows), stack(infos)),

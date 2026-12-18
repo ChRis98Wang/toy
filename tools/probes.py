@@ -8,9 +8,9 @@ import torch
 import warp as wp
 
 from qyro_t1.contacts import ToyContacts
-from t1 import robot
+from t1 import robot, wheel_dynamics
 from t1.eth.rotations import yaw_mat
-from t1.sim import Simulator
+from t1.sim import SUBSTEPS, Simulator
 from t1.world_reference import limit_action
 from t1.task import Task
 
@@ -28,8 +28,8 @@ BODIES = (
 class PlayTask(Task):
     """Tap the actual policy scan call, without running another FPM or choosing a reward target."""
 
-    def proprio(self, state, prev, phase, remaining=None, *, legacy=False):
-        self.observed = super().proprio(state, prev, phase, remaining=remaining, legacy=legacy)
+    def proprio(self, state, prev, phase, remaining=None, *, legacy=False, route=None):
+        self.observed = super().proprio(state, prev, phase, remaining=remaining, legacy=legacy, route=route)
         return self.observed
 
     def scan(self, state, offsets):
@@ -46,12 +46,14 @@ class PlayTask(Task):
 class PlaySimulator(Simulator):
     """For display only, locate each group's resultant using force-weighted contact positions."""
 
-    def __init__(self, task, kd, mixed_start=False, limit_n=None, *, dynamics_seed=None, steps=900):
+    def __init__(
+        self, task, kd, mixed_start=False, limit_n=None, *, dynamics_seed=None, dr_profile=None, fan_seed=None, steps=900,
+    ):
         self.limit_n = limit_n
         self.toy_contacts = None
         super().__init__(
             task, 1, "cpu", kd, mixed_start=mixed_start, episode_steps=steps,
-            replay_dynamics_seed=dynamics_seed,
+            replay_dynamics_seed=dynamics_seed, replay_profile=dr_profile, replay_fan_seed=fan_seed,
         )
         self.positions = wp.to_torch(self.sim.wp_data.contact.pos)
         self.weighted = torch.zeros(13, 4)
@@ -171,11 +173,12 @@ def predict(env, model, state):
     """Make one actual decision and a separate feed-forward physics prediction."""
     task = env.task
     xyz = scan = force = load = successor = None
+    observed = env.feedback.observe(state) if env.feedback is not None else state
     if model is None:
-        task.proprio(state, env.prev, env.phase, remaining=env.remaining)
+        task.proprio(observed, env.prev, env.phase, remaining=env.remaining, route=env.route)
         action = torch.zeros_like(env.prev)
     else:
-        action = model.act(state, env.prev, env.phase, env.held, remaining=env.remaining)
+        action = model.act(observed, env.prev, env.phase, env.held, remaining=env.remaining, route=env.route)
         xyz = array(task.scan_xyz)
         side = isqrt(len(task.patch))
         scan = array(task.scan_values).reshape(4, side, side)
@@ -189,8 +192,16 @@ def predict(env, model, state):
     points[2:4], gaps[2:4] = wheel_point[closest], wheel_gap[closest]
     wheel_force = wheel_torque = None
     if model is not None and model.wm_available:
+        # Match training. Only the actor sees noisy feedback, and the WM
+        # receives the effective delayed action without changing the command.
+        wm_action = action
+        if env.feedback is not None:
+            geo = wheel_dynamics.with_episode(geo, env.dynamics.wheel_params())
+            wm_action = wheel_dynamics.effective_action(
+                task, action, env.phase, env.feedback.previous_target, env.feedback.cmd_ticks[:, None] / SUBSTEPS
+            )
         successor, _, f, prob, wheel = model.wm.step_full(
-            state, terrain, action, env.prev, env.phase, geo, True
+            state, terrain, wm_action, env.prev, env.phase, geo, True
         )
         wheel_force, wheel_torque = array(wheel["force"]), array(wheel["torque"])
         force, load = array(f), array(prob)
