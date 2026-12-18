@@ -60,6 +60,8 @@ class LegAction(ActionTerm):
         if env.cfg.decimation != SUBSTEPS or not np.isclose(env.step_dt, DT):
             raise ValueError("T1 checkpoints require five 4 ms substeps")
         self.groups = torch.tensor(contact_groups(self.model), device=self.device)
+        # Keep joint indices on the solver's device across all five substeps.
+        self.actuated = torch.tensor(robot.ACTUATED_INDICES, device=self.device)
         self.episodes = None
         if cfg.continue_on_contact:
             self.task.contact_cost_scale = 1.0
@@ -136,12 +138,12 @@ class LegAction(ActionTerm):
         if ids is None:
             ids = torch.arange(self.n, device=self.device)
         targets = self._entity.data.joint_pos_target
-        targets[ids[:, None], list(robot.ACTUATED_INDICES)] = self.task.gait.reference(
+        targets[ids[:, None], self.actuated] = self.task.gait.reference(
             self.phase[ids]
         )
 
         if self.feedback is not None:
-            self.feedback.previous_target[ids] = targets[ids[:, None], list(robot.ACTUATED_INDICES)]
+            self.feedback.previous_target[ids] = targets[ids[:, None], self.actuated]
 
     @torch.no_grad()
     def policy_state(self):
@@ -180,8 +182,10 @@ class LegAction(ActionTerm):
         self.target_blocked = self.external_block.clone()
         self.external_block.zero_()
         self.target = torch.where(
-            self.target_blocked[:, None], self.before[4][:, list(robot.ACTUATED_INDICES)], target
+            self.target_blocked[:, None], self.before[4].index_select(1, self.actuated), target
         )
+        if self.feedback is not None:
+            self._commands = self.feedback.command_sequence(self.target)
         if self.episodes is not None:
             self.episodes.begin_step()
         self.wheel_labels.begin_step()
@@ -216,8 +220,8 @@ class LegAction(ActionTerm):
         if self.dynamics is not None:
             self.dynamics.apply(self.qpos[:, 3:7])
         sent = (self.target if self.feedback is None
-                else self.feedback.command(self.target, self.substep - 1))
-        self._entity.data.joint_pos_target[:, list(robot.ACTUATED_INDICES)] = sent
+                else self.feedback.command(self.target, self.substep - 1, sequence=self._commands))
+        self._entity.data.joint_pos_target.index_copy_(1, self.actuated, sent)
 
     def finish_step(self):
         acc = self.accum + self.sample_forces()

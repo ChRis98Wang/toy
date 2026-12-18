@@ -44,7 +44,7 @@ def extra_lift(task, start_xyz, goal_xy, R):
         return clearance.lift(task, start, goal_xy, R)
     # Older gaits have no clearance field. Sweep a strip along the path.
     along = torch.linspace(0., 1., 13, device=R.device, dtype=R.dtype)[:, None]
-    side = R.new_tensor([-.030, -.015, 0., .015, .030])[:, None]
+    side = torch.arange(-2, 3, device=R.device, dtype=R.dtype)[:, None] * .015
     path = torch.lerp(start[..., None, :], goal_xy[..., None, :], along)
     points = path[..., None, :] + side * yaw_mat(R)[..., None, None, None, :2, 1]
     return task.hm.query(points).amax((-2, -1)).clamp(0., getattr(task.gait, "extra_lift", .035))

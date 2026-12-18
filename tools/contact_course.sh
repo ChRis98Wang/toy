@@ -15,10 +15,11 @@ cd "$(dirname "$0")/.."
 mkdir -p runs
 out=$(mktemp -d "runs/cat-contact-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Output: $PWD/$out"
-export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-2048}"
+export IMAGINATION_BATCH="${IMAGINATION_BATCH:-4096}"
+export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-$IMAGINATION_BATCH}"
 echo "DR_PROFILE=${DR_PROFILE:-deploy} WAYPOINT_MODE=${WAYPOINT_MODE:-fan} IMAGINATION_MICROBATCH=$IMAGINATION_MICROBATCH"
 exec .venv/bin/python -m tools.strict_timed \
   --waypoint-mode "${WAYPOINT_MODE:-fan}" \
   --gait cat-smooth --continue-on-contact --reward-profile stable-progress --dr-profile "${DR_PROFILE:-deploy}" --limit-n 0.5 \
-  --device "${DEVICE:-cuda:0}" --num-envs "${NUM_ENVS:-512}" --rollout 40 \
+  --device "${DEVICE:-cuda:0}" --num-envs "${NUM_ENVS:-2048}" --rollout 40 \
   --seconds "$1" --budget "$1" --out "$out" "${init[@]}"

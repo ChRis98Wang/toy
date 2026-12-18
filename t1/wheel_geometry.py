@@ -10,6 +10,8 @@ import math
 import torch
 from torch.nn.functional import normalize
 
+from .compile_utils import compile_cuda
+
 
 _RADIUS, _HALF_WIDTH = .070, .015
 _REACH = .12  # Broad phase includes 6 cm of closing motion during one WM step.
@@ -20,13 +22,13 @@ def _dot(a, b):
     return (a * b).sum(-1, keepdim=True)
 
 
-def _project_toy(offset, half, kind):
+def _project_toy(offset, half, lower, box_mask, cylinder_mask):
     """Project onto the solid. For a sphere use its centre and add radius later."""
-    box = offset.clamp(-half, half)
+    box = offset.clamp(lower, half)
     xy = offset[..., :2]
     cyl_xy = xy * (half[..., :1] / xy.norm(dim=-1, keepdim=True).clamp_min(1e-8)).clamp_max(1.)
     cylinder = torch.cat((cyl_xy, box[..., 2:]), -1)
-    return torch.where(kind == 1, box, torch.where(kind == 2, cylinder, 0.))
+    return torch.where(box_mask, box, torch.where(cylinder_mask, cylinder, 0.))
 
 
 def _project_wheel(q, axis):
@@ -36,6 +38,7 @@ def _project_wheel(q, axis):
     return radial * scale + along.clamp(-_HALF_WIDTH, _HALF_WIDTH) * axis
 
 
+@compile_cuda
 def _separation(delta, half, kind, axis, basis):
     """Largest separating-plane gap. Exact for spheres and aligned flat faces.
 
@@ -43,15 +46,18 @@ def _separation(delta, half, kind, axis, basis):
     point projections supply directions for curved and oblique contacts. The
     finite direction set gives a conservative approximation on curved edges.
     """
-    q = delta - _project_toy(delta, half, kind)
+    # All projections share the same primitive masks and lower bounds.
+    box_mask, cylinder_mask = kind == 1, kind == 2
+    bounds = half, -half, box_mask, cylinder_mask
+    q = delta - _project_toy(delta, *bounds)
     for _ in range(2):
-        q = delta - _project_toy(delta - _project_wheel(q, axis), half, kind)
+        q = delta - _project_toy(delta - _project_wheel(q, axis), *bounds)
     radial = q - _dot(q, axis) * axis
     witness = _project_wheel(q, axis)
     # Test both projection residuals. For a slanted axle near an edge,
     # the reverse residual can supply a tighter separating plane.
     other = delta - witness
-    residual = other - _project_toy(other, half, kind)
+    residual = other - _project_toy(other, *bounds)
     slope = residual - _dot(residual, axis) * axis
     directions = torch.stack((q - witness, radial, q, residual, slope), -2)
     # Normals of flat faces, and directions perpendicular to both edge axes.
@@ -60,18 +66,20 @@ def _separation(delta, half, kind, axis, basis):
     fixed = torch.cat((basis, a, torch.linalg.cross(a, basis)), -2)
     n = normalize(torch.cat((directions, fixed.expand(*q.shape[:-1], 7, 3)), -2), dim=-1, eps=1e-6)
     toward = _dot(n, delta.unsqueeze(-2))
-    n = torch.where(toward < 0, -n, n)
+    # Support extents are sign invariant. Orient only the winning normal.
     along = _dot(n, a)
     wheel = _RADIUS * (n - along * a).norm(dim=-1, keepdim=True) + _HALF_WIDTH * along.abs()
     box = _dot(n.abs(), half.unsqueeze(-2))
     cyl = (half[..., None, :1] * n[..., :2].norm(dim=-1, keepdim=True)
            + half[..., None, 2:] * n[..., 2:].abs())
-    toy = torch.where(kind.unsqueeze(-2) == 1, box,
-                      torch.where(kind.unsqueeze(-2) == 2, cyl, half[..., None, :1]))
+    toy = torch.where(box_mask.unsqueeze(-2), box,
+                      torch.where(cylinder_mask.unsqueeze(-2), cyl, half[..., None, :1]))
     gap = (toward.abs() - wheel - toy).squeeze(-1)
     gap = gap.masked_fill(n.square().sum(-1) < .999, -torch.inf)
     best, index = gap.max(-1)
     normal = n.gather(-2, index[..., None, None].expand(*index.shape, 1, 3)).squeeze(-2)
+    sign = toward.squeeze(-1).gather(-1, index.unsqueeze(-1))
+    normal = torch.where(sign < 0, -normal, normal)
     extent = toy.squeeze(-1).gather(-1, index.unsqueeze(-1)).squeeze(-1)
     return best, normal, witness, extent
 

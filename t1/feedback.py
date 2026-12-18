@@ -59,6 +59,7 @@ class Feedback:
         self.bias = self.home.new_zeros(n, 17)
         self._bounds = self.home.new_tensor([IMU_BIAS, IMU_BIAS, 0.] + [ENCODER_BIAS] * 14)
         self._delays = torch.tensor(CMD_TICKS, device=device)
+        self._ticks = torch.arange(5, device=device)[:, None, None]
         domain = "paired-feedback" if paired else "train-feedback"
         self.seed = sub_seed(seed, domain, version=DEPLOY_VERSION)
         self.noise_seed = sub_seed(seed, domain + "-noise", version=DEPLOY_VERSION)
@@ -91,9 +92,14 @@ class Feedback:
         self.previous_target[ids] = self.home
         self.age[ids] = 0
 
-    def command(self, target, substep):
+    def command_sequence(self, target):
+        """Resolve all physics ticks in one broadcast without advancing the delay line."""
+        return torch.where(self._ticks < self.cmd_ticks[:, None], self.previous_target, target)
+
+    def command(self, target, substep, *, sequence=None):
         """Apply the old target for exactly cmd_ticks of the five physics steps."""
-        sent = torch.where(self.cmd_ticks[:, None] > substep, self.previous_target, target)
+        sent = (sequence[substep] if sequence is not None else
+                torch.where(self.cmd_ticks[:, None] > substep, self.previous_target, target))
         if substep == 4:
             self.previous_target.copy_(target)
         return sent
