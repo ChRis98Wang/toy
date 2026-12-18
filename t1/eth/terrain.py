@@ -11,7 +11,7 @@ import torch
 from .heightmap import HeightMap
 from .rotations import yaw_mat
 
-from ..robot import RADII
+from .. import robot
 
 NUM_CB, NUM_FEET = 13, 4
 
@@ -136,8 +136,9 @@ class TerrainFeatures:
         """Exact contact geometry of each contact body (constants.CONTACT_BODIES) on the 3D field: its gap to the
         terrain phi (..., NUM_CB) (nearest sphere of the body; the foot sphere for the feet), the surface normal
         n (..., NUM_CB, 3) (world, no gradient) and the contact point x (..., NUM_CB, 3) (where a force would act)."""
-        radii = fp.new_tensor(RADII)
-        up = radii[:, None] * fp.new_tensor([0., 0., 1.])
+        # FK already cached these sole-to-centre offsets on the current device.
+        up = robot._geometry(fp.device, fp.dtype).down
+        radii = up[:, 2]
         fc = fp + up  # foot sphere centres
         df, nf = self.field.query(fc, normal=True)
         phi_f, x_f = df - radii, fc - radii[:, None] * nf

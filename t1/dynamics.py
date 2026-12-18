@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from .compile_utils import compile_cuda
 from .domain import DYNAMICS_VERSION, sub_seed
 from .eth.rotations import quat_to_mat
 
@@ -32,6 +33,15 @@ def damping_ratio(restitution):
     decay = -restitution.clamp_min(1e-12).log()
     ratio = decay / torch.sqrt(math.pi**2 + decay.square())
     return torch.where(restitution > 0, ratio, 1.0)
+
+
+@compile_cuda
+def _pulse_wrench(base_quat, pulse, tick, start, pulse_ticks):
+    """Pure body-to-world conversion. Keep the solver write and clocks in eager mode."""
+    age = tick - start
+    weight = (pulse_ticks - age).clamp(0, 1) * (age >= 0)
+    local = (pulse * weight[:, None]).view(-1, 2, 3)
+    return torch.bmm(local, quat_to_mat(base_quat).transpose(1, 2)).flatten(1)
 
 
 class EpisodeDynamics:
@@ -116,11 +126,9 @@ class EpisodeDynamics:
 
     def apply(self, base_quat):
         # 50 ms at 250 Hz = 12 full steps and half amplitude on step 13.
-        age = self.tick - self.start
-        weight = (self.pulse_ticks - age).clamp(0, 1) * (age >= 0)
-        local = (self.pulse * weight[:, None]).view(-1, 2, 3)
-        world = torch.bmm(local, quat_to_mat(base_quat).transpose(1, 2))
-        self.wrench.copy_(world.flatten(1))
+        self.wrench.copy_(_pulse_wrench(
+            base_quat, self.pulse, self.tick, self.start, self.pulse_ticks
+        ))
         self.tick.add_(1)
 
     def report(self):
@@ -215,6 +223,15 @@ class DeployDynamics(EpisodeDynamics):
         self.fixed_share = torch.as_tensor(
             m.dof_armature[self.wheel_dofs] / inertia, dtype=torch.float32, device=self.device
         )
+        # Keep the Python lists above for NumPy model inspection. Index live
+        # solver arrays only with device tensors, including during partial resets.
+        self._leg_dofs = torch.tensor(self.leg_dofs, device=self.device)
+        self._leg_qpos = self._leg_dofs + 1
+        self._wheel_dofs = torch.tensor(self.wheel_dofs, device=self.device)
+        self._wheel_axes = torch.tensor(robot.WHEEL_INDICES, device=self.device)
+        self._wheel_links = torch.tensor(self.wheel_links, device=self.device)
+        self._wheel_mass = self._wheel_links - 1
+        self._wheel_default = sim.get_default_field("body_inertia")[self._wheel_links, 0]
         self.intensity = torch.ones_like(self.restitution)
         self.payload = torch.zeros_like(self.restitution)
         self.motor = self.pulse.new_ones(sim.num_envs, 12)
@@ -249,7 +266,7 @@ class DeployDynamics(EpisodeDynamics):
         mass = 1 + scale * (uniform(DEPLOY_SCALE, count) - 1)
         inertia = 1 + scale * (uniform(DEPLOY_SCALE, count) - 1)
         com = scale[..., None] * uniform((-DEPLOY_COM_M, DEPLOY_COM_M), count, 3)
-        wheel = [i - 1 for i in self.wheel_links]
+        wheel = self._wheel_mass
         mass[:, wheel] = inertia[:, wheel]
         com[:, wheel] = 0  # Do not introduce an eccentric spinning mass.
         payload = strength * uniform(BASE_PAYLOAD_KG)
@@ -272,9 +289,9 @@ class DeployDynamics(EpisodeDynamics):
         model.actuator_biasprm[ids, :, 1] = -gain
         model.actuator_biasprm[ids, :, 2] = default("actuator_biasprm")[:, 2] * kd * motor
         for field, upper in LEG_ADDITIONS.items():
-            nominal = default(field)[self.leg_dofs]
+            nominal = default(field)[self._leg_dofs]
             varied = nominal * uniform(DEPLOY_SCALE, 12) + uniform((0., upper), 12)
-            getattr(model, field)[ids[:, None], self.leg_dofs] = nominal + scale * (varied - nominal)
+            getattr(model, field)[ids[:, None], self._leg_dofs] = nominal + scale * (varied - nominal)
 
         mu = torch.where(uniform() < LOW_MU_SHARE, uniform(LOW_MU), uniform(HIGH_MU))
         model.geom_friction[ids, self.floor, 0] = 1 + strength * (mu - 1)
@@ -310,7 +327,7 @@ class DeployDynamics(EpisodeDynamics):
             return
         data = self.sim.data
         pose = data.qpos[ids]
-        leg = [d + 1 for d in self.leg_dofs]
+        leg = self._leg_qpos
         home = pose[:, leg]
         from .leg_ik import limits
         lo, hi = limits(pose)
@@ -319,7 +336,7 @@ class DeployDynamics(EpisodeDynamics):
         feet, _, _, axes = robot.kinematics(pos, rot, q)
         z = feet[..., 2].clone()
         # Support of a finite cylinder along world -Z, including both rim edges.
-        az = axes[:, list(robot.WHEEL_INDICES), 2].abs().clamp_max(1)
+        az = axes[:, self._wheel_axes, 2].abs().clamp_max(1)
         z[:, 2:] += robot.RADII[2] * (1 - (1 - az.square()).sqrt()) - 0.015 * az
         lift = (0.001 - z.amin(-1)).clamp_min(0)
         pose[:, 2] += lift
@@ -332,18 +349,16 @@ class DeployDynamics(EpisodeDynamics):
             pose = torch.where(near[:, None], data.qpos[ids], pose)
             lift = torch.where(near, 0., lift)
         data.qpos[ids] = pose
-        data.qvel[ids[:, None], self.wheel_dofs] = self.init_wheel[ids]
+        data.qvel[ids[:, None], self._wheel_dofs] = self.init_wheel[ids]
         self.init_leg[ids] = pose[:, leg] - home
         self.init_lift[ids] = lift
 
     def wheel_params(self):
         """WM inputs [RL, RR effective inertia ratios, floor mu, rolling lever in m]."""
         m = self.sim.model
-        factor = m.body_inertia[:, self.wheel_links, 0] / self.sim.get_default_field(
-            "body_inertia"
-        )[self.wheel_links, 0]
+        factor = m.body_inertia[:, self._wheel_links, 0] / self._wheel_default
         ratio = self.fixed_share + (1 - self.fixed_share) * factor
-        return torch.cat((ratio, m.geom_friction[:, self.floor, [0, 2]]), -1)
+        return torch.cat((ratio, m.geom_friction[:, self.floor, :3:2]), -1)
 
     def report(self):
         data = super().report()
@@ -379,8 +394,8 @@ class DeployDynamics(EpisodeDynamics):
             "leg_motor_scale": self.motor,
             "leg_pd_offset_rad": self.offset,
             "leg_servo_bias_nm": m.actuator_biasprm[..., 0],
-            **{name: getattr(m, name)[:, self.leg_dofs] for name in LEG_ADDITIONS},
-            "wheel_damping": m.dof_damping[:, self.wheel_dofs],
+            **{name: getattr(m, name)[:, self._leg_dofs] for name in LEG_ADDITIONS},
+            "wheel_damping": m.dof_damping[:, self._wheel_dofs],
             "floor_rolling_lever_m": m.geom_friction[:, self.floor, 2],
             "wheel_inertia_ratios": self.wheel_params()[:, :2],
             "initial_leg_offset_rad": self.init_leg,

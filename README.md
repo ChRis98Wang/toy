@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+CUDA 计时训练默认使用 2048 个环境、1024 个 WM 起点和 4096 条想象轨迹。参见[4090 性能设置与诊断](DEPLOY_DR.md#4090-上的计时训练)。
+
 [碰撞概率实验与配对验证](TOY_RISK.md) 可用 `bash tools/risk_ab.sh` 在 CPU 复现。训练命令默认关闭概率模型，专用脚本 `bash tools/risk_timed.sh 预算秒数 expected` 启用概率折扣。新训练使用 396 维 Actor，旧 154 或 394 维存档仅用于回放和评估。
 
 本地编辑和评测，Colab GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。Git 仓库只含代码和说明。先按[本地资产说明](assets/README.md)放好模型，再按[安装指南](START_HERE.md)检查环境。
@@ -168,7 +170,7 @@ colab usage
 | [task.py](t1/task.py) 与 [sim.py](t1/sim.py) | 时钟进入观测、参考动作和奖励。腿部策略输出逆运动学参考的残差。物理步长 4 ms，每 5 步控制一次。用求解器接触力提取落足 |
 | [ETH 模块对应关系](t1/eth/PROVENANCE.md) 与 [learner.py](t1/learner.py) | 复用 ANYmal 地形查询，适配接触冲量世界模型、四足落点预测、策略、价值网络及事件截断回报。预测落足点周围每足查询 9×9 网格 |
 
-这是可训练的最小移植。策略从当前采样批次学习，世界模型训练窗口为 8 步，每批 2048 条想象轨迹，BPTT 固定 32 步。预热和固定扫描期间使用同一布局的短期监督缓存。固定场地训练使用单个布局，历史入口 `tools.timed_train` 按时间分段切换场地。[首碰终止课程](START_HERE.md#首碰终止课程如何升降级)按起跑线回合的无碰撞到达率升降级，约 65% 的重置从无初始玩具碰撞的场内位置出发。可用 `--start-line-only` 强制从起点出发。玩具不滚动，地形来自仿真真值，轮缘与地形法向接触为近似。权重仅供仿真实验。
+这是可训练的最小移植。策略从当前采样批次学习，世界模型训练窗口为 8 步，CUDA 计时训练每批 4096 条想象轨迹，BPTT 固定 32 步。预热和固定扫描期间使用同一布局的短期监督缓存。固定场地训练使用单个布局，历史入口 `tools.timed_train` 按时间分段切换场地。[首碰终止课程](START_HERE.md#首碰终止课程如何升降级)按起跑线回合的无碰撞到达率升降级，约 65% 的重置从无初始玩具碰撞的场内位置出发。可用 `--start-line-only` 强制从起点出发。玩具不滚动，地形来自仿真真值，轮缘与地形法向接触为近似。权重仅供仿真实验。
 
 ## 怎样判断是否进步
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from ..precision_mode import MLPLinear
 from ..wheel_dynamics import solve_wheels, substitute_spins
 from .rotations import mat_to_6d, so3_exp, so3_log, yaw_mat
 
@@ -17,12 +18,12 @@ NUM_FEET = 4
 def mlp(inp: int, hidden: tuple[int, ...], out: int, act=nn.ELU, layer_norm: bool = False) -> nn.Sequential:
     layers, d = [], inp
     for h in hidden:
-        layers.append(nn.Linear(d, h))
+        layers.append(MLPLinear(d, h))
         if layer_norm:
             layers.append(nn.LayerNorm(h))
         layers.append(act())
         d = h
-    layers.append(nn.Linear(d, out))
+    layers.append(MLPLinear(d, out))
     return nn.Sequential(*layers)
 
 
@@ -39,14 +40,22 @@ class RunningNorm(nn.Module):
     @torch.no_grad()
     def update(self, x: torch.Tensor):
         x = x.reshape(-1, x.shape[-1]).float()
-        if x.shape[0] == 0 or self.count >= self.max_count:
+        if x.shape[0] == 0 or (not self.count.is_cuda and self.count >= self.max_count):
             return
         n = x.shape[0]
         m, v = x.mean(0), x.var(0, unbiased=False)
         tot = self.count + n
         delta = m - self.mean
-        self.var.copy_((self.var * self.count + v * n + delta.square() * self.count * n / tot) / tot)
-        self.mean += delta * n / tot
+        var = (self.var * self.count + v * n + delta.square() * self.count * n / tot) / tot
+        mean = self.mean + delta * n / tot
+        if self.count.is_cuda:
+            # Never read a device scalar on the host, including during graph capture.
+            active = self.count < self.max_count
+            var = torch.where(active, var, self.var)
+            mean = torch.where(active, mean, self.mean)
+            tot = torch.where(active, tot, self.count)
+        self.var.copy_(var)
+        self.mean.copy_(mean)
         self.count.copy_(tot)
 
     def forward(self, x):
@@ -186,7 +195,7 @@ class ImpulseWorldModel(nn.Module):
         w1 = w + (R @ dw.unsqueeze(-1)).squeeze(-1)
         # The passive spin is integrated by the contact module.
         # Mapping handles base and leg coupling without adding the axle torque twice.
-        q1 = substitute_spins(q + dq, q[..., (9, 13)] + wheel["angle"])
+        q1 = substitute_spins(q + dq, q[..., 9:14:4] + wheel["angle"])
         qd1 = substitute_spins(qd + dqd, wheel["speed"])
         logits = torch.logit(body_load[..., :NUM_FEET].clamp(1e-5, 1.0 - 1e-5))
         result = (p1, R1, v1, w1, q1, qd1), logits, body_force, body_load

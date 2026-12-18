@@ -23,7 +23,7 @@ if (( $# == 3 )); then
   init=(--init-from "$(realpath -- "$3")")
 fi
 cd "$(dirname "$0")/.."
-envs=${NUM_ENVS:-512}
+envs=${NUM_ENVS:-2048}
 if [[ ! -x .venv/bin/python || ! -s assets/t1.xml ]]; then
   echo "Check .venv/bin/python and assets/t1.xml in the Toy worktree" >&2
   exit 1
@@ -31,7 +31,8 @@ fi
 mkdir -p runs
 out=$(mktemp -d "runs/risk-$mode-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Output: $out"
-export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-2048}"
+export IMAGINATION_BATCH="${IMAGINATION_BATCH:-4096}"
+export IMAGINATION_MICROBATCH="${IMAGINATION_MICROBATCH:-$IMAGINATION_BATCH}"
 echo "DR_PROFILE=${DR_PROFILE:-deploy} WAYPOINT_MODE=${WAYPOINT_MODE:-fan} IMAGINATION_MICROBATCH=$IMAGINATION_MICROBATCH"
 exec .venv/bin/python -m tools.strict_timed \
   --waypoint-mode "${WAYPOINT_MODE:-fan}" \

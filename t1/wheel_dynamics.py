@@ -13,6 +13,7 @@ import torch
 from torch.nn import functional as F
 
 from . import robot
+from .compile_utils import compile_cuda
 from .course import Toy, scene_xml
 
 SLOTS = 5
@@ -97,15 +98,14 @@ def point_velocity(state, org, ax, points, *, return_omega=False):
 
 
 def wheel_inputs(task, state, soles, org, ax, heading):
-    centers = soles[..., 2:, :] + soles.new_tensor((0., 0., .07))
-    axes = ax[..., (9, 13), :]
+    constants = robot._geometry(soles.device, soles.dtype)
+    centers = soles[..., 2:, :] + constants.down[2:]
+    axes = ax[..., constants.wheels, :]
     gap, normal, point = task.wheel_geometry(centers, axes, heading[..., :, 0])
     velocity, spin_jac, omega = point_velocity(state, org, ax, point, return_omega=True)
-    features = torch.cat((
-        gap.clamp(-.10, .30).flatten(-2),
-        (normal.flatten(-3, -2) @ heading).flatten(-2),
-        (velocity.flatten(-3, -2) @ heading).flatten(-2),
-    ), -1)
+    # Transform normals and velocities together, preserving the feature order.
+    vectors = torch.cat((normal.flatten(-3, -2), velocity.flatten(-3, -2)), -2)
+    features = torch.cat((gap.clamp(-.10, .30).flatten(-2), (vectors @ heading).flatten(-2)), -1)
     # Project the positive rolling direction into the horizontal plane.
     lateral = F.normalize(axes[..., :2], dim=-1, eps=1e-5)
     rolling = torch.stack((lateral[..., 1], -lateral[..., 0]), -1)
@@ -114,7 +114,7 @@ def wheel_inputs(task, state, soles, org, ax, heading):
     profile = (task.hm.query(xy) - soles[..., 2:, 2:3]).flatten(-2)
     return torch.cat((features, profile), -1), dict(
         gap=gap, normal=normal, point=point, velocity=velocity, spin_jac=spin_jac,
-        axle=axes, omega=omega, speed=state[5][..., (9, 13)], inertia=task.axle_inertia,
+        axle=axes, omega=omega, speed=state[5][..., constants.wheels], inertia=task.axle_inertia,
         damping=task.wheel_kd, mu=task.wheel_mu,
     )
 
@@ -209,10 +209,10 @@ def pressure_reference(g, dt, force_scale):
     return gate, force_scale * reference
 
 
-def solve_wheels(geometry, params, impact_logits, dt, force_scale):
-    """Predict normal loads, then resolve shared spin and dissipative traction."""
-    g = geometry
-    n, jac, speed = g["normal"], g["spin_jac"], g["speed"]
+@compile_cuda
+def _contact_parameters(g, params, dt, force_scale, up, right):
+    """Tensor-only part of the contact solve before the detached axle root."""
+    n, jac = g["normal"], g["spin_jac"]
     gate, reference = pressure_reference(g, dt, force_scale)
     load = gate * params[..., 0].sigmoid()
     fn = load * F.softplus(params[..., 1]) * reference
@@ -221,8 +221,6 @@ def solve_wheels(geometry, params, impact_logits, dt, force_scale):
     # off-centre end-cap contact, where axle cross normal would vanish.
     proj = jac - n * (jac * n).sum(-1, keepdim=True)
     arm = proj.norm(dim=-1)
-    up = n.new_tensor((0., 0., 1.)).expand_as(n)
-    right = n.new_tensor((1., 0., 0.)).expand_as(n)
     spare = torch.linalg.cross(n, torch.where(n[..., 2:].abs() < .9, up, right))
     roll = F.normalize(torch.where(arm[..., None] > 1e-6, proj, spare), dim=-1)
     lateral = torch.linalg.cross(n, roll)
@@ -230,6 +228,17 @@ def solve_wheels(geometry, params, impact_logits, dt, force_scale):
     slope = 1. + 19. * params[..., 2:4].sigmoid()
     cap = g["mu"] * fn
     normal_torque = (normal_force * jac).sum((-2, -1))
+    return gate, load, fn, normal_force, arm, roll, lateral, slip, slope, cap, normal_torque
+
+
+def solve_wheels(geometry, params, impact_logits, dt, force_scale):
+    """Predict normal loads, then resolve shared spin and dissipative traction."""
+    g = geometry
+    n, jac, speed = g["normal"], g["spin_jac"], g["speed"]
+    constants = robot._geometry(n.device, n.dtype)
+    gate, load, fn, normal_force, arm, roll, lateral, slip, slope, cap, normal_torque = (
+        _contact_parameters(g, params, dt, force_scale, constants.up, constants.x)
+    )
     rolling = None
     if "rolling_arm" in g:
         # Ground only. A rolling coefficient is a length (m), so its

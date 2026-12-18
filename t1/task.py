@@ -14,6 +14,7 @@ from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
 from .gait import Trot
 from .precision import LandingClearance
+from .compile_utils import compile_cuda
 from .sim import DT
 
 
@@ -324,6 +325,29 @@ class Task:
             )
         residual = action - reference_action
         previous = prev_residual if prev_residual is not None else prev
+        before = self.feet(S)
+        margin = self.landing_clearance.gap(fp, R)
+        # Pass the changing weights as graph inputs, never specialize on update number.
+        schedule = getattr(self, "_reward_schedule", None) or self.schedule
+        reward, done, bad, info = self._reward_terms(
+            p, R, v, w, S[0], residual, previous, ik_valid, phase, contact, next_contact,
+            external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
+            stable, clearance, approach, schedule.gait, schedule.target, schedule.approach,
+        )
+        if return_endpoint and endpoint is not None:
+            info["endpoint_gaps"] = endpoint
+        if return_toy_gaps:
+            info["toy_gaps"] = gaps
+        return reward, done, bad, info
+
+    @compile_cuda
+    def _reward_terms(
+        self, p, R, v, w, p0, residual, previous, ik_valid, phase, contact, next_contact,
+        external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
+        stable, clearance, approach, gait_scale, target_scale, approach_scale,
+    ):
+        """Fuse dense tensor arithmetic after FK, terrain lookup and target selection."""
+        foot_xy = fp[..., :2]
         safe_xy, target_valid = plan[..., :2], plan[..., 2] > 0
         safe_xy = torch.where(target_valid[..., None], safe_xy, foot_xy.detach())
         error = (foot_xy - safe_xy).norm(dim=-1)
@@ -331,7 +355,6 @@ class Task:
         stance, wave, _ = self.gait.clock(next_phase)
         c = next_contact.float()
         td = (contact < 0.5) & (c >= 0.5)
-        margin = self.landing_clearance.gap(fp, R)
         overlap = margin <= 0.
         hit = (maxh > 0.006) | overlap
         bad = (td & (hit | (support < 0.35))).any(-1)
@@ -352,7 +375,7 @@ class Task:
         quality = 1.4 * support + target_valid * torch.exp(-(error / 0.045).square()) - 1.0
         fall = (p[..., 2] < 0.205) | (R[..., 2, 2] < 0.62)
         outside = (p[..., 1].abs() > self.half_width - 0.14) | (p[..., 0] < -0.3)
-        dx = p[..., 0] - S[0][..., 0]
+        dx = p[..., 0] - p0[..., 0]
         along, across = v[..., 0], v[..., 1]
         lateral, alignment = p[..., 1], R[..., 0, 0]
         if route is not None:
@@ -360,7 +383,7 @@ class Task:
             # after this transition, so there is no reset bonus or distance jump.
             goal_xy, yaw, origin = route[..., :2], route[..., 2], route[..., 3:5]
             distance = (goal_xy - p[..., :2]).norm(dim=-1)
-            closing = (goal_xy - S[0][..., :2]).norm(dim=-1) - distance
+            closing = (goal_xy - p0[..., :2]).norm(dim=-1) - distance
             # Signed progress cancels out-and-back motion. Retain a share of
             # course progress towards the fixed finish line even during turns.
             dx = 0.8 * closing + 0.2 * dx
@@ -415,11 +438,10 @@ class Task:
             - 0.08 * (residual - previous).square().mean(-1)
             - 1.5 * lateral.square()
             + 0.35 * alignment
-            - proximity - self.schedule.approach * approach
+            - proximity - approach_scale * approach
             + survival
             + progress
         )
-        before = self.feet(S)
         foot_cost = self.landing_clearance.cost(margin, contact, c)
         # Only penalise translation of loaded forefeet. The rear wheels roll.
         velocity = (fp - before) / DT
@@ -440,16 +462,16 @@ class Task:
         )
         if stable and self.gait.speed > 0:
             window_cost = contact_geometry.target_window_cost(self.gait, next_phase, plan, error)
-            reward = reward - self.schedule.target * window_cost
+            reward = reward - target_scale * window_cost
             diagnostics["target_window_cost"] = window_cost
             local = (foot_xy - p[..., None, :2]) @ rot.transpose(-1, -2)
             spread = self.envelope.cost(local)
             timing = gait_cost.phase_cost(expected, c, fp[..., 2])
             coordination = gait_cost.coordination_cost(self.gait, expected, c)
-            reward = reward - self.schedule.gait * (spread + timing + coordination)
+            reward = reward - gait_scale * (spread + timing + coordination)
             diagnostics.update(spread_cost=spread, phase_cost=timing, coordination_cost=coordination)
         if self.reward_profile != "legacy":
-            reward = reward + launch_stability_delta(S[0], p, R, w, motion)
+            reward = reward + launch_stability_delta(p0, p, R, w, motion)
         if route is not None:
             side = R[..., 1, 0] * co - R[..., 0, 0] * si
             diagnostics.update(
@@ -478,13 +500,11 @@ class Task:
                 sync=sync,
                 proximity_cost=proximity,
                 approach_cost=approach,
-                **({"toy_gaps": gaps} if return_toy_gaps else {}),
                 clock_reward=clock_reward,
                 touchdown_reward=1.6 * touchdown,
                 survival_reward=survival,
                 progress_reward=progress,
                 support=support,
                 **diagnostics,
-                **({"endpoint_gaps": endpoint} if return_endpoint and endpoint is not None else {}),
             ),
         )

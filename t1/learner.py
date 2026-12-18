@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import os
+import warnings
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .actor_graph import ActorGraph, count
+from .precision_mode import configure as configure_precision
 from . import robot, wheel_dynamics, world_reference
 from .foot_scan import scan_metrics
 from .feedback import delay_state, noisy_state
@@ -95,12 +97,11 @@ class Learner:
         self.horizon = HORIZON
         self.gamma, self.lam = 0.99, 0.95
         self.wm_window = 8
-        self.wm_batch = 256
-        self.policy_batch = 2048
-        default_chunk = 512 if self.device.type == "cpu" else 2048
-        self.imagination_microbatch = int(os.environ.get("IMAGINATION_MICROBATCH", default_chunk))
-        if self.imagination_microbatch < 1:
-            raise ValueError("IMAGINATION_MICROBATCH must be positive")
+        self.wm_batch = count("WM_BATCH", 256)
+        self.policy_batch = count("IMAGINATION_BATCH", 2048)
+        default_chunk = 512 if self.device.type == "cpu" else self.policy_batch
+        self.imagination_microbatch = count("IMAGINATION_MICROBATCH", default_chunk)
+        self.actor_graph = ActorGraph(self.device)
         self._build(hidden, lr, legacy=False)
         self.error_floor = torch.tensor(ERR_FLOOR, device=self.device)
 
@@ -124,6 +125,7 @@ class Learner:
             critic_dim += extra + 3
         self.critic = Critic(critic_dim, (hidden,) * 2 if legacy else (512, 256)).to(self.device)
         self.models = {"wm": self.wm, "fpm": self.fpm, "policy": self.policy, "critic": self.critic}
+        self.net_precision = configure_precision(self.models, self.device)
         self.optimizers = {name: torch.optim.Adam(model.parameters(), lr=lr) for name, model in self.models.items()}
 
         self.toy_risk_mode = "off"
@@ -474,9 +476,9 @@ class Learner:
         objective = event_return(rewards, dones, events, values, self.gamma, hazard=hazard)
         target = lambda_returns(rewards, dones, values, self.gamma, self.lam, hazard=hazard)
         alive = torch.cat((torch.ones_like(dones[:1]), (~dones[:-1]).cumprod(0).bool()), dim=0)
-        metrics = dict(bptt_steps=rewards.new_tensor(len(dones)),
-                       imagination_batch=rewards.new_tensor(len(idx)),
-                       wm_window=rewards.new_tensor(self.wm_window),
+        metrics = dict(bptt_steps=rewards.new_full((), len(dones)),
+                       imagination_batch=rewards.new_full((), len(idx)),
+                       wm_window=rewards.new_full((), self.wm_window),
                        imagined_return=objective.mean().detach(),
                        imagined_reward=(rewards.detach() * alive).sum() / alive.sum(),
                        imagined_done_share=(dones & alive).sum() / alive.sum(),
@@ -495,7 +497,33 @@ class Learner:
     def _actor_backward(self, batch):
         """Split only the start dimension. Normalize and clip once per update."""
         starts = self._starts(batch)
+        while True:
+            try:
+                return self._actor_chunks(batch, starts)
+            except torch.cuda.OutOfMemoryError:
+                if self.device.type != "cuda" or self.imagination_microbatch <= 1:
+                    raise
+            # Outside the exception handler the failed autograd tape can be
+            # freed. No optimizer has stepped. Retry all starts, never truncate.
+            self.actor_graph.reset()
+            self.optimizers["policy"].zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            self.imagination_microbatch = min(self.imagination_microbatch, len(starts)) // 2 or 1
+            warnings.warn(f"Actor OOM, retrying all {len(starts)} starts in chunks of "
+                          f"{self.imagination_microbatch}", RuntimeWarning)
+
+    def _actor_chunks(self, batch, starts):
         self.optimizers["policy"].zero_grad(set_to_none=True)
+        if self.imagination_microbatch >= len(starts):
+            x, target, mask, metrics = self.actor_graph.run(self, batch, starts)
+            metrics.pop("imagined_alive_steps", None)
+            metrics["imagination_microbatch"] = metrics["imagination_batch"]
+            return x, target, mask, metrics
+        # The requested batch may be split or have a short final group.
+        # Keep sample weighting and one global clip, never reuse static outputs.
+        if self.actor_graph.enabled:
+            self.actor_graph.reset()
+            self.actor_graph.status = "split_eager"
         chunks = []
         for ids in starts.split(self.imagination_microbatch):
             loss, x, target, alive, metrics = self._imagine(batch, ids)
@@ -505,7 +533,7 @@ class Learner:
         # Only the hazard metric and critic loss use soft survival weights.
         # Other rates use the unweighted count of live transitions.
         n = torch.stack([r.pop("imagined_alive_steps") for r in reports])
-        sizes = n.new_tensor([m.shape[1] for m in masks])
+        sizes = torch.stack([r["imagination_batch"] for r in reports])
         stats = {}
         for k in reports[0]:
             weights = sizes if k in ("imagined_return", "bptt_steps", "wm_window") else n

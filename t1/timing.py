@@ -9,6 +9,8 @@ class StepTimer:
     def __init__(self, device):
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
+        if self.cuda:
+            torch.cuda.reset_peak_memory_stats(self.device)
         self.events = []
         self.mark("start")
 
@@ -29,5 +31,9 @@ class StepTimer:
             ms = a.elapsed_time(b) if self.cuda else (b - a) * 1000
             result[name + "_ms"] = round(ms, 2)
         if self.cuda:
-            result["torch_peak_allocated_mib"] = round(torch.cuda.max_memory_allocated(self.device) / (1024**2), 1)
+            for key, counter in (
+                ("allocated", torch.cuda.memory_allocated), ("reserved", torch.cuda.memory_reserved),
+                ("peak_allocated", torch.cuda.max_memory_allocated), ("peak_reserved", torch.cuda.max_memory_reserved),
+            ):
+                result[f"torch_{key}_mib"] = round(counter(self.device) / (1024**2), 1)
         return result
