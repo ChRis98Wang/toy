@@ -59,7 +59,8 @@ class Warmup:
 # Only supervised inputs. Never mix rewards, replayed plans or previous
 # layouts into the current policy or its 32-step imagination starts.
 _KEYS = ("s", "next_s", "action", "prev_action", "phase", "contact", "next_contact", "remaining",
-         "done", "forces", "wheel_toy_hit", "wheel_forces", "wheel_toy_forces", "wheel_torque")
+         "done", "forces", "wheel_toy_hit", "wheel_forces", "wheel_toy_forces", "wheel_torque",
+         "route", "next_route", "wheel_params", "dr_delay", "dr_prev_target", "dr_previous", "dr_obs_delay", "dr_bias", "dr_intensity")
 
 
 class ModelReplay:
