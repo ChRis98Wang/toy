@@ -28,6 +28,7 @@ from t1.actor_graph import schedule_inputs, timed_defaults
 from t1.compile_utils import compile_report
 from t1.warmup import TrainingPhases, Warmup
 from t1.train import load, save, source_hash, stack, statistics
+from tools.graph_resume import graph_resume
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
 from tools.timed_train import Publisher
 
@@ -79,12 +80,14 @@ def train(args, pub, ck, deadline):
     source, runner = source_hash(), digest(args.continue_on_contact)
     base = ck["record"]["run_s"] if ck else 0
     iteration = ck["iteration"] if ck else 0
-    if ck and (
-        (ck.get("runner") != runner and not (
+    same_code = ck and ck.get("source") == source and (
+        ck.get("runner") == runner or (
             args.continue_on_contact and (ck.get("runner"), runner) == CONTACT_MIGRATION
-        ))
+        )
+    )
+    if ck and (
+        (not same_code and not graph_resume(ck, runner))
         or ck["learner"].get("wheel_wm_version") != WHEEL_WM_VERSION
-        or ck.get("source") != source
         or ck.get("continue_on_contact", False) != args.continue_on_contact
         or (args.continue_on_contact and ck.get("block_seconds") != args.block_seconds)
         or ck.get("toy_limit_n") != args.limit_n

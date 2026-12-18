@@ -1,0 +1,46 @@
+"""Resume the pre-fix graph version without accepting other source changes."""
+
+import hashlib
+import subprocess
+
+import pytest
+
+from tools import graph_resume as migration
+
+
+def test_resume_only_previous_graph_patch(tmp_path, monkeypatch):
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "t1").mkdir()
+    xml = tmp_path / "assets/t1.xml"
+    xml.write_bytes(b"robot")
+    graph = tmp_path / "t1/actor_graph.py"
+    graph.write_bytes(b"new")
+    (tmp_path / "t1/task.py").write_bytes(b"same")
+    monkeypatch.setattr(migration, "__file__", str(tmp_path / "tools/graph_resume.py"))
+    patch = hashlib.sha256(b"t1/actor_graph.py\0newt1/task.py\0same").hexdigest()
+    monkeypatch.setattr(migration, "_PATCH", patch)
+    source = hashlib.sha256(b"assets/t1.xml\0robott1/actor_graph.py\0oldt1/task.py\0same")
+    old_runner, runner = next(iter(migration._RUNNERS.items()))
+    ck = dict(runner=old_runner, source=source.hexdigest())
+
+    def read_blob(command, **kwargs):
+        assert command[-1] == migration._PARENT + ":t1/actor_graph.py"
+        return b"old"
+
+    monkeypatch.setattr(subprocess, "check_output", read_blob)
+    assert migration.graph_resume(ck, runner)
+    assert not migration.graph_resume(dict(ck, runner="unrelated"), runner)
+    assert not migration.graph_resume(dict(ck, source="unrelated"), runner)
+    assert not migration.graph_resume(ck, "unrelated")
+    graph.write_bytes(b"modified")
+    assert not migration.graph_resume(ck, runner)
+    graph.write_bytes(b"new")
+    xml.write_bytes(b"different")
+    assert not migration.graph_resume(ck, runner)
+
+    def missing_object(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(subprocess, "check_output", missing_object)
+    with pytest.raises(ValueError, match=migration._PARENT):
+        migration.graph_resume(ck, runner)
