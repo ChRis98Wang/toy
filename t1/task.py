@@ -294,15 +294,16 @@ class Task:
         self, S, S1, action, prev, phase, contact, next_contact, *,
         external_failure=None, sweep=False, held=None,
         remaining=None, prev_residual=None, decision=None, reference_action=None, ik_valid=None,
-        route=None,
+        route=None, return_endpoint=False,
     ):
         p, R, v, w, q, qd = S1
         stable = self.reward_profile == DEFAULT_REWARD
         if sweep and (not stable or self.toy_field is None):
             raise ValueError("Swept contact costs need stable-progress and a nonempty toy field")
         approach = torch.zeros_like(p[..., 0])
+        endpoint = None
         if stable and self.toy_field is not None:
-            fp, gap, probes = contact_geometry.sweep(self, S, S1)
+            fp, gap, probes, endpoint = contact_geometry.sweep_with_endpoint(self, S, S1)
             approach = contact_geometry.approach_cost(probes)
             # One grid cell of warning before a likely contact, including swing.
             # Bound the slope at 5 reward units/m so a single close probe
@@ -482,6 +483,7 @@ class Task:
                 progress_reward=progress,
                 support=support,
                 **diagnostics,
+                **({"endpoint_gaps": endpoint} if return_endpoint and endpoint is not None else {}),
                 **({"probe_gaps": probes} if sweep else {}),
             ),
         )

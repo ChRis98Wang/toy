@@ -18,7 +18,7 @@
 
 ## 启动
 
-`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=512`，即可复现脚本的随机域、航点与分组设置。每次仍采样 2048 条想象轨迹。
+`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=2048`，即可复现脚本的随机域、航点与分组设置。每次仍采样 2048 条想象轨迹。
 
 先按 [安装说明](START_HERE.md) 准备环境和本地资产。请在独立目录使用新版本，保留原实验的代码、输出和权重。确认 GPU 和训练预算后手动启动。以下示例以 24 小时为上限，默认 512 个环境、40 步真实采样。BPTT 固定展开 32 步，WM 监督窗口最多 8 步，想象轨迹每批 2048 条。原有坏触地梯度截断仍保留。
 
@@ -36,7 +36,7 @@ bash tools/contact_course.sh 86400 /path/to/cat-smooth/latest.pt
 同版继续课程断点可按下面的方式恢复，保留原预算、布局进度、晋级记录和已完成回合的汇总。重建仿真环境时，未结束的回合不计入统计。示例适用于脚本启动的 86400 秒实验。
 
 ```bash
-IMAGINATION_MICROBATCH=512 .venv/bin/python -m tools.strict_timed --device cuda:0 --num-envs 512 --rollout 40 \
+IMAGINATION_MICROBATCH=2048 .venv/bin/python -m tools.strict_timed --device cuda:0 --num-envs 512 --rollout 40 \
   --gait cat-smooth --continue-on-contact --reward-profile stable-progress --dr-profile deploy --waypoint-mode fan --limit-n 0.5 \
   --budget 86400 --seconds 86400 --resume /path/to/cat-contact-run/latest.pt \
   --out "runs/cat-contact-resume-$(date +%Y%m%d-%H%M%S)"
