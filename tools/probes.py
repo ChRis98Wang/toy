@@ -46,8 +46,10 @@ class PlaySimulator(Simulator):
 
     def __init__(
         self, task, kd, mixed_start=False, limit_n=None, *, dynamics_seed=None, dr_profile=None, fan_seed=None, steps=900,
+        continue_on_contact=False,
     ):
         self.limit_n = limit_n
+        self.continue_on_contact = continue_on_contact
         self.toy_contacts = None
         super().__init__(
             task, 1, "cpu", kd, mixed_start=mixed_start, episode_steps=steps,
@@ -79,7 +81,14 @@ class PlaySimulator(Simulator):
         if self.limit_n is not None:
             self.toy_contacts = ToyContacts(1, self.device, self.limit_n)
         row, info = super().step(action)
-        if self.toy_contacts is not None:
+        if self.toy_contacts is not None and self.continue_on_contact:
+            # Retain first-contact telemetry without ending a continuing route.
+            hit = self.toy_contacts
+            info.update(
+                toy_termination=torch.zeros_like(row["done"]), peak_toy_force_n=hit.peak,
+                first_toy_substep=hit.first, first_toy_body=hit.body, first_toy_force_n=hit.first_force,
+            )
+        elif self.toy_contacts is not None:
             old = row["done"]
             row["reward"], row["done"] = self.toy_contacts.terminate(row["reward"], old, info)
             if bool((row["done"] & ~old).any()):
