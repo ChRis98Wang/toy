@@ -66,6 +66,7 @@ class Learner:
             raise ValueError("T1 requires exactly 32 imagination steps")
         self.task = task
         self.device = torch.device(device)
+        self.timing = None
         self.horizon = HORIZON
         self.gamma, self.lam = 0.99, 0.95
         self.wm_window = 8
@@ -120,7 +121,8 @@ class Learner:
         heights = self.task.scan_at(S, world)
         return torch.cat((heights, predicted.flatten(-2)), -1)
 
-    def _critic_features(self, S, previous, phase, contact, scan=None, held=None, remaining=None, *, route=None, decision=None):
+    def _critic_features(self, S, previous, phase, contact, scan=None, held=None, remaining=None, *,
+                         route=None, decision=None, endpoint_gaps=None):
         obs = self.proprio(S, previous, phase, remaining, route=route)
         if scan is None:
             scan = self._scan(S, obs)
@@ -142,12 +144,14 @@ class Learner:
         if self.task.toy_field is None:
             gaps = obs.new_full((*obs.shape[:-1], 3), 0.2)
         else:
-            _, probes, radii = robot.toy_probes(S[0], S[1], S[4], whole_body=True)
-            # A query inspects 121 columns per probe. Avoid materializing
-            # every neighbourhood in a 512 x 40 rollout at the same time.
-            chunks = probes.reshape(-1, probes.shape[-2], 3).split(1024)
-            gap = torch.cat([self.task.toy_field.query(x) for x in chunks])
-            gap = gap.reshape(probes.shape[:-1]) - radii
+            gap = endpoint_gaps
+            if gap is None:
+                _, probes, radii = robot.toy_probes(S[0], S[1], S[4], whole_body=True)
+                # A query inspects 121 columns per probe. Avoid materializing
+                # every neighbourhood in a 512 x 40 rollout at the same time.
+                chunks = probes.reshape(-1, probes.shape[-2], 3).split(1024)
+                gap = torch.cat([self.task.toy_field.query(x) for x in chunks])
+                gap = gap.reshape(probes.shape[:-1]) - radii
             gaps = torch.stack([x.amin(-1) for x in (gap[..., :2], gap[..., 2:6], gap[..., 6:])], -1)
         parts.append(gaps.clamp(-0.2, 0.2))
         return torch.cat(parts, dim=-1)
@@ -349,7 +353,7 @@ class Learner:
             if self.task.forward_start:
                 window["net_vx"], history = advance_history(history, S1[0][..., 0] - S[0][..., 0])
             reward, done, event, info = self.task.reward(
-                S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held,
+                S, S1, action, prev, phase, contact, next_contact, sweep=use_cost, held=held, return_endpoint=True,
                 decision=decision, remaining=remaining, route=route, **window,
             )
             done = done | (remaining <= DT + 1e-6)
@@ -373,7 +377,10 @@ class Learner:
             decision = self.task.aim(S[0], S[1], phase, held)
             obs = self.proprio(S, prev, phase, remaining, route=route)
             scan = self._scan(S, obs)
-            features.append(self._critic_features(S, prev, phase, contact, scan, remaining=remaining, route=route, decision=decision))
+            features.append(self._critic_features(
+                S, prev, phase, contact, scan, remaining=remaining, route=route, decision=decision,
+                endpoint_gaps=info.get("endpoint_gaps"),
+            ))
             rewards.append(reward)
             dones.append(done)
             events.append(event)
@@ -446,6 +453,8 @@ class Learner:
         for module in frozen:
             module.requires_grad_(False)
         try:
+            if self.timing:
+                self.timing.mark("features")
             imag_X, imag_target, alive, stats = self._actor_backward(batch)
             policy_loss = -stats["imagined_return"]
             stats["policy_grad"] = self._apply_gradients("policy")
@@ -453,11 +462,15 @@ class Learner:
             for module in frozen:
                 module.requires_grad_(True)
 
+        if self.timing:
+            self.timing.mark("actor")
         real_loss = F.mse_loss(critic(X), real_target)
         imag_error = (critic(imag_X) - imag_target).square()
         imag_loss = (imag_error * alive).sum() / alive.sum()
         critic_loss = 0.5 * (real_loss + imag_loss)
         self._step("critic", critic_loss)
+        if self.timing:
+            self.timing.mark("critic")
         return dict(**stats, policy_loss=policy_loss.detach(), critic_loss=critic_loss.detach())
 
     def update(self, batch, *, model_only=False, replay=None, wm_batches=1, fpm_steps=1):
@@ -474,11 +487,15 @@ class Learner:
             stats = self._update_world_model(data)
             wm_updates += torch.isfinite(stats["wm_grad"])
         stats["wm_updates"] = wm_updates
+        if self.timing:
+            self.timing.mark("wm")
         zero = wm_updates.new_zeros(())
         if model_only and replay is not None and len(data["done"]) <= 100:
             stats.update(fpm_loss=zero, fpm_xy_error_m=zero, fpm_label_share=zero, fpm_updates=zero)
         else:
             stats.update(self._update_footholds(data, fpm_steps))
+        if self.timing:
+            self.timing.mark("fpm_risk")
         if model_only:
             # Neither optimizer nor running statistics of Actor/Critic change.
             stats.update(bptt_steps=zero, imagination_batch=zero,

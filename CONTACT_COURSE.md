@@ -69,7 +69,7 @@ FPM 接管后，每只脚在预测位置周围查询 9×9 个高程点。间距 
 
 ## 启动
 
-`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=512`，即可复现脚本的随机域、航点与分组设置。每次仍采样 2048 条想象轨迹。
+`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。迁移初始化时须匹配存档的随机域。直接调用 Python 训练入口时，传入 `--dr-profile deploy --waypoint-mode fan`，并设置 `IMAGINATION_MICROBATCH=2048`，即可复现脚本的随机域、航点与分组设置。每次仍采样 2048 条想象轨迹。
 
 先按 [安装说明](START_HERE.md) 准备环境和本地资产。请在独立目录使用新版本，保留原实验的代码、输出和权重。确认 GPU 和训练预算后手动启动。以下示例以 24 小时为上限，默认 512 个环境、40 步真实采样。BPTT 固定展开 32 步，WM 监督窗口最多 8 步，想象轨迹每批 2048 条。遇坏触地事件时截断回传。策略启动后的仿真采样在归一化动作上加入标准差 0.05 的探索噪声，再按限位裁剪。Actor 学习率在剩余预算的前 55%内为 `3e-5`，随后为 `1e-5`。
 
@@ -104,7 +104,7 @@ bash tools/contact_course.sh 86400 /path/to/direct-trot-strict/latest.pt
 
 启动脚本接受 1 到 86400 的整数秒数，可以用 `NUM_ENVS=64` 或 `DEVICE=cuda:1` 覆盖默认设置。每次都会创建新输出目录。首次编译和最后一次完整更新会占用额外时间。建议先在较少的环境中验证显存。
 
-脚本默认每组 512 条，显存紧张时可用 `IMAGINATION_MICROBATCH=256 bash tools/contact_course.sh 64800`。每次先抽取全部 2048 个起点，再分组展开完整 32 步，按组大小加权累积梯度，最后统一裁剪并更新 Actor 一次。每条轨迹的时长、采样数和更新次数保持不变。查看日志中的 `imagination_batch` 和 `imagination_microbatch` 确认设置。
+脚本默认同时展开全部 2048 个想象起点，每条轨迹 32 步。若显式设置较小的 `IMAGINATION_MICROBATCH`，训练会按组大小加权累积梯度，最后统一裁剪并更新 Actor 一次。总样本数和更新次数保持不变。查看策略更新日志中的 `imagination_batch` 和 `imagination_microbatch` 确认设置。
 
 脚本的第二个参数对应 `--init-from`，用于迁移同一步态、步频、占空比、速度、抬脚高度、阻尼与 DR 配置的 388 维 `trot`、`direct_joint_v1` 权重。迁移会重建 Critic 和优化器，课程从 16 个玩具、第 1 轮开始，`init_iteration` 显示原轮次。
 
@@ -115,7 +115,7 @@ bash tools/contact_course.sh 86400 /path/to/direct-trot-strict/latest.pt
 同版继续课程断点可按下面的方式恢复，保留原预算、布局进度、晋级记录和已完成回合的汇总。重建仿真环境时，未结束的回合不计入统计。示例适用于脚本启动的 86400 秒实验。
 
 ```bash
-IMAGINATION_MICROBATCH=512 .venv/bin/python -m tools.strict_timed --device cuda:0 --num-envs 512 --rollout 40 \
+IMAGINATION_MICROBATCH=2048 .venv/bin/python -m tools.strict_timed --device cuda:0 --num-envs 512 --rollout 40 \
   --continue-on-contact --reward-profile trot-clearance --dr-profile deploy --waypoint-mode fan --limit-n 0.5 \
   --budget 86400 --seconds 86400 --resume /path/to/contact-run/latest.pt \
   --out "runs/contact-resume-$(date +%Y%m%d-%H%M%S)"

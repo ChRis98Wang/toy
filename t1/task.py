@@ -289,29 +289,32 @@ class Task:
 
     def path_clearance(self, S, S1, *, grouped=False, per_probe=False):
         """Differentiable sweep proxy, independent of the five solver force samples."""
+        return self._path_clearance(S, S1, grouped=grouped, per_probe=per_probe)[:2]
+
+    def _path_clearance(self, S, S1, *, grouped, per_probe):
         _, start, _ = robot.toy_probes(S[0], S[1], S[4], whole_body=grouped)
         fp, end, radii = robot.toy_probes(S1[0], S1[1], S1[4], whole_body=grouped)
         samples = torch.stack(((start + end) * 0.5, end), dim=-3)
         gap = self.toy_field.query(samples) - radii
         if not grouped:
-            return fp, gap.amin(dim=(-2, -1))
+            return fp, gap.amin(dim=(-2, -1)), None
         # Densify the swing sweep for forefeet, shanks, hubs and both wheel rims.
         a, b = start[..., :20, :], end[..., :20, :]
         extra = torch.stack((torch.lerp(a, b, 0.25), torch.lerp(a, b, 0.75)), dim=-3)
         fine = torch.minimum(gap[..., :20], self.toy_field.query(extra) - radii[:20])
         swept = torch.cat((fine.amin(-2), gap[..., 20:].amin(-2)), -1)
-        if per_probe:
-            # Reuse the same queries for the force proxy in imagination.
-            return fp, swept
-        return fp, torch.stack((
-            swept[..., :2].amin(-1), swept[..., 2:6].amin(-1), swept[..., 6:].amin(-1),
-        ), dim=-1)
+        if not per_probe:
+            swept = torch.stack((
+                swept[..., :2].amin(-1), swept[..., 2:6].amin(-1), swept[..., 6:].amin(-1),
+            ), dim=-1)
+        # The critic needs the unswept successor, before any time reduction.
+        return fp, swept, gap[..., 1, :]
 
     def reward(
         self, S, S1, action, prev, phase, contact, next_contact, *,
         external_failure=None, sweep=False, held=None,
         remaining=None, decision=None, net_vx=None,
-        route=None,
+        route=None, return_endpoint=False,
     ):
         p, R, v, w, q, qd = S1
         clearance = self.reward_profile == TROT_CLEARANCE
@@ -319,8 +322,9 @@ class Task:
         forward = self.forward_start and clearance and self.gait.speed > 0
         if sweep and (not clearance or self.toy_field is None):
             raise ValueError("Swept contact costs need trot-clearance and a nonempty toy field")
+        endpoint = None
         if stable and self.toy_field is not None:
-            fp, gaps = self.path_clearance(S, S1, grouped=clearance, per_probe=sweep or forward)
+            fp, gaps, endpoint = self._path_clearance(S, S1, grouped=clearance, per_probe=sweep or forward)
             if sweep or forward:
                 probes = gaps
                 gaps = torch.stack([x.amin(-1) for x in (probes[..., :2], probes[..., 2:6], probes[..., 6:])], -1)
@@ -537,6 +541,7 @@ class Task:
                 progress_reward=progress,
                 support=support,
                 **diagnostics,
+                **({"endpoint_gaps": endpoint} if return_endpoint and endpoint is not None else {}),
                 **({"probe_gaps": probes} if sweep else {}),
             ),
         )

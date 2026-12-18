@@ -1,6 +1,8 @@
 # Toy 宽场航点与动力学随机化
 
-本分支的课程启动脚本默认使用 `WAYPOINT_MODE=fan`、`DR_PROFILE=deploy`、`IMAGINATION_MICROBATCH=512`。从新目录启动训练。PLANC 不使用这套参数。底层 `tools.strict_timed` 和 `tools.strict train` 的默认值仍是 `straight` 和 `off`。直接调用时可传 `--waypoint-mode fan --dr-profile deploy`。
+本分支的课程启动脚本默认使用 `WAYPOINT_MODE=fan`、`DR_PROFILE=deploy`、`IMAGINATION_MICROBATCH=2048`。从新目录启动训练。PLANC 不使用这套参数。底层 `tools.strict_timed` 和 `tools.strict train` 的默认值仍是 `straight` 和 `off`。直接调用时可传 `--waypoint-mode fan --dr-profile deploy`。
+
+策略更新时一次并行展开 2048 条想象轨迹，减少分成四组依次前向和反传的调度开销，峰值显存可能增加。实测吞吐请在同卡、同阶段比较。显式设置的 `IMAGINATION_MICROBATCH` 优先于脚本默认值。第 301 轮起检查日志中的 `imagination_batch` 与 `imagination_microbatch`，默认都应为 2048。
 
 ## 场地与目标
 
@@ -43,3 +45,14 @@
 - 按原计划前 300 轮只更新 WM 和有标签的 FPM，301–1500 轮启用策略并使用固定扫描中心，1501 轮起使用 FPM 扫描中心。策略 BPTT 32 步，WM 监督窗口 8 步。预热期不计入课程升降。
 - `tools.strict eval` 自动读取存档的航点模式，旧存档视为直行。混合模式的对比需选定同一 `--waypoint-mode`。评估和回放默认使用标称物理，复测随机化时显式传 `--dr-profile deploy`。基于时间预算的断点续训要求源码、配置、随机域和航点模式匹配。
 - 回放按 W 查看目标及航向箭头。命令精度、足端落点误差、碰撞和通关是不同指标，需分别检查。
+
+## 计时训练的吞吐设置
+
+GPU 上的 `tools.strict_timed` 默认一次展开 2048 个起点，每个起点 32 步。512 个环境和 40 步采样保持独立。旧命令里显式的 `IMAGINATION_MICROBATCH=512` 会覆盖新默认值，重新训练时改成 `2048`。每轮仍只更新一次 Actor。微批分组会改变随机观测噪声与样本的配对，训练轨迹可能不同。
+
+这个入口只读取采集器保存的真实转移，省去环境额外返回的两组完整观测。推理、评估和固定轮次入口继续提供完整观测。想象中 Critic 复用该步终点的间隙，奖励仍使用扫掠路径。CUDA FP32 默认用 Warp 融合最近地形列搜索与轮端二分求解，保留选定表面的距离梯度与轮速隐式梯度。要在同一版本上对照原 PyTorch 解算路径，启动前设置 `TOY_FUSED_WM=0`。首次运行有内核编译开销。
+
+- 第一轮检查 `configured_microbatch=2048` 和 `fused_wm=true`。冻结策略期间 `imagination_batch=0` 正常。进入策略训练后检查 `imagination_microbatch=2048` 与 `bptt_steps=32`。
+- 第 1 轮、进入策略训练和预测扫描的首轮、每 25 轮记录分段耗时。按顺序为 `collect_ms`、`metrics_ms`、`wm_ms`、`fpm_risk_ms`，策略开始后还有 `features_ms`、`actor_ms`（含想象和反传）、`critic_ms`。CUDA 事件在当前流上计时，阶段间不强制同步。场景创建、日志存盘不计入这些分段。显存字段 `torch_peak_allocated_mib` 只统计当前进程的 PyTorch 分配峰值。
+- 比较同一张卡、同一课程、同一阶段的稳定窗口，排除首次编译和重建场景。按 `steps_per_s`、`elapsed_s` 中位数和实际墙钟吞吐比较，结合成功率和接触指标判断训练效率。CPU 小批测试不能推断 GPU 的加速比。
+- 本版修改了源码和计时入口。旧版的精确续训校验依然生效。从零训练使用新的输出目录，保留旧目录供复测。

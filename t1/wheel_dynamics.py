@@ -4,6 +4,7 @@ Axes and all point velocities are in world coordinates. Each wheel has a flat
 floor channel and four object channels (bottom, top, leading, trailing).
 """
 
+import os
 from functools import cache
 
 import mujoco
@@ -122,6 +123,15 @@ def wheel_inputs(task, state, soles, org, ax, heading):
 ROLL_EPS = .5
 
 
+def _can_fuse_spin(free, lever, roll, spin, cross_sq):
+    # Keep arbitrary broadcasting and non-float32 tests on the reference path.
+    return (free.is_cuda and free.numel() > 0 and free.dtype == torch.float32
+            and lever.shape[-1] in (5, 6) and lever.shape[:-1] == free.shape
+            and all(t.shape == lever.shape and t.dtype == free.dtype and t.device == free.device
+                    for t in (lever, roll, spin, cross_sq))
+            and os.environ.get("TOY_FUSED_WM", "1") != "0")
+
+
 def _implicit_spin(speed, inertia, drag, dt, torque, arm, slip, slope, cap, rolling=None):
     """One scalar monotone solve per axle, with all friction disks active.
 
@@ -162,13 +172,18 @@ def _implicit_spin(speed, inertia, drag, dt, torque, arm, slip, slope, cap, roll
     # Equal and opposite, individually saturated contacts can have almost
     # zero net torque. Clipping only after the spin update injects energy.
     with torch.no_grad():
-        bound = lever.sum(-1)
-        lo, hi = free - bound, free + bound
-        for _ in range(18):
+        if _can_fuse_spin(free, lever, roll, spin, cross_sq):
+            from .spin_kernel import bisect
+
+            x = bisect(free, lever, roll, spin, cross_sq)
+        else:
+            bound = lever.sum(-1)
+            lo, hi = free - bound, free + bound
+            for _ in range(18):
+                x = (lo + hi) * .5
+                below = x + resistance(x)[0] < free
+                lo, hi = torch.where(below, x, lo), torch.where(below, hi, x)
             x = (lo + hi) * .5
-            below = x + resistance(x)[0] < free
-            lo, hi = torch.where(below, x, lo), torch.where(below, hi, x)
-        x = (lo + hi) * .5
         _, scale = resistance(x)
         slope_x = torch.where(scale < 1., cross_sq * scale**3, 1.)
         derivative = 1. + (lever * spin * slope_x).sum(-1)
