@@ -16,7 +16,7 @@ from t1.course import START, FINISH
 from t1.gait import GAITS, gait_settings
 from t1.learner import Learner
 from t1.robot import LEGS
-from t1.sim import DT
+from t1.sim import DT, replay_waypoint_mode
 from tools.probes import BODIES, PlaySimulator, PlayTask, predict
 from tools.overlay import GOAL_X, Layers, draw_waypoint, scene_layers, waypoint_status
 from t1.train import load, stack, statistics
@@ -32,8 +32,10 @@ HELP = (
 
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dr-profile", choices=("off", "dynamics"), default="off",
-                   help="Use the paired dynamics sample from strict eval with the same seed and steps")
+    p.add_argument("--dr-profile", choices=("off", "dynamics", "deploy"), default="off",
+                   help="Use the paired DR sample from strict eval with the same seed and steps")
+    p.add_argument("--waypoint-mode", choices=("straight", "fan"),
+                   help="Override the checkpoint waypoint mode (older checkpoints use straight)")
     p.add_argument("--limit-n", type=float, help="Terminate on toy contact above this force in N")
     p.add_argument("--checkpoint", type=Path, help="Default is the latest received Colab weights")
     p.add_argument("--gait", choices=GAITS, help="Use a reference gait or verify the checkpoint gait")
@@ -125,7 +127,7 @@ def configuration(args):
     return ck, cfg
 
 
-def set_camera(cam, name, pos, panel=False, viewport=None):
+def set_camera(cam, name, pos, panel=False, viewport=None, *, half_width=0.55):
     cam.distance, cam.azimuth, cam.elevation = VIEWS[name]
     if name == "follow":
         cam.lookat[:] = pos + np.array([0.20, 0.0, -0.13])
@@ -134,7 +136,7 @@ def set_camera(cam, name, pos, panel=False, viewport=None):
         width, height = viewport or (1280, 720)
         covered = min(420, int(0.37 * width)) + 12 if panel and width >= 360 and height >= 210 else 0
         available = max(1, width - covered)
-        cam.distance = max(3.1, 5.55 * height / available)
+        cam.distance = max(3.1, 3.0 * half_width, 5.55 * height / available)
         cam.lookat[:] = (1.34 + 2.25 * covered / available, 0.0, 0.09)
 
 
@@ -187,7 +189,10 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
     )
     if layers.waypoint:
         status = "REACHED" if waypoint["reached"] else f"{waypoint['remaining_x_m']:.2f} m left in X"
-        text += f"\nWaypoint  ({GOAL_X:.2f}, 0.00) m    {status}"
+        text += f"\nGoal  ({GOAL_X:.2f}, 0.00) m    {status}"
+        if "target_xy_m" in waypoint and not waypoint["reached"]:
+            x, y = waypoint["target_xy_m"]
+            text += f"\nFan waypoint  ({x:.2f}, {y:+.2f}) m    {np.degrees(waypoint['target_yaw_rad']):+.0f} deg"
     if marks:
         text += "\nWhite target    green precise    red toy hit    amber miss"
     right = ["Leg targets (rad)     roll     pitch     knee", "Clock / contact"]
@@ -233,15 +238,18 @@ def run(args):
     torch.set_num_threads(2)
     ck, cfg = configuration(args)
     torch.manual_seed(cfg["seed"])
+    mode = replay_waypoint_mode(ck, args.waypoint_mode)
+    cfg.update(waypoint_mode=mode, dr_profile=args.dr_profile)
     task = PlayTask("cpu", **cfg)
+    half_gate = task.half_width - 0.14
     kd = ck["wheel_kd"] if ck else 0.5
     limit_n = args.limit_n
     if limit_n is None and ck:
         limit_n = ck.get("toy_limit_n")
-    dynamics_seed = cfg["seed"] if args.dr_profile == "dynamics" else None
+    dynamics_seed = cfg["seed"] if args.dr_profile != "off" else None
     env = PlaySimulator(
         task, kd, args.mixed_start, limit_n, dynamics_seed=dynamics_seed,
-        steps=args.steps,
+        dr_profile=args.dr_profile, fan_seed=cfg["seed"] if mode == "fan" else None, steps=args.steps,
     )
     layers = Layers(args)
     learner = None
@@ -254,10 +262,11 @@ def run(args):
         if not learner.wm_available:
             tag += "   legacy WM disabled"
     title = f"T1   {tag}    {cfg.get('gait', 'trot')}    {cfg['toys']} toys   seed {cfg['seed']}"
+    title += f"   {mode}"
     if env.dynamics is not None:
         dr = env.dynamics
         mu = dr.sim.model.geom_friction[0, dr.floor, 0].item()
-        title += f"   dynamics   mu {mu:.3f}   pulse {int(dr.start[0]) * dr.sim.mj_model.opt.timestep:.3f}s"
+        title += f"   {args.dr_profile}   mu {mu:.3f}   pulse {int(dr.start[0]) * dr.sim.mj_model.opt.timestep:.3f}s"
     if limit_n is not None:
         title += f"   toy stop > {limit_n:g} N"
     print(title, flush=True)
@@ -282,6 +291,9 @@ def run(args):
             first = False
             env.phase.fill_(phase)
             env.ctrl[:] = task.gait.reference(env.phase)
+            if env.feedback is not None:
+                # A requested replay phase may differ from the random reset phase.
+                env.feedback.previous_target.copy_(env.ctrl)
             rows, infos, last = [], [], {}
             t = hits = good = landings = 0
             state = env.state()
@@ -289,7 +301,7 @@ def run(args):
             layers.next_refresh = 0.0
             action, frame = predict(env, learner, state)
             pos = env.qpos[0].numpy().copy()
-            waypoint = waypoint_status(pos)
+            waypoint = waypoint_status(pos, route=env.route, half_width=half_gate)
             target = env.ctrl[0].numpy().copy()
             control = commands(
                 t,
@@ -339,7 +351,10 @@ def run(args):
                     layers.sample(frame)
                     # The simulator can already have reset env.qpos on a terminal step.
                     pos = info["qpos"][0].numpy()
-                    waypoint = waypoint_status(pos, info["goal"][0])
+                    # Show the target of this exact decision, including on the terminal frame.
+                    waypoint = waypoint_status(
+                        pos, info["goal"][0], route=row.get("route"), half_width=half_gate,
+                    )
                     if args.diagnostics and t % args.diagnostics == 0:
                         print(
                             json.dumps(dict(step=t + 1, waypoint=waypoint, **frame.report()), allow_nan=False),
@@ -380,7 +395,7 @@ def run(args):
                     layout = (camera, show_hud and layers.show, size)
                     with window.lock():
                         if layout != camera_layout:
-                            set_camera(window.cam, camera, pos[:3], layout[1], size)
+                            set_camera(window.cam, camera, pos[:3], layout[1], size, half_width=task.half_width)
                             camera_layout = layout
                         data.qpos[:] = pos
                         data.ctrl[:] = target
@@ -390,7 +405,10 @@ def run(args):
                             window.cam.lookat[:] = pos[:3] + [0.2, 0.0, -0.13]
                         window.user_scn.ngeom = 0
                         if layers.waypoint:
-                            draw_waypoint(window.user_scn, pos, waypoint["reached"])
+                            draw_waypoint(
+                                window.user_scn, pos, waypoint["reached"], half_width=half_gate,
+                                target=waypoint.get("target_xy_m"), yaw=waypoint.get("target_yaw_rad", 0.),
+                            )
                         scene_layers(window.user_scn, frame, layers)
                         if marks:
                             plan = infos[-1]["landing_plan"] if infos else task.aim(state[0], state[1], env.phase)
@@ -433,7 +451,7 @@ def run(args):
                 print(
                     json.dumps(
                         dict(
-                            controller=tag,
+                            controller=tag, dr_profile=args.dr_profile, waypoint_mode=mode,
                             gait=cfg.get("gait", "trot"),
                             steps=t,
                             x_m=float(pos[0]),

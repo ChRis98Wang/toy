@@ -1,6 +1,6 @@
 # Toy T1 严格避障域随机化
 
-默认 `off`。用 `--dr-profile dynamics` 开启逐回合动力学随机化。训练和评估使用与当前步态匹配的时钟和足端扫描。严格模式下，玩具接触点合力严格大于 0.5 N 时记录首个超限子步，在该控制周期末终止。
+`tools/contact_course.sh` 默认使用 [`deploy` 随机域](DEPLOY_DR.md) 和 `fan` 航点。可单独设置 `DR_PROFILE=off` 或 `WAYPOINT_MODE=straight` 做对照。直接调用 Python 训练入口时，随机域默认 `off`。旧版 `--dr-profile dynamics` 仍可用。训练和评估使用与当前步态匹配的时钟和足端扫描。严格模式下，玩具接触点合力严格大于 0.5 N 时记录首个超限子步，在该控制周期末终止。
 
 ## dynamics 版本 2
 
@@ -33,7 +33,7 @@ OUT="runs/dynamics-$(date +%Y%m%d-%H%M%S)"
   --phase 0.0 --dr-profile dynamics --once
 ```
 
-训练生成的 `dr_resolved.json` 按阶段记录初次重置后前四个环境的实际参数，包含原始地面回弹目标和求解器的 `solref`。评估 JSONL 各行带有相应的 `domain`。回放共用配对评估的抽样规则。GUI 支持 `off` 和 `dynamics`。同一组权重可跨配置评估。
+训练生成的 `dr_resolved.json` 按阶段记录初次重置后前四个环境的实际参数，包含原始地面回弹目标和求解器的 `solref`。评估 JSONL 各行带有相应的 `domain`。回放共用配对评估的抽样规则。GUI 支持 `off`、`dynamics` 和 `deploy`。同一组权重可跨配置评估。
 
 计时课程 `tools.strict_timed` 和 Colab 管理器 `tools.long_job --strict` 同样接受 `--dr-profile dynamics`。快照携带随机化记录。续训要求相同配置及版本，计时课程还检查源码、预算、终止阈值。恢复时会重新建立并行环境，仿真状态和随机流位置不会逐位恢复。
 

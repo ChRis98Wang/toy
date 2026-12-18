@@ -50,7 +50,34 @@ def axle_properties():
     return tuple(result), tuple(mu)
 
 
-def point_velocity(state, org, ax, points):
+def with_episode(geo, params):
+    """Install sampled axle inertia ratios, floor mu and rolling arm, per lane."""
+    if params is None:
+        return geo
+    wheel = geo["wheel"]
+    floor = params[..., 2:3]
+    mu = torch.cat((floor.unsqueeze(-1).expand(*floor.shape[:-1], 2, 1),
+                    wheel["mu"][..., 1:].expand(*floor.shape[:-1], 2, 4)), -1)
+    # Do not mutate the task's nominal tensors or touch any of the toy slots.
+    return dict(geo, floor_mu=floor, wheel=dict(
+        wheel, inertia=wheel["inertia"] * params[..., :2], mu=mu, rolling_arm=params[..., 3:4],
+    ))
+
+
+def effective_action(task, action, phase, previous_target, delay):
+    """Approximate the five PD substeps by their time-averaged target for the WM.
+
+    The previous command is an absolute angle. Express it in the new phase's
+    encoding before mixing, including the actual reset command at startup.
+    """
+    if delay is None:
+        return action
+    zero = task.targets(task.advance(phase), torch.zeros_like(action))
+    previous = (previous_target - zero) / task.scale
+    return torch.lerp(action, previous, delay)
+
+
+def point_velocity(state, org, ax, points, *, return_omega=False):
     """Evaluate rigid-body velocities at the actual support points, including spin."""
     p, _, v, w, _, qd = state
     origins = org[..., 6:, :].unflatten(-2, (2, 4))
@@ -65,14 +92,14 @@ def point_velocity(state, org, ax, points):
     lever = points - pivot.unsqueeze(-2)
     velocity = pivot_v.unsqueeze(-2) + torch.linalg.cross(omega.unsqueeze(-2), lever)
     spin_jac = torch.linalg.cross(axes[..., -1:, :], lever)
-    return velocity, spin_jac
+    return (velocity, spin_jac, omega) if return_omega else (velocity, spin_jac)
 
 
 def wheel_inputs(task, state, soles, org, ax, heading):
     centers = soles[..., 2:, :] + soles.new_tensor((0., 0., .07))
     axes = ax[..., (9, 13), :]
     gap, normal, point = task.wheel_geometry(centers, axes, heading[..., :, 0])
-    velocity, spin_jac = point_velocity(state, org, ax, point)
+    velocity, spin_jac, omega = point_velocity(state, org, ax, point, return_omega=True)
     features = torch.cat((
         gap.clamp(-.10, .30).flatten(-2),
         (normal.flatten(-3, -2) @ heading).flatten(-2),
@@ -86,12 +113,16 @@ def wheel_inputs(task, state, soles, org, ax, heading):
     profile = (task.hm.query(xy) - soles[..., 2:, 2:3]).flatten(-2)
     return torch.cat((features, profile), -1), dict(
         gap=gap, normal=normal, point=point, velocity=velocity, spin_jac=spin_jac,
-        axle=axes, speed=state[5][..., (9, 13)], inertia=task.axle_inertia,
+        axle=axes, omega=omega, speed=state[5][..., (9, 13)], inertia=task.axle_inertia,
         damping=task.wheel_kd, mu=task.wheel_mu,
     )
 
 
-def _implicit_spin(speed, inertia, drag, dt, torque, arm, slip, slope, cap):
+# Regularize the floor rolling disk over the last 0.5 rad/s to rest.
+ROLL_EPS = .5
+
+
+def _implicit_spin(speed, inertia, drag, dt, torque, arm, slip, slope, cap, rolling=None):
     """One scalar monotone solve per axle, with all friction disks active.
 
     For a constant mean torque, fold five implicit 4 ms damping steps into
@@ -109,6 +140,18 @@ def _implicit_spin(speed, inertia, drag, dt, torque, arm, slip, slope, cap):
     roll = slope[..., 0] * slip[..., 0]
     spin = slope[..., 0] * arm
     lateral = slope[..., 1] * slip[..., 1]
+    if rolling is not None:
+        # Treat rolling resistance as one more saturated disk. Only the
+        # component along the horizontal axle projection changes with spin.
+        axle_xy, omega_xy, limit = rolling
+        k = axle_xy.norm(dim=-1)
+        axis = F.normalize(axle_xy, dim=-1, eps=1e-8)
+        parallel = (omega_xy * axis).sum(-1)
+        across = (omega_xy * torch.stack((-axis[..., 1], axis[..., 0]), -1)).sum(-1)
+        lever = torch.cat((lever, (k * limit * spin_gain).unsqueeze(-1)), -1)
+        roll = torch.cat((roll, (parallel / ROLL_EPS).unsqueeze(-1)), -1)
+        spin = torch.cat((spin, (k / ROLL_EPS).unsqueeze(-1)), -1)
+        lateral = torch.cat((lateral, (across / ROLL_EPS).unsqueeze(-1)), -1)
     cross_sq = lateral.square()
 
     def resistance(delta):
@@ -172,17 +215,29 @@ def solve_wheels(geometry, params, impact_logits, dt, force_scale):
     slope = 1. + 19. * params[..., 2:4].sigmoid()
     cap = g["mu"] * fn
     normal_torque = (normal_force * jac).sum((-2, -1))
+    rolling = None
+    if "rolling_arm" in g:
+        # Ground only. A rolling coefficient is a length (m), so its
+        # product with floor normal load is a torque bound (N m).
+        rolling = g["axle"][..., :2], g["omega"][..., :2], g["rolling_arm"] * fn[..., 0]
     delta, angle = _implicit_spin(speed, g["inertia"], g["damping"], dt, normal_torque,
-                                  arm, slip, slope, cap)
+                                  arm, slip, slope, cap, rolling)
     end_slip = torch.stack((slip[..., 0] + arm * delta.unsqueeze(-1), slip[..., 1]), -1)
     trial = -slope * end_slip
     tangent = trial * (cap / trial.norm(dim=-1).clamp_min(1.)).unsqueeze(-1)
     force = normal_force + roll * tangent[..., :1] + lateral * tangent[..., 1:]
     torque = (force * jac).sum((-2, -1))
+    extra = {}
+    if rolling is not None:
+        axle_xy, omega_xy, limit = rolling
+        end_omega = omega_xy + axle_xy * delta.unsqueeze(-1)
+        moment = -end_omega * (limit / end_omega.norm(dim=-1).clamp_min(ROLL_EPS)).unsqueeze(-1)
+        torque = torque + (moment * axle_xy).sum(-1)
+        extra["rolling_moment"] = F.pad(moment, (0, 1))
     # Separate event supervision includes short impulses missed by mean forces.
     hit = impact_logits.sigmoid() * gate[..., 1:]
     return dict(force=force, load=load, torque=torque, speed=speed + delta, angle=angle,
-                hit=hit, slip=slip, end_slip=end_slip, traction=tangent)
+                hit=hit, slip=slip, end_slip=end_slip, traction=tangent, **extra)
 
 
 def substitute_spins(vector, spins):
