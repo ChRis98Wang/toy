@@ -10,11 +10,20 @@ def examples(args):
     now = time.time()
     groups = []
     for name, devices in (("训练机 A", [1, 3, 5]), ("训练机 B", [0]), ("本机", [0])):
-        src = Source(dict(name=name, root="demo"), args)
+        src = Source(
+            dict(name=name, host="demo-" + str(len(groups)), root="demo", gpu_map={}),
+            args,
+        )
         runs, gpus = [], []
         for gpu in devices:
             i = len([r for g in groups for r in g.batches]) + len(runs)
-            title = ("Trot · Risk", "Waypoint Trot", "Waypoint Cat", "Trot · Strict", "Cat · Wheel WM")[i]
+            title = (
+                "Trot · Risk",
+                "Waypoint Trot",
+                "Waypoint Cat",
+                "Trot · Strict",
+                "Cat · Wheel WM",
+            )[i]
             contact = i in (2, 4)
             speed = [12800, 10920, 9480, 14620, 6200][i]
             final = [2352, 2260, 2108, 2564, 2182][i]
@@ -29,6 +38,20 @@ def examples(args):
                     memory_total=24564,
                 )
             )
+            # Deliberate disagreement and one unplanned job teach the two states.
+            if i != 3:
+                src.spec["gpu_map"]["/demo/" + title] = 4 if i == 2 else gpu
+            if i == 2:
+                gpus.append(
+                    dict(
+                        id=4,
+                        name="RTX 4090",
+                        util=0,
+                        temperature=34,
+                        memory_used=16,
+                        memory_total=24564,
+                    )
+                )
             rows = []
             for step in range(final - min(args.tail, 500) + 1, final + 1):
                 v = math.sin(step / 31 + i) * 0.13 + math.sin(step / 7) * 0.05
@@ -44,7 +67,7 @@ def examples(args):
                     policy_iteration=step - 300,
                     training_phase="learned_scan",
                     graph_captures=3,
-                    graph_replays=step - 311,
+                    graph_replays=step - 311 if i != 4 else 0,
                     actor_graph="replay" if i != 4 else "capture_failed",
                     stage=("continue-" if contact else "strict-") + str(toys),
                     reward=2.4 + (step - 1800) * 0.0025 + v - 0.25 * i,
@@ -55,6 +78,7 @@ def examples(args):
                     fpm_xy_error_m=0.021,
                     wm_batch=1024,
                     imagination_batch=4096,
+                    imagination_microbatch=4096,
                     bptt_steps=32,
                     actor_input_dim=396 if i in (1, 2) else 388,
                 )
@@ -93,7 +117,7 @@ def examples(args):
                     mtime=now - 2 - 3 * i,
                     events=False,
                     gpu_ids=[gpu],
-                    pids=[],
+                    pids=[21021 + i * 167],
                     progress={"status": "running", "through": final - 11},
                     rows=rows,
                 )

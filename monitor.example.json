@@ -4,14 +4,29 @@
       "name": "训练机 A",
       "host": "box-a",
       "root": "/data/toy-*/runs",
-      "gpu_map": {"trot-risk-*": 1, "waypoint-trot-*": 3, "waypoint-cat-*": 5}
+      "task_names": {
+        "/data/toy-risk/runs/direct-trot-wheel-A": "① Trot · Risk",
+        "/data/toy-waypoint/runs/risk-expected-B": "② Waypoint Trot",
+        "/data/toy-cat/runs/cat-contact-E": "⑤ Waypoint Cat"
+      },
+      "gpu_map": {
+        "/data/toy-risk/runs/direct-trot-wheel-A": 1,
+        "/data/toy-waypoint/runs/risk-expected-B": 3,
+        "/data/toy-cat/runs/cat-contact-E": 5
+      }
     },
     {
       "name": "训练机 B",
       "host": "box-b",
-      "root": "~/toy/runs",
-      "python": "/opt/toy/.venv/bin/python"
+      "root": "/data/toy/runs",
+      "task_names": {"/data/toy/runs/direct-trot-wheel-C": "③ Trot · Strict"},
+      "gpu_map": {"/data/toy/runs/direct-trot-wheel-C": 0}
     },
-    {"name": "本机", "root": "~/toy/runs"}
+    {
+      "name": "本机",
+      "root": "/data/toy/runs",
+      "task_names": {"/data/toy/runs/direct-cat-wheel-D": "④ Cat · Wheel WM"},
+      "gpu_map": {"/data/toy/runs/direct-cat-wheel-D": 0}
+    }
   ]
 }

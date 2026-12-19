@@ -25,7 +25,7 @@ def pack(target: Path):
             "pack.py",
         ):
             z.write(package / name, "toy_monitor/" + name)
-        for name in ("MONITOR.md", "monitor.example.json"):
+        for name in ("MONITOR.md", "MONITOR_AGENT.md", "monitor.example.json"):
             z.write(package.parent / name, name)
         for file in sorted((package.parent / "tests").glob("test_monitor*.py")):
             z.write(file, "tests/" + file.name)

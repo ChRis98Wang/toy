@@ -125,20 +125,27 @@ class ProbeTests(unittest.TestCase):
 
     def test_device_matching_uses_process_cwd_and_physical_gpu(self):
         self.log.touch()
-        argv = [sys.executable, "-c", "import time; time.sleep(30)", "--out", "runs/trot"]
+        code = "import time; print('ready',flush=True); time.sleep(30)"
+        argv = [sys.executable, "-c", code, "--out", "runs/trot"]
         other_dir = self.root / "toy-two" / "runs" / "trot"
         other_dir.mkdir(parents=True)
         with (
-            subprocess.Popen(argv, cwd=self.root / "toy-one") as p,
-            subprocess.Popen(argv[:-2] + ["--log-dir=" + str(other_dir)]) as other,
+            subprocess.Popen(argv, cwd=self.root / "toy-one", stdout=subprocess.PIPE) as p,
+            subprocess.Popen(argv[:-2] + ["--log-dir=" + str(other_dir)], stdout=subprocess.PIPE) as other,
         ):
             try:
+                self.assertEqual(p.stdout.readline(), b"ready\n")
+                self.assertEqual(other.stdout.readline(), b"ready\n")
                 data = [
                     [
                         ["3", "GPU-a", "RTX 4090", "54", "9110", "24564", "67"],
                         ["5", "GPU-b", "RTX 4090", "[N/A]", "1234", "24564", "55"],
                     ],
-                    [["GPU-a", str(p.pid)], ["GPU-b", str(p.pid)], ["GPU-b", str(other.pid)]],
+                    [
+                        ["GPU-a", str(p.pid)],
+                        ["GPU-b", str(p.pid)],
+                        ["GPU-b", str(other.pid)],
+                    ],
                 ]
                 with patch.object(probe, "_smi", side_effect=data):
                     result = probe.collect(dict(self.config, gpu=True))
@@ -146,10 +153,23 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(result["runs"][0]["pids"], [p.pid])
                 self.assertIsNone(result["gpus"][1]["util"])
                 self.assertEqual(result["gpus"][0]["memory_used"], 9110)
+                self.assertNotEqual(result["gpus"][0]["device_id"], result["gpus"][1]["device_id"])
+                self.assertNotIn("GPU-a", json.dumps(result))
                 self.assertEqual(probe._out_dir(other.pid), str(other_dir))
             finally:
                 p.terminate()
                 other.terminate()
+
+    def test_multiple_output_flags_must_agree(self):
+        argv = b"python\0--out\0" + os.fsencode(self.run_dir) + b"\0"
+        with patch.object(Path, "read_bytes", return_value=argv + b"--out=" + os.fsencode(self.root)):
+            self.assertIsNone(probe._out_dir(os.getpid()))
+        with patch.object(
+            Path,
+            "read_bytes",
+            return_value=argv + b"--log-dir=" + os.fsencode(self.run_dir),
+        ):
+            self.assertEqual(probe._out_dir(os.getpid()), str(self.run_dir))
 
     def test_unavailable_gpu_does_not_hide_tasks(self):
         self.log.write_text('{"iteration":101}\n')

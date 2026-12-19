@@ -24,7 +24,16 @@ def asset(file):
 def validate(source):
     if not isinstance(source, dict):
         raise ValueError("每个数据源应为 JSON 对象")
-    extra = set(source) - {"name", "host", "root", "python", "gpu_map", "port", "gpu"}
+    extra = set(source) - {
+        "name",
+        "host",
+        "root",
+        "python",
+        "gpu_map",
+        "port",
+        "gpu",
+        "task_names",
+    }
     if extra:
         raise ValueError(f"未知配置项 {sorted(extra)}")
     for key in ("name", "root"):
@@ -43,9 +52,25 @@ def validate(source):
             raise ValueError("python 必须是远端 Python 可执行文件名或绝对路径")
         if type(source.get("port", 22)) is not int or not 1 <= source.get("port", 22) <= 65535:
             raise ValueError("SSH 端口超出范围")
+    labels = source.get("task_names", {})
+    if not isinstance(labels, dict) or not all(
+        isinstance(path, str)
+        and Path(path).is_absolute()
+        and isinstance(label, str)
+        and 0 < len(label.strip()) <= 80
+        and label.isprintable()
+        for path, label in labels.items()
+    ):
+        raise ValueError("task_names 需要绝对目录路径和 1 至 80 个可打印字符的任务名")
     mapping = source.get("gpu_map", {})
-    if not isinstance(mapping, dict) or not all(type(n) is int and n >= 0 for n in mapping.values()):
-        raise ValueError("gpu_map 格式为 {目录模式: 非负整数卡号}")
+    if not isinstance(mapping, dict):
+        raise ValueError("gpu_map 应为目录模式到卡号的映射")
+    for pattern, value in mapping.items():
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ValueError("gpu_map 需要非空目录路径或模式")
+        ids = value if isinstance(value, list) else [value]
+        if not ids or not all(type(n) is int and n >= 0 for n in ids) or len(set(ids)) != len(ids):
+            raise ValueError("gpu_map 的值须为非负整数卡号或不重复的卡号数组")
     return source
 
 
@@ -145,7 +170,8 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
     status = progress.get("status")
     info = summarize(rows)
     last = rows[-1] if rows else {}
-    ids = sorted({i for i in run.get("gpu_ids", []) if type(i) is int and i >= 0})
+    pids = sorted({p for p in run.get("pids", []) if type(p) is int and p > 0})
+    ids = sorted({i for i in run.get("gpu_ids", []) if type(i) is int and i >= 0}) if pids else []
     for old in reversed(rows[:-1]):
         prefix = "strict_" if "strict_decision" in old else "block_"
         action = old.get(prefix + "decision")
@@ -156,16 +182,6 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
                 if last.get(prefix + "decision") not in ("promote", "demote"):
                     info["summary"] += f" 第 {old['iteration']} 轮{change} {toys:g} 个玩具。"
             break
-    via = "进程" if ids else ""
-    hints = {
-        v
-        for pat, v in source.get("gpu_map", {}).items()
-        if fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(Path(path).name, pat)
-    }
-    if len(hints) == 1 and not ids:
-        ids, via = sorted(hints), "手动"
-    elif hints and hints != set(ids):
-        info["alerts"].append("手动卡号与进程或另一条映射不一致，请核对。")
     if run.get("warning"):
         info["alerts"].append(str(run["warning"])[:250])
     if status == "error" and progress.get("error"):
@@ -174,13 +190,12 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
     # are final. Recent log writes alone cannot prove process liveness.
     return {
         "id": run_id(source["name"], path),
-        "name": Path(path).name,
+        "name": source.get("task_names", {}).get(path, Path(path).name).strip(),
         "path": path,
         "host": source["name"],
         "machine_id": run_id(source.get("host", ""), str(source.get("port", 22))),
         "gpu": ids,
-        "via": via,
-        "pids": run.get("pids", []),
+        "pids": pids,
         "input": "TensorBoard" if run["events"] else "Toy JSONL",
         "mirror": mirror_name,
         "saved": progress.get("through"),
@@ -209,6 +224,10 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
                 "run_s",
                 "net_forward_mps",
                 "toy_risk",
+                "risk_mix",
+                "contact_risk_cost",
+                "continue_on_contact",
+                "wheel_wm_version",
                 "graph_captures",
                 "graph_replays",
                 "actor_graph",
@@ -254,6 +273,114 @@ def run_state(card, now, online):
     return "live"
 
 
+def _gpu_label(ids):
+    return "GPU " + ", ".join(map(str, ids))
+
+
+def _bind(host, cards, mapping):
+    """Apply the plan only to this response. Never cache a hint as process evidence."""
+    plans = {c["id"]: set() for c in cards}
+    broad = set()
+    available = {g["id"] for g in host["gpus"]}
+    checks = host["checks"] = []
+    for pattern, value in mapping.items():
+        plan = tuple(sorted(value)) if isinstance(value, list) else (value,)
+        matches = [
+            c
+            for c in cards
+            if fnmatch.fnmatchcase(c["path"], pattern) or fnmatch.fnmatchcase(Path(c["path"]).name, pattern)
+        ]
+        for card in matches:
+            plans[card["id"]].add(plan)
+        if not host["online"]:
+            continue
+        absent = sorted(set(plan) - available)
+        if available and absent:
+            checks.append(f"{pattern} 的计划卡号不可见 · {_gpu_label(absent)}")
+        active = [c for c in matches if c["state"] == "live"]
+        if not active:
+            problem = "未找到匹配的任务目录" if not matches else "没有近期更新的活跃任务"
+            checks.append(f"{pattern} · {_gpu_label(plan)} · {problem}")
+        elif len(active) > 1:
+            checks.append(f"{pattern} 命中 {len(active)} 个活跃任务，请改用各自的完整目录")
+            broad.update(c["id"] for c in active)
+
+    for card in cards:
+        assigned = plans[card["id"]]
+        expected = sorted({gpu for plan in assigned for gpu in plan})
+        observed = card["gpu"] if host["online"] else []
+        if not host["online"]:
+            status, message = "unknown", "来源离线，无法核对当前进程"
+            card["pids"] = []
+        elif len(assigned) > 1:
+            status, message = "ambiguous", "多个计划为此目录指定了不同的卡号"
+        elif card["id"] in broad:
+            status, message = "ambiguous", "同一规则命中多个活跃目录"
+        elif expected and observed:
+            if expected == observed:
+                status, message = "verified", f"进程与计划一致 · {_gpu_label(observed)}"
+            else:
+                status, message = (
+                    "mismatch",
+                    f"计划 {_gpu_label(expected)}，实测 {_gpu_label(observed)}",
+                )
+        elif observed:
+            status, message = "detected", f"进程使用 {_gpu_label(observed)}，尚无计划"
+        elif expected:
+            status, message = "manual", f"计划 {_gpu_label(expected)}，尚无匹配进程"
+        else:
+            status, message = "unknown", "无计划或匹配进程"
+        card["allocation"] = dict(expected=expected, observed=observed, status=status, message=message)
+        hint = expected if status == "manual" else []
+        card["gpu"] = observed or hint
+        card["via"] = "进程" if observed else "手动" if hint else ""
+        if status in ("ambiguous", "mismatch"):
+            card["alerts"] = [message, *card["alerts"]]
+
+
+def _shared_cards(hosts, cards):
+    """Surface collisions even when one job is hidden by a UI filter."""
+    devices = {(h["name"], g["id"]): g.get("device_id") for h in hosts for g in h["gpus"]}
+    users = {}
+    for card in cards:
+        card["sharing"] = []
+        if card["state"] != "live":
+            continue
+        for gpu in card["allocation"]["observed"]:
+            key = devices.get((card["host"], gpu)) or (card["machine_id"], gpu)
+            users.setdefault(key, []).append((card, gpu))
+    for group in users.values():
+        if len(group) < 2:
+            continue
+        for i, (card, gpu) in enumerate(group):
+            other, idx = group[(i + 1) % len(group)]
+            warning = f"{other['host']} · {other['name']} (GPU {idx}) 共用 GPU {gpu}"
+            card["sharing"].append(warning)
+            card["alerts"] = [*card["alerts"], "与 " + warning]
+
+
+def check_problems(state, require_plan=False):
+    """Report all verification failures in one pass, including missing runs."""
+    problems = []
+    for host in state["hosts"]:
+        name = host["name"]
+        if not host["online"]:
+            problems.append(f"{name} · 来源离线")
+            continue
+        problems.extend(f"{name} · {reason}" for reason in host["checks"])
+        live = [r for r in state["runs"] if r["host"] == name and r["state"] == "live"]
+        if not live and not host["checks"]:
+            problems.append(f"{name} · 没有近期更新的活跃任务")
+        for card in live:
+            a = card["allocation"]
+            label = f"{name} · {card['name']}"
+            if a["status"] != "verified" and (require_plan or a["status"] != "detected"):
+                problems.append(f"{label} · {a['message']}")
+            if require_plan:
+                problems.extend(f"{label} 与 {desc}" for desc in card["sharing"])
+    return problems
+
+
 class Source:
     """One owner for the tail cache. UI handlers only see published snapshots."""
 
@@ -271,7 +398,13 @@ class Source:
         self.events = {}
         self.batches = {}
         self.public = (
-            {"name": source["name"], "online": None, "warnings": [], "gpus": [], "checked": None},
+            {
+                "name": source["name"],
+                "online": None,
+                "warnings": [],
+                "gpus": [],
+                "checked": None,
+            },
             (),
         )
 
@@ -356,14 +489,23 @@ def view(sources, args, metric="", demo=False):
     hosts, pairs, keys = [], [], set()
     for source in sources:
         host, group = source.public
+        host = dict(host)
         hosts.append(host)
+        local_cards = []
         for card, rows, names in group:
-            visible = dict(card, state=run_state(card, host["checked"] if demo else now, host["online"]))
+            visible = dict(
+                card,
+                state=run_state(card, host["checked"] if demo else now, host["online"]),
+            )
             pairs.append((visible, rows))
+            local_cards.append(visible)
             keys.update(names)
+        _bind(host, local_cards, source.spec.get("gpu_map", {}))
+    _shared_cards(hosts, [card for card, _ in pairs])
     if metric not in keys:
         metric = next(
-            (k for k in ("reward", "steps_per_s", "wm_loss") if k in keys), min(keys, default="reward")
+            (k for k in ("reward", "steps_per_s", "wm_loss") if k in keys),
+            min(keys, default="reward"),
         )
     cards = []
     for card, rows in pairs:

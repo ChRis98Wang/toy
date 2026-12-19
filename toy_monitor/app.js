@@ -51,7 +51,7 @@
     graph_replays: 'CUDA 图回放次数',
     torch_peak_allocated_mib: '峰值分配 / MiB',
   }
-  const colors = ['#2652c9', '#008575', '#db6b21', '#8243bf', '#bb416e', '#457987', '#607500', '#766657']
+  const colors = ['#295ae1', '#009881', '#da6b1c', '#8252cb', '#c24076', '#457987', '#607500', '#766657']
   const selection = new Set(),
     colorMap = new Map()
   let data,
@@ -62,8 +62,124 @@
     serial = 0
   const demoData = window.toyPreview
   const col = (r) => colorMap.get(r.id),
-    attention = (r) => ['stale', 'error', 'offline'].includes(r.state) || r.alerts.length > 0
-  const gpu = (r) => (r.gpu.length ? 'GPU ' + r.gpu.join(' + ') : '未映射')
+    attention = (r) =>
+      ['stale', 'error', 'offline'].includes(r.state) ||
+      r.alerts.length > 0 ||
+      (r.state === 'live' && ['unknown', 'manual', 'mismatch', 'ambiguous'].includes(r.allocation.status))
+  const statusNames = {
+    shared: '共卡',
+    verified: '已核验',
+    mismatch: '卡号不符',
+    manual: '仅计划',
+    detected: '无计划',
+    unknown: '未识别',
+    ambiguous: '计划冲突',
+  }
+  const unresolved = (r) =>
+    r.state !== 'finished' &&
+    (r.state !== 'live' || r.allocation.status !== 'verified' || r.sharing.length > 0)
+  const ids = (a) => (a.length ? 'GPU ' + a.join(' + ') : '—')
+  const gpu = (r) =>
+    r.allocation.observed.length
+      ? (r.state === 'live' ? '' : '上次 ') + ids(r.allocation.observed)
+      : r.allocation.expected.length
+        ? '计划 ' + ids(r.allocation.expected)
+        : '未识别'
+  const grade = (r) => (r.state === 'live' ? (r.sharing.length ? 'shared' : r.allocation.status) : 'history')
+  const chip = (r) =>
+    `<span title="${esc(r.state === 'live' ? r.allocation.message : labels[r.state])}" class="grade ${grade(r)}">${grade(r) === 'history' ? labels[r.state] : statusNames[grade(r)]}</span>`
+  function device(r) {
+    const obs = r.allocation.observed,
+      h = data.hosts.find((x) => x.name === r.host)
+    return r.state === 'live' && h?.online && obs.length === 1 ? h.gpus.find((g) => g.id === obs[0]) : null
+  }
+  function reading(label, value, share) {
+    return `<span class="readout">${label} <b>${value}</b><span class="loadbar"><i style="width:${num(share) ? Math.max(0, Math.min(100, share)) : 0}%"></i></span></span>`
+  }
+  function card(r) {
+    const a = r.allocation,
+      x = r.latest,
+      g = device(r),
+      strict = r.course === '严格'
+    const n = strict ? x.strict_episodes : x.block_episodes
+    const reach = n === 0 ? '待回合' : pct(strict ? x.strict_success_rate : x.block_goal_rate)
+    const clean =
+      !strict && n > 0 && num(x.block_clean_goal_rate) ? ' · 无碰 ' + pct(x.block_clean_goal_rate) : ''
+    const mem = num(g?.memory_used)
+      ? fmt(g.memory_used / 1024, 1) +
+        (num(g.memory_total) ? ' / ' + fmt(g.memory_total / 1024, 1) : '') +
+        ' GiB'
+      : '—'
+    const line1 = r.sharing.length
+      ? '同卡存在其他监测任务'
+      : a.status === 'mismatch'
+        ? '计划 ' + ids(a.expected) + ' · 实测 ' + ids(a.observed)
+        : a.status === 'ambiguous'
+          ? '请检查重叠的目录规则'
+          : a.status === 'manual'
+            ? '尚无进程证据'
+            : a.status === 'unknown'
+              ? '尚未匹配到物理卡'
+              : r.graph === '已回退'
+                ? 'CUDA 图已回退'
+                : (num(g?.temperature) ? fmt(g.temperature) + '°C · ' : '') +
+                  (a.observed.length > 1 ? '多卡任务' : r.graph === '连续回放' ? 'CUDA 图回放' : r.phase)
+    const trouble =
+      r.state === 'live' &&
+      (r.sharing.length ||
+        ['mismatch', 'ambiguous', 'manual', 'unknown'].includes(a.status) ||
+        r.graph === '已回退')
+    const metric = metrics[data.metric] || data.metric
+    const raw = r.series.at(-1)?.[1]
+    const metricVal = /_rate$|_share$|gait_agreement$/.test(data.metric)
+      ? pct(raw)
+      : fmt(raw, data.metric === 'steps_per_s' ? 0 : 3)
+    return `<article class="job${r.id === chosen ? ' current' : ''}" style="--accent:${col(r)}" data-id="${r.id}">
+      <div class="rack"><span title="${esc(r.host)}">${esc(r.host)}</span> <b>${gpu(r)}</b>${chip(r)}</div>
+      <button class="jobtitle" title="${esc(r.path)}" data-open="${r.id}">${key(r)}<span>${esc(r.name)}</span><span aria-hidden="true">↗</span></button>
+      <div class="measure"><span><strong>${fmt(x.iteration)}</strong> 轮<small>${fmt(r.sps)} 步/秒</small></span>
+        <span class="trace" title="${esc(metric)} · ${metricVal}">${spark(r)}<small>${esc(metric)} ${metricVal}</small></span>
+      </div>
+      <div class="course"><span>${r.course === '—' ? esc(r.input) : esc(r.course) + ' · ' + fmt(x.toys) + ' 玩具'}</span><b>${r.course === '—' ? esc(r.phase) : '到达 ' + reach + clean}</b></div>
+      <div class="hardware" title="${esc(g?.name || '暂无单卡实测值')} · 整卡占用">
+      ${reading('GPU', unit(g?.util, '%'), g?.util)}
+      ${reading('显存', mem, num(g?.memory_used) && g.memory_total > 0 ? (100 * g.memory_used) / g.memory_total : null)}
+      </div>
+      <div class="checkrow"><span class="${trouble ? 'bad' : ''}" title="${esc(a.message)}">${esc(r.state === 'live' ? line1 : labels[r.state] + ' · ' + age(r.updated ? Math.max(0, data.now - r.updated) : null))}</span>
+      <label><input type="checkbox" aria-label="对比 ${esc(title(r))}" ${!selection.has(r.id) ? 'checked' : ''}> 对比</label></div>
+    </article>`
+  }
+  function verification(r) {
+    const a = r.allocation,
+      latest = r.state === 'live'
+    return `<div class="proof">
+      <span><small>${esc(r.host)} · ${labels[r.state]}</small><button class="task" data-open="${r.id}">${key(r)}${esc(r.name)}</button></span>
+      <span><small>计划卡号</small>${ids(a.expected)}</span>
+      <span><small>${latest ? '实测卡号' : '快照卡号'}</small><b>${ids(a.observed)}</b></span>
+      <span><small>${latest ? 'PID' : '快照 PID'}</small>${esc(r.pids.join(', ') || '—')}</span>
+      <span>${chip(r)}<small>${latest ? esc([a.message, ...r.sharing.map((w) => '与 ' + w)].join(' · ')) : '当前无法核验，请查看任务状态。'}</small></span>
+      <code>${esc(r.path)}</code>
+    </div>`
+  }
+  function tiles() {
+    const pending = visible.filter(unresolved).length
+    $('unverified').hidden = !pending
+    $('unverified').textContent = pending
+    $('deck').innerHTML = visible.map(card).join('')
+    $('verify').innerHTML = visible.length
+      ? `<div class="proofnote">卡号按服务器区分。匹配进程 PID 和输出目录后，才会将实际卡号与计划比较。<b>${visible.filter((r) => grade(r) === 'verified').length} 个任务已核验</b></div>` +
+        visible.map(verification).join('')
+      : ''
+    const quick = ['reward', 'steps_per_s', 'toys', 'wm_loss'].filter((k) => data.metrics.includes(k))
+    $('quick').innerHTML = quick
+      .map(
+        (k) =>
+          `<button data-metric="${k}" aria-pressed="${data.metric === k}">${esc({ reward: '奖励', steps_per_s: '吞吐', toys: '课程', wm_loss: 'WM 损失' }[k])}</button>`,
+      )
+      .join('')
+    $('compareAll').textContent = visible.some((r) => selection.has(r.id)) ? '全选对比' : '取消全选'
+    $('compareAll').disabled = !visible.length
+  }
   const title = (r) => r.host + ' · ' + gpu(r) + ' · ' + r.name
   const time = (v) => (v ? new Date(v * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—')
   const age = (v) =>
@@ -117,7 +233,7 @@
       devices = []
     for (const h of data.hosts) {
       if (h.online === null) issues.push(esc(h.name) + ' · 正在首次采集')
-      for (const w of h.warnings)
+      for (const w of [...h.warnings, ...(h.checks || [])])
         issues.push(esc(h.name) + (h.online === false ? ' · 连接异常 · ' : ' · ') + esc(w))
       const list = h.gpus.map(
         (g) =>
@@ -148,7 +264,15 @@
   function table() {
     const active = visible.filter((r) => r.state === 'live'),
       speeds = active.filter((r) => num(r.sps))
-    const cards = new Set(active.flatMap((r) => r.gpu.map((g) => (data.demo ? r.host : r.machine_id) + '\0' + g)))
+    const cards = new Set(
+      active.flatMap((r) =>
+        r.allocation.observed.map(
+          (g) =>
+            data.hosts.find((h) => h.name === r.host)?.gpus.find((x) => x.id === g)?.device_id ||
+            r.machine_id + '\0' + g,
+        ),
+      ),
+    )
     const alarms = visible.filter(attention).length
     const h = data.hosts.filter((h) => !$('machine').value || h.name === $('machine').value)
     const offline = h.filter((v) => v.online === false).length
@@ -163,9 +287,13 @@
       ) +
       kpi(
         1,
-        '已映射物理卡',
+        '实测物理卡',
         cards.size + ' <i>张</i>',
-        '近期更新任务中 ' + active.filter((r) => !r.gpu.length).length + ' 个未映射',
+        '计划相符 ' +
+          active.filter((r) => grade(r) === 'verified').length +
+          ' / ' +
+          active.length +
+          ' 个任务',
       ) +
       kpi(
         2,
@@ -177,7 +305,7 @@
         3,
         '需关注任务',
         alarms + ' <i>个</i>',
-        offline ? '另有 ' + offline + ' 个来源离线' : '含日志滞后、训练异常和图回退',
+        offline ? '另有 ' + offline + ' 个来源离线' : '含卡号冲突、图回退和日志滞后',
         alarms > 0 || offline > 0,
       )
     $('count').textContent = visible.length
@@ -187,11 +315,7 @@
           strict = r.course === '严格',
           n = strict ? x.strict_episodes : x.block_episodes
         const rate = strict ? x.strict_success_rate : x.block_goal_rate
-        const host = data.hosts.find((h) => h.name === r.host)
-        const g =
-          host?.online && r.gpu.length === 1 && r.state === 'live'
-            ? host.gpus.find((g) => g.id === r.gpu[0])
-            : null
+        const g = device(r)
         let load = '—'
         if (g)
           load =
@@ -202,7 +326,7 @@
             '<small>' +
             (num(g.memory_used) ? unit(g.memory_used / 1024, ' GiB') : '—') +
             '</small>'
-        if (r.gpu.length > 1) load = '多卡<small>见下方设备</small>'
+        if (r.allocation.observed.length > 1 && r.state === 'live') load = '多卡<small>见下方设备</small>'
         const completion = n === 0 ? '待回合' : pct(rate)
         return (
           '<tr data-run="' +
@@ -218,10 +342,12 @@
           '<td><b>' +
           esc(r.host) +
           '</b><small><span class="gpu" title="' +
-          esc(r.via) +
+          esc(r.allocation.message) +
           '">' +
           gpu(r) +
-          '</span></small></td>' +
+          '</span> ' +
+          chip(r) +
+          '</small></td>' +
           '<td><button class="task" title="' +
           esc(r.path) +
           '">' +
@@ -254,7 +380,9 @@
           esc(r.course) +
           '<small>' +
           completion +
-          (!strict && n > 0 && num(x.block_clean_goal_rate) ? ' · 无碰 ' + pct(x.block_clean_goal_rate) : '') +
+          (!strict && n > 0 && num(x.block_clean_goal_rate)
+            ? ' · 无碰 ' + pct(x.block_clean_goal_rate)
+            : '') +
           '</small></td>' +
           '<td><b>' +
           fmt(r.sps) +
@@ -396,7 +524,11 @@
           ? y.toExponential(1)
           : fmt(y, Math.abs(y) > 100 ? 0 : 3)
     let svg =
-      '<svg viewBox="0 0 ' + W + ' ' + H + '" font-size="11" fill="#687a94" role="img" aria-label="各轮指标走势">'
+      '<svg viewBox="0 0 ' +
+      W +
+      ' ' +
+      H +
+      '" font-size="11" fill="#687a94" role="img" aria-label="各轮指标走势">'
     for (let i = 0; i <= 4; i++) {
       const y = low + ((high - low) * i) / 4,
         t = Y(y)
@@ -416,7 +548,9 @@
         '</text>'
     }
     const ticks = W < 460 ? 3 : 5
-    for (const x of new Set(Array.from({ length: ticks + 1 }, (_, i) => Math.round(x0 + ((x1 - x0) * i) / ticks))))
+    for (const x of new Set(
+      Array.from({ length: ticks + 1 }, (_, i) => Math.round(x0 + ((x1 - x0) * i) / ticks)),
+    ))
       svg += '<text x="' + X(x) + '" y="' + (H - 8) + '" text-anchor="middle">' + x + '</text>'
     for (const { r, a } of curves) svg += line(a, X, Y, col(r))
     plot.innerHTML =
@@ -480,6 +614,11 @@
       )
     pairs.push(['仿真奖励', fmt(x.reward, 4)], ['WM 损失', fmt(x.wm_loss, 5)])
     const times = [
+      ['实际阶段 / 步态', [x.stage, x.gait].filter(Boolean).join(' / ') || '—'],
+      [
+        '风险模式 / 轮端 WM 版本',
+        (x.toy_risk || (num(x.contact_risk_cost) ? 'ContactRisk' : '—')) + ' / ' + fmt(x.wheel_wm_version),
+      ],
       ['分段采样轮次', fmt(t.iteration)],
       ['采样', unit(t.collect_ms, ' ms')],
       ['WM', unit(t.wm_ms, ' ms')],
@@ -508,7 +647,12 @@
       key(r) +
       '<b>' +
       esc(title(r)) +
-      '</b></p><p>' +
+      '</b> ' +
+      chip(r) +
+      '</p><p class="proofline">' +
+      esc(r.state === 'live' ? r.allocation.message : '当前无有效的进程核验结果') +
+      (r.state === 'live' && r.pids.length ? ' · PID ' + esc(r.pids.join(', ')) : '') +
+      '</p><p>' +
       (stale ? '上次记录 · ' : '') +
       esc(r.summary) +
       '</p>' +
@@ -524,7 +668,7 @@
       '</p><p>数据源 ' +
       esc(r.input) +
       ' · ' +
-      (r.via ? esc(r.via) + '映射' : '未匹配物理卡') +
+      (r.via ? esc(r.allocation.message) + '映射' : '未匹配物理卡') +
       (r.pids.length ? ' · PID ' + r.pids.map((p) => esc(p)).join(' / ') : '') +
       '</p>' +
       (r.mirror ? '<p>TensorBoard · ' + esc(r.mirror) + '</p>' : '') +
@@ -538,8 +682,23 @@
     visible = data.runs.filter(
       (r) =>
         (!host || r.host === host) &&
-        (!filter || (filter === 'attention' ? attention(r) : r.state === filter)) &&
-        (title(r) + ' ' + r.path).toLowerCase().includes(query),
+        (!filter ||
+          (filter === 'attention'
+            ? attention(r)
+            : filter === 'binding'
+              ? unresolved(r)
+              : r.state === filter)) &&
+        (
+          title(r) +
+          ' ' +
+          r.path +
+          ' ' +
+          r.pids.map((p) => 'PID ' + p).join(' ') +
+          ' ' +
+          ids(r.allocation.expected)
+        )
+          .toLowerCase()
+          .includes(query),
     )
     if (!visible.some((r) => r.id === chosen)) chosen = visible[0]?.id || ''
     options(
@@ -547,6 +706,7 @@
       visible.map((r) => [r.id, title(r)]),
       chosen,
     )
+    tiles()
     table()
     draw()
     insight()
@@ -572,11 +732,12 @@
   function update(s) {
     data = s
     for (const r of s.runs) if (!colorMap.has(r.id)) colorMap.set(r.id, colors[colorMap.size % colors.length])
+    const hostOrder = new Map(s.hosts.map((h, i) => [h.name, i]))
     const priority = { live: 0, waiting: 1, error: 2, stale: 3, offline: 4, finished: 5 }
     s.runs.sort(
       (a, b) =>
         priority[a.state] - priority[b.state] ||
-        a.host.localeCompare(b.host, 'zh') ||
+        hostOrder.get(a.host) - hostOrder.get(b.host) ||
         (a.gpu[0] ?? 999) - (b.gpu[0] ?? 999) ||
         b.updated - a.updated,
     )
@@ -593,7 +754,9 @@
     $('connection').className = 'ok'
     $('connection').textContent = paused ? '页面已暂停' : s.demo ? '演示模式' : '监测页已连接'
     options('machine', [['', '全部服务器'], ...s.hosts.map((h) => [h.name, h.name])], $('machine').value)
-    const m = [...new Set([...Object.keys(metrics).filter((k) => s.metrics.includes(k)), s.metric, ...s.metrics])]
+    const m = [
+      ...new Set([...Object.keys(metrics).filter((k) => s.metrics.includes(k)), s.metric, ...s.metrics]),
+    ]
     options(
       'metric',
       m.map((k) => [k, Object.hasOwn(metrics, k) ? metrics[k] : k]),
@@ -635,6 +798,36 @@
           data?.hosts.some((h) => h.online === null) ? 1500 : (data?.interval || 10) * 1000,
         )
     }
+  }
+  $('mode').onclick = (e) => {
+    const btn = e.target.closest('[data-view]')
+    if (!btn) return
+    for (const b of $('mode').querySelectorAll('button')) {
+      b.setAttribute('aria-pressed', String(b === btn))
+      $(b.dataset.view).hidden = b !== btn
+    }
+  }
+  $('taskarea').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-open]'),
+      job = e.target.closest('.job')
+    if (!btn && (!job || e.target.closest('label'))) return
+    chosen = btn?.dataset.open || job.dataset.id
+    render()
+    if (btn) $('detail').closest('.panel').scrollIntoView({ block: 'nearest' })
+  })
+  $('deck').onchange = (e) => {
+    const id = e.target.closest('.job').dataset.id
+    if (e.target.checked) selection.delete(id)
+    else selection.add(id)
+    render()
+  }
+  $('quick').onclick = (e) => {
+    if (e.target.dataset.metric) reload(e.target.dataset.metric)
+  }
+  $('compareAll').onclick = () => {
+    const all = visible.some((r) => selection.has(r.id))
+    for (const r of visible) all ? selection.delete(r.id) : selection.add(r.id)
+    render()
   }
   $('runs').onclick = (e) => {
     const tr = e.target.closest('tr')

@@ -10,15 +10,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .service import Source, asset, view
+from .service import Source, asset, check_problems, view
 from .tb import Mirror
+
+
+def _unique_keys(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"配置项重复 · {key}")
+        result[key] = value
+    return result
 
 
 def options(argv=None):
     p = argparse.ArgumentParser(description="Toy 多服务器训练看板 · 只读采集")
-    p.add_argument("--local", action="append", default=[], metavar="ROOT", help="本地 runs 目录，可重复")
     p.add_argument(
-        "--ssh", action="append", default=[], metavar="HOST:ROOT", help="SSH 别名:训练目录，可重复"
+        "--local",
+        action="append",
+        default=[],
+        metavar="ROOT",
+        help="本地 runs 目录，可重复",
+    )
+    p.add_argument(
+        "--ssh",
+        action="append",
+        default=[],
+        metavar="HOST:ROOT",
+        help="SSH 别名:训练目录，可重复",
     )
     p.add_argument("--config", type=Path, help="多机和 GPU 映射 JSON 文件")
     p.add_argument("--tb-dir", type=Path, help="将 Toy 标量另写到本机 TensorBoard 目录")
@@ -31,6 +50,16 @@ def options(argv=None):
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--demo", action="store_true", help="仅用内置模拟数据展示五个任务")
     p.add_argument("--once", action="store_true", help="单次采集，向标准输出写 JSON，随后退出")
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="只读核对各来源的 GPU 进程与计划，未通过时退出码为 1",
+    )
+    p.add_argument(
+        "--require-plan",
+        action="store_true",
+        help="与 --check 合用，要求监测的活跃任务符合计划且相互不共卡",
+    )
     a = p.parse_args(argv)
     if not (
         0 <= a.depth <= 12
@@ -42,12 +71,18 @@ def options(argv=None):
         p.error("无效范围，请检查深度、间隔、端口、轮数或任务数量")
     if a.demo and (a.config or a.ssh or a.local or a.tb_dir):
         p.error("演示模式不能与真实来源或 TensorBoard 输出混用")
+    if a.check and (a.demo or a.tb_dir):
+        p.error("--check 只核对实际来源，不能与 --demo 或 --tb-dir 合用")
+    if a.require_plan and not a.check:
+        p.error("--require-plan 需要 --check")
     sources = []
     try:
         if a.config:
-            data = json.loads(a.config.read_text(encoding="utf-8"))
+            data = json.loads(a.config.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
             if not isinstance(data, dict) or not isinstance(data.get("sources"), list) or not data["sources"]:
                 p.error("配置须包含非空 sources 数组")
+            if set(data) != {"sources"}:
+                p.error("配置顶层仅支持 sources")
             sources.extend(data["sources"])
         for i, path in enumerate(a.local):
             sources.append({"name": "本机" if not i else f"本机 {i + 1}", "root": path})
@@ -82,23 +117,32 @@ def report_text(state):
         time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(state["now"])),
     ]
     states = dict(
-        error="异常", finished="完成", offline="离线", stale="日志滞后", waiting="待数据", live="最近更新"
+        error="异常",
+        finished="完成",
+        offline="离线",
+        stale="日志滞后",
+        waiting="待数据",
+        live="最近更新",
     )
     for host in state["hosts"]:
         text.append("\n" + host["name"] + (" · 连接异常" if host["online"] is False else ""))
         text.extend("• " + w for w in host["warnings"])
+        text.extend("• " + w for w in host["checks"])
         for r in state["runs"]:
             if r["host"] != host["name"]:
                 continue
             x = r["latest"]
-            gpu = ",".join(map(str, r["gpu"])) or "未映射"
+            allocation = r["allocation"]
+            planned = ",".join(map(str, allocation["expected"])) or "—"
+            observed = ",".join(map(str, allocation["observed"])) or "—"
             fps = f"{r['sps']:,.0f} 步/秒" if r["sps"] is not None else "吞吐未知"
             text.append(
-                f"GPU {gpu} · {r['name']} · {states[r['state']]} · 第 {x.get('iteration', '—')} 轮"
+                f"{r['name']} · {states[r['state']]} · 第 {x.get('iteration', '—')} 轮"
                 f" · 玩具 {x.get('toys', '—')} · {fps} · 图{r['graph']}"
             )
+            text.append(f"GPU 计划 {planned} · 实测 {observed} · {allocation['message']}")
             text.append(r["summary"])
-            text.extend("• " + w for w in r["alerts"])
+            text.extend("• " + w for w in r["alerts"] if w != allocation["message"])
     return "\n".join(text) + "\n"
 
 
@@ -128,7 +172,10 @@ def handler(get_view):
                 metric = parse_qs(url.query).get("metric", [""])[0][:160]
                 mime = "application/json"
                 data = json.dumps(
-                    get_view(metric), ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                    get_view(metric),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
                 ).encode()
             elif url.path == "/summary.txt":
                 mime, data = "text/plain", report_text(get_view("")).encode()
@@ -169,12 +216,15 @@ def main(argv=None):
         return view(sources, a, metric, a.demo)
 
     try:
-        if a.once:
+        if a.once or a.check:
             if not a.demo:
                 with concurrent.futures.ThreadPoolExecutor() as pool:
                     list(pool.map(lambda source: source.poll(), sources))
-            print(json.dumps(current(), ensure_ascii=False, allow_nan=False))
-            return int(any(s.public[0]["online"] is False for s in sources))
+            snapshot = current()
+            if a.check:
+                snapshot["checks"] = check_problems(snapshot, a.require_plan)
+            print(json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
+            return int(bool(snapshot.get("checks")) or any(not h["online"] for h in snapshot["hosts"]))
         with ThreadingHTTPServer(("127.0.0.1", a.port), handler(current)) as web:
             if not a.demo:
                 for source in sources:

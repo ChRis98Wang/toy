@@ -2,6 +2,7 @@
 
 import csv
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -89,9 +90,10 @@ def _discover(pattern, depth, limit, warnings, exclude=None):
                         repo = True
                     if e.name.startswith(".") or e.name in _SKIP:
                         continue
-                    if e.name in ("metrics.jsonl", "progress.json") or e.name.startswith(
-                        "events.out.tfevents."
-                    ):
+                    if e.name in (
+                        "metrics.jsonl",
+                        "progress.json",
+                    ) or e.name.startswith("events.out.tfevents."):
                         if not e.is_file(follow_symlinks=False):
                             continue
                         mtime = e.stat(follow_symlinks=False).st_mtime
@@ -253,14 +255,19 @@ def _out_dir(pid):
     if proc.stat().st_uid != os.getuid():
         return None
     args = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    paths = set()
     for i, arg in enumerate(args):
+        if arg == b"--":
+            break
         flag, sep, value = arg.partition(b"=")
         if flag in (b"--out", b"--log-dir"):
             if not sep and i + 1 < len(args):
                 value = args[i + 1]
-            if value:
-                return str((proc / "cwd" / os.fsdecode(value)).resolve(strict=True))
-    return None
+            if not value:
+                return None
+            paths.add(str((proc / "cwd" / os.fsdecode(value)).resolve(strict=True)))
+    # Competing flags can have different precedence across training programs.
+    return paths.pop() if len(paths) == 1 else None
 
 
 def _devices(runs, warnings):
@@ -270,10 +277,15 @@ def _devices(runs, warnings):
             if len(fields) != 7 or _number(fields[0]) is None:
                 continue
             index, uuid, name, util, used, total, temp = fields
-            by_uuid[uuid] = int(index)
+            device_id = None
+            if uuid.startswith("GPU-") and int(index) >= 0:
+                by_uuid[uuid] = int(index)
+                # The same card can be reached through different SSH aliases.
+                device_id = hashlib.blake2s(uuid.encode(), digest_size=12).hexdigest()
             gpus.append(
                 dict(
                     id=int(index),
+                    device_id=device_id,
                     name=name,
                     util=_number(util),
                     memory_used=_number(used),

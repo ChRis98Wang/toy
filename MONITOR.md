@@ -2,22 +2,24 @@
 
 在能登录训练服务器的 Linux 工作站上运行。网页和规则摘要均在本机运行。已有训练无需重启或切换分支。
 
+需要在多台机器部署时，把 [Agent 多卡配置指南](MONITOR_AGENT.md) 交给工作站上的 Agent。按本轮排卡单配置，示例卡号与路径只用于说明格式。
+
 ## 快速使用
 
-运行发布包时直接用 Python 打开 ZIP，无需解压。使用仓库源码时，在本分支根目录把命令中的 `python3 ToyMonitor.zip` 换成 `python3 -m toy_monitor`。监测端建议 Python 3.10 及以上，实测 Python 3.12。基础功能只用标准库和 OpenSSH。
+运行发布包时直接用 Python 打开 ZIP，无需解压。使用仓库源码时，在本分支根目录把命令中的 `python3 ToyMonitor_v2.zip` 换成 `python3 -m toy_monitor`。监测端建议 Python 3.10 及以上，实测 Python 3.12。基础功能只用标准库和 OpenSSH。
 
 ```bash
-python3 ToyMonitor.zip --demo
+python3 ToyMonitor_v2.zip --demo
 ```
 
-打开 <http://127.0.0.1:8765>。演示使用五个模拟任务，不连接训练机。按 Ctrl+C 退出。只看本机日志可用 `python3 ToyMonitor.zip --local ~/toy/runs`。
+打开 <http://127.0.0.1:8765>。演示使用五个模拟任务，不连接训练机。按 Ctrl+C 退出。只看本机日志可用 `python3 ToyMonitor_v2.zip --local ~/toy/runs`。
 
 ## 多机多卡
 
 下例中 `box-a` 和 `box-b` 是工作站的 SSH 别名，路径换成各机的任务输出根目录。先确认能非交互登录、主机密钥已验证且可运行 Python。远端读 Toy JSONL 只需系统 Python 3.8+。用单引号保留远端 `~` 和 `*`。
 
 ```bash
-python3 ToyMonitor.zip \
+python3 ToyMonitor_v2.zip \
   --ssh 'box-a:/data/toy-*/runs' \
   --ssh 'box-b:~/toy/runs' \
   --local ~/toy/runs
@@ -28,7 +30,23 @@ python3 ToyMonitor.zip \
 - 通过 NVIDIA 物理卡 UUID 和进程 PID 关联当前用户的训练进程，核对输出目录与进程工作目录。`cuda:0` 可能经过映射，不用它推断物理卡号。无 `nvidia-smi`、容器 PID 不同、未使用 `--out` 或 `--log-dir` 时，任务仍可显示。已结束任务可能没有卡号。
 - 每个来源有唯一名字，同一台机器的多个根目录优先用通配路径。符号链接会跳过，请填实际路径。共享存储中避免重复配置同一批任务，否则吞吐会重复统计。
 
-也可以复制 [monitor.example.json](monitor.example.json) 到仓库外，用 `python3 ToyMonitor.zip --config ~/toy-monitor.json` 启动。`host` 省略时读本机，`python` 可选远程虚拟环境的绝对解释器路径，`port` 是可选 SSH 端口。`gpu_map` 用完整目录路径或目录名的 shell 匹配规则指定物理卡，自动检测到的进程优先。`gpu: false` 关闭设备查询。请勿在配置文件里写密码、私钥或令牌。
+将 [配置示例](monitor.example.json) 中的卡号、路径和别名替换成真实值。可以复制 [monitor.example.json](monitor.example.json) 到仓库外，用 `python3 ToyMonitor_v2.zip --config ~/toy-monitor.json` 启动。`host` 省略时读本机，`python` 可选远程虚拟环境的绝对解释器路径，`port` 是可选 SSH 端口。`gpu_map` 用完整目录路径或目录名的 shell 匹配规则指定物理卡，自动检测到的进程优先。`gpu: false` 关闭设备查询。请勿在配置文件里写密码、私钥或令牌。
+
+## 卡号核验
+
+`task_names` 的键使用 `--once` 输出的完整目录，值为页面上显示的任务名称。显示名称不参与 GPU 匹配。`gpu_map` 表示独立的部署计划，每个键对应一个活跃目录。值可以是单个卡号或同一任务的卡号数组。推荐使用精确路径，含通配字符的路径先用 Python `glob.escape` 转义。
+
+```bash
+python3 ToyMonitor_v2.zip --config ~/toy-monitor.json --once
+python3 ToyMonitor_v2.zip --config ~/toy-monitor.json --check
+python3 ToyMonitor_v2.zip --config ~/toy-monitor.json --check --require-plan
+```
+
+- `--check` 只读采集一次，输出 JSON 和 `checks`。未发现活跃任务的来源、错卡、映射歧义、指定目录缺失或无进程证据会返回 1。无独立计划但有进程时允许通过。命令行和配置错误返回 2。
+- `--check --require-plan` 还要求所有受监测活跃任务都有匹配的计划，互不共用 GPU。通过返回 0。用 GPU UUID 摘要识别同一张卡的不同 SSH 别名。只能核对监测范围内的任务，不能保证整张卡没有其他程序。无法比较容器和宿主机编号时请在宿主机再次核验。
+- `runs[].allocation.expected` 是计划卡号，`observed` 是从进程取到的卡号，`sharing` 在任务层列出同卡任务。旧字段 `gpu` 可能回退到计划值，不可作实测依据。`verified` 只表示卡号一致，日志是否推进要比较两次快照的轮次。`--demo` 和 `--tb-dir` 不能与 `--check` 同用。
+
+在“卡片”看轮次、到达率、整卡显存和吞吐，在“列表”看存档和阶段，切换到“卡号核验”可核对 PID、实测卡和目录。状态筛选中的“卡号待核验”包含没有计划的活跃任务。点击卡片标题可查看训练诊断，勾选“对比”即可叠加对应曲线。
 
 ## TensorBoard 与当前训练的关系
 
@@ -40,7 +58,7 @@ python3 ToyMonitor.zip \
 
 ```bash
 python3 -m pip install 'tensorboard>=2.16,<3'
-python3 ToyMonitor.zip --ssh 'box-a:/data/toy-*/runs' --tb-dir ~/.cache/toy-events
+python3 ToyMonitor_v2.zip --ssh 'box-a:/data/toy-*/runs' --tb-dir ~/.cache/toy-events
 tensorboard --logdir ~/.cache/toy-events --host 127.0.0.1 --port 6006
 ```
 
@@ -64,8 +82,8 @@ tensorboard --logdir ~/.cache/toy-events --host 127.0.0.1 --port 6006
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_monitor*.py'
-python3 -m toy_monitor.pack dist/ToyMonitor.zip
-python3 dist/ToyMonitor.zip --demo --once
+python3 -m toy_monitor.pack dist/ToyMonitor_v2.zip
+python3 dist/ToyMonitor_v2.zip --demo --once
 ```
 
 安装 TensorBoard 后可运行完整事件读写测试。测试使用临时目录和合成数据，不加载仿真或启动训练。
