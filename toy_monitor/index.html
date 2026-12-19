@@ -11,10 +11,10 @@
   </head>
   <body>
     <header>
-      <div class="wrap bar">
+      <div class="wrap top">
         <div class="brand">
-          <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
-            <rect width="34" height="34" rx="10" fill="#2655df" />
+          <svg width="32" height="32" viewBox="0 0 34 34" aria-hidden="true">
+            <rect width="34" height="34" rx="9" fill="#2655df" />
             <path
               stroke="white"
               stroke-width="2.8"
@@ -22,142 +22,196 @@
               stroke-linejoin="round"
               stroke-linecap="round"
               d="M6 18h5l4-9 5 16 4-10h4"
-            /></svg
-          >TOY <span>/</span> <b>训练监测</b>
+            />
+          </svg>
+          TOY <span>训练监测</span>
         </div>
+        <nav id="scopes" aria-label="实验范围">
+          <button data-scope="active" aria-pressed="true">正在训练 <span id="activeCount">—</span></button>
+          <button data-scope="history" aria-pressed="false">历史实验 <span id="historyCount">—</span></button>
+        </nav>
         <div class="actions">
-          <span id="connection" role="status">正在连接</span><button id="pause">暂停刷新</button
-          ><button id="reload" aria-label="更新页面" title="读取最近一次采集结果">
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-            >
-              <path d="M4 11a8 8 0 1 1 2 7M4 4v7h7" />
-            </svg></button
-          ><a class="btn" href="/summary.txt" download="Toy-summary.txt" id="download"
-            >导出简报 <span>↓</span></a
-          >
+          <span id="demo" hidden>模拟数据</span>
+          <span id="connection" role="status">正在连接</span>
+          <button id="pause">暂停刷新</button>
+          <button id="reload" aria-label="立即刷新" title="读取最新采集结果">
+            <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2 7M4 4v7h7" /></svg>
+          </button>
+          <button class="btn" id="exportFeedback" disabled>
+            <svg viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5" /></svg>导出进度和效果
+          </button>
         </div>
       </div>
     </header>
     <main class="wrap">
-      <div class="head">
-        <div>
-          <h1>多卡训练总览 <span id="demo" hidden>模拟数据</span></h1>
-          <p id="stamp">只读模式 · 等待采集</p>
-        </div>
-        <div class="filters">
-          <select id="machine" aria-label="选择服务器">
-            <option value="">全部服务器</option>
-          </select>
-          <select id="status" aria-label="状态筛选">
-            <option value="">全部状态</option>
-            <option value="live">最近更新</option>
-            <option value="attention">需关注</option>
-            <option value="binding">卡号待核验</option>
-            <option value="finished">已完成</option>
-          </select>
-          <input type="search" placeholder="查任务、GPU 或 PID" id="search" aria-label="查任务、GPU 或 PID" />
-        </div>
-      </div>
       <div id="problems" role="alert"></div>
-      <section class="kpis" id="totals" aria-label="监测概况"></section>
-      <section id="taskarea" aria-label="训练任务">
-        <div class="bar cap toolbar">
-          <h2>训练任务 <span id="count">0</span></h2>
-          <div id="mode" role="group" aria-label="任务视图">
-            <button data-view="deck" aria-pressed="true">
-              <svg viewBox="0 0 16 16">
-                <path d="M2 2h4.5v4.5H2zm7.5 0H14v4.5H9.5zM2 9.5h4.5V14H2zm7.5 0H14V14H9.5z" /></svg
-              >卡片
-            </button>
-            <button data-view="list" aria-pressed="false">
-              <svg viewBox="0 0 16 16"><path d="M2 3h12M2 8h12M2 13h12" /></svg>列表
-            </button>
-            <button data-view="verify" aria-pressed="false">
-              <svg viewBox="0 0 16 16"><path d="M2 3L8 1l6 2v5q0 4-6 7-6-3-6-7zM5 8l2 2 4-4" /></svg>卡号核验
-              <b id="unverified" hidden></b>
+      <div class="work">
+        <aside>
+          <div class="bar lefthead">
+            <h1 id="runTitle">训练任务</h1>
+            <button id="addHistory" disabled>＋ 历史对比</button
+            ><button id="filterBtn" aria-expanded="false" aria-controls="filters">
+              <svg viewBox="0 0 24 24"><path d="M3 6h4m4 0h10M3 18h10m4 0h4M7 3h4v6H7zM13 15h4v6h-4z" /></svg
+              >筛选
             </button>
           </div>
-        </div>
-        <div id="deck"></div>
-        <div id="verify" class="panel" hidden></div>
-        <div id="list" class="panel" hidden>
-          <div class="tablewrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>
-                    <input type="checkbox" id="selectAll" title="全选可见任务" aria-label="全选可见任务" />
-                  </th>
-                  <th>服务器 / 卡号</th>
-                  <th>任务 / 日志</th>
-                  <th>状态 / 更新</th>
-                  <th>轮次 / 已保存</th>
-                  <th>阶段 / CUDA 图</th>
-                  <th>课程 / 到达率</th>
-                  <th>吞吐 / 轮耗时</th>
-                  <th>整卡负载 / 显存</th>
-                  <th id="trend">走势</th>
-                </tr>
-              </thead>
-              <tbody id="runs"></tbody>
-            </table>
+          <div id="filters" hidden>
+            <select id="machine" aria-label="选择服务器">
+              <option value="">全部服务器</option>
+            </select>
+            <select id="status" aria-label="状态筛选">
+              <option value="">全部状态</option>
+              <option value="observed">仅进程实测</option>
+              <option value="attention">需关注</option>
+              <option value="binding">卡号待核验</option>
+              <option value="finished">已完成</option>
+            </select>
+            <input
+              type="search"
+              placeholder="查任务、GPU 或 PID"
+              id="search"
+              aria-label="查任务、GPU 或 PID"
+            />
+            <button id="reset">重置</button>
           </div>
-        </div>
-        <div id="empty">等待首批数据…</div>
-        <details id="devices">
-          <summary>全部设备与整卡负载</summary>
-          <div id="hosts"></div>
-        </details>
-      </section>
-      <div class="grid">
-        <section class="panel chart">
-          <div class="bar cap">
-            <h2>多任务对比</h2>
-            <div class="filters">
-              <select id="metric" aria-label="选择训练指标"></select>
-              <select id="range" aria-label="对比范围">
-                <option value="100">近 100 轮</option>
-                <option value="0" selected>全部缓存</option>
-                <option value="25">近 25 轮</option>
-              </select>
+          <div class="bar guide">
+            <span>点任务单看，勾选对比</span><button id="compareAll">全选</button
+            ><button id="clear">清空</button>
+          </div>
+          <div id="deck"></div>
+          <div id="empty">等待首批数据…</div>
+          <div class="bar sidefoot">
+            <button data-panel="list">任务列表</button
+            ><button data-panel="verify">卡号核验 <b id="unverified" hidden></b></button
+            ><button data-panel="devices">全部设备</button>
+          </div>
+        </aside>
+        <section id="focus" aria-label="选中任务">
+          <div id="hero"></div>
+          <div class="bar chartbar">
+            <h2>关键曲线 <small id="chipsCount"></small></h2>
+            <div class="seg" id="layout" aria-label="曲线布局" hidden>
+              <button data-layout="split" aria-pressed="true">分图</button
+              ><button data-layout="overlay" aria-pressed="false">叠加</button>
             </div>
+            <select id="metric" aria-label="额外指标">
+              <option value="">＋ 更多指标</option>
+            </select>
+            <select id="align" aria-label="曲线对齐" hidden>
+              <option value="last">末轮对齐</option>
+              <option value="step">实际轮次</option>
+            </select>
+            <select id="range" aria-label="对比范围">
+              <option value="50">近 50 轮</option>
+              <option value="150" selected>近 150 轮</option>
+              <option value="500">近 500 轮</option>
+              <option value="0">全部缓存</option>
+            </select>
           </div>
-          <div class="cap shortcuts">
-            <div id="quick" role="group" aria-label="常用指标"></div>
-            <button id="compareAll">全选对比</button>
-          </div>
-          <div id="legend"></div>
-          <div id="plot"></div>
-          <div class="bar foot">
-            <span id="units"></span><label><input type="checkbox" id="align" checked /> 按末轮对齐</label>
-          </div>
-        </section>
-        <section class="panel insight">
-          <div class="bar cap">
-            <h2>训练诊断</h2>
-            <select id="choose" aria-label="选择任务"></select>
-          </div>
-          <div id="detail"></div>
+          <div id="charts"></div>
+          <section id="inspector" class="panel">
+            <div class="bar cap">
+              <h2>训练诊断</h2>
+              <select id="choose" aria-label="选择诊断任务"></select>
+            </div>
+            <div id="detail"></div>
+          </section>
+          <details class="panel rownotes" id="brief">
+            <summary>选中实验简报</summary>
+            <div id="notes"></div>
+            <a id="download" href="/summary.txt?scope=active" download="Toy-summary.txt"
+              >下载全部在训任务简报</a
+            >
+          </details>
         </section>
       </div>
-      <section class="panel rownotes">
-        <div class="bar cap">
-          <h2>各任务简报</h2>
-          <span>按当前筛选范围逐项生成</span>
-        </div>
-        <div id="notes"></div>
-      </section>
       <footer>
-        <b>Toy Monitor</b
-        ><span>吞吐和轮耗时取同阶段近 25 轮中位数。到达率仅显示当前窗口，空值保留。显存为物理卡总占用。</span>
+        <span id="stamp"></span
+        ><span>整卡显存与利用率包含同卡其他进程。到达率按课程分图，空缺表示无有效样本。</span>
       </footer>
     </main>
+    <dialog id="pop">
+      <div class="bar cap">
+        <h2 id="panelTitle">详情</h2>
+        <button id="dismiss" aria-label="关闭">×</button>
+      </div>
+      <div id="zoom" hidden></div>
+      <div id="verify" hidden></div>
+      <div id="devices" hidden><div id="hosts"></div></div>
+      <div id="list" hidden>
+        <div class="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                <th>
+                  <input type="checkbox" id="selectAll" title="全选可见任务" aria-label="全选可见任务" />
+                </th>
+                <th>服务器 / 卡号</th>
+                <th>任务 / 日志</th>
+                <th>状态 / 更新</th>
+                <th>轮次 / 已保存</th>
+                <th>阶段 / CUDA 图</th>
+                <th>课程 / 到达率</th>
+                <th>吞吐 / 轮耗时</th>
+                <th>整卡负载 / 显存</th>
+                <th>奖励走势</th>
+              </tr>
+            </thead>
+            <tbody id="runs"></tbody>
+          </table>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="historyPicker" aria-labelledby="historyTitle">
+      <div class="bar cap">
+        <h2 id="historyTitle">加入历史对比</h2>
+        <button data-close aria-label="关闭">×</button>
+      </div>
+      <div class="pickerTools">
+        <input
+          type="search"
+          id="historySearch"
+          placeholder="搜索任务名、服务器或目录"
+          aria-label="查找历史实验"
+        />
+      </div>
+      <div id="historyChoices"></div>
+      <div class="bar dialogActions">
+        <small role="status" id="pickStatus"></small><button id="removeHistory">清除历史选择</button
+        ><button id="applyHistory" class="btn" disabled>加入对比</button>
+      </div>
+    </dialog>
+    <dialog id="feedbackDialog" aria-labelledby="feedbackTitle">
+      <div class="bar cap">
+        <h2 id="feedbackTitle">训练进度和效果</h2>
+        <button data-close aria-label="关闭">×</button>
+      </div>
+      <div class="reportBody">
+        <div class="targetControls">
+          <label>导出任务<select id="reportRun"></select></label>
+          <div id="stepControls">
+            <label for="reportStep">训练轮次</label>
+            <div class="stepper">
+              <button id="prevStep" aria-label="上一条记录">‹</button
+              ><input type="number" inputmode="numeric" id="reportStep" step="1" min="0" /><button
+                id="nextStep"
+                aria-label="下一条记录"
+              >
+                ›</button
+              ><button id="lastStep">最新</button>
+            </div>
+          </div>
+        </div>
+        <p id="feedbackHint"></p>
+        <div id="scoreboard"></div>
+        <div class="bar transcript"><strong>反馈文本</strong><small>复制后可用于分析奖励</small></div>
+        <textarea id="feedbackText" readonly spellcheck="false" aria-label="训练反馈文本"></textarea>
+      </div>
+      <div class="bar dialogActions">
+        <small id="feedbackStatus" role="status"></small> <button id="saveReport">下载 TXT</button
+        ><button id="copyReport" class="btn">复制文本</button>
+      </div>
+    </dialog>
     <script src="/app.js"></script>
   </body>
 </html>

@@ -20,6 +20,9 @@
   }
   const metrics = {
     reward: '仿真奖励',
+    success_rate: '成功率',
+    mean_episode_length: '平均回合长度',
+    entropy: '策略熵',
     steps_per_s: '仿真步 / 秒',
     elapsed_s: '秒 / 轮',
     toys: '玩具数',
@@ -52,15 +55,156 @@
     torch_peak_allocated_mib: '峰值分配 / MiB',
   }
   const colors = ['#295ae1', '#009881', '#da6b1c', '#8252cb', '#c24076', '#457987', '#607500', '#766657']
-  const selection = new Set(),
-    colorMap = new Map()
+  const demoData = window.toyPreview
+  const colorMap = new Map()
   let data,
     visible = [],
+    selected = [],
     chosen = '',
-    paused = false,
+    scope = 'active',
     timer,
-    serial = 0
-  const demoData = window.toyPreview
+    serial = 0,
+    paused = false,
+    layout = 'split',
+    expanded = '',
+    custom = ''
+  // Keep an explicit inclusion list so new runs never join an ongoing comparison.
+  let pinned = new Set()
+  const prefs = { active: null, history: null }
+  const prefKey = (s) => 'toy-monitor.v3.' + (demoData ? 'preview.' : data?.demo ? 'demo.' : 'real.') + s
+  function restore() {
+    try {
+      const ids = JSON.parse(localStorage.getItem(prefKey(scope)))
+      if (Array.isArray(ids) && ids.every((id) => typeof id === 'string')) return new Set(ids)
+    } catch {}
+    return null
+  }
+  function pick(ids) {
+    prefs[scope] = new Set(ids)
+    if (scope === 'active') for (const id of pinned) if (!prefs.active.has(id)) pinned.delete(id)
+    try {
+      localStorage.setItem(
+        prefKey(scope),
+        JSON.stringify([...prefs[scope]].filter((id) => scope === 'history' || !pinned.has(id))),
+      )
+    } catch {}
+    render()
+  }
+  function solo(id) {
+    chosen = id
+    layout = 'split'
+    pick([id])
+    if (matchMedia('(max-width: 760px)').matches) $('focus').scrollIntoView({ block: 'start' })
+  }
+  function toggle(id, on) {
+    const ids = new Set(selected.map((r) => r.id))
+    if (on) ids.add(id)
+    else ids.delete(id)
+    pick(ids)
+  }
+  function hasProcess(r) {
+    return Boolean(r.pids.length && r.allocation.observed.length)
+  }
+  const metricTitle = (m) => (Object.hasOwn(metrics, m) ? metrics[m] : m)
+  const curve = (r, k) => (Object.hasOwn(r.curves, k) ? r.curves[k] : [])
+  const isRate = (k) => /_rate$|_share$|gait_agreement$/.test(k)
+  function value(k, y) {
+    if (!num(y)) return '—'
+    if (isRate(k)) return pct(y)
+    if (Math.abs(y) < 0.001 && y !== 0) return y.toExponential(2)
+    return fmt(y, k === 'steps_per_s' || k === 'toys' ? 0 : Math.abs(y) > 10 ? 2 : 3)
+  }
+  const liveLabel = (r) => (r.state === 'live' ? (hasProcess(r) ? '进程在线' : '日志更新') : labels[r.state])
+  const updated = (r) => age(r.updated ? Math.max(0, data.now - r.updated) : null)
+  function caution(r) {
+    if (r.state !== 'live') return liveLabel(r)
+    if (r.sharing.length) return '共卡'
+    if (['mismatch', 'ambiguous'].includes(grade(r))) return statusNames[grade(r)]
+    if (r.graph === '已回退') return '图回退'
+    if (r.alerts.length) return '需关注'
+    if (!hasProcess(r)) return '仅日志'
+    return ''
+  }
+  function rateInfo(r) {
+    const x = r.latest,
+      strict = r.course === '严格'
+    const n = strict ? x.strict_episodes : x.block_episodes
+    const reach = strict ? x.strict_success_rate : x.block_goal_rate
+    return [strict ? '严格到达' : '到达率', n === 0 ? '待样本' : pct(reach)]
+  }
+  function card(r) {
+    const checked = selected.includes(r),
+      x = r.latest,
+      warn = caution(r),
+      g = device(r)
+    const [label, rate] = rateInfo(r)
+    const status = !r.active
+      ? `<span class="archive">历史</span>`
+      : warn
+        ? `<span class="flag">${esc(warn)}</span>`
+        : ''
+    return `<article class="job ${checked ? 'current' : ''}" style="--accent:${col(r)}" data-id="${r.id}">
+      <button class="only" data-solo="${r.id}" title="只看 ${esc(title(r))} · ${esc(r.path)}" aria-label="只看 ${esc(title(r))}" aria-pressed="${checked && selected.length === 1}">
+        <span class="rack"><i class="light ${r.state}" title="${liveLabel(r)}"></i>${esc(r.host)} <b>${gpu(r)}</b>${status}</span>
+        <strong class="jobname">${esc(r.name)}</strong>
+        <span class="jobstats"><span><b>${fmt(x.iteration)}</b> 轮</span><span>${r.course === '—' ? '奖励' : label} <b>${r.course === '—' ? fmt(x.reward, 2) : rate}</b></span></span>
+        <span class="smallstats"><span>${num(x.toys) ? fmt(x.toys) + ' 玩具' : esc(r.input)}</span><span>${unit(r.sps, ' 步/s', 0)}</span><span>${num(g?.util) ? 'GPU ' + fmt(g.util) + '%' : updated(r)}</span></span>
+      </button>
+      <button class="oneReport" data-report="${r.id}" aria-label="导出 ${esc(title(r))}" title="查看并导出此任务的进度和效果">导出</button>
+      <label class="compare" title="加入或移出曲线对比"><input type="checkbox" aria-label="对比 ${esc(title(r))}" ${checked ? 'checked' : ''}></label>
+    </article>`
+  }
+  function hero() {
+    const h = $('hero')
+    if (!selected.length) {
+      h.innerHTML = `<div class="nochart"><strong>${visible.length ? '选择要看的实验' : data.runs.length ? '没有匹配项' : scope === 'active' ? '当前没有在训任务' : '没有匹配的历史实验'}</strong><p>${visible.length ? '点任务查看关键曲线，或勾选几个实验进行对比。' : data.runs.length ? '请调整筛选条件。' : scope === 'active' ? '等待新日志或 GPU 进程。已结束和停更的实验可在历史页查看。' : '此范围暂无数据。'}</p></div>`
+      return
+    }
+    if (selected.length > 1) {
+      h.innerHTML = `<div class="bar"><h2>对比 ${selected.length} 个实验</h2><span class="heroKicker">${layout === 'split' ? '同一指标共用刻度' : '按实验颜色叠加'}</span></div>
+      <div class="chips">${selected.map((r) => `<span class="pick"><button title="只看 ${esc(title(r))}" data-solo="${r.id}">${key(r)}${r.active ? '' : '历史 · '}${esc(r.name)}<small>${esc(r.host)} / ${gpu(r)}</small></button><button data-drop="${r.id}" aria-label="移除 ${esc(title(r))}">×</button></span>`).join('')}</div>`
+      return
+    }
+    const r = selected[0],
+      x = r.latest,
+      g = device(r)
+    const meta = [
+      r.active ? '' : '历史实验',
+      r.host,
+      gpu(r),
+      g?.name,
+      r.pids.length ? 'PID ' + r.pids.join(' / ') : null,
+    ].filter(Boolean)
+    const cells = [
+      ['当前轮次', fmt(x.iteration), '已保存 ' + fmt(r.saved)],
+      [
+        r.course === '—' ? '策略更新' : r.course + '课程',
+        r.course === '—' ? fmt(x.policy_iteration) : unit(x.toys, ' 玩具', 0),
+        r.phase,
+      ],
+      ['单轮耗时', unit(r.seconds, ' s', 2), 'CUDA 图 · ' + r.graph],
+      ...(scope === 'active' && g
+        ? [
+            ['GPU 利用率', unit(g.util, '%'), unit(g.temperature, ' °C') + ' · 整卡'],
+            [
+              '显存占用',
+              num(g.memory_used) ? unit(g.memory_used / 1024, ' GiB') : '—',
+              num(g.memory_total) ? '共 ' + unit(g.memory_total / 1024, ' GiB') : '—',
+            ],
+          ]
+        : [
+            ['训练吞吐', fmt(r.sps), '仿真步 / 秒'],
+            ['日志更新', updated(r), r.input],
+          ]),
+    ]
+    const warning =
+      r.alerts[0] || (r.state === 'live' && !hasProcess(r) ? '仅检测到近期日志，尚未核实进程。' : '')
+    h.innerHTML = `<div class="bar">
+      <div class="jobintro"><h2 title="${esc(r.path)}">${esc(r.name)}</h2><span>${esc(meta.join('  ·  '))}</span></div>
+      <button id="diagnose">训练诊断 ↘</button>
+      </div><div class="heroStats">${cells.map(([k, v, s]) => `<div><small>${esc(k)}</small><strong>${esc(v)}</strong><span>${esc(s)}</span></div>`).join('')}</div>
+      <div class="heroBottom"><span class="runstate"><i class="light ${r.state}"></i>${liveLabel(r)}</span><span class="${warning ? 'caution' : ''}">${esc(warning || r.summary)}</span><time>${updated(r)}</time></div>`
+  }
   const col = (r) => colorMap.get(r.id),
     attention = (r) =>
       ['stale', 'error', 'offline'].includes(r.state) ||
@@ -81,7 +225,7 @@
   const ids = (a) => (a.length ? 'GPU ' + a.join(' + ') : '—')
   const gpu = (r) =>
     r.allocation.observed.length
-      ? (r.state === 'live' ? '' : '上次 ') + ids(r.allocation.observed)
+      ? (r.active ? '' : '上次 ') + ids(r.allocation.observed)
       : r.allocation.expected.length
         ? '计划 ' + ids(r.allocation.expected)
         : '未识别'
@@ -91,63 +235,7 @@
   function device(r) {
     const obs = r.allocation.observed,
       h = data.hosts.find((x) => x.name === r.host)
-    return r.state === 'live' && h?.online && obs.length === 1 ? h.gpus.find((g) => g.id === obs[0]) : null
-  }
-  function reading(label, value, share) {
-    return `<span class="readout">${label} <b>${value}</b><span class="loadbar"><i style="width:${num(share) ? Math.max(0, Math.min(100, share)) : 0}%"></i></span></span>`
-  }
-  function card(r) {
-    const a = r.allocation,
-      x = r.latest,
-      g = device(r),
-      strict = r.course === '严格'
-    const n = strict ? x.strict_episodes : x.block_episodes
-    const reach = n === 0 ? '待回合' : pct(strict ? x.strict_success_rate : x.block_goal_rate)
-    const clean =
-      !strict && n > 0 && num(x.block_clean_goal_rate) ? ' · 无碰 ' + pct(x.block_clean_goal_rate) : ''
-    const mem = num(g?.memory_used)
-      ? fmt(g.memory_used / 1024, 1) +
-        (num(g.memory_total) ? ' / ' + fmt(g.memory_total / 1024, 1) : '') +
-        ' GiB'
-      : '—'
-    const line1 = r.sharing.length
-      ? '同卡存在其他监测任务'
-      : a.status === 'mismatch'
-        ? '计划 ' + ids(a.expected) + ' · 实测 ' + ids(a.observed)
-        : a.status === 'ambiguous'
-          ? '请检查重叠的目录规则'
-          : a.status === 'manual'
-            ? '尚无进程证据'
-            : a.status === 'unknown'
-              ? '尚未匹配到物理卡'
-              : r.graph === '已回退'
-                ? 'CUDA 图已回退'
-                : (num(g?.temperature) ? fmt(g.temperature) + '°C · ' : '') +
-                  (a.observed.length > 1 ? '多卡任务' : r.graph === '连续回放' ? 'CUDA 图回放' : r.phase)
-    const trouble =
-      r.state === 'live' &&
-      (r.sharing.length ||
-        ['mismatch', 'ambiguous', 'manual', 'unknown'].includes(a.status) ||
-        r.graph === '已回退')
-    const metric = metrics[data.metric] || data.metric
-    const raw = r.series.at(-1)?.[1]
-    const metricVal = /_rate$|_share$|gait_agreement$/.test(data.metric)
-      ? pct(raw)
-      : fmt(raw, data.metric === 'steps_per_s' ? 0 : 3)
-    return `<article class="job${r.id === chosen ? ' current' : ''}" style="--accent:${col(r)}" data-id="${r.id}">
-      <div class="rack"><span title="${esc(r.host)}">${esc(r.host)}</span> <b>${gpu(r)}</b>${chip(r)}</div>
-      <button class="jobtitle" title="${esc(r.path)}" data-open="${r.id}">${key(r)}<span>${esc(r.name)}</span><span aria-hidden="true">↗</span></button>
-      <div class="measure"><span><strong>${fmt(x.iteration)}</strong> 轮<small>${fmt(r.sps)} 步/秒</small></span>
-        <span class="trace" title="${esc(metric)} · ${metricVal}">${spark(r)}<small>${esc(metric)} ${metricVal}</small></span>
-      </div>
-      <div class="course"><span>${r.course === '—' ? esc(r.input) : esc(r.course) + ' · ' + fmt(x.toys) + ' 玩具'}</span><b>${r.course === '—' ? esc(r.phase) : '到达 ' + reach + clean}</b></div>
-      <div class="hardware" title="${esc(g?.name || '暂无单卡实测值')} · 整卡占用">
-      ${reading('GPU', unit(g?.util, '%'), g?.util)}
-      ${reading('显存', mem, num(g?.memory_used) && g.memory_total > 0 ? (100 * g.memory_used) / g.memory_total : null)}
-      </div>
-      <div class="checkrow"><span class="${trouble ? 'bad' : ''}" title="${esc(a.message)}">${esc(r.state === 'live' ? line1 : labels[r.state] + ' · ' + age(r.updated ? Math.max(0, data.now - r.updated) : null))}</span>
-      <label><input type="checkbox" aria-label="对比 ${esc(title(r))}" ${!selection.has(r.id) ? 'checked' : ''}> 对比</label></div>
-    </article>`
+    return r.active && h?.online && obs.length === 1 ? h.gpus.find((g) => g.id === obs[0]) : null
   }
   function verification(r) {
     const a = r.allocation,
@@ -160,25 +248,6 @@
       <span>${chip(r)}<small>${latest ? esc([a.message, ...r.sharing.map((w) => '与 ' + w)].join(' · ')) : '当前无法核验，请查看任务状态。'}</small></span>
       <code>${esc(r.path)}</code>
     </div>`
-  }
-  function tiles() {
-    const pending = visible.filter(unresolved).length
-    $('unverified').hidden = !pending
-    $('unverified').textContent = pending
-    $('deck').innerHTML = visible.map(card).join('')
-    $('verify').innerHTML = visible.length
-      ? `<div class="proofnote">卡号按服务器区分。匹配进程 PID 和输出目录后，才会将实际卡号与计划比较。<b>${visible.filter((r) => grade(r) === 'verified').length} 个任务已核验</b></div>` +
-        visible.map(verification).join('')
-      : ''
-    const quick = ['reward', 'steps_per_s', 'toys', 'wm_loss'].filter((k) => data.metrics.includes(k))
-    $('quick').innerHTML = quick
-      .map(
-        (k) =>
-          `<button data-metric="${k}" aria-pressed="${data.metric === k}">${esc({ reward: '奖励', steps_per_s: '吞吐', toys: '课程', wm_loss: 'WM 损失' }[k])}</button>`,
-      )
-      .join('')
-    $('compareAll').textContent = visible.some((r) => selection.has(r.id)) ? '全选对比' : '取消全选'
-    $('compareAll').disabled = !visible.length
   }
   const title = (r) => r.host + ' · ' + gpu(r) + ' · ' + r.name
   const time = (v) => (v ? new Date(v * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—')
@@ -205,28 +274,7 @@
     return '<i class="runkey" style="background:' + col(r) + '"></i>'
   }
   function badge(r) {
-    return '<span class="badge ' + r.state + '"><i class="dot"></i>' + labels[r.state] + '</span>'
-  }
-  const statIcon = [
-    'M4 6h16v6H4zM4 15h16v6H4zM7 9h1m-1 9h1',
-    'M5 5h14v14H5zM9 9h6v6H9zM9 5V2m6 3V2M9 22v-3m6 3v-3M5 9H2m3 6H2m20-6h-3m3 6h-3',
-    'M2 13h5l3-9 4 16 3-9 2 2h3',
-    'M12 3 2 20h20zM12 9v5m0 2v1',
-  ]
-  function kpi(i, label, value, hint, bad = false) {
-    return (
-      '<div><svg viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.75" stroke-linejoin="round"><path d="' +
-      statIcon[i] +
-      '"/></svg><b>' +
-      label +
-      '</b><strong class="' +
-      (bad ? 'bad' : '') +
-      '">' +
-      value +
-      '</strong><small>' +
-      hint +
-      '</small></div>'
-    )
+    return '<span class="badge ' + r.state + '"><i class="dot"></i>' + liveLabel(r) + '</span>'
   }
   function hosts() {
     const issues = [],
@@ -258,57 +306,25 @@
           '</div>',
       )
     }
-    $('problems').innerHTML = issues.map((t) => '<div>' + t + '</div>').join('')
+    const open = $('problems').querySelector('details[open]') ? ' open' : ''
+    const offline = data.hosts
+      .filter((h) => h.online === false)
+      .map((h) => esc(h.name))
+      .join('、')
+    $('problems').innerHTML = issues.length
+      ? '<details' +
+        open +
+        '><summary>' +
+        (offline ? offline + ' 离线 · ' : '') +
+        '采集与卡号提示 · ' +
+        issues.length +
+        ' 项，展开查看</summary>' +
+        issues.map((v) => '<div>' + v + '</div>').join('') +
+        '</details>'
+      : ''
     $('hosts').innerHTML = devices.join('')
   }
   function table() {
-    const active = visible.filter((r) => r.state === 'live'),
-      speeds = active.filter((r) => num(r.sps))
-    const cards = new Set(
-      active.flatMap((r) =>
-        r.allocation.observed.map(
-          (g) =>
-            data.hosts.find((h) => h.name === r.host)?.gpus.find((x) => x.id === g)?.device_id ||
-            r.machine_id + '\0' + g,
-        ),
-      ),
-    )
-    const alarms = visible.filter(attention).length
-    const h = data.hosts.filter((h) => !$('machine').value || h.name === $('machine').value)
-    const offline = h.filter((v) => v.online === false).length
-    $('totals').innerHTML =
-      kpi(
-        0,
-        '近期更新任务',
-        active.length + ' <i>/ ' + visible.length + '</i>',
-        data.demo
-          ? '模拟 ' + h.length + ' 台机器'
-          : h.filter((x) => x.online).length + ' / ' + h.length + ' 个来源连接正常',
-      ) +
-      kpi(
-        1,
-        '实测物理卡',
-        cards.size + ' <i>张</i>',
-        '计划相符 ' +
-          active.filter((r) => grade(r) === 'verified').length +
-          ' / ' +
-          active.length +
-          ' 个任务',
-      ) +
-      kpi(
-        2,
-        '总吞吐 · 步/秒',
-        speeds.length ? fmt(speeds.reduce((s, r) => s + r.sps, 0)) : '—',
-        '汇总 ' + speeds.length + ' 个近期任务的中位数',
-      ) +
-      kpi(
-        3,
-        '需关注任务',
-        alarms + ' <i>个</i>',
-        offline ? '另有 ' + offline + ' 个来源离线' : '含卡号冲突、图回退和日志滞后',
-        alarms > 0 || offline > 0,
-      )
-    $('count').textContent = visible.length
     $('runs').innerHTML = visible
       .map((r) => {
         const x = r.latest,
@@ -337,7 +353,7 @@
           '<td><input type="checkbox" aria-label="对比 ' +
           esc(title(r)) +
           '" ' +
-          (!selection.has(r.id) ? 'checked' : '') +
+          (selected.includes(r) ? 'checked' : '') +
           '></td>' +
           '<td><b>' +
           esc(r.host) +
@@ -397,13 +413,9 @@
         )
       })
       .join('')
-    $('selectAll').indeterminate =
-      visible.some((r) => selection.has(r.id)) && visible.some((r) => !selection.has(r.id))
-    $('selectAll').checked = visible.length > 0 && visible.every((r) => !selection.has(r.id))
-    $('empty').hidden = visible.length > 0
-    $('empty').textContent = data.runs.length
-      ? '没有匹配的任务，请调整筛选条件。'
-      : '没有读到任务。请检查训练根目录，或确认 metrics.jsonl 和 events.out.tfevents.* 文件已生成。'
+
+    $('selectAll').indeterminate = selected.length > 0 && selected.length < visible.length
+    $('selectAll').checked = visible.length > 0 && selected.length === visible.length
   }
   function line(points, X, Y, color, mini = false) {
     let d = '',
@@ -438,13 +450,13 @@
     )
   }
   function spark(r) {
-    const a = r.series.slice(-64),
+    const a = curve(r, 'reward').slice(-64),
       v = a.map((p) => p[1]).filter(num)
     if (!v.length) return '—'
     const min = Math.min(...v),
       max = Math.max(...v)
     return (
-      '<svg class="spark" viewBox="0 0 90 33" aria-label="所选指标走势">' +
+      '<svg class="spark" viewBox="0 0 90 33" aria-label="奖励走势">' +
       line(
         a,
         (x) => 3 + (84 * (x - a[0][0])) / (a.at(-1)[0] - a[0][0] || 1),
@@ -455,127 +467,278 @@
       '</svg>'
     )
   }
-  function draw() {
-    const plot = $('plot'),
-      align = $('align').checked,
-      n = +$('range').value,
-      active = visible.filter((r) => !selection.has(r.id))
-    const metric = data.metric,
-      percent = /_rate$|_share$|gait_agreement$/.test(metric)
-    const unitName = metrics[metric] || metric
-    $('trend').textContent = '走势'
-    $('trend').title = unitName
-    $('units').textContent = unitName + ' · ' + (align ? '相对末轮' : '训练轮次')
-    $('legend').innerHTML = active
-      .map(
-        (r) =>
-          '<button class="key" data-id="' +
-          r.id +
-          '" title="' +
-          esc(title(r)) +
-          '">' +
-          key(r) +
-          esc(r.host) +
-          ' / ' +
-          (r.gpu.length
-            ? gpu(r) +
-              (active.some((o) => o.id !== r.id && o.host === r.host && gpu(o) === gpu(r))
-                ? ' · ' + esc(r.name)
-                : '')
-            : esc(r.name)) +
-          '</button>',
-      )
-      .join('')
-    let low = Infinity,
-      high = -Infinity,
-      x0 = Infinity,
-      x1 = -Infinity
-    const curves = active.map((r) => {
-      const last = r.series.at(-1)?.[0] || 0
-      const a = r.series.slice(-n).map(([x, y]) => [align ? x - last : x, y])
-      for (const [x, y] of a)
-        if (num(y)) {
-          low = Math.min(low, y)
-          high = Math.max(high, y)
-          x0 = Math.min(x0, x)
-          x1 = Math.max(x1, x)
-        }
-      return { r, a, last }
+  const priorityMetrics = [
+    'strict_success_rate',
+    'block_goal_rate',
+    'block_clean_goal_rate',
+    'toys',
+    'reward',
+    'steps_per_s',
+    'wm_loss',
+    'net_forward_mps',
+    'field_target_error_cm',
+    'elapsed_s',
+    'block_gentle_goal_rate',
+    'fpm_xy_error_m',
+    'block_mean_toy_events',
+    'block_mean_peak_force_n',
+    'field_precise_rate',
+    'wheel_force_error_n',
+    'success_rate',
+    'mean_episode_length',
+    'policy_loss',
+    'critic_loss',
+    'entropy',
+  ]
+  const names = {
+    ...metrics,
+    block_goal_rate: '到达率 · 碰后继续',
+    steps_per_s: '吞吐量 · 步 / 秒',
+    toys: '课程 · 玩具数',
+    net_forward_mps: '净前进速度 · m/s',
+    field_target_error_cm: '落点误差 · cm',
+    elapsed_s: '轮耗时 · s',
+    fpm_xy_error_m: 'FPM 落点误差 · m',
+  }
+  const heading = (k) => (Object.hasOwn(names, k) ? names[k] : k)
+  let plotSeq = 0
+  function windowsFor(k) {
+    const relative = selected.length > 1 && $('align').value === 'last'
+    const n = +$('range').value
+    const series = selected.map((r) => {
+      const last = r.latest.iteration ?? r.series.at(-1)?.[0] ?? 0
+      const points = curve(r, k)
+        .slice(-n)
+        .filter(([step]) => !n || step > last - n)
+        .map(([step, v]) => [relative ? step - last : step, v])
+      return { r, points, last, relative }
     })
-    plot.onpointermove = plot.onpointerleave = null
-    if (!Number.isFinite(low)) {
-      plot.innerHTML =
-        '<div class="empty">' + (active.length ? '所选任务暂无这个指标。' : '勾选任务即可对比。') + '</div>'
+    return series.filter((s) => s.points.some((p) => num(p[1])))
+  }
+  function limits(series, k) {
+    let xmin = Infinity,
+      xmax = -Infinity,
+      ymin = Infinity,
+      ymax = -Infinity
+    for (const s of series)
+      for (const [x, y] of s.points) {
+        xmin = Math.min(x, xmin)
+        xmax = Math.max(x, xmax)
+        if (num(y)) {
+          ymin = Math.min(ymin, y)
+          ymax = Math.max(ymax, y)
+        }
+      }
+    const pad = (ymax - ymin || Math.abs(ymin) || 1) * 0.12
+    if (k === 'toys') {
+      const margin = Math.max(1, Math.ceil(pad))
+      ymin = Math.max(0, Math.floor(ymin) - margin)
+      ymax = Math.ceil(ymax) + margin
+    } else {
+      const clamp = isRate(k) && ymin >= 0 && ymax <= 1
+      ymin = clamp ? Math.max(0, ymin - pad) : ymin - pad
+      ymax = clamp ? Math.min(1, ymax + pad) : ymax + pad
+    }
+    return { xmin, xmax, ymin, ymax }
+  }
+  function figure(el, items, range, k, large, split) {
+    const { xmin, xmax, ymin, ymax } = range
+    const w = Math.max(198, Math.floor(el.clientWidth)),
+      h = large ? (split ? 195 : Math.min(550, Math.max(240, innerHeight * 0.52))) : split ? 122 : 162
+    const l = w < 290 ? 44 : 52,
+      right = w - 22,
+      bottom = h - 25,
+      top = 10
+    const X = (x) => (xmin === xmax ? (right + l) / 2 : l + ((right - l) * (x - xmin)) / (xmax - xmin))
+    const Y = (y) => bottom - ((bottom - top) * (y - ymin)) / (ymax - ymin)
+    const ticks = split ? 2 : large ? 5 : 3
+    const decimals = Math.min(6, Math.max(0, Math.ceil(-Math.log10((ymax - ymin) / ticks)) + 1))
+    const axis = (y) =>
+      isRate(k)
+        ? pct(y)
+        : k === 'toys'
+          ? fmt(y)
+          : Math.abs(y) > 1e5 || (Math.abs(y) > 0 && Math.abs(y) < 0.001)
+            ? y.toExponential(1)
+            : fmt(y, decimals)
+    const axisValues = new Set(
+      Array.from({ length: ticks + 1 }, (_, i) => {
+        const y = ymin + ((ymax - ymin) * i) / ticks
+        return k === 'toys' ? Math.round(y) : y
+      }),
+    )
+    const vertical = Array.from(
+      axisValues,
+      (y) =>
+        `<path d="M${l} ${Y(y)}H${right}" stroke="#e4eaf3" stroke-dasharray="3 3"/><text x="${l - 7}" y="${Y(y) + 3.5}" text-anchor="end">${axis(y)}</text>`,
+    )
+    const count = Math.min(8, Math.max(2, Math.floor((right - l) / 78)))
+    const xticks = new Set(
+      Array.from({ length: count + 1 }, (_, i) => Math.round(xmin + ((xmax - xmin) * i) / count)),
+    )
+    const horizontal = Array.from(
+      xticks,
+      (x) => `<text x="${X(x)}" y="${h - 6}" text-anchor="middle">${x}</text>`,
+    )
+    const paths = items.map(({ r, points }) => {
+      const color = col(r),
+        id = 'fill' + ++plotSeq
+      let prev,
+        first,
+        end,
+        d = '',
+        fill = '',
+        dots = '',
+        size = 0
+      const finish = () => {
+        if (size === 1) dots += `<circle cx="${end[0]}" cy="${end[1]}" r="2"/>`
+        if (size > 1) fill += `L${end[0]},${bottom}H${first}Z`
+        prev = null
+        size = 0
+      }
+      for (const [step, v] of points) {
+        if (!num(v)) {
+          finish()
+          continue
+        }
+        const x = X(step).toFixed(2),
+          y = Y(v).toFixed(2)
+        if (prev == null || step !== prev + 1) finish()
+        if (!size) first = x
+        const path = !size ? `M${x},${y}` : k === 'toys' ? `H${x}V${y}` : `L${x},${y}`
+        d += path
+        fill += path
+        size++
+        prev = step
+        end = [x, y]
+      }
+      finish()
+      if (end) dots += `<circle cx="${end[0]}" cy="${end[1]}" r="3.4" stroke="white" stroke-width="1.3"/>`
+      const shade =
+        items.length === 1
+          ? `<defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".19"/><stop offset="100%" stop-color="${color}" stop-opacity=".018"/></linearGradient></defs><path fill="url(#${id})" d="${fill}"/>`
+          : ''
+      return `<g class="trace" data-id="${r.id}" fill="${color}">${shade}<path fill="none" stroke="${color}" stroke-width="${large ? 2.15 : 1.85}" stroke-linecap="round" stroke-linejoin="round" d="${d}"/>${dots}</g>`
+    })
+    el.innerHTML = `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(heading(k))} · ${esc(items.map((s) => s.r.name).join(' / '))}">${vertical.join('')}${horizontal.join('')}${paths.join('')}<g class="marker"></g></svg><div class="tip" hidden></div>`
+    const tip = el.querySelector('.tip'),
+      guide = el.querySelector('.marker')
+    const maps = items.map((s) => new Map(s.points))
+    el.onpointermove = (e) => {
+      const pos = e.clientX - el.getBoundingClientRect().left
+      const x = Math.round(xmin + Math.min(1, Math.max(0, (pos - l) / (right - l))) * (xmax - xmin))
+      const rows = []
+      let guideSvg = `<path d="M${X(x)},${top}V${bottom}" stroke="#8091aa" stroke-dasharray="3 3"/>`
+      items.forEach(({ r, relative, last }, i) => {
+        if (!maps[i].has(x)) return
+        const y = maps[i].get(x)
+        rows.push(
+          `<div>${key(r)}${esc(r.name)} · ${fmt(relative ? x + last : x)} 轮 <b>${value(k, y)}</b></div>`,
+        )
+        if (num(y))
+          guideSvg += `<circle cx="${X(x)}" cy="${Y(y)}" r="4" fill="${col(r)}" stroke="#fff" stroke-width="1.5"/>`
+      })
+      tip.hidden = !rows.length
+      tip.innerHTML = rows.join('')
+      tip.style.left =
+        Math.max(0, Math.min(w - tip.offsetWidth, pos > w / 2 ? pos - tip.offsetWidth - 9 : pos + 9)) + 'px'
+      guide.innerHTML = guideSvg
+    }
+    el.title = '点击曲线，查看并导出该轮训练数据'
+    el.onclick = (e) => {
+      const box = el.querySelector('svg').getBoundingClientRect()
+      const px = ((e.clientX - box.left) * w) / box.width,
+        py = ((e.clientY - box.top) * h) / box.height
+      // Compare visible points at the nearest x first, then disambiguate overlapping series by y.
+      let best,
+        dx = Infinity,
+        dy = Infinity
+      for (const s of items)
+        for (const [step, v] of s.points) {
+          if (!num(v)) continue
+          const a = Math.abs(px - X(step)),
+            b = Math.abs(py - Y(v))
+          if (a < dx - 1e-6 || (Math.abs(a - dx) < 1e-6 && b < dy)) {
+            best = [s.r, step + (s.relative ? s.last : 0)]
+            dx = a
+            dy = b
+          }
+        }
+      if (best && dx <= Math.max(12, (right - l) / Math.max(1, xmax - xmin) / 2))
+        openReport([best[0]], best[1], k)
+    }
+    el.onpointerleave = () => {
+      tip.hidden = true
+      guide.innerHTML = ''
+    }
+  }
+  const expandSvg = '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M10 20H4v-6M20 4l-6 6M4 20l6-6"/></svg>'
+  function chart(panel, k, large = false) {
+    const series = windowsFor(k)
+    const split = layout === 'split' && series.length > 1
+    const head = `<div class="bar charthead"><h3 title="${esc(k)}">${esc(heading(k))}</h3>${large ? '' : `<button data-zoom="${esc(k)}" title="放大曲线" aria-label="放大 ${esc(heading(k))}">${expandSvg}</button>`}</div>`
+    if (!series.length) {
+      panel.innerHTML = head + '<div class="empty">当前范围没有有效样本</div>'
       return
     }
-    const W = Math.max(290, plot.clientWidth),
-      H = W < 460 ? 204 : 233,
-      L = W < 460 ? 55 : 72,
-      R = W - 26
-    const pad = (high - low || Math.abs(low) || 1) * 0.12
-    low -= pad
-    high += pad
-    const X = (x) => (x1 === x0 ? (L + R) / 2 : L + ((x - x0) / (x1 - x0)) * (R - L)),
-      Y = (y) => 10 + ((high - y) / (high - low)) * (H - 43)
-    const tick = (y) =>
-      percent
-        ? pct(y)
-        : Math.abs(y) > 1e6 || (Math.abs(y) < 1e-3 && y !== 0)
-          ? y.toExponential(1)
-          : fmt(y, Math.abs(y) > 100 ? 0 : 3)
-    let svg =
-      '<svg viewBox="0 0 ' +
-      W +
-      ' ' +
-      H +
-      '" font-size="11" fill="#687a94" role="img" aria-label="各轮指标走势">'
-    for (let i = 0; i <= 4; i++) {
-      const y = low + ((high - low) * i) / 4,
-        t = Y(y)
-      svg +=
-        '<path d="M' +
-        L +
-        ' ' +
-        t +
-        'H' +
-        R +
-        '" stroke="#e6ebf3"/><text x="' +
-        (L - 9) +
-        '" y="' +
-        (t + 4) +
-        '" text-anchor="end">' +
-        tick(y) +
-        '</text>'
+    const scale = limits(series, k)
+    const latest = (s) => value(k, s.points.at(-1)?.[1])
+    const lineLabel = (s) =>
+      `<div class="legendline" title="${esc(title(s.r))}">${key(s.r)}<span>${s.r.active ? '' : '历史 · '}${esc(s.r.name)} · ${esc(s.r.host)} ${gpu(s.r)}</span><b>${latest(s)}</b></div>`
+    const data = series[0].points
+    const v = data.at(-1)[1],
+      change = v - data[0][1]
+    const delta =
+      data.length > 1 && num(v) && num(data[0][1])
+        ? isRate(k)
+          ? fmt(100 * change, 1) + ' 个百分点'
+          : value(k, change)
+        : ''
+    const number = `<div class="reading"><strong>${latest(series[0])}</strong>${delta ? `<small title="相对本图首轮">${change > 0 ? '+' : ''}${delta}</small>` : ''}</div>`
+    const note =
+      selected.length === 1 || series.length === selected.length
+        ? ''
+        : `<small class="coverage">${series.length} / ${selected.length} 个实验有数据</small>`
+    const chartArea = '<div class="plot"></div>'
+    panel.innerHTML =
+      head +
+      (selected.length === 1
+        ? number + chartArea
+        : split
+          ? series.map((s) => lineLabel(s) + chartArea).join('')
+          : series.map(lineLabel).join('') + chartArea) +
+      note
+    panel
+      .querySelectorAll('.plot')
+      .forEach((el, i) => figure(el, split ? [series[i]] : series, scale, k, large, split))
+  }
+  function draw() {
+    const keys = priorityMetrics.filter((k) => selected.some((r) => curve(r, k).some((p) => num(p[1]))))
+    if (!keys.length && selected.some((r) => curve(r, data.metric).some((p) => num(p[1]))))
+      keys.push(data.metric)
+    if (custom) {
+      if (keys.includes(custom)) keys.splice(keys.indexOf(custom), 1)
+      keys.unshift(custom)
     }
-    const ticks = W < 460 ? 3 : 5
-    for (const x of new Set(
-      Array.from({ length: ticks + 1 }, (_, i) => Math.round(x0 + ((x1 - x0) * i) / ticks)),
-    ))
-      svg += '<text x="' + X(x) + '" y="' + (H - 8) + '" text-anchor="middle">' + x + '</text>'
-    for (const { r, a } of curves) svg += line(a, X, Y, col(r))
-    plot.innerHTML =
-      svg + '<path id="marker" stroke="#94a3c2" stroke-dasharray="4 3"/></svg><div id="tip" hidden></div>'
-    const tip = $('tip'),
-      marker = $('marker')
-    plot.onpointermove = (e) => {
-      const pos = e.clientX - plot.getBoundingClientRect().left
-      const x = Math.round(x0 + Math.min(1, Math.max(0, (pos - L) / (R - L))) * (x1 - x0))
-      const rows = []
-      for (const { r, a, last } of curves) {
-        const p = a.find((p) => p[0] === x)
-        if (p && num(p[1]))
-          rows.push(key(r) + esc(r.name) + ' · ' + (align ? last + x : x) + ' 轮 · ' + tick(p[1]))
-      }
-      tip.hidden = !rows.length
-      tip.innerHTML = rows.join('<br>')
-      tip.style.left =
-        Math.max(0, Math.min(W - tip.offsetWidth, pos > W / 2 ? pos - tip.offsetWidth - 10 : pos + 10)) + 'px'
-      marker.setAttribute('d', 'M' + X(x) + ' 10V' + (H - 32))
+    $('charts').replaceChildren()
+    if (!selected.length) {
+      if (expanded && $('pop').open) $('pop').close()
+      return
     }
-    plot.onpointerleave = () => {
-      tip.hidden = true
-      marker.removeAttribute('d')
+    if (!keys.length) {
+      $('charts').innerHTML = '<div class="panel empty">等待首批训练指标</div>'
+      if (expanded && $('pop').open) $('pop').close()
+      return
     }
+    const panels = keys.map((k) => {
+      const panel = document.createElement('section')
+      panel.className = 'chart panel'
+      panel.dataset.key = k
+      $('charts').append(panel)
+      return panel
+    })
+    panels.forEach((p, i) => chart(p, keys[i]))
+    if ($('pop').open && expanded) chart($('zoom'), expanded, true)
   }
   function stats(pairs) {
     return (
@@ -585,7 +748,7 @@
     )
   }
   function insight() {
-    const r = visible.find((r) => r.id === chosen)
+    const r = selected.find((r) => r.id === chosen)
     const open = $('detail').querySelector('details[open]') && $('detail').dataset.id === chosen
     $('detail').dataset.id = chosen
     if (!r) {
@@ -668,7 +831,7 @@
       '</p><p>数据源 ' +
       esc(r.input) +
       ' · ' +
-      (r.via ? esc(r.allocation.message) + '映射' : '未匹配物理卡') +
+      (r.via ? esc(r.allocation.message) : '未匹配物理卡') +
       (r.pids.length ? ' · PID ' + r.pids.map((p) => esc(p)).join(' / ') : '') +
       '</p>' +
       (r.mirror ? '<p>TensorBoard · ' + esc(r.mirror) + '</p>' : '') +
@@ -681,195 +844,530 @@
       host = $('machine').value
     visible = data.runs.filter(
       (r) =>
+        (scope !== 'active' || r.active || pinned.has(r.id)) &&
         (!host || r.host === host) &&
         (!filter ||
           (filter === 'attention'
             ? attention(r)
             : filter === 'binding'
               ? unresolved(r)
-              : r.state === filter)) &&
-        (
-          title(r) +
-          ' ' +
-          r.path +
-          ' ' +
-          r.pids.map((p) => 'PID ' + p).join(' ') +
-          ' ' +
-          ids(r.allocation.expected)
-        )
+              : filter === 'observed'
+                ? hasProcess(r)
+                : r.state === filter)) &&
+        [title(r), r.path, ...r.pids.map((p) => 'PID ' + p), ids(r.allocation.expected)]
+          .join(' ')
           .toLowerCase()
           .includes(query),
     )
-    if (!visible.some((r) => r.id === chosen)) chosen = visible[0]?.id || ''
+    $('filterBtn').classList.toggle('applied', Boolean(filter || query || host))
+    const choices = prefs[scope]
+    selected = visible.filter((r) => choices?.has(r.id))
+    if (!selected.length && visible.length && (!choices || (choices.size > 0 && (filter || query || host)))) {
+      // A filter may remove every chosen job. Focus on one result, never auto-overlay.
+      selected = [visible.find((r) => r.state === 'live' && hasProcess(r)) || visible[0]]
+    }
+    if (!selected.some((r) => r.id === chosen)) chosen = selected[0]?.id || ''
+    const focus = document.activeElement,
+      held = focus.closest('.job')?.dataset.id
+    const preserveFocus =
+      held && (focus.tagName === 'INPUT' ? 'input' : focus.matches('.oneReport') ? '.oneReport' : '.only')
+    const scroll = $('deck').scrollTop,
+      offset = $('deck').scrollLeft
+    $('deck').innerHTML = visible.map(card).join('')
+    $('deck').scrollTop = scroll
+    $('deck').scrollLeft = offset
+    if (held) $('deck').querySelector(`[data-id="${held}"] ${preserveFocus}`)?.focus({ preventScroll: true })
+    const pending = visible.filter(unresolved).length
+    $('unverified').hidden = !pending
+    $('unverified').textContent = pending
+    $('compareAll').disabled = !visible.length || selected.length === visible.length
+    $('exportFeedback').disabled = !selected.length
+    $('addHistory').hidden = scope !== 'active'
+    $('addHistory').disabled = !data.history_count && !pinned.size
+    $('clear').disabled = !selected.length
+    $('empty').hidden = !!visible.length
+    $('empty').textContent = data.runs.length
+      ? '没有匹配项，请调整筛选。'
+      : scope === 'active'
+        ? '暂无在训任务'
+        : '暂无历史实验'
+    $('runTitle').textContent =
+      (scope === 'active' ? (visible.some((r) => !r.active) ? '对比任务' : '训练任务') : '历史任务') +
+      ' · ' +
+      visible.length
+    $('verify').innerHTML = visible.length
+      ? `<div class="proofnote">物理卡按 GPU UUID 与进程核对。<b>${visible.filter((r) => grade(r) === 'verified').length} 个任务已核验</b></div>` +
+        visible.map(verification).join('')
+      : '当前没有任务'
+    table()
+    hero()
+    $('layout').hidden = $('align').hidden = selected.length < 2
+    for (const el of $('layout').children)
+      el.setAttribute('aria-pressed', String(el.dataset.layout === layout))
+    document.querySelector('.chartbar').hidden = $('inspector').hidden = $('brief').hidden = !selected.length
+    $('chipsCount').textContent = selected.length ? '已选 ' + selected.length + ' · 点曲线查看该轮' : ''
     options(
       'choose',
-      visible.map((r) => [r.id, title(r)]),
+      selected.map((r) => [r.id, title(r)]),
       chosen,
     )
-    tiles()
-    table()
     draw()
     insight()
-    $('notes').innerHTML = visible
+    $('notes').innerHTML = selected
       .map(
-        (r) =>
-          '<div><b>' +
-          key(r) +
-          esc(r.name) +
-          '<small>' +
-          esc(r.host) +
-          ' · ' +
-          gpu(r) +
-          ' · ' +
-          labels[r.state] +
-          '</small></b><p>' +
-          esc(r.summary) +
-          (r.alerts.length ? '<small class="bad">' + esc(r.alerts.join(' · ')) + '</small>' : '') +
-          '</p></div>',
+        (r) => `<div><b>${key(r)}${esc(r.name)}
+      <small>${esc(r.host)} · ${gpu(r)} · ${liveLabel(r)}</small></b><p>${esc(r.summary)}
+      ${r.alerts.length ? '<small class="bad">' + esc(r.alerts.join(' · ')) + '</small>' : ''}</p></div>`,
       )
       .join('')
   }
   function update(s) {
     data = s
-    for (const r of s.runs) if (!colorMap.has(r.id)) colorMap.set(r.id, colors[colorMap.size % colors.length])
     const hostOrder = new Map(s.hosts.map((h, i) => [h.name, i]))
-    const priority = { live: 0, waiting: 1, error: 2, stale: 3, offline: 4, finished: 5 }
-    s.runs.sort(
-      (a, b) =>
-        priority[a.state] - priority[b.state] ||
-        hostOrder.get(a.host) - hostOrder.get(b.host) ||
-        (a.gpu[0] ?? 999) - (b.gpu[0] ?? 999) ||
-        b.updated - a.updated,
+    const order = { live: 0, waiting: 1, stale: 2, offline: 3, error: 4, finished: 5 }
+    s.runs.sort((a, b) =>
+      scope === 'history'
+        ? b.updated - a.updated
+        : Number(b.active) - Number(a.active) ||
+          order[a.state] - order[b.state] ||
+          hostOrder.get(a.host) - hostOrder.get(b.host) ||
+          (a.allocation.observed[0] ?? 999) - (b.allocation.observed[0] ?? 999) ||
+          a.name.localeCompare(b.name, 'zh'),
     )
+    for (const r of s.runs) if (!colorMap.has(r.id)) colorMap.set(r.id, colors[colorMap.size % colors.length])
+    if (prefs[scope] === null && s.runs.length && !s.hosts.some((h) => h.online === null)) {
+      const prev = restore()
+      if (s.runs.some((r) => prev?.has(r.id))) prefs[scope] = prev
+      else if (scope === 'active')
+        prefs[scope] = new Set([(s.runs.find((r) => r.state === 'live' && hasProcess(r)) || s.runs[0]).id])
+      else prefs[scope] = new Set([s.runs[0].id])
+    }
     $('demo').hidden = !s.demo
+    $('activeCount').textContent = s.active_count
+    $('historyCount').textContent = s.history_count
     $('stamp').textContent =
       (s.demo
         ? '仅供预览 · 未连接训练机'
         : (s.mirror ? '本机已启用 TensorBoard 镜像' : '只读采集') + ' · 每 ' + s.interval + ' 秒轮询') +
-      ' · ' +
-      time(s.now) +
       ' · 每任务最近 ' +
       s.tail +
       ' 条'
-    $('connection').className = 'ok'
-    $('connection').textContent = paused ? '页面已暂停' : s.demo ? '演示模式' : '监测页已连接'
+    $('connection').className = s.demo ? '' : 'ok'
+    $('connection').textContent = paused ? '刷新已暂停' : s.demo ? '未连接训练机' : time(s.now) + ' 更新'
+    $('download').href = '/summary.txt?scope=' + scope
+    $('download').textContent = scope === 'active' ? '下载全部在训任务简报' : '下载全部历史任务简报'
+    $('download').title = scope === 'active' ? '导出全部在训任务' : '导出全部历史实验'
     options('machine', [['', '全部服务器'], ...s.hosts.map((h) => [h.name, h.name])], $('machine').value)
-    const m = [
-      ...new Set([...Object.keys(metrics).filter((k) => s.metrics.includes(k)), s.metric, ...s.metrics]),
+    const available = [
+      ...new Set([...Object.keys(metrics).filter((k) => s.metrics.includes(k)), ...s.metrics]),
     ]
-    options(
-      'metric',
-      m.map((k) => [k, Object.hasOwn(metrics, k) ? metrics[k] : k]),
-      s.metric,
-    )
+    if (!available.includes(custom)) custom = ''
+    options('metric', [['', '＋ 更多指标'], ...available.map((k) => [k, metricTitle(k)])], custom)
     hosts()
     render()
   }
-  async function reload(metric = $('metric').value) {
+  async function reload() {
     const req = ++serial
     clearTimeout(timer)
     try {
       if (demoData) {
-        const state = JSON.parse(JSON.stringify(demoData.base))
-        if (demoData.series[metric]) {
-          state.metric = metric
-          state.runs.forEach((r, i) => (r.series = demoData.series[metric][i]))
-        }
-        update(state)
+        const s = demoData[scope]
+        const added = scope === 'active' ? demoData.history.runs.filter((r) => pinned.has(r.id)) : []
+        update({
+          ...s,
+          runs: [...s.runs, ...added],
+          metrics: [...new Set([...s.metrics, ...added.flatMap((r) => Object.keys(r.curves))])],
+        })
         return
       }
-      const res = await fetch('/api/state?metric=' + encodeURIComponent(metric), {
+      const params = new URLSearchParams({ scope, metric: custom || 'reward' })
+      if (scope === 'active') for (const id of pinned) params.append('include', id)
+      const res = await fetch('/api/state?' + params, {
         cache: 'no-store',
         signal: AbortSignal.timeout(15000),
       })
       if (!res.ok) throw Error('HTTP ' + res.status)
       const s = await res.json()
-      if (req === serial) update(s)
+      if (req === serial) {
+        if (s.scope !== scope) throw Error('请使用 V3 监测服务')
+        update(s)
+      }
     } catch (e) {
       if (req !== serial) return
       $('connection').textContent = '连接中断'
       $('connection').className = 'bad'
       $('problems').innerHTML =
-        '<div>暂时无法连接监测服务。以下为上一次快照，请检查本机监测进程。' + esc(e.message) + '</div>'
+        '<div>无法刷新监测数据。' +
+        (data ? '当前显示上次快照。' : '请检查本机监测进程。') +
+        esc(e.message) +
+        '</div>'
     } finally {
       if (!paused && !demoData && req === serial)
         timer = setTimeout(
-          () => reload(),
+          reload,
           data?.hosts.some((h) => h.online === null) ? 1500 : (data?.interval || 10) * 1000,
         )
     }
   }
-  $('mode').onclick = (e) => {
-    const btn = e.target.closest('[data-view]')
-    if (!btn) return
-    for (const b of $('mode').querySelectorAll('button')) {
-      b.setAttribute('aria-pressed', String(b === btn))
-      $(b.dataset.view).hidden = b !== btn
+  // Archived runs are explicit, session-only additions to the live board.
+  const pickedArchive = () => [...$('historyChoices').querySelectorAll('input:checked')].map((el) => el.value)
+  function updatePicker() {
+    const n = pickedArchive().length
+    $('pickStatus').textContent = n > 20 ? '最多选择 20 项' : '已选 ' + n + ' 项历史实验'
+    $('applyHistory').disabled = n > 20 || (!n && !pinned.size)
+    $('applyHistory').textContent = n ? '加入对比' : '只看在训'
+    $('removeHistory').disabled = !n
+  }
+  $('historyChoices').onchange = updatePicker
+  $('removeHistory').onclick = () => {
+    for (const input of $('historyChoices').querySelectorAll('input')) input.checked = false
+    updatePicker()
+  }
+  $('historySearch').oninput = () => {
+    const query = $('historySearch').value.trim().toLowerCase()
+    for (const row of $('historyChoices').children)
+      row.hidden = !(row.textContent + ' ' + row.title).toLowerCase().includes(query)
+    if (!$('historyChoices').querySelector('label:not([hidden])')) $('pickStatus').textContent = '没有匹配项'
+    else updatePicker()
+  }
+  let catalogRequest = 0
+  $('addHistory').onclick = async () => {
+    const id = ++catalogRequest
+    $('historyPicker').showModal()
+    $('historySearch').value = ''
+    $('historySearch').disabled = true
+    $('historyChoices').textContent = '正在读取历史实验…'
+    $('applyHistory').disabled = $('removeHistory').disabled = true
+    $('pickStatus').textContent = ''
+    try {
+      const res = demoData
+        ? null
+        : await fetch('/api/state?scope=catalog', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
+      if (res && !res.ok) throw Error('HTTP ' + res.status)
+      const items = demoData ? demoData.history : await res.json()
+      if (id !== catalogRequest || !$('historyPicker').open) return
+      $('historyChoices').innerHTML =
+        [...items.runs]
+          .sort((a, b) => b.updated - a.updated)
+          .map(
+            (r) =>
+              `<label title="${esc(r.path)}"><input type="checkbox" value="${r.id}" ${pinned.has(r.id) ? 'checked' : ''}>
+        <span><strong>${esc(r.name)}</strong><small>${esc(r.host)} · ${liveLabel(r)} · ${updated(r)}</small></span>
+        <span><b>${fmt(r.latest.iteration)} 轮</b><small>${num(r.latest.toys) ? fmt(r.latest.toys) + ' 玩具 · ' : ''}${esc(r.course)}</small></span></label>`,
+          )
+          .join('') || '采集范围内暂无历史任务'
+      $('historySearch').disabled = false
+      $('historySearch').focus()
+      updatePicker()
+    } catch (e) {
+      if (id === catalogRequest)
+        $('historyChoices').textContent = '历史实验读取失败，请关闭后重试。' + e.message
     }
   }
-  $('taskarea').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-open]'),
-      job = e.target.closest('.job')
-    if (!btn && (!job || e.target.closest('label'))) return
-    chosen = btn?.dataset.open || job.dataset.id
-    render()
-    if (btn) $('detail').closest('.panel').scrollIntoView({ block: 'nearest' })
-  })
-  $('deck').onchange = (e) => {
-    const id = e.target.closest('.job').dataset.id
-    if (e.target.checked) selection.delete(id)
-    else selection.add(id)
-    render()
+  $('applyHistory').onclick = () => {
+    const archives = pickedArchive()
+    if (archives.length > 20) return
+    pinned = new Set(archives)
+    const keep = selected.filter((r) => r.active).map((r) => r.id)
+    if (!archives.length && !keep.length && data.runs.some((r) => r.active))
+      keep.push(data.runs.find((r) => r.active).id)
+    $('historyPicker').close()
+    clearFilters()
+    layout = 'split'
+    pick([...keep, ...archives])
+    reload()
   }
-  $('quick').onclick = (e) => {
-    if (e.target.dataset.metric) reload(e.target.dataset.metric)
+
+  // Freeze the chosen snapshot while the board continues to poll.
+  let reportRuns = [],
+    reportVersion = 0,
+    reportTimer,
+    reportMetric = '',
+    reportStamp = ''
+  const reportTarget = () => reportRuns.find((r) => r.id === $('reportRun').value)
+  function openReport(runs, step, metric = '') {
+    if (!runs.length) return
+    reportRuns = runs.slice()
+    reportMetric = metric
+    reportStamp = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+    const choices = runs.map((r) => [
+      r.id,
+      (r.active ? '' : '历史 · ') + r.name + ' / ' + r.host + ' · ' + gpu(r),
+    ])
+    if (runs.length > 1) choices.unshift(['', '全部已选实验 · ' + runs.length + ' 项'])
+    options('reportRun', choices, choices[0][0])
+    $('reportRun').disabled = runs.length === 1
+    $('feedbackDialog').showModal()
+    setTarget(step)
   }
-  $('compareAll').onclick = () => {
-    const all = visible.some((r) => selection.has(r.id))
-    for (const r of visible) all ? selection.delete(r.id) : selection.add(r.id)
-    render()
+  function setTarget(step) {
+    const r = reportTarget()
+    $('stepControls').hidden = !r || !r.series.length
+    $('reportStep').value = step ?? r?.latest.iteration ?? ''
+    $('feedbackHint').textContent = r
+      ? r.series.length
+        ? '可选第 ' +
+          fmt(r.series[0][0]) +
+          '–' +
+          fmt(r.series.at(-1)[0]) +
+          ' 轮的缓存记录。只统计截至选中轮次的数据。'
+        : '暂无已记录轮次。'
+      : '按各任务打开时的最新记录导出，可在上方切换到单项并指定轮次。'
+    loadReport()
   }
-  $('runs').onclick = (e) => {
-    const tr = e.target.closest('tr')
-    if (!tr) return
-    const id = tr.dataset.run
-    if (e.target.matches('input')) {
-      if (e.target.checked) selection.delete(id)
-      else selection.add(id)
-    } else chosen = id
-    render()
+  function statusReport(message) {
+    $('feedbackStatus').textContent = message
+    $('copyReport').disabled = $('saveReport').disabled = !$('feedbackText').value
   }
-  $('selectAll').onchange = (e) => {
-    for (const r of visible) e.target.checked ? selection.delete(r.id) : selection.add(r.id)
-    render()
+  function showReport(records) {
+    const parts = [
+      'Toy 训练进度和效果' + (data.demo ? '（模拟数据，未连接训练机）' : ''),
+      '生成时间 ' + reportStamp + ' 北京时间 · ' + records.length + ' 个任务',
+    ]
+    if (records.length > 1)
+      parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
+    parts.push(
+      '请根据以下记录分析训练瓶颈和奖励分项，区分步态、课程和模型误差，给出下一轮奖励调整及验证建议。',
+    )
+    $('scoreboard').innerHTML = records
+      .map(({ r, feedback, latest: x }) => {
+        const rateKey = num(x.strict_success_rate)
+          ? 'strict_success_rate'
+          : num(x.block_goal_rate)
+            ? 'block_goal_rate'
+            : 'success_rate'
+        const extra =
+          reportMetric &&
+          num(x[reportMetric]) &&
+          !['toys', rateKey, 'reward', 'wm_loss'].includes(reportMetric)
+            ? reportMetric
+            : 'net_forward_mps'
+        const metricsHere = [...new Set(['iteration', 'toys', rateKey, 'reward', 'wm_loss', extra])]
+        const raw = [...metricsHere.filter((k) => num(x[k]))]
+        const friendly = (k) => (k === 'iteration' ? '轮次' : heading(k))
+        const perRun = [feedback]
+        if (reportMetric && num(x[reportMetric]))
+          perRun.push(
+            '选中曲线 · ' +
+              heading(reportMetric) +
+              ' ' +
+              value(reportMetric, x[reportMetric]) +
+              '（原值 ' +
+              x[reportMetric] +
+              '）',
+          )
+        parts.push('\n' + perRun.join('\n'))
+        return `<section><h3>${key(r)}${esc(r.name)} <small>${esc(r.host)} · ${r.active ? '在训任务' : '历史任务'}</small></h3>
+      <div class="readouts">${raw.map((k) => `<div><small>${esc(friendly(k))}</small><b>${value(k, x[k])}</b></div>`).join('') || '没有有效记录'}</div></section>`
+      })
+      .join('')
+    $('feedbackText').value = parts.join('\n')
+    $('feedbackText').scrollTop = 0
+    statusReport(data.demo ? '模拟数据 · 仅供预览' : '快照已固定，刷新不影响本次导出')
   }
-  $('legend').onclick = (e) => {
-    const btn = e.target.closest('button')
-    if (btn) {
-      chosen = btn.dataset.id
+  async function loadReport(debounce = false) {
+    clearTimeout(reportTimer)
+    const id = ++reportVersion
+    $('feedbackText').value = ''
+    $('scoreboard').replaceChildren()
+    statusReport('正在生成…')
+    const r = reportTarget()
+    const current = (r) => {
+      const latest = { ...r.latest }
+      for (const [k, points] of Object.entries(r.curves)) {
+        const end = points.at(-1)
+        if (end && end[0] === latest.iteration) latest[k] = end[1]
+      }
+      return { r, feedback: r.feedback, latest }
+    }
+    if (!r || !r.series.length) return showReport((r ? [r] : reportRuns).map(current))
+    const step = $('reportStep').valueAsNumber
+    $('prevStep').disabled = !(step > r.series[0][0])
+    $('nextStep').disabled = !(step < r.series.at(-1)[0])
+    if (!r.series.some(([s]) => s === step)) return statusReport('该轮没有缓存记录，请选其他轮次')
+    if (step === r.latest.iteration) return showReport([current(r)])
+    if (debounce) {
+      reportTimer = setTimeout(loadReport, 240)
+      return
+    }
+    try {
+      let item
+      if (demoData) {
+        const latest = { iteration: step }
+        for (const [k, points] of Object.entries(r.curves)) latest[k] = points.find((p) => p[0] === step)?.[1]
+        item = { iteration: step, latest, feedback: (await demoData.reports)[r.id][step] }
+      } else {
+        const res = await fetch('/api/feedback?' + new URLSearchParams({ id: r.id, step }), {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(12000),
+        })
+        if (!res.ok)
+          throw Error(
+            res.status === 404 ? '该轮已不在缓存，请重新打开导出窗口' : '读取失败 · HTTP ' + res.status,
+          )
+        item = await res.json()
+      }
+      if (id !== reportVersion) return
+      if (item.iteration !== step || !item.feedback) throw Error('未找到该轮数据')
+      showReport([{ r, ...item }])
+    } catch (e) {
+      if (id === reportVersion) statusReport(e.message)
+    }
+  }
+  function moveStep(dir) {
+    const r = reportTarget(),
+      n = $('reportStep').valueAsNumber
+    const step = dir < 0 ? r.series.findLast(([s]) => s < n) : r.series.find(([s]) => s > n)
+    if (step) setTarget(step[0])
+  }
+  $('prevStep').onclick = () => moveStep(-1)
+  $('nextStep').onclick = () => moveStep(1)
+  $('lastStep').onclick = () => setTarget()
+  $('reportRun').onchange = () => setTarget()
+  $('reportStep').oninput = () => loadReport(true)
+  $('feedbackDialog').onclose = () => {
+    clearTimeout(reportTimer)
+    reportVersion++
+    reportRuns = []
+  }
+  $('exportFeedback').onclick = () => openReport(selected)
+  $('copyReport').onclick = async () => {
+    const field = $('feedbackText'),
+      id = reportVersion
+    try {
+      await navigator.clipboard.writeText(field.value)
+      if (id === reportVersion) statusReport('已复制，可直接粘贴')
+    } catch {
+      if (id !== reportVersion) return
+      field.focus()
+      field.select()
+      let ok = false
+      try {
+        ok = document.execCommand('copy')
+      } catch {}
+      statusReport(ok ? '已复制，可直接粘贴' : '已选中文本，请手动复制')
+    }
+  }
+  $('saveReport').onclick = () => {
+    const blob = new Blob(['\ufeff', $('feedbackText').value], { type: 'text/plain;charset=utf-8' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download =
+      'Toy-feedback-' +
+      (reportTarget() ? reportTarget().id + '-' + $('reportStep').value : 'compare-' + reportRuns.length) +
+      '.txt'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000)
+  }
+  for (const button of document.querySelectorAll('[data-close]'))
+    button.onclick = () => button.closest('dialog').close()
+
+  function clearFilters() {
+    $('machine').value = $('status').value = $('search').value = ''
+  }
+  $('scopes').onclick = (e) => {
+    const next = e.target.closest('[data-scope]')?.dataset.scope
+    if (!next || next === scope) return
+    scope = next
+    custom = ''
+    layout = 'split'
+    clearFilters()
+    for (const el of $('scopes').children) el.setAttribute('aria-pressed', String(el.dataset.scope === scope))
+    if (data) {
+      data = { ...data, runs: [] }
       render()
+      $('empty').textContent = '正在读取…'
+    }
+    reload()
+  }
+  $('filterBtn').onclick = () => {
+    $('filters').hidden = !$('filters').hidden
+    $('filterBtn').setAttribute('aria-expanded', String(!$('filters').hidden))
+  }
+  $('reset').onclick = () => {
+    clearFilters()
+    render()
+  }
+  $('compareAll').onclick = () => pick(visible.map((r) => r.id))
+  $('clear').onclick = () => pick([])
+  $('layout').onclick = (e) => {
+    if (e.target.dataset.layout) {
+      layout = e.target.dataset.layout
+      render()
+    }
+  }
+  $('deck').onchange = (e) => toggle(e.target.closest('.job').dataset.id, e.target.checked)
+  $('selectAll').onchange = (e) => pick(e.target.checked ? visible.map((r) => r.id) : [])
+  $('runs').onclick = (e) => {
+    const id = e.target.closest('tr')?.dataset.run
+    if (!id) return
+    if (e.target.matches('input')) toggle(id, e.target.checked)
+    else {
+      $('pop').close()
+      solo(id)
     }
   }
   $('choose').onchange = (e) => {
     chosen = e.target.value
-    render()
+    insight()
   }
   $('pause').onclick = () => {
     paused = !paused
     clearTimeout(timer)
+    if (paused) serial++
     $('pause').textContent = paused ? '继续刷新' : '暂停刷新'
-    $('connection').textContent = paused ? '页面已暂停' : '正在刷新'
+    $('connection').textContent = paused ? '刷新已暂停' : '正在刷新'
     if (!paused) reload()
   }
   $('reload').onclick = () => reload()
-  $('metric').onchange = () => reload()
+  $('metric').onchange = (e) => {
+    custom = e.target.value
+    reload()
+  }
   $('machine').onchange = $('status').onchange = $('search').oninput = render
   $('range').onchange = $('align').onchange = draw
-  window.addEventListener('resize', () => {
-    if (data) draw()
-  })
-  if (demoData) {
-    for (const k of ['pause', 'reload', 'download']) $(k).style.display = 'none'
+  function panel(id, k) {
+    for (const v of ['verify', 'list', 'devices', 'zoom']) $(v).hidden = id !== v
+    $('panelTitle').textContent = {
+      verify: '卡号核验',
+      list: '任务列表',
+      devices: '全部设备',
+      zoom: '曲线详情',
+    }[id]
+    expanded = k || ''
+    $('pop').showModal()
+    if (expanded) chart($('zoom'), expanded, true)
   }
+  $('dismiss').onclick = () => $('pop').close()
+  $('pop').onclose = () => {
+    expanded = ''
+    $('zoom').replaceChildren()
+  }
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button')
+    if (!b) return
+    const d = b.dataset
+    if (d.report) {
+      const r = visible.find((item) => item.id === d.report)
+      if (r) openReport([r])
+    }
+    if (d.solo) solo(d.solo)
+    if (d.drop) toggle(d.drop, false)
+    if (d.open) {
+      $('pop').close()
+      solo(d.open)
+    }
+    if (d.panel) panel(d.panel)
+    if (d.zoom) panel('zoom', d.zoom)
+    if (b.id === 'diagnose') $('inspector').scrollIntoView({ block: 'center' })
+  })
+  let resize
+  window.addEventListener('resize', () => {
+    if (data) {
+      cancelAnimationFrame(resize)
+      resize = requestAnimationFrame(draw)
+    }
+  })
+  if (demoData) for (const k of ['pause', 'reload', 'download']) $(k).hidden = true
   reload()
 })()

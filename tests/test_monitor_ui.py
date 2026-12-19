@@ -1,0 +1,179 @@
+"""Optional browser regression tests. Set TOY_TEST_CHROMIUM to a Chromium executable."""
+
+import os
+import re
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+
+from toy_monitor.__main__ import handler, options
+from toy_monitor.demo import examples
+from toy_monitor.service import feedback_at, view
+
+
+@unittest.skipUnless(os.environ.get("TOY_TEST_CHROMIUM"), "optional Playwright browser test")
+class DashboardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+
+        args, _ = options(["--demo"])
+        sources = examples(args)
+
+        def snapshot(metric, scope="", include=()):
+            return view(sources, args, metric, True, scope, include)
+
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), handler(snapshot, lambda rid, step: feedback_at(sources, rid, step))
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(server.server_close)
+        cls.addClassCleanup(server.shutdown)
+        cls.url = "http://127.0.0.1:%s/" % server.server_port
+        p = sync_playwright().start()
+        cls.addClassCleanup(p.stop)
+        cls.browser = p.chromium.launch(
+            executable_path=os.environ["TOY_TEST_CHROMIUM"], args=["--disable-gpu"]
+        )
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.errors = []
+        p = self.page = self.browser.new_page(viewport=dict(width=1440, height=920))
+        self.addCleanup(p.close)
+        p.set_default_timeout(4500)
+        p.on("pageerror", lambda e: self.errors.append(str(e)))
+        p.goto(self.url)
+        p.wait_for_selector("#charts .trace")
+
+    def tearDown(self):
+        self.assertFalse(self.errors)
+
+    def test_selection_scope_and_comparison(self):
+        p = self.page
+        self.assertEqual(p.locator("#deck .only").count(), 5)
+        self.assertNotIn("早期基线", p.inner_text("body"))
+        self.assertEqual(p.locator("#deck :checked").count(), 1)
+        self.assertGreaterEqual(p.locator("#charts .chart").count(), 6)
+        reward = p.locator('#charts [data-key="reward"]')
+        self.assertEqual(reward.locator(".trace").count(), 1)
+        p.locator("#deck input").nth(2).check()
+        self.assertEqual(reward.locator(".plot").count(), 2)
+        for key in ("strict_success_rate", "block_goal_rate", "block_clean_goal_rate"):
+            self.assertEqual(p.locator(f'#charts [data-key="{key}"] .trace').count(), 1)
+        p.locator('[data-layout="overlay"]').click()
+        self.assertEqual(reward.locator(".plot").count(), 1)
+        self.assertEqual(reward.locator(".trace").count(), 2)
+        reward.locator("[data-zoom]").click()
+        self.assertEqual(p.locator("#zoom .trace").count(), 2)
+        p.keyboard.press("Escape")
+        p.locator('[data-scope="history"]').click()
+        p.wait_for_selector("#deck .only")
+        self.assertEqual(p.locator("#deck .job").count(), 2)
+        self.assertIn("早期基线", p.inner_text("#deck"))
+        p.locator('[data-scope="active"]').click()
+        p.wait_for_selector("#deck .only")
+        self.assertEqual(p.locator("#deck :checked").count(), 2)
+        p.reload()
+        p.wait_for_selector("#charts .trace")
+        self.assertEqual(p.locator("#deck :checked").count(), 2)
+        p.locator("#deck .only").last.click()
+        self.assertEqual(p.locator("#deck :checked").count(), 1)
+        self.assertIn("Cat · Wheel WM", p.inner_text("#hero"))
+        self.assertEqual(reward.locator(".trace").count(), 1)
+        p.locator("#clear").click()
+        self.assertEqual(p.locator("#charts .trace").count(), 0)
+        p.locator("#compareAll").click()
+        self.assertEqual(reward.locator(".trace").count(), 5)
+
+    def test_layout_filter_and_metric(self):
+        p = self.page
+        p.locator("#filterBtn").click()
+        p.select_option("#machine", "训练机 B")
+        self.assertEqual(p.locator("#deck .job").count(), 1)
+        self.assertIn("Trot · Strict", p.inner_text("#hero"))
+        p.locator("#reset").click()
+        p.select_option("#metric", "actor_ms")
+        p.wait_for_selector('#charts [data-key="actor_ms"] .trace')
+        self.assertEqual(p.locator("#charts .chart").first.get_attribute("data-key"), "actor_ms")
+        p.select_option("#range", "50")
+        p.locator('[data-panel="verify"]').click()
+        self.assertEqual(p.locator(".proof").count(), 5)
+        p.locator("#dismiss").click()
+        p.locator("#deck input").nth(1).check()
+        for width in (1920, 1366, 1100, 900, 768, 650, 390, 320):
+            p.set_viewport_size(dict(width=width, height=890))
+            p.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+            self.assertEqual(p.evaluate("document.documentElement.scrollWidth"), width)
+
+    def test_active_history_and_selected_export(self):
+        p = self.page
+        p.locator("#addHistory").click()
+        p.locator("#historyChoices label").filter(has_text="早期基线").locator("input").check()
+        p.locator("#applyHistory").click()
+        p.wait_for_selector("#hero .pick")
+        self.assertEqual(p.locator("#deck .job").count(), 6)
+        self.assertEqual(p.inner_text("#activeCount"), "5")
+        self.assertIn("历史 · Trot · 早期基线", p.inner_text("#hero"))
+        reward = p.locator('#charts [data-key="reward"]')
+        self.assertEqual(reward.locator(".trace").count(), 2)
+        p.locator("#exportFeedback").click()
+        text = p.input_value("#feedbackText")
+        self.assertIn("模拟数据", text)
+        self.assertIn("Trot · Risk", text)
+        self.assertIn("Trot · 早期基线", text)
+        self.assertNotIn("Waypoint Cat", text)
+        self.assertEqual(p.locator("#scoreboard h3").count(), 2)
+        with p.expect_download() as capture:
+            p.locator("#saveReport").click()
+        self.assertEqual(capture.value.path().read_text(encoding="utf-8-sig"), text)
+        p.select_option("#reportRun", index=2)
+        self.assertNotIn("Trot · Risk", p.input_value("#feedbackText"))
+        p.keyboard.press("Escape")
+        p.locator(".pick").last.locator("[data-drop]").click()
+        self.assertNotIn("早期基线", p.inner_text("#deck"))
+        self.assertEqual(reward.locator(".trace").count(), 1)
+
+    def test_exact_iteration_view_export_and_validation(self):
+        from playwright.sync_api import expect
+
+        p = self.page
+        p.locator("#deck .oneReport").nth(1).click()
+        self.assertIn("Waypoint Trot", p.input_value("#feedbackText"))
+        self.assertNotIn("Trot · Risk", p.input_value("#feedbackText"))
+        p.keyboard.press("Escape")
+        self.assertIn("Trot · Risk", p.inner_text("#hero"))
+        p.locator('#charts [data-key="reward"] .plot').click()
+        expect(p.locator("#feedbackText")).to_have_value(re.compile("选中曲线"))
+        self.assertLess(int(p.input_value("#reportStep")), 2352)
+        p.fill("#reportStep", "2300")
+        expect(p.locator("#feedbackText")).to_have_value(re.compile("日志 #2300"))
+        self.assertIn("3.8246", p.input_value("#feedbackText"))
+        self.assertNotIn("2352", p.input_value("#feedbackText"))
+        p.click("#prevStep")
+        expect(p.locator("#feedbackText")).to_have_value(re.compile("日志 #2299"))
+        p.fill("#reportStep", "1")
+        self.assertTrue(p.is_disabled("#saveReport"))
+        self.assertTrue(p.is_disabled("#copyReport"))
+        self.assertEqual(p.input_value("#feedbackText"), "")
+        p.click("#lastStep")
+        self.assertIn("日志 #2352", p.input_value("#feedbackText"))
+        for width in (1366, 768, 390, 320):
+            p.set_viewport_size(dict(width=width, height=720))
+            self.assertTrue(
+                p.evaluate(
+                    "let d=document.getElementById('feedbackDialog');d.scrollWidth<=d.clientWidth && d.querySelector('.reportBody').scrollWidth<=d.querySelector('.reportBody').clientWidth"
+                )
+            )
+
+    def test_overlay_last_alignment_uses_clicked_run_and_actual_step(self):
+        p = self.page
+        p.locator("#deck input").nth(1).check()
+        p.locator('[data-layout="overlay"]').click()
+        p.locator('#charts [data-zoom="reward"]').click()
+        p.locator("#zoom .trace").last.locator("circle").last.click()
+        self.assertEqual(p.input_value("#reportStep"), "2260")
+        self.assertIn("Waypoint Trot", p.input_value("#feedbackText"))
+        self.assertNotIn("Trot · Risk", p.input_value("#feedbackText"))
+        p.keyboard.press("Escape")
+        self.assertTrue(p.locator("#zoom").is_visible())

@@ -16,6 +16,7 @@ def pack(target: Path):
             "app.css",
             "app.js",
             "demo.py",
+            "feedback.py",
             "index.html",
             "insights.py",
             "probe.py",

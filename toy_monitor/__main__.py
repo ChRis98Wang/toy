@@ -2,7 +2,9 @@
 
 import argparse
 import concurrent.futures
+import gzip
 import json
+import re
 import signal
 import threading
 import time
@@ -10,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .service import Source, asset, check_problems, view
+from .service import Source, asset, check_problems, feedback_at, view
 from .tb import Mirror
 
 
@@ -146,7 +148,7 @@ def report_text(state):
     return "\n".join(text) + "\n"
 
 
-def handler(get_view):
+def handler(get_view, get_feedback=None):
     files = {
         "/": ("text/html", asset("index.html").encode()),
         "/app.css": ("text/css", asset("app.css").encode()),
@@ -166,22 +168,64 @@ def handler(get_view):
             ):
                 return self.send_error(403)
             url = urlsplit(self.path)
+            compress = False
             if url.path in files:
                 mime, data = files[url.path]
-            elif url.path == "/api/state":
-                metric = parse_qs(url.query).get("metric", [""])[0][:160]
+            elif url.path == "/api/feedback" and get_feedback:
+                params = parse_qs(url.query, keep_blank_values=True)
+                ids, steps = params.get("id", []), params.get("step", [])
+                if (
+                    len(ids) != 1
+                    or len(steps) != 1
+                    or not re.fullmatch(r"[0-9a-f]{20}", ids[0])
+                    or not re.fullmatch(r"[0-9]{1,16}", steps[0])
+                ):
+                    return self.send_error(400, "Invalid run or iteration")
+                item = get_feedback(ids[0], int(steps[0]))
+                if item is None:
+                    return self.send_error(404, "Iteration not in cache")
                 mime = "application/json"
-                data = json.dumps(
-                    get_view(metric),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                    separators=(",", ":"),
-                ).encode()
-            elif url.path == "/summary.txt":
-                mime, data = "text/plain", report_text(get_view("")).encode()
+                data = json.dumps(item, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+            elif url.path in ("/api/state", "/summary.txt"):
+                params = parse_qs(url.query, keep_blank_values=True)
+                scopes = params.get("scope", [""])
+                if len(scopes) != 1 or scopes[0] not in ("", "active", "history", "catalog"):
+                    return self.send_error(400, "Invalid scope")
+                scope = scopes[0]
+                metric = params.get("metric", [""])[0][:160]
+                include = params.get("include", [])
+                if (
+                    (include and scope != "active")
+                    or len(include) > 20
+                    or any(not re.fullmatch("[0-9a-f]{20}", rid) for rid in include)
+                    or (scope == "catalog" and url.path != "/api/state")
+                ):
+                    return self.send_error(400, "Invalid comparison")
+                if include:
+                    state = get_view(metric, scope=scope, include=include)
+                else:
+                    state = get_view(metric, scope=scope) if scope else get_view(metric)
+                if url.path == "/summary.txt":
+                    mime, data = "text/plain", report_text(state).encode()
+                else:
+                    mime = "application/json"
+                    data = json.dumps(
+                        state,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    ).encode()
+                    encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
+                    if scope and len(data) > 4096 and any(e.strip() == "gzip" for e in encodings):
+                        data = gzip.compress(data, compresslevel=1)
+                        compress = True
             else:
                 return self.send_error(404)
             self.send_response(200)
+            if compress:
+                self.send_header("Content-Encoding", "gzip")
+            if url.path == "/api/state":
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Type", mime + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
@@ -212,8 +256,8 @@ def main(argv=None):
         s.mirror = mirror
     stop = threading.Event()
 
-    def current(metric=""):
-        return view(sources, a, metric, a.demo)
+    def current(metric="", scope="", include=()):
+        return view(sources, a, metric, a.demo, scope=scope, include=include)
 
     try:
         if a.once or a.check:
@@ -225,7 +269,9 @@ def main(argv=None):
                 snapshot["checks"] = check_problems(snapshot, a.require_plan)
             print(json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
             return int(bool(snapshot.get("checks")) or any(not h["online"] for h in snapshot["hosts"]))
-        with ThreadingHTTPServer(("127.0.0.1", a.port), handler(current)) as web:
+        with ThreadingHTTPServer(
+            ("127.0.0.1", a.port), handler(current, lambda rid, step: feedback_at(sources, rid, step))
+        ) as web:
             if not a.demo:
                 for source in sources:
                     worker = threading.Thread(target=source.loop, args=(stop,), daemon=True)

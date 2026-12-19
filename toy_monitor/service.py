@@ -9,9 +9,11 @@ import shlex
 import subprocess
 import sys
 import time
+from bisect import bisect_left
 from importlib import resources
 from pathlib import Path
 
+from .feedback import feedback_text
 from .insights import summarize
 from .tb import _tb_components
 from .worker import sample
@@ -484,43 +486,181 @@ class Source:
             stop.wait(self.args.interval)
 
 
-def view(sources, args, metric="", demo=False):
+# A scoped dashboard reads these together from a single source snapshot.
+# Additional scalar tags remain available through the metric selector.
+_DASHBOARD_METRICS = (
+    "reward",
+    "steps_per_s",
+    "toys",
+    "wm_loss",
+    "strict_success_rate",
+    "block_goal_rate",
+    "block_clean_goal_rate",
+    "block_gentle_goal_rate",
+    "elapsed_s",
+    "net_forward_mps",
+    "field_target_error_cm",
+    "wm_dyn",
+    "fpm_xy_error_m",
+    "actor_ms",
+    "policy_grad",
+    "block_mean_toy_events",
+    "block_mean_peak_force_n",
+    "field_precise_rate",
+    "wheel_force_error_n",
+    "success_rate",
+    "mean_episode_length",
+    "policy_loss",
+    "critic_loss",
+    "entropy",
+)
+_RATE_COUNTS = {
+    "strict_success_rate": "strict_episodes",
+    "block_goal_rate": "block_episodes",
+    "block_clean_goal_rate": "block_episodes",
+    "block_gentle_goal_rate": "block_episodes",
+    "episode_goal_rate": "episodes_completed",
+    "episode_clean_goal_rate": "episodes_completed",
+    "episode_contact_goal_rate": "episodes_completed",
+}
+
+
+def _active(card):
+    # Keep a stalled GPU job in view while it has current process evidence.
+    # A fresh progress file can precede the first metric during startup.
+    if card["state"] not in ("live", "stale", "waiting"):
+        return False
+    if card["pids"] and card["allocation"]["observed"]:
+        return True
+    return card["state"] in ("live", "waiting") and card["updated"] is not None
+
+
+def _series(rows, metric, scoped):
+    count = _RATE_COUNTS.get(metric) if scoped else None
+    points = []
+    for row in rows:
+        value = row.get(metric)
+        if not finite(value) or (count and row.get(count) == 0):
+            value = None
+        points.append([row["iteration"], value])
+    return points
+
+
+def _mask_empty_rates(latest):
+    for rate, count in _RATE_COUNTS.items():
+        if rate in latest and latest.get(count) == 0:
+            latest[rate] = None
+
+
+def feedback_at(sources, run_id, step):
+    """Build an exact historical report without reusing current process or checkpoint state."""
+    if type(step) is not int or step < 0:
+        return None
+    for source in sources:
+        _, group = source.public
+        for card, rows, _ in group:
+            if card["id"] != run_id:
+                continue
+            index = bisect_left(rows, step, key=lambda r: r["iteration"])
+            if index == len(rows) or rows[index]["iteration"] != step:
+                return None
+            latest = safe(
+                {k: v for k, v in rows[index].items() if k not in ("source", "runner", "_wall_time")}
+            )
+            _mask_empty_rates(latest)
+            identity = dict(
+                id=run_id,
+                name=card["name"],
+                host=card["host"],
+                state="history",
+                active=False,
+                selected_iteration=step,
+            )
+            return dict(feedback=feedback_text(identity, rows[: index + 1]), iteration=step, latest=latest)
+    return None
+
+
+def view(sources, args, metric="", demo=False, scope="", include=()):
+    if scope not in ("", "active", "history", "catalog"):
+        raise ValueError("未知任务范围")
+    if isinstance(include, str):
+        include = (include,)
+    if include and scope != "active":
+        raise ValueError("只有在训视图可以附加历史任务")
+    # Only join against IDs in the published snapshots. No filesystem access
+    # or additional polls are needed to compare a historical experiment.
+    selected = dict.fromkeys(include)
     now = time.time()
     hosts, pairs, keys = [], [], set()
+    active_count = history_count = 0
     for source in sources:
         host, group = source.public
         host = dict(host)
         hosts.append(host)
         local_cards = []
-        for card, rows, names in group:
+        for card, _, _ in group:
             visible = dict(
                 card,
                 state=run_state(card, host["checked"] if demo else now, host["online"]),
             )
-            pairs.append((visible, rows))
             local_cards.append(visible)
-            keys.update(names)
         _bind(host, local_cards, source.spec.get("gpu_map", {}))
-    _shared_cards(hosts, [card for card, _ in pairs])
-    if metric not in keys:
+        for card, (_, rows, names) in zip(local_cards, group):
+            card["active"] = _active(card)
+            if card["active"]:
+                active_count += 1
+            else:
+                history_count += 1
+            # Filter *before* constructing any time series or metric menus.
+            if scope == "active" and not card["active"]:
+                if card["id"] in selected:
+                    selected[card["id"]] = (card, rows, names)
+                    keys.update(names)
+                continue
+            if scope in ("history", "catalog") and card["active"]:
+                continue
+            pairs.append((card, rows, names))
+            if scope != "catalog":
+                keys.update(names)
+    pairs.extend(pair for pair in selected.values() if pair is not None)
+    _shared_cards(hosts, [card for card, _, _ in pairs])
+    if scope == "catalog":
+        metric = None
+    elif metric not in keys:
         metric = next(
             (k for k in ("reward", "steps_per_s", "wm_loss") if k in keys),
             min(keys, default="reward"),
         )
     cards = []
-    for card, rows in pairs:
-        series = [[r["iteration"], r.get(metric) if finite(r.get(metric)) else None] for r in rows]
-        cards.append(dict(card, series=series))
-    return safe(
-        dict(
-            hosts=hosts,
-            runs=cards,
-            metric=metric,
-            metrics=sorted(keys),
-            now=hosts[-1]["checked"] if demo else now,
-            interval=args.interval,
-            tail=args.tail,
-            demo=demo,
-            mirror=bool(args.tb_dir),
-        )
+    for card, rows, names in pairs:
+        # Series already contain only finite numbers and nulls. Avoid copying
+        # every point again when sanitizing metadata for the JSON encoder.
+        public = safe(card)
+        if scope:
+            _mask_empty_rates(public["latest"])
+        cards.append(public)
+        if scope == "catalog":
+            continue
+        if scope:
+            public["feedback"] = feedback_text(public, rows)
+        public["series"] = _series(rows, metric, scope)
+        if scope:
+            curves = {metric: public["series"]}
+            for key in _DASHBOARD_METRICS:
+                if key != metric and key in names:
+                    curves[key] = _series(rows, key, True)
+            public["curves"] = curves
+    return dict(
+        hosts=safe(hosts),
+        runs=cards,
+        scope=scope or "all",
+        active_count=active_count,
+        history_count=history_count,
+        metric=metric,
+        metrics=sorted(keys),
+        now=hosts[-1]["checked"] if demo and hosts else now,
+        interval=args.interval,
+        tail=args.tail,
+        demo=demo,
+        mirror=bool(args.tb_dir),
     )
