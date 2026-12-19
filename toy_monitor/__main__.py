@@ -1,0 +1,196 @@
+"""Run via python -m toy_monitor or the standalone zipapp."""
+
+import argparse
+import concurrent.futures
+import json
+import signal
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from .service import Source, asset, view
+from .tb import Mirror
+
+
+def options(argv=None):
+    p = argparse.ArgumentParser(description="Toy 多服务器训练看板 · 只读采集")
+    p.add_argument("--local", action="append", default=[], metavar="ROOT", help="本地 runs 目录，可重复")
+    p.add_argument(
+        "--ssh", action="append", default=[], metavar="HOST:ROOT", help="SSH 别名:训练目录，可重复"
+    )
+    p.add_argument("--config", type=Path, help="多机和 GPU 映射 JSON 文件")
+    p.add_argument("--tb-dir", type=Path, help="将 Toy 标量另写到本机 TensorBoard 目录")
+    p.add_argument("--tail", type=int, default=500, help="每个任务保留的最近轮数")
+    p.add_argument("--interval", type=int, default=10, help="采集间隔（秒）")
+    p.add_argument("--stale", type=int, default=180, help="日志滞后提示阈值（秒）")
+    p.add_argument("--limit", type=int, default=30, help="每台机器最近任务数上限")
+    p.add_argument("--depth", type=int, default=3, help="扫描训练根目录以下的深度")
+    p.add_argument("--timeout", type=int, default=40, help="单次 SSH 超时（秒）")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--demo", action="store_true", help="仅用内置模拟数据展示五个任务")
+    p.add_argument("--once", action="store_true", help="单次采集，向标准输出写 JSON，随后退出")
+    a = p.parse_args(argv)
+    if not (
+        0 <= a.depth <= 12
+        and 1 <= a.limit <= 200
+        and 1 <= a.tail <= 20000
+        and 1 <= a.port <= 65535
+        and min(a.timeout, a.interval, a.stale) >= 1
+    ):
+        p.error("无效范围，请检查深度、间隔、端口、轮数或任务数量")
+    if a.demo and (a.config or a.ssh or a.local or a.tb_dir):
+        p.error("演示模式不能与真实来源或 TensorBoard 输出混用")
+    sources = []
+    try:
+        if a.config:
+            data = json.loads(a.config.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("sources"), list) or not data["sources"]:
+                p.error("配置须包含非空 sources 数组")
+            sources.extend(data["sources"])
+        for i, path in enumerate(a.local):
+            sources.append({"name": "本机" if not i else f"本机 {i + 1}", "root": path})
+        for spec in a.ssh:
+            host, sep, root = spec.partition(":")
+            if not sep or not root:
+                p.error("--ssh 的格式为 SSH别名:目录")
+            sources.append({"name": host, "host": host, "root": root})
+        if not sources and not a.demo:
+            sources = [dict(name="本机", root="runs")]
+        if a.tb_dir:
+            a.tb_dir = a.tb_dir.expanduser().resolve()
+            if a.tb_dir.is_file():
+                p.error("--tb-dir 需要独立的输出目录")
+            from importlib.util import find_spec
+
+            if find_spec("tensorboard") is None:
+                p.error("导出事件需要本机安装 tensorboard。可先去掉 --tb-dir 直接监测 JSONL。")
+        sources = [Source(spec, a) for spec in sources]
+        if len({s.spec["name"] for s in sources}) != len(sources):
+            p.error("来源名称重复。请用通配目录或在配置文件中给不同目录起独立名称。")
+        if len(sources) > 32:
+            p.error("最多同时采集 32 个来源")
+    except (OSError, ValueError, TypeError) as e:
+        p.error(str(e))
+    return a, sources
+
+
+def report_text(state):
+    text = [
+        "Toy 多卡训练简报" + ("（演示数据）" if state["demo"] else ""),
+        time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(state["now"])),
+    ]
+    states = dict(
+        error="异常", finished="完成", offline="离线", stale="日志滞后", waiting="待数据", live="最近更新"
+    )
+    for host in state["hosts"]:
+        text.append("\n" + host["name"] + (" · 连接异常" if host["online"] is False else ""))
+        text.extend("• " + w for w in host["warnings"])
+        for r in state["runs"]:
+            if r["host"] != host["name"]:
+                continue
+            x = r["latest"]
+            gpu = ",".join(map(str, r["gpu"])) or "未映射"
+            fps = f"{r['sps']:,.0f} 步/秒" if r["sps"] is not None else "吞吐未知"
+            text.append(
+                f"GPU {gpu} · {r['name']} · {states[r['state']]} · 第 {x.get('iteration', '—')} 轮"
+                f" · 玩具 {x.get('toys', '—')} · {fps} · 图{r['graph']}"
+            )
+            text.append(r["summary"])
+            text.extend("• " + w for w in r["alerts"])
+    return "\n".join(text) + "\n"
+
+
+def handler(get_view):
+    files = {
+        "/": ("text/html", asset("index.html").encode()),
+        "/app.css": ("text/css", asset("app.css").encode()),
+        "/app.js": ("application/javascript", asset("app.js").encode()),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            host = self.headers.get("Host", "")
+            port = self.server.server_port
+            if (
+                host.lower() not in (f"127.0.0.1:{port}", f"localhost:{port}")
+                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            ):
+                return self.send_error(403)
+            url = urlsplit(self.path)
+            if url.path in files:
+                mime, data = files[url.path]
+            elif url.path == "/api/state":
+                metric = parse_qs(url.query).get("metric", [""])[0][:160]
+                mime = "application/json"
+                data = json.dumps(
+                    get_view(metric), ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode()
+            elif url.path == "/summary.txt":
+                mime, data = "text/plain", report_text(get_view("")).encode()
+            else:
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            )
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    return Handler
+
+
+def main(argv=None):
+    a, sources = options(argv)
+    if a.demo:
+        from .demo import examples
+
+        sources = examples(a)
+    mirror = Mirror(a.tb_dir) if a.tb_dir else None
+    for s in sources:
+        s.mirror = mirror
+    stop = threading.Event()
+
+    def current(metric=""):
+        return view(sources, a, metric, a.demo)
+
+    try:
+        if a.once:
+            if not a.demo:
+                with concurrent.futures.ThreadPoolExecutor() as pool:
+                    list(pool.map(lambda source: source.poll(), sources))
+            print(json.dumps(current(), ensure_ascii=False, allow_nan=False))
+            return int(any(s.public[0]["online"] is False for s in sources))
+        with ThreadingHTTPServer(("127.0.0.1", a.port), handler(current)) as web:
+            if not a.demo:
+                for source in sources:
+                    worker = threading.Thread(target=source.loop, args=(stop,), daemon=True)
+                    worker.start()
+            print(f"Toy · http://127.0.0.1:{a.port}   Ctrl+C 退出", flush=True)
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
+            web.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        if mirror:
+            mirror.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

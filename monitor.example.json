@@ -1,0 +1,17 @@
+{
+  "sources": [
+    {
+      "name": "训练机 A",
+      "host": "box-a",
+      "root": "/data/toy-*/runs",
+      "gpu_map": {"trot-risk-*": 1, "waypoint-trot-*": 3, "waypoint-cat-*": 5}
+    },
+    {
+      "name": "训练机 B",
+      "host": "box-b",
+      "root": "~/toy/runs",
+      "python": "/opt/toy/.venv/bin/python"
+    },
+    {"name": "本机", "root": "~/toy/runs"}
+  ]
+}

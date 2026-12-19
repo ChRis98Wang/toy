@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+[多服务器、多卡训练监测](MONITOR.md)　可在本机同时查看多个训练目录，读取原生 TensorBoard 事件，或把 Toy 的 JSONL 指标转成 TensorBoard 曲线。无需更换正在训练的分支。
+
 [碰撞后继续行走课程](CONTACT_COURSE.md) 默认训练 396 维的 9×9 精准落地小跑。首次使用请从头训练，旧版 154、170 或 394 维权重仍可评估。用完整回合的到达率、碰撞次数和峰值力逐级增加玩具。下文的 strict 命令默认保留首碰终止。
 
 本地编辑和评测，Colab GPU 训练。仿真使用 mjlab 的 Simulation 与 MuJoCo Warp，学习器从 [ETH TGI 的 ANYmal 四足版本](https://github.com/leggedrobotics/terrain-grounded-imagination/tree/ac75a3233f4fcdffb9d677be9d7284fb801a7619/tgi_anymal) 移植。Git 仓库只含代码和说明。先按[本地资产说明](assets/README.md)放好模型，再按[安装指南](START_HERE.md)检查环境。

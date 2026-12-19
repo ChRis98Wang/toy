@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Toy · 多卡训练监测</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+            <rect width="34" height="34" rx="9" fill="#1b41b3" />
+            <path
+              stroke="white"
+              stroke-width="2.8"
+              fill="none"
+              stroke-linejoin="round"
+              stroke-linecap="round"
+              d="M6 18h5l4-9 5 16 4-10h4"
+            /></svg
+          >TOY <span>/</span> <b>训练监测</b>
+        </div>
+        <div class="actions">
+          <span id="connection" role="status">正在连接</span><button id="pause">暂停刷新</button
+          ><button id="reload" aria-label="更新页面" title="读取最近一次采集结果">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 11a8 8 0 1 1 2 7M4 4v7h7" />
+            </svg></button
+          ><a class="btn" href="/summary.txt" download="Toy-summary.txt" id="download">导出简报 <span>↓</span></a>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="head">
+        <div>
+          <h1>多卡训练总览 <span id="demo" hidden>模拟数据</span></h1>
+          <p id="stamp">只读模式 · 等待采集</p>
+        </div>
+        <div class="filters">
+          <select id="machine" aria-label="选择服务器">
+            <option value="">全部服务器</option>
+          </select>
+          <select id="status" aria-label="状态筛选">
+            <option value="">全部状态</option>
+            <option value="live">最近更新</option>
+            <option value="attention">需关注</option>
+            <option value="finished">已完成</option>
+          </select>
+          <input type="search" placeholder="搜索任务或 GPU 号" id="search" aria-label="搜索任务或 GPU 号" />
+        </div>
+      </div>
+      <div id="problems" role="alert"></div>
+      <section class="kpis" id="totals" aria-label="监测概况"></section>
+      <section class="panel list">
+        <div class="bar cap">
+          <h2>训练任务 <span id="count">0</span></h2>
+          <span id="help">勾选任务叠加曲线，点击任务查看摘要</span>
+        </div>
+        <div class="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                <th><input type="checkbox" id="selectAll" title="全选可见任务" aria-label="全选可见任务" /></th>
+                <th>服务器 / 卡号</th>
+                <th>任务 / 日志</th>
+                <th>状态 / 更新</th>
+                <th>轮次 / 已保存</th>
+                <th>阶段 / CUDA 图</th>
+                <th>课程 / 到达率</th>
+                <th>吞吐 / 轮耗时</th>
+                <th>整卡负载 / 显存</th>
+                <th id="trend">走势</th>
+              </tr>
+            </thead>
+            <tbody id="runs"></tbody>
+          </table>
+        </div>
+        <div id="empty">等待首批数据…</div>
+        <details id="devices">
+          <summary>查看各服务器的所有 GPU</summary>
+          <div id="hosts"></div>
+        </details>
+      </section>
+      <div class="grid">
+        <section class="panel chart">
+          <div class="bar cap">
+            <h2>多任务对比</h2>
+            <div class="filters">
+              <select id="metric" aria-label="选择训练指标"></select>
+              <select id="range" aria-label="对比范围">
+                <option value="100">近 100 轮</option>
+                <option value="0" selected>全部缓存</option>
+                <option value="25">近 25 轮</option>
+              </select>
+            </div>
+          </div>
+          <div id="legend"></div>
+          <div id="plot"></div>
+          <div class="bar foot">
+            <span id="units"></span><label><input type="checkbox" id="align" checked /> 按末轮对齐</label>
+          </div>
+        </section>
+        <section class="panel insight">
+          <div class="bar cap">
+            <h2>任务摘要</h2>
+            <select id="choose" aria-label="选择任务"></select>
+          </div>
+          <div id="detail"></div>
+        </section>
+      </div>
+      <section class="panel rownotes">
+        <div class="bar cap">
+          <h2>各任务简报</h2>
+          <span>按当前筛选范围逐项生成</span>
+        </div>
+        <div id="notes"></div>
+      </section>
+      <footer>
+        <b>Toy Monitor</b
+        ><span>吞吐和轮耗时取同阶段近 25 轮中位数。到达率仅显示当前窗口，空值保留。显存为物理卡总占用。</span>
+      </footer>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

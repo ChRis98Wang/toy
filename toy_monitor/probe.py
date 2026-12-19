@@ -1,0 +1,346 @@
+"""Read-only Toy run discovery and incremental polling. Standalone, stdlib only."""
+
+import csv
+import fnmatch
+import json
+import math
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+_SKIP = {
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    "checkpoints",
+    "ckpts",
+    "weights",
+    "assets",
+    "wandb",
+    "dist",
+    "build",
+}
+_TEXT = set(
+    """
+    stage gait source runner action_contract dr_profile reward_profile waypoint_mode
+    actor_graph net_precision training_phase contact_course block_gate_result
+    block_decision block_demotion_reason strict_decision toy_risk
+""".split()
+)
+_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _roots(pattern):
+    """Expand one path component at a time without following globbed links."""
+    path = Path(pattern).expanduser()
+    if ".." in path.parts or "**" in str(path):
+        raise ValueError("请指定训练目录，路径中不要使用 .. 或 **")
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    roots = [Path(path.anchor)]
+    for part in path.parts[1:]:
+        matches = []
+        for parent in roots:
+            if any(c in part for c in "*?["):
+                with os.scandir(parent) as entries:
+                    matches.extend(
+                        parent / e.name
+                        for e in entries
+                        if not e.name.startswith(".")
+                        and fnmatch.fnmatchcase(e.name, part)
+                        and e.is_dir(follow_symlinks=False)
+                    )
+            else:
+                child = parent / part
+                if not child.is_symlink() and child.is_dir():
+                    matches.append(child)
+        if len(matches) > 512:
+            raise ValueError("通配符匹配超过 512 个目录，请缩小范围")
+        roots = matches
+    return roots
+
+
+def _discover(pattern, depth, limit, warnings, exclude=None):
+    roots = _roots(pattern)
+    if not roots:
+        warnings.append("目录不存在、是符号链接或没有匹配的路径")
+    pending = [(p, 0) for p in roots]
+    found, scanned = [], 0
+    while pending:
+        path, level = pending.pop()
+        if exclude and (str(path) == exclude or str(path).startswith(exclude + "/")):
+            continue
+        scanned += 1
+        if scanned > 4096:
+            warnings.append("已扫描 4096 个目录，请缩小范围")
+            break
+        children, repo = [], False
+        metrics = progress = events = None
+        try:
+            with os.scandir(path) as entries:
+                for e in entries:
+                    if e.name == ".git":
+                        repo = True
+                    if e.name.startswith(".") or e.name in _SKIP:
+                        continue
+                    if e.name in ("metrics.jsonl", "progress.json") or e.name.startswith(
+                        "events.out.tfevents."
+                    ):
+                        if not e.is_file(follow_symlinks=False):
+                            continue
+                        mtime = e.stat(follow_symlinks=False).st_mtime
+                        if e.name == "metrics.jsonl":
+                            metrics = mtime
+                        elif e.name == "progress.json":
+                            progress = mtime
+                        else:
+                            events = max(events or 0, mtime)
+                    elif level < depth and e.is_dir(follow_symlinks=False):
+                        children.append(e.name)
+        except OSError as exc:
+            warnings.append("无法扫描 %s (%s)" % (path.name, exc.strerror))
+            continue
+        if metrics is not None or progress is not None or events is not None:
+            native = metrics is None and events is not None
+            stamp = max(progress or 0, events if native else (metrics or 0))
+            found.append((stamp, path, metrics is not None, native))
+        # Never crawl an entire checkout when only its output trees are relevant.
+        pending.extend(
+            (path / d, level + 1)
+            for d in children
+            if not repo or d in ("runs", "logs", "outputs", "tensorboard")
+        )
+    if len(found) > limit:
+        warnings.append("发现 %d 个任务，只列出最近 %d 个" % (len(found), limit))
+    return sorted(found, reverse=True)[:limit]
+
+
+def _open(path):
+    # Recheck after discovery. A replaced FIFO must not block the sampler.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("不是普通文件")
+    return os.fdopen(fd, "rb")
+
+
+def _progress(path):
+    try:
+        with _open(path / "progress.json") as stream:
+            value = json.loads(stream.read(4 * 1024 * 1024))
+    except FileNotFoundError:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError("progress.json 类型错误")
+    parts = value.get("parts")
+    last = parts[-1] if isinstance(parts, list) and parts else value
+    through = last.get("through") if isinstance(last, dict) else None
+    status = value.get("status")
+    message = str(value.get("error") or "")[:300]
+    if re.search(r"(?i)password|token|secret|authorization|api[_-]?key|command |--[a-z]", message):
+        message = "错误信息可能含敏感参数，请在训练机上查看"
+    return dict(
+        status=status if status in ("running", "starting", "finished", "error") else None,
+        through=through if type(through) is int else None,
+        start=value.get("start") if type(value.get("start")) is int else None,
+        error=message,
+    )
+
+
+def _metric(v, warnings, depth=0):
+    if v is None or type(v) is bool:
+        return True
+    if type(v) in (int, float):
+        valid = v.bit_length() < 1024 if type(v) is int else math.isfinite(v)
+        if not valid and "日志含非有限数值或过大的整数" not in warnings:
+            warnings.append("日志含非有限数值或过大的整数")
+        return valid
+    return (
+        depth < 2 and isinstance(v, list) and len(v) <= 32 and all(_metric(x, warnings, depth + 1) for x in v)
+    )
+
+
+def _row(line, warnings):
+    value = json.loads(line)
+    if (
+        not isinstance(value, dict)
+        or type(value.get("iteration")) is not int
+        or not 0 <= value["iteration"] < 2**63
+    ):
+        raise ValueError("缺少迭代号")
+    # Include scalar and per-foot metrics, never arbitrary text or objects.
+    return {
+        k: v
+        for k, v in value.items()
+        if len(k) <= 96 and (_metric(v, warnings) or (k in _TEXT and isinstance(v, str) and len(v) <= 128))
+    }
+
+
+def _fingerprint(stream, pos):
+    length = min(pos, 256)
+    stream.seek(pos - length)
+    return zlib.crc32(stream.read(length))
+
+
+def _delta(stream, previous, tail, warnings):
+    info = os.fstat(stream.fileno())
+    identity = [info.st_dev, info.st_ino]
+    end = info.st_size
+    pos = previous.get("pos", -1)
+    reset = not (
+        previous.get("file") == identity
+        and type(pos) is int
+        and 0 <= pos <= end
+        and previous.get("check") == _fingerprint(stream, pos)
+    )
+    base = 0 if reset else pos
+    floor = max(base, end - _MAX_BYTES)
+    blocks, start, count = [], end, 0
+    while start > floor and (not reset or count <= tail):
+        length = min(65536, start - floor)
+        start -= length
+        stream.seek(start)
+        chunk = stream.read(length)
+        if len(chunk) != length:
+            raise OSError("metrics.jsonl 读取时发生截断")
+        blocks.append(chunk)
+        count += chunk.count(b"\n")
+    if start > base and start == floor and (not reset or count <= tail):
+        warnings.append("日志过大，仅读取末尾 32 MiB")
+    buf = b"".join(reversed(blocks))
+    # Commit the cursor only up to the last newline. Retry a partial line next poll.
+    pos = start + buf.rfind(b"\n") + 1
+    lines = buf.split(b"\n")[:-1]
+    if start > base:
+        lines = lines[1:]
+    rows, invalid = [], 0
+    for line in lines[-tail:] if reset else lines:
+        try:
+            rows.append(_row(line, warnings))
+        except (ValueError, RecursionError):
+            invalid += 1
+    if invalid:
+        warnings.append("跳过 %d 条无法解析的记录" % invalid)
+    return rows, dict(file=identity, pos=pos, check=_fingerprint(stream, pos)), reset
+
+
+def _smi(query):
+    result = subprocess.run(
+        ["nvidia-smi", "--query-" + query, "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=True,
+    )
+    return csv.reader(result.stdout.splitlines(), skipinitialspace=True)
+
+
+def _number(value):
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _out_dir(pid):
+    proc = Path("/proc") / str(pid)
+    if proc.stat().st_uid != os.getuid():
+        return None
+    args = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    for i, arg in enumerate(args):
+        flag, sep, value = arg.partition(b"=")
+        if flag in (b"--out", b"--log-dir"):
+            if not sep and i + 1 < len(args):
+                value = args[i + 1]
+            if value:
+                return str((proc / "cwd" / os.fsdecode(value)).resolve(strict=True))
+    return None
+
+
+def _devices(runs, warnings):
+    gpus, by_uuid = [], {}
+    try:
+        for fields in _smi("gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu"):
+            if len(fields) != 7 or _number(fields[0]) is None:
+                continue
+            index, uuid, name, util, used, total, temp = fields
+            by_uuid[uuid] = int(index)
+            gpus.append(
+                dict(
+                    id=int(index),
+                    name=name,
+                    util=_number(util),
+                    memory_used=_number(used),
+                    memory_total=_number(total),
+                    temperature=_number(temp),
+                )
+            )
+        for fields in _smi("compute-apps=gpu_uuid,pid"):
+            if len(fields) != 2 or fields[0] not in by_uuid or not fields[1].isdigit():
+                continue
+            pid, gpu_id = int(fields[1]), by_uuid[fields[0]]
+            try:
+                run = runs.get(_out_dir(pid))
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if run:
+                for key, number in (("pids", pid), ("gpu_ids", gpu_id)):
+                    if number not in run[key]:
+                        run[key].append(number)
+    except (OSError, subprocess.SubprocessError):
+        warnings.append("nvidia-smi 不可用或查询超时，部分 GPU 数据缺失")
+    return gpus
+
+
+def collect(config):
+    """Use remote time for freshness, even with unsynchronized host clocks."""
+    root = config["root"]
+    depth = max(0, min(int(config.get("depth", 3)), 12))
+    limit = max(1, int(config.get("limit", 30)))
+    tail = max(1, int(config.get("tail", 500)))
+    cursors = config.get("cursors", {})
+    runs, warnings = {}, []
+    for stamp, path, metrics, events in _discover(root, depth, limit, warnings, config.get("exclude")):
+        notes = []
+        previous = cursors.get(str(path)) or {}
+        rows, cursor, reset = [], {}, not previous or "file" in previous
+        try:
+            progress = _progress(path)
+        except (OSError, ValueError, RecursionError):
+            notes.append("progress.json 读取失败")
+            progress = dict(status=None, start=None, through=None, error="")
+        if metrics:
+            try:
+                with _open(path / "metrics.jsonl") as stream:
+                    rows, cursor, reset = _delta(stream, previous, tail, notes)
+            except (OSError, ValueError):
+                notes.append("metrics.jsonl 读取失败")
+                cursor, reset = previous, False
+        else:
+            cursor = {"events": events}
+            reset = cursor != previous
+        runs[str(path)] = dict(
+            path=str(path),
+            mtime=stamp,
+            progress=progress,
+            rows=rows,
+            cursor=cursor,
+            reset=reset,
+            events=events,
+            gpu_ids=[],
+            pids=[],
+            warning="。".join(notes),
+        )
+    gpus = _devices(runs, warnings) if config.get("gpu", True) else []
+    return dict(time=time.time(), runs=list(runs.values()), gpus=gpus, warnings=warnings)
+
+
+if __name__ == "__main__":
+    request = json.loads(sys.argv[1]) if len(sys.argv) > 1 else json.load(sys.stdin)
+    print(json.dumps(collect(request), allow_nan=False, separators=(",", ":")))
