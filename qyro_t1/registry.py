@@ -41,6 +41,7 @@ def make_spec(seed=7, count=112, dr_profile="off", waypoint_mode="straight"):
 @dataclass(kw_only=True)
 class LegActionCfg(ActionTermCfg):
     mixed_start: bool = True
+    interior_probability: float = .65
     limit_n: float | None = None
     layout_seed: int = 7
     toy_count: int = 112

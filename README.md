@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+[本轮 MuJoCo 五组实验与评估命令](MUJOCO_TRIALS.md)
+
 CUDA 计时训练默认使用 2048 个环境、1024 个 WM 起点和 4096 条想象轨迹。参见[4090 性能设置与诊断](DEPLOY_DR.md#4090-上的计时训练)。
 
 [碰撞概率实验与配对验证](TOY_RISK.md) 可用 `bash tools/risk_ab.sh` 在 CPU 复现。训练命令默认关闭概率模型，专用脚本 `bash tools/risk_timed.sh 预算秒数 expected` 启用概率折扣。新训练使用 396 维 Actor，旧 154 或 394 维存档仅用于回放和评估。

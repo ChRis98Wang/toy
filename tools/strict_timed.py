@@ -5,6 +5,7 @@ import gc
 import hashlib
 import json
 import os
+import shutil
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -113,6 +114,7 @@ def train(args, pub, ck, deadline):
                 env = legs = None
                 gc.collect()
             cfg = env_cfg(collect_only=True, limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode)
+            cfg.actions["legs"].interior_probability = .65 if warming else 1.0 - args.start_line_probability
             cfg.scene.num_envs = args.num_envs
             cfg.seed = seed
             env = ManagerBasedRlEnv(cfg, device=device)
@@ -181,6 +183,8 @@ def train(args, pub, ck, deadline):
             toys=toys,
             seed=seed,
             actor_lr=actor_lr,
+            start_line_probability=args.start_line_probability,
+            applied_start_line_probability=.35 if warming else args.start_line_probability,
             source=source,
             runner=runner,
             elapsed_s=round(now - start, 3),
@@ -209,7 +213,8 @@ def train(args, pub, ck, deadline):
         final = now + max(1.0, now - start) >= deadline or record["run_s"] >= args.budget
         boundary = iteration in (warmup.wm_only_iters, warmup.wm_only_iters + 1,
                                  warmup.fpm_bootstrap, warmup.fpm_bootstrap + 1)
-        if final or boundary or now >= publish_at:
+        snapshot = iteration == args.snapshot_at
+        if final or boundary or snapshot or now >= publish_at:
             save(
                 args.out,
                 dict(
@@ -235,6 +240,12 @@ def train(args, pub, ck, deadline):
                     record=record,
                 ),
             )
+            if snapshot:
+                # latest.pt is atomically replaced on future updates.
+                target = args.out / f"iteration-{iteration}.pt"
+                tmp = target.with_suffix(".tmp")
+                shutil.copyfile(args.out / "latest.pt", tmp)
+                tmp.replace(target)
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
@@ -271,7 +282,11 @@ def main():
     add_toy_risk_option(parser)
     add_option(parser)
     waypoints.add_option(parser)
+    parser.add_argument("--start-line-probability", type=float, help="Probability of a start-line reset after WM warm-up. Strict scoring always uses full runs.")
+    parser.add_argument("--snapshot-at", type=int, help="Keep a standalone checkpoint at this update")
     args = parser.parse_args()
+    if args.snapshot_at is not None and args.snapshot_at < 1:
+        parser.error("--snapshot-at must be positive")
     cuda = torch.device(args.device).type == "cuda"
     if args.num_envs is None:
         args.num_envs = int(os.getenv("NUM_ENVS", "2048" if cuda else "64"))
@@ -286,6 +301,11 @@ def main():
     if any((args.out / name).exists() for name in ("progress.json", "metrics.jsonl", "latest.pt", "dr_resolved.json")):
         raise FileExistsError("Use a fresh output directory")
     ck = load(args.resume) if args.resume else None
+    saved = ck["record"].get("start_line_probability", .35) if ck else .35
+    value = saved if args.start_line_probability is None else args.start_line_probability
+    if not 0 < value <= 1 or (ck and value != saved):
+        parser.error("Invalid --start-line-probability or mismatch with checkpoint")
+    args.start_line_probability = value
     pub = Publisher(args.out, ck["iteration"] if ck else 0)
     try:
         with timed_defaults(cuda):

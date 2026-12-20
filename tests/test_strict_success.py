@@ -98,3 +98,13 @@ def test_strict_params_follow_level_and_saved_window():
         StrictCourse.restore({}, None, 8)
     with pytest.raises(ValueError):
         StrictCourse(window=0)
+
+
+def test_strict_bounds_do_not_treat_early_finishes_as_final():
+    course = StrictCourse(window=4)
+    partial = rollout(course, 0, [[1, 0, 0, 0]], [[0, 0, 0, 0]])
+    assert not partial["strict_complete"]
+    assert (partial["strict_rate_min"], partial["strict_rate_max"]) == (0, .75)
+    closed = rollout(course, .6, [[0, 1, 1, 1]], [[0, 1, 1, 1]])
+    assert closed["strict_complete"] and closed["strict_decision"] == "hold"
+    assert closed["strict_rate_min"] == closed["strict_rate_max"] == .75

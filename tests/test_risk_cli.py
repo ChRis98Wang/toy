@@ -58,7 +58,7 @@ def test_both_trainers_reject_incompatible_experiments_before_physics(
 ):
     args = SimpleNamespace(
         device="cpu", dr_profile="off", reward_profile=reward, limit_n=.5, toy_risk=mode,
-        out=tmp_path, resume="model.pt", start_line_only=True,
+        out=tmp_path, resume="model.pt", start_line_only=True, waypoint_mode="straight",
     )
     ck = {"record": {"toy_risk": "shadow"}, "learner": {"toy_risk": {}}, "toy_limit_n": .5}
     monkeypatch.setattr(strict, "load", lambda _: ck)
@@ -75,7 +75,7 @@ def test_mjlab_load_allows_inference_but_guards_resume(tmp_path, monkeypatch):
 
     agent = SimpleNamespace(device=torch.device("cpu"), toy_risk_mode="off", load_state_dict=lambda _: None)
     legs = SimpleNamespace(
-        agent=agent, settings=TASK, kd=.5, cfg=SimpleNamespace(limit_n=.5),
+        agent=agent, settings=TASK, kd=.5, cfg=SimpleNamespace(limit_n=.5, waypoint_mode="straight"),
         task=SimpleNamespace(reward_profile=TROT_CLEARANCE),
     )
     env = SimpleNamespace(unwrapped=SimpleNamespace(action_manager=SimpleNamespace(get_term=lambda _: legs)))

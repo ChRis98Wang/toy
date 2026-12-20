@@ -102,6 +102,9 @@ class StrictCourse:
             # Report a low window even when the guard cancels its negative vote.
             strict_demotion_reason="low_goal" if complete and self._low_goal else None,
             strict_window=self.window, strict_episodes=self.completed,
+            strict_complete=complete,
+            strict_rate_min=self.goals / self.window,
+            strict_rate_max=(self.goals + self.window - self.completed) / self.window,
             strict_successes=self.goals, strict_pending=self._active,
             strict_success_rate=self.goals / self.completed if self.completed else None,
             strict_level=self.level,
