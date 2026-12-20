@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 
+from qyro_t1 import lab_tasks
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
@@ -48,15 +49,15 @@ def init_from(agent, legs, ck):
     if ck["learner"].get("action_contract") != ACTION_CONTRACT:
         raise ValueError("--init-from needs an existing direct_joint_v1 waypoint checkpoint")
     task = ck["task"]
+    gait = legs.settings.get("gait", "trot")
     if (
         ck["wheel_kd"] != legs.kd
-        or task.get("gait", "trot") != "trot" or ck["learner"].get("gait", "trot") != "trot"
-        or legs.settings.get("gait", "trot") != "trot"
+        or task.get("gait", "trot") != gait or ck["learner"].get("gait", "trot") != gait
         or any(task[k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty"))
         or ck["learner"]["policy"]["obs_norm.mean"].numel() != PROPRIO_DIM
         or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
-        raise ValueError("--init-from requires a matching 388D T1 trot policy and matching gait and damping")
+        raise ValueError("--init-from requires a matching 388D T1 policy and matching gait and damping")
     version = ck["learner"].get("wheel_wm_version")
     if version is not None and version != WHEEL_WM_VERSION:
         raise ValueError("Unknown wheel WM version for --init-from")
@@ -96,7 +97,7 @@ def train(args, pub, ck, deadline):
         or ck.get("budget_s") != args.budget
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
-        raise ValueError("--resume requires the same wheel WM, source, course and budget. Use --init-from to transfer a Trot policy.")
+        raise ValueError("--resume requires the same wheel WM, source, course and budget. Use --init-from to transfer a matching policy.")
     warmup = Warmup.resolve(args, ck)
     phases = TrainingPhases(warmup)
     warmup_s = ck["record"]["warmup_s"] if ck else 0.
@@ -107,7 +108,7 @@ def train(args, pub, ck, deadline):
             ck["contact_curriculum"] if ck else None, args.contact_course,
         )
         if args.init_from:
-            initial = load(args.init_from)
+            initial = load(args.init_from, expected_gait=args.gait)
             check_checkpoint(initial, args.dr_profile)
     else:
         success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
@@ -265,7 +266,7 @@ def train(args, pub, ck, deadline):
             actor_lr=actor_lr,
             source=source,
             runner=runner,
-            backend=args.backend, lab_graph_requested=args.lab_graph,
+            backend=args.backend, lab_task=args.lab_task, lab_graph_requested=args.lab_graph,
             physics_graph_replays=getattr(env.sim, "replays", 0),
             physics_replays_this_iter=physics_replays,
             actor_replays_this_iter=agent.actor_graph.replays - actor_before,
@@ -302,7 +303,7 @@ def train(args, pub, ck, deadline):
                 dict(
                     **pack_checkpoint(args.dr_profile),
                     waypoint_mode=args.waypoint_mode,
-                    format="qyro_t1_tgi_v1", backend=args.backend,
+                    format="qyro_t1_tgi_v1", backend=args.backend, lab_task=args.lab_task,
                     task=legs.settings,
                     hidden=1024,
                     toy_limit_n=args.limit_n,
@@ -342,7 +343,9 @@ def train(args, pub, ck, deadline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-iters", type=int, help="Optional update cap for a short simulation check")
-    parser.add_argument("--backend", choices=("mjlab","isaaclab"),default="mjlab")
+    parser.add_argument("--backend", choices=("mjlab", "isaaclab"))
+    parser.add_argument("--lab-task", choices=lab_tasks.TASKS,
+                        help="Select Isaac Lab preset with fan waypoints and deploy DR by default")
     parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=None,
                         help="Require physics and Actor graphs (default on Isaac Lab CUDA). "
                              "--no-lab-graph disables physics capture and relaxes Actor checks.")
@@ -371,7 +374,12 @@ def main():
     add_toy_risk_option(parser)
     add_option(parser)
     waypoints.add_option(parser)
+    parser.set_defaults(toy_risk=None, dr_profile=None, waypoint_mode=None)
     args = parser.parse_args()
+    try:
+        lab_tasks.configure(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     cuda = torch.device(args.device).type == "cuda"
     if args.max_iters is not None and args.max_iters < 1:
         parser.error("--max-iters must be positive")
@@ -401,7 +409,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     if any((args.out / name).exists() for name in ("progress.json", "metrics.jsonl", "episodes.jsonl", "latest.pt", "dr_resolved.json")):
         raise FileExistsError("Use a fresh output directory")
-    ck = load(args.resume) if args.resume else None
+    ck = load(args.resume, expected_gait=args.gait) if args.resume else None
     pub = Publisher(args.out, ck["iteration"] if ck else 0)
     try:
         with timed_defaults(cuda):

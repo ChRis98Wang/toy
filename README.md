@@ -1,6 +1,10 @@
-# QYRO T1 玩具避障 · 无教师 Trot + Risk 与多接触轮端世界模型
+# QYRO T1 玩具避障 · Isaac Lab 3.1 无教师 TGI
 
-[本机和 194 的 Isaac Lab 3.1 训练与验收](ISAACLAB_31.md) 使用独立环境和 `--backend isaaclab`。下文原有安装命令仅用于 mjlab。
+[两机配置与验收](ISAACLAB_31.md) · 本机 `--lab-task cat-progressive`，194 `--lab-task trot-risk`。均默认开启物理和 Actor CUDA Graph。两个预设由 tools.strict_timed 读取，不需要额外指定后端。
+
+## 父分支 mjlab · 无教师 Trot Risk
+
+以下安装与运行方式仅供原 mjlab 环境使用。
 
 CUDA 计时训练默认使用 2048 个环境、1024 个 WM 起点和 4096 条想象轨迹。参见[4090 性能设置与诊断](DEPLOY_DR.md#4090-上的计时训练)。
 

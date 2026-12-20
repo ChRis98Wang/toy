@@ -19,8 +19,9 @@ def export_policy(checkpoint: Path, output: Path) -> None:
     if state.get("action_contract") != ACTION_CONTRACT:
         raise ValueError(f"Export requires a {ACTION_CONTRACT} checkpoint")
     settings = ck.get("task")
-    if state.get("gait", "trot") != "trot" or (settings is not None and settings.get("gait", "trot") != "trot"):
-        raise ValueError("Export requires a trot no-teacher checkpoint")
+    gait = state.get("gait", "trot")
+    if gait not in ("trot", "cat-smooth") or gait != (settings or {}).get("gait", "trot"):
+        raise ValueError("Export requires matching Trot or Cat checkpoint metadata")
     if state["policy"]["obs_norm.mean"].numel() != 56 or state["policy"]["extra_norm.mean"].numel() != 332:
         raise ValueError("Expected 56 proprio features and four 9x9 scans plus predicted XY")
 

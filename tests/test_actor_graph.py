@@ -85,13 +85,17 @@ def test_oom_retries_same_starts_once_before_optimizer(monkeypatch):
     assert calls == [8]
 
 
-def _actor_case(d):
+def _actor_case(d, gait):
     from t1.waypoints import FanSampler
 
     task = Task(device=d, toys=8, dr_profile="deploy", waypoint_mode="fan",
-                reward_profile="trot-clearance")
+                reward_profile="trot-clearance", gait=gait)
+    if gait == "cat-smooth":
+        task.contact_cost_scale = .5
+        task.forward_start = True
     agent = Learner(task, d, hidden=32)
-    agent.configure_toy_risk("expected")
+    if gait == "trot":
+        agent.configure_toy_risk("expected")
     agent.fpm_active = False
     for module in agent.models.values():
         if module is not agent.policy:
@@ -114,13 +118,14 @@ def _actor_case(d):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph needs actual hardware")
-def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
+@pytest.mark.parametrize("gait", ["trot", "cat-smooth"])
+def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch, gait):
     monkeypatch.setenv("TOY_CUDA_GRAPH", "1")
     monkeypatch.setenv("IMAGINATION_BATCH", "8")
     monkeypatch.setenv("IMAGINATION_MICROBATCH", "8")
     torch.manual_seed(994)
     d = torch.device("cuda:0")
-    agent, batch, ids = _actor_case(d)
+    agent, batch, ids = _actor_case(d, gait)
     p = batch["s"][0]
 
     def sample():
@@ -186,10 +191,11 @@ def test_contact_probability_and_gradient_at_certain_hits(channels):
                                torch.autograd.grad(expected, p, weights))
 
 
-def test_imagination_has_no_hidden_scalar_reads():
+@pytest.mark.parametrize("gait", ["trot", "cat-smooth"])
+def test_imagination_has_no_hidden_scalar_reads(gait):
     # Profiler, not TorchDispatchMode: tensor subclasses take a different
     # prod_backward path that masks the synchronizing item() in Torch 2.9.
-    agent, batch, ids = _actor_case(torch.device("cpu"))
+    agent, batch, ids = _actor_case(torch.device("cpu"), gait)
     agent.horizon = 2  # profile a recurrent slice, including the backward pass
     for active in (False, True):
         agent.fpm_active = active

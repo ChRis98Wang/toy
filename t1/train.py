@@ -299,7 +299,7 @@ def options():
     return args
 
 
-def load(path):
+def load(path, *, expected_gait="trot"):
     ck = torch.load(path, map_location="cpu", weights_only=True)
     if ck.get("format") != "qyro_t1_tgi_v1":
         raise ValueError("Unexpected checkpoint format")
@@ -307,8 +307,8 @@ def load(path):
         print("Source files changed since checkpoint. Check model compatibility.", flush=True)
     if ck["learner"].get("action_contract") != ACTION_CONTRACT:
         raise ValueError(f"Incompatible action contract. This branch requires {ACTION_CONTRACT}.")
-    if ck["task"].get("gait", "trot") != "trot" or ck["learner"].get("gait", "trot") != "trot":
-        raise ValueError("Expected a direct Trot policy")
+    if any(ck[key].get("gait", "trot") != expected_gait for key in ("task", "learner")):
+        raise ValueError(f"Expected a direct {expected_gait} policy")
     return ck
 
 

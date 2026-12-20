@@ -13,10 +13,11 @@ from t1.task import ACTION_CONTRACT, Task
 from tools.export_policy import export_policy
 
 
+@pytest.mark.parametrize("gait", ["trot", "cat-smooth"])
 @torch.no_grad()
-def test_standalone_policy_matches_learner(tmp_path, monkeypatch):
+def test_standalone_policy_matches_learner(tmp_path, monkeypatch, gait):
     torch.manual_seed(317)
-    task = Task("cpu", toys=16)
+    task = Task("cpu", toys=16, gait=gait)
     agent = Learner(task, "cpu", hidden=32)
 
     def forbidden(*args, **kwargs):
@@ -37,9 +38,15 @@ def test_standalone_policy_matches_learner(tmp_path, monkeypatch):
     # A minimal actor/FPM snapshot must also work without optimizer or training networks.
     snapshot = {k: state[k] for k in ("action_contract", "policy", "fpm")}
     checkpoint = tmp_path / "checkpoint.pt"
-    torch.save(dict(format="qyro_t1_tgi_v1", learner=snapshot), checkpoint)
+    ck = dict(format="qyro_t1_tgi_v1", learner=snapshot)
+    if gait == "cat-smooth":
+        ck["task"] = dict(gait=gait)
+        snapshot["gait"] = gait
+    torch.save(ck, checkpoint)
     export_policy(checkpoint, tmp_path / "policy.ts")
 
+    exported = torch.jit.load(str(tmp_path / "policy.ts"))
+    assert exported.gait_name == gait and exported.gait_hz == task.gait.hz
     cases = []
     for n in (4, 1):
         p = torch.tensor([[0.48, -0.08, 0.39], [1.7, 0.21, 0.42], [2.35, 0., 0.38], [0.3, -0.3, 0.41]])[:n]

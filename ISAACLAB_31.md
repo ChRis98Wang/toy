@@ -1,8 +1,17 @@
 # 本机和 194 · Isaac Lab 3.1 验收
 
-本分支基于无教师 Trot Risk 的 da1b67e。只迁移 tools.strict_timed 训练采样。Isaac Lab SimulationContext 通过自定义 PhysicsManager 运行 MuJoCo Warp 4.1，复用 Toy MJCF、接触 ID、被动轮和逐环境随机域。物理步长 4 ms，每次动作 5 步，控制 50 Hz。TGI、轮端 WM、FPM、奖励、WM 8 步和 BPTT 32 步沿用父分支。没有接入 Steel 或实验性 MDP 编译。Cat、回放和其他入口未迁移。
+本分支基于无教师 Trot Risk 的 da1b67e。只迁移 tools.strict_timed 训练采样。Isaac Lab SimulationContext 通过自定义 PhysicsManager 运行 MuJoCo Warp 4.1，复用 Toy MJCF、接触 ID、被动轮和逐环境随机域。物理步长 4 ms，每次动作 5 步，控制 50 Hz。TGI、轮端 WM、FPM、奖励、WM 8 步和 BPTT 32 步沿用父分支。没有接入 Steel 或实验性 MDP 编译。已接入 Cat 四拍时钟、几何落点和 TorchScript 导出。Lab 回放入口尚未迁移。
 
-本机和 194 采用同一训练配置。均为无教师 Trot、小跑 Risk 期望风险损失、扇形航点、deploy 随机域、16 个玩具起步、超过 0.5 N 接触即终止。两机都用物理步与 Actor 想象前反向 CUDA Graph。WM、FPM 的监督更新和优化器步骤仍独立执行。任务相同，默认使用相同种子，适合核对两机吞吐，不算两个独立种子的实验。
+## 每台主机的任务
+
+| 机器 | --lab-task | 步态目标 | 碰撞处理 | 优先看 |
+|---|---|---|---|---|
+| 本机 | cat-progressive | 四拍 Cat，0.86 Hz，支撑占比 79.3% | 继续前进，按接触事件和力扣分，渐进课程 | 后轮宽度 P95、四足摆动卸载率、轻碰到达率、平均峰值力 |
+| 194 | trot-risk | 对角 Trot，1.65 Hz，支撑占比 60% | 首次超过 0.5 N 终止，Risk 预测用于想象回报 | 严格成功率、首碰距离、风险预测 Brier 分数 |
+
+两个预设均使用 Isaac Lab、无教师 TGI、9×9 足端高程、0.20 m/s、扇形航点、deploy 随机域和 16 个玩具起步。两机都用物理步与 Actor 想象前反向 CUDA Graph。WM、FPM 的监督更新和优化器步骤仍独立执行。
+
+Cat 的摆腿顺序为左后、左前、右后、右前。接触课程启用后轮外张约束。时钟用于计算奖励，关节目标由策略直接输出。共用的 trot-clearance 是奖励配置名，实际步态看 gait 字段。Cat 的轻碰到达允许最多两次接触且峰值不超过 60 N。Trot 的严格成功要求无超限接触。两组步态和课程同时改变，不能把到达率差异归因于单一因素。
 
 ## 两台主机各自安装
 
@@ -28,25 +37,34 @@ python -m pytest -q -rs tests/test_lab_physics.py tests/test_lab_graph_mode.py
 
 ## 两机分别短测
 
-确认已链接私有模型。在两台主机各自的新虚拟环境中手动运行，保留首次 Warp 编译时间。以下命令缩短训练预热，保留 32 步反传和 40 步采样。
+确认已链接私有模型。先选择当前主机的任务，短测与正式训练沿用同一选择。
+
+- 本机执行 `task=cat-progressive`
+- 194 执行 `task=trot-risk`
+
+在两台主机各自的新虚拟环境中手动运行，保留首次 Warp 编译时间。以下命令缩短训练预热，保留 32 步反传和 40 步采样。
 
 ```bash
-out="runs/lab-check-$(date +%s)"
+out="runs/lab-${task:?请先选择当前机器的任务}-check-$(date +%s)"
 test -s assets/t1.xml && TOY_CUDA_GRAPH=1 WM_BATCH=64 IMAGINATION_BATCH=128 IMAGINATION_MICROBATCH=128 \
-python -m tools.strict_timed --backend isaaclab --lab-graph --device cuda:0 --num-envs 64 --rollout 40 \
-  --dr-profile deploy --waypoint-mode fan --toy-risk expected --seconds 1800 --max-iters 12 \
+python -m tools.strict_timed --lab-task "$task" --lab-graph --device cuda:0 --num-envs 64 --rollout 40 \
+  --seconds 1800 --max-iters 12 \
   --wm-only-iters 1 --fpm-bootstrap 6 --out "$out"
 ```
 
 按每轮真实回放次数验收，不能只检查开关。新场景前 5 个物理子步用于预热，随后每控制步回放 5 次。physics_graph_replays 在重建场景时清零。Actor 每次重建先进行 3 次正常更新再开始回放。短测场景不变时，第 5 轮和第 10 轮分别开始固定扫描和 FPM 扫描的回放。
 
 ```bash
-python - "$out/metrics.jsonl" <<'PY'
+python - "$out/metrics.jsonl" "$task" <<'PY'
 import json, math, sys
 from pathlib import Path
 rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
 assert [r["iteration"] for r in rows] == list(range(1, 13))
+cat = sys.argv[2] == "cat-progressive"
 for r in rows:
+    assert r["lab_task"] == sys.argv[2] and r["gait"] == ("cat-smooth" if cat else "trot")
+    assert r["toy_risk"] == ("off" if cat else "expected")
+    assert r["stage"].startswith("continue-" if cat else "strict-")
     assert r["backend"] == "isaaclab" and r["lab_graph_requested"]
     assert r["physics_replays_this_iter"] >= 195
 assert rows[0]["training_phase"] == "model_warmup"
@@ -61,7 +79,16 @@ PY
 
 ## 正式切换
 
-使用新输出目录从零开始，移除短测的 --wm-only-iters、--fpm-bootstrap 和 --max-iters，恢复 300 轮预热，第 1501 轮 FPM 接管。恢复默认 2048 环境、WM batch 1024、想象 batch 和微批均为 4096。保留 --backend isaaclab --lab-graph --toy-risk expected --dr-profile deploy --waypoint-mode fan。按批准预算设置 --seconds。请勿跨后端 resume。
+使用新输出目录从零开始，移除短测的 --wm-only-iters、--fpm-bootstrap 和 --max-iters，恢复 300 轮预热，第 1501 轮 FPM 接管。恢复默认 2048 环境、WM batch 1024、想象 batch 和微批均为 4096。确认私有 T1 模型上没有反复出现 linesearch iterations limit reached、接触溢出或非有限梯度。保持各自主机的任务参数，用批准的秒数设置 BUDGET_SECONDS，再手动运行。
+
+```bash
+TOY_CUDA_GRAPH=1 WM_BATCH=1024 IMAGINATION_BATCH=4096 IMAGINATION_MICROBATCH=4096 \
+python -m tools.strict_timed --lab-task "${task:?请先选择任务}" --lab-graph \
+  --device cuda:0 --num-envs 2048 --rollout 40 --seconds "${BUDGET_SECONDS:?请设置训练秒数}" \
+  --out "runs/lab-${task}-$(date +%s)"
+```
+
+续训保留原 --lab-task，不能跨步态或仿真后端 resume。
 
 默认 Lab CUDA 模式下，旧环境变量 TOY_CUDA_GRAPH=0、较小的微批、捕获失败和显存不足都会报错，防止训练悄悄切换到普通执行。显存不足时请在新进程中将 IMAGINATION_BATCH 和 IMAGINATION_MICROBATCH 同步下调。仅排错时可用 --no-lab-graph 关闭物理图并取消 Actor 强制检查，Actor 开关仍由 TOY_CUDA_GRAPH 控制。不要把排错配置用于两台机器的正式训练。
 

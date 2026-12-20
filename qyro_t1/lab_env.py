@@ -13,6 +13,7 @@ from t1.feedback import Feedback
 from t1.sim import DT, SUBSTEPS
 from .leg_control import LegControl
 from .lab_physics import context
+from .lab_tasks import gait_settings
 
 
 class LabEnv:
@@ -63,9 +64,7 @@ class LabEnv:
             legs.setup(
                 legs.cfg,
                 self,
-                dict(
-                    seed=seed, toys=count, frequency=1.65, duty=0.6, speed=0.20, lift=0.079, precision=True
-                ),
+                dict(seed=seed, toys=count, **gait_settings(args.gait)),
                 0.5,
             )
             if list(legs.task.toys) != list(toys):

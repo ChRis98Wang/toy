@@ -12,7 +12,7 @@ from .course import FINISH, course_half_width, fields, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
-from .gait import Trot
+from .gait import SmoothCat, Trot
 from .compile_utils import compile_cuda
 from .sim import DT
 from .precision import LandingClearance
@@ -83,8 +83,8 @@ class ToyFootprint:
 
 class Task:
     def __init__(
-        self, device="cpu", seed=7, toys=112, frequency=1.65, duty=0.60, speed=0.20, lift=0.079,
-        *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, precision=True
+        self, device="cpu", seed=7, toys=112, frequency=None, duty=None, speed=None, lift=None,
+        *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, precision=True, gait=Trot.name
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
@@ -96,7 +96,11 @@ class Task:
         self.half_width = course_half_width(waypoint_mode)
         self.toys = layout(seed, toys, dr_profile, self.half_width)
         self.toy_footprint = ToyFootprint(self.toys, device)
-        self.gait = Trot(device, frequency, duty, speed, lift)
+        clocks = {Trot.name: Trot, SmoothCat.name: SmoothCat}
+        if gait not in clocks:
+            raise ValueError(f"Unknown gait {gait}")
+        settings = dict(frequency=frequency, duty=duty, speed=speed, lift=lift)
+        self.gait = clocks[gait](device, **{k: v for k, v in settings.items() if v is not None})
         self.hm, self.field = fields(self.toys, device, half_width=self.half_width)
         # Keep normal ground support out of the swing-path proximity cost.
         # Height samples are a proxy only. Strict termination still uses MuJoCo forces.
@@ -134,10 +138,15 @@ class Task:
             raise ValueError("T1 home pose must be inside every joint and actuator limit")
         side = 9 if precision else 5
         self.patch = self.features._rect((-0.1, 0.1, side), (-0.1, 0.1, side), device)
-        self.nominal = torch.tensor(
-            [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
-        )
-        self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
+        if gait == SmoothCat.name:
+            # Each touchdown is at a different point in the lateral weight transfer.
+            hip_xy = self.home.new_tensor(robot._HIP_OFFSETS)[:, :2]
+            self.nominal = hip_xy + self.gait.touchdown_offsets()
+        else:
+            self.nominal = torch.tensor(
+                [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
+            )
+            self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
         # Simultaneous zero-roll widths from FK, independent of the cat's weight transfer.
         neutral = robot.feet(self.home.new_zeros(3), torch.eye(3, device=device), torch.zeros_like(self.home))
         self.envelope = gait_cost.GaitEnvelope(self.gait, self.nominal, neutral[:, 1])

@@ -2,7 +2,7 @@
 
 ## experiment/isaaclab-3.1-tgi
 
-本机和 194 均用 [Isaac Lab 3.1 验收说明](ISAACLAB_31.md)，使用独立虚拟环境，手动启动无教师 Trot Risk 严格课程。两机同时启用物理步图和 Actor 前反向图。不得沿用旧的 TOY_CUDA_GRAPH=0 或拆分微批设置。检查两个扫描阶段的真实回放次数。未经 GPU 验收不得宣称已提速或已部署。保留公司 GPU 手动启动与私有资产限制。下文原安装和回放命令仅供父分支 mjlab 环境使用。
+本机和 194 均用 [Isaac Lab 3.1 验收说明](ISAACLAB_31.md)，使用独立虚拟环境，本机手动启动 `--lab-task cat-progressive` 四拍猫步渐进课程，194 手动启动 `--lab-task trot-risk` 对角小跑严格课程。两机同时启用物理步图和 Actor 前反向图。不得沿用旧的 TOY_CUDA_GRAPH=0 或拆分微批设置。检查两个扫描阶段的真实回放次数。未经 GPU 验收不得宣称已提速或已部署。保留公司 GPU 手动启动与私有资产限制。下文原安装和回放命令仅供父分支 mjlab 环境使用。
 
 ## 父分支
 
