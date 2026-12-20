@@ -10,12 +10,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
-from mjlab.envs import ManagerBasedRlEnv
+
 
 from qyro_t1.contacts import DEFAULT_LIMIT_N
 from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
-from qyro_t1.registry import env_cfg
+
 from qyro_t1.runner import add_toy_risk_option, check_toy_risk
 from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
@@ -71,6 +71,8 @@ def init_from(agent, legs, ck):
 
 def train(args, pub, ck, deadline):
     device = args.device
+    if ck and ck.get("backend","mjlab")!=args.backend:
+        raise ValueError("Do not resume across simulation backends")
     check_toy_risk(args.toy_risk, args.reward_profile, args.limit_n, ck, continuing=args.continue_on_contact)
     check_checkpoint(ck, args.dr_profile)
     if ck and ck.get("waypoint_mode", "straight") != args.waypoint_mode:
@@ -134,16 +136,22 @@ def train(args, pub, ck, deadline):
                 env.close()
                 env = legs = None
                 gc.collect()
-            cfg = env_cfg(
-                collect_only=True,
-                limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
-                continue_on_contact=args.continue_on_contact,
-            )
-            if curriculum:
-                cfg.actions["legs"].mixed_start = warming
-            cfg.scene.num_envs = args.num_envs
-            cfg.seed = seed
-            env = ManagerBasedRlEnv(cfg, device=device)
+            if args.backend == "isaaclab":
+                from qyro_t1.lab_env import LabEnv
+                env = LabEnv(args, seed, toys, warming)
+            else:
+                from mjlab.envs import ManagerBasedRlEnv
+                from qyro_t1.registry import env_cfg
+                cfg = env_cfg(
+                    collect_only=True,
+                    limit_n=args.limit_n, seed=seed, toys=toys, dr_profile=args.dr_profile, waypoint_mode=args.waypoint_mode,
+                    continue_on_contact=args.continue_on_contact,
+                )
+                if curriculum:
+                    cfg.actions["legs"].mixed_start = warming
+                cfg.scene.num_envs = args.num_envs
+                cfg.seed = seed
+                env = ManagerBasedRlEnv(cfg, device=device)
             legs = env.action_manager.get_term("legs")
             legs.task.reward_profile = args.reward_profile
             if agent is None:
@@ -248,6 +256,8 @@ def train(args, pub, ck, deadline):
             actor_lr=actor_lr,
             source=source,
             runner=runner,
+            backend=args.backend, lab_graph_requested=args.lab_graph,
+            physics_graph_replays=getattr(env.sim,"replays",0),
             elapsed_s=round(now - start, 3),
             steps_per_s=round(args.num_envs * len(rows) / max(now - start, 1e-6), 1),
             num_envs=args.num_envs, rollout=args.rollout, wm_batch=agent.wm_batch,
@@ -271,6 +281,8 @@ def train(args, pub, ck, deadline):
         with (args.out / "metrics.jsonl").open("a") as f:
             f.write(line + "\n")
         final = now + max(1.0, now - start) >= deadline or record["run_s"] >= args.budget
+        if args.max_iters and iteration - (ck["iteration"] if ck else 0) >= args.max_iters:
+            final = True
         boundary = iteration in (warmup.wm_only_iters, warmup.wm_only_iters + 1,
                                  warmup.fpm_bootstrap, warmup.fpm_bootstrap + 1)
         if final or boundary or now >= publish_at:
@@ -279,7 +291,7 @@ def train(args, pub, ck, deadline):
                 dict(
                     **pack_checkpoint(args.dr_profile),
                     waypoint_mode=args.waypoint_mode,
-                    format="qyro_t1_tgi_v1",
+                    format="qyro_t1_tgi_v1", backend=args.backend,
                     task=legs.settings,
                     hidden=1024,
                     toy_limit_n=args.limit_n,
@@ -318,6 +330,9 @@ def train(args, pub, ck, deadline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--max-iters", type=int, help="Optional update cap for a short simulation check")
+    parser.add_argument("--backend", choices=("mjlab","isaaclab"),default="mjlab")
+    parser.add_argument("--lab-graph",action="store_true", help="Capture MJWarp physics after five eager substeps")
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--budget", type=float, default=86400)
     parser.add_argument("--out", type=Path, required=True)
@@ -345,6 +360,10 @@ def main():
     waypoints.add_option(parser)
     args = parser.parse_args()
     cuda = torch.device(args.device).type == "cuda"
+    if args.max_iters is not None and args.max_iters < 1:
+        parser.error("--max-iters must be positive")
+    if args.lab_graph and (args.backend != "isaaclab" or not cuda):
+        parser.error("--lab-graph requires --backend isaaclab and CUDA")
     if args.num_envs is None:
         args.num_envs = int(os.getenv("NUM_ENVS", "2048" if cuda else "64"))
     if args.continue_on_contact and args.toy_risk != "off":
@@ -371,7 +390,18 @@ def main():
     pub = Publisher(args.out, ck["iteration"] if ck else 0)
     try:
         with timed_defaults(cuda):
-            train(args, pub, ck, time.monotonic() + args.seconds)
+            deadline = time.monotonic() + args.seconds
+            if cuda and args.backend == "isaaclab":
+                # Warp capture requires a non-default stream. Keep Torch on it too.
+                with torch.cuda.device(args.device):
+                    parent = torch.cuda.current_stream()
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(parent)
+                    with torch.cuda.stream(stream):
+                        train(args, pub, ck, deadline)
+                    stream.synchronize()
+            else:
+                train(args, pub, ck, deadline)
     except BaseException as exc:
         pub.progress("error", error=str(exc)[:500])
         raise

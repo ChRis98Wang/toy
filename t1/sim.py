@@ -6,8 +6,6 @@ import mujoco
 import mujoco_warp as mjw
 import torch
 import warp as wp
-from mjlab.managers.event_manager import RecomputeLevel
-from mjlab.sim import Simulation, SimulationCfg, MujocoCfg
 
 from . import robot, waypoints
 from .course import scene_xml
@@ -33,6 +31,7 @@ def create_model(toys, wheel_kd=0.5, *, dr_profile=None, dynamics=False):
     model = mujoco.MjModel.from_xml_string(
         scene_xml(robot.robot_xml(wheel_kd), toys, dr_profile=dr_profile)
     )
+    from mjlab.sim import MujocoCfg
     cfg = MujocoCfg(timestep=DT / SUBSTEPS, iterations=12, ls_iterations=8, ccd_iterations=32)
     cfg.apply(model)
     names = tuple(model.joint(int(j)).name for j in model.actuator_trnid[:, 0])
@@ -72,6 +71,7 @@ class Simulator:
         if (replay_profile == "off") != (replay_dynamics_seed is None):
             raise ValueError("Supply a dynamics seed exactly when replay DR is enabled")
         self.model, cfg = create_model(task.toys, wheel_kd, dr_profile=replay_profile)
+        from mjlab.sim import Simulation, SimulationCfg
         self.sim = Simulation(
             num_envs, SimulationCfg(mujoco=cfg, nconmax=64, njmax=256), model=self.model, device=device
         )
@@ -142,6 +142,7 @@ class Simulator:
         if self.dynamics is not None:
             lanes = torch.arange(self.n, device=self.device) if ids is None else ids
             self.dynamics.reset(lanes)
+            from mjlab.managers.event_manager import RecomputeLevel
             self.sim.recompute_constants(RecomputeLevel.set_const)
         idx = slice(None) if ids is None else ids
         self.held[idx] = 0.

@@ -11,6 +11,7 @@ import mujoco
 import torch
 
 from .compile_utils import compile_cuda
+from .joint_layout import WHEEL_INDICES
 
 
 MJCF_PATH = Path(__file__).resolve().parents[1] / "assets" / "t1.xml"
@@ -23,7 +24,7 @@ JOINT_NAMES = tuple(
     for leg, parts in zip(LEGS, (_LEG_PARTS,) * 2 + ((_LEG_PARTS + ("FOOT",)),) * 2)
     for part in parts
 )
-WHEEL_INDICES = (9, 13)
+
 ACTUATED_INDICES = tuple(i for i in range(len(JOINT_NAMES)) if i not in WHEEL_INDICES)
 FOOT_BODIES = tuple(f"{leg}_FOOT_Link" for leg in LEGS)
 FOOT_GEOMS = tuple(f"foot_{leg}" for leg in LEGS)

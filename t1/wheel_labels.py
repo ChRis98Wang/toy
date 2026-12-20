@@ -3,12 +3,20 @@
 import torch
 import warp as wp
 
-from .robot import WHEEL_INDICES
+from .joint_layout import WHEEL_INDICES
 
 
 # Free-base velocity precedes the fourteen scalar joint velocities.
 _RL_DOF = wp.constant(6 + WHEEL_INDICES[0])
 _RR_DOF = wp.constant(6 + WHEEL_INDICES[1])
+
+
+@wp.kernel
+def _base_matrix(quat: wp.array2d(dtype=wp.quat), base: int, out: wp.array2d(dtype=wp.mat33)):
+    # MJWarp 4.1 stores the solver-tick quaternion as wxyz, Warp expects xyzw.
+    i = wp.tid()
+    q = quat[i, base]
+    out[i, 0] = wp.quat_to_matrix(wp.quat(q[1], q[2], q[3], q[0]))
 
 
 @wp.kernel
@@ -94,10 +102,18 @@ class WheelLabels:
         # Read the same solver buffer as the 13-body force decoder. No host
         # read of the contact count, and no dense per-contact one-hot tensors.
         c = data.contact
+        if hasattr(data, "xmat"):
+            xmat, base = data.xmat, self.base
+        else:
+            if not hasattr(self, "base_rotation"):
+                self.base_rotation = wp.empty((self.torque.shape[0], 1), dtype=wp.mat33, device=self.buffer.device)
+            xmat, base = self.base_rotation, 0
+            wp.launch(_base_matrix, dim=self.torque.shape[0], inputs=[data.xquat, self.base],
+                      outputs=[xmat], device=self.buffer.device)
         wp.launch(
             _accumulate, dim=max(wrench.size, self.torque.shape[0]),
-            inputs=[data.nacon, c.worldid, c.geom, c.frame, wrench, data.xmat,
-                    data.qfrc_constraint, self.groups, self.base, limit_n * limit_n],
+            inputs=[data.nacon, c.worldid, c.geom, c.frame, wrench, xmat,
+                    data.qfrc_constraint, self.groups, base, limit_n * limit_n],
             outputs=[self.buffer, self.torque_buffer], device=self.buffer.device,
         )
 

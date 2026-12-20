@@ -88,7 +88,7 @@ def manifest(env, name, seed, toys, *, evaluation=False, stage=None):
         "asset_sha256": hashlib.sha256(
             (Path(__file__).resolve().parents[1] / "assets/t1.xml").read_bytes()
         ).hexdigest(),
-        "backend": {p: version(p) for p in ("mjlab", "mujoco", "mujoco-warp")},
+        "backend": {p: version(p) for p in (("isaaclab" if getattr(env, "lab_backend", False) else "mjlab"), "mujoco", "mujoco-warp")},
         "stage": stage,
         "seed": seed,
         "toys": toys,

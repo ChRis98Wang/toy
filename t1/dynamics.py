@@ -219,7 +219,14 @@ class DeployDynamics(EpisodeDynamics):
             raise ValueError("Base too light for the deploy payload range")
         # The wheel is a leaf. Scaling its mass and principal inertias by a
         # common factor scales all of M_ii except the fixed rotor armature.
-        inertia = sim.mj_data.qM[m.dof_Madr[self.wheel_dofs]]
+        if hasattr(sim.mj_data, "qM"):
+            inertia = sim.mj_data.qM[m.dof_Madr[self.wheel_dofs]]
+        else:
+            import mujoco
+            import numpy as np
+            dense = np.empty((m.nv,m.nv))
+            mujoco.mj_fullM(m, sim.mj_data, dense)
+            inertia = dense[self.wheel_dofs,self.wheel_dofs]
         self.fixed_share = torch.as_tensor(
             m.dof_armature[self.wheel_dofs] / inertia, dtype=torch.float32, device=self.device
         )

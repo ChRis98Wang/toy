@@ -1,5 +1,7 @@
 # QYRO T1 玩具避障 · 无教师 Trot + Risk 与多接触轮端世界模型
 
+[本机和 194 的 Isaac Lab 3.1 训练与验收](ISAACLAB_31.md) 使用独立环境和 `--backend isaaclab`。下文原有安装命令仅用于 mjlab。
+
 CUDA 计时训练默认使用 2048 个环境、1024 个 WM 起点和 4096 条想象轨迹。参见[4090 性能设置与诊断](DEPLOY_DR.md#4090-上的计时训练)。
 
 `experiment/tgi-no-teacher-risk` 在无教师 Trot 上加入训练期的首碰风险估计。**最终策略只需 FPM、Actor 和观测处理。** 它根据本体、五维 waypoint 和高度图直接给出 12 个关节目标。几何落点用于训练奖励、Critic 和评测，策略不接收安全点偏移，也不调用规划器、IK 或名义步态生成器。此版本没有 Teacher 动作模仿损失。
