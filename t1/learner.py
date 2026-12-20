@@ -367,6 +367,7 @@ class Learner:
             if use_cost:
                 cost, previous_occupancy = imagined_cost(
                     body_gaps(info["probe_gaps"]), force, previous_occupancy, DT, wheel=wheel,
+                    event_weight=self.task.event_weight,
                 )
                 stumble = schedule.wheel * wheel_dynamics.stumble_cost(wheel["hit"])
                 stumbles.append(stumble.detach())

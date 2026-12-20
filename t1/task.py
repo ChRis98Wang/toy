@@ -94,6 +94,7 @@ class Task:
         self.reward_profile = reward_profile
         self.precision = precision
         self.forward_start = False  # enabled by the continuing-contact environment
+        self.event_weight = 2.5  # fixed per run, shared by real and imagined contacts
         self.contact_cost_scale = 0.0  # opt in via the mjlab continuation curriculum
         self.waypoint_mode = waypoint_mode
         self.half_width = course_half_width(waypoint_mode)

@@ -5,6 +5,7 @@ import gc
 import hashlib
 import json
 import os
+import shutil
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -145,6 +146,7 @@ def train(args, pub, ck, deadline):
             env = ManagerBasedRlEnv(cfg, device=device)
             legs = env.action_manager.get_term("legs")
             legs.task.reward_profile = args.reward_profile
+            legs.task.event_weight = args.event_weight
             if agent is None:
                 agent = Learner(legs.task, device)
                 if initial:
@@ -211,6 +213,7 @@ def train(args, pub, ck, deadline):
                 forward_start=legs.task.forward_start, exploration_rho=0. if warming else EXPLORATION_RHO,
                 exploration_std=.10 if warming else EXPLORATION_STD,
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
+                event_weight=args.event_weight, effective_event_weight=legs.task.contact_cost_scale * args.event_weight,
                 init_wm_transferred=init_wm_transferred,
                 gait_cost_scale=schedule.gait, target_window_scale=schedule.target,
                 approach_cost_scale=schedule.approach, wheel_cost_scale=schedule.wheel,
@@ -270,7 +273,8 @@ def train(args, pub, ck, deadline):
         final = now + max(1.0, now - start) >= deadline or record["run_s"] >= args.budget
         boundary = iteration in (warmup.wm_only_iters, warmup.wm_only_iters + 1,
                                  warmup.fpm_bootstrap, warmup.fpm_bootstrap + 1)
-        if final or boundary or now >= publish_at:
+        snapshot = iteration == args.snapshot_at
+        if final or boundary or snapshot or now >= publish_at:
             save(
                 args.out,
                 dict(
@@ -299,6 +303,12 @@ def train(args, pub, ck, deadline):
                     record=record,
                 ),
             )
+            if snapshot:
+                # latest.pt is atomically replaced on future updates.
+                target = args.out / f"iteration-{iteration}.pt"
+                tmp = target.with_suffix(".tmp")
+                shutil.copyfile(args.out / "latest.pt", tmp)
+                tmp.replace(target)
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
@@ -339,7 +349,13 @@ def main():
     Warmup.add_options(parser)
     add_option(parser)
     waypoints.add_option(parser)
+    parser.add_argument("--event-weight", type=float, help="Cost per new toy contact before the existing global contact ramp. Requires continuing contact.")
+    parser.add_argument("--snapshot-at", type=int, help="Keep a standalone checkpoint at this update")
     args = parser.parse_args()
+    if args.snapshot_at is not None and args.snapshot_at < 1:
+        parser.error("--snapshot-at must be positive")
+    if args.event_weight is not None and not args.continue_on_contact:
+        parser.error("--event-weight requires --continue-on-contact")
     cuda = torch.device(args.device).type == "cuda"
     if args.num_envs is None:
         args.num_envs = int(os.getenv("NUM_ENVS", "2048" if cuda else "64"))
@@ -362,6 +378,11 @@ def main():
     if any((args.out / name).exists() for name in ("progress.json", "metrics.jsonl", "episodes.jsonl", "latest.pt", "dr_resolved.json")):
         raise FileExistsError("Use a fresh output directory")
     ck = load(args.resume) if args.resume else None
+    saved = ck["record"].get("event_weight", 2.5) if ck else 2.5
+    value = saved if args.event_weight is None else args.event_weight
+    if not 0 <= value < float("inf") or (ck and value != saved):
+        parser.error("Invalid --event-weight or mismatch with checkpoint")
+    args.event_weight = value
     pub = Publisher(args.out, ck["iteration"] if ck else 0)
     try:
         with timed_defaults(cuda):

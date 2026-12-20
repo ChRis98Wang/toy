@@ -123,3 +123,16 @@ def test_publisher_sends_only_new_completed_episodes(tmp_path):
                 assert "episodes.jsonl" not in z.namelist()
             else:
                 assert z.read("episodes.jsonl").decode() == str(i) + "\n"
+
+
+def test_event_weight_changes_onset_not_sustained_drag_or_force_penalties():
+    assert collision_cost(2, 1., .02, .4, event_weight=3.75) - collision_cost(2, 1., .02, .4) == pytest.approx(2.5)
+    gaps = torch.tensor([[.002, -.004]], requires_grad=True)
+    forces = torch.full((1, 2, 3), 10.)
+    normal, occupancy = imagined_cost(gaps, forces, 0., .02)
+    strong, _ = imagined_cost(gaps, forces, 0., .02, event_weight=3.75)
+    torch.testing.assert_close(strong - normal, 1.25 * occupancy.sum(-1))
+    assert (torch.autograd.grad((strong - normal).sum(), gaps)[0] < 0).all()
+    normal, _ = imagined_cost(gaps, forces, occupancy, .02)
+    strong, _ = imagined_cost(gaps, forces, occupancy, .02, event_weight=3.75)
+    torch.testing.assert_close(strong, normal)
