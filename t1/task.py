@@ -88,6 +88,8 @@ class Task:
         self.reward_profile = reward_profile
         # Unscheduled evaluations retain the full objective.
         self.schedule = gait_cost.TrainingSchedule()
+        self.risk_feedback = True
+        self.event_weight = 2.5
         self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.waypoint_mode = waypoint_mode
         self.half_width = course_half_width(waypoint_mode)

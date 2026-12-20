@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+[本轮 MuJoCo 五组实验与评估命令](MUJOCO_TRIALS.md)
+
 CUDA 计时训练默认使用 2048 个环境、1024 个 WM 起点和 4096 条想象轨迹。参见[4090 性能设置与诊断](DEPLOY_DR.md#4090-上的计时训练)。
 
 [猫步碰撞后继续行走课程](CONTACT_COURSE.md) 由 `bash tools/contact_course.sh 预算秒数` 启动。脚本默认选择 [cat-smooth 精准落地猫步](CAT_GAIT.md)，允许摆腿越过玩具，在落地和承重时检查足底轮廓，按整回合的到达率、碰撞次数和峰值力升降难度。下文的原有 strict 命令仍会在首次超限接触时结束回合。

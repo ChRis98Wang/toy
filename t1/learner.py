@@ -408,7 +408,9 @@ class Learner:
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
         risk = self.models.get("contact_risk") if use_cost else None
         if risk is not None:
-            mix = risk.mix()
+            # Keep the same risk fitting and forward path in both trials.
+            # Only its contribution to the differentiable return is switched.
+            mix = risk.mix() * float(self.task.risk_feedback)
         schedule = getattr(self.task, "_reward_schedule", None) or self.task.schedule
         contact_scale = getattr(schedule, "contact", self.task.contact_cost_scale)
         previous_occupancy = 0.0
@@ -455,6 +457,7 @@ class Learner:
             if use_cost:
                 cost, previous_occupancy = imagined_cost(
                     body_gaps(info["probe_gaps"]), force, previous_occupancy, DT, wheel=wheel,
+                    event_weight=self.task.event_weight,
                 )
                 stumble = schedule.wheel * wheel_dynamics.stumble_cost(wheel["hit"])
                 stumbles.append(stumble.detach())

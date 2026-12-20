@@ -5,6 +5,7 @@ import gc
 import hashlib
 import json
 import os
+import shutil
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -28,6 +29,7 @@ from t1.warmup import TrainingPhases, Warmup
 from t1.task import DEFAULT_REWARD
 from t1.train import load, save, source_hash, stack, statistics
 from t1.world_reference import CONTRACT
+from tools import waypoint_trial
 from tools.graph_resume import graph_resume
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
 from tools.timed_train import Publisher
@@ -38,6 +40,7 @@ def digest(continuing=False):
     h = hashlib.sha256()
     for file in [Path(__file__), *sorted((root / "qyro_t1").glob("*.py"))]:
         h.update(file.name.encode() + b"\0" + file.read_bytes())
+    h.update(Path(waypoint_trial.__file__).read_bytes())
     if not continuing:
         h.update((root / "tools/strict_course.py").read_bytes())
     return h.hexdigest()
@@ -75,7 +78,11 @@ def train(args, pub, ck, deadline):
     torch.set_num_threads(2)
     torch.manual_seed(7)
     source, runner = source_hash(), digest(args.continue_on_contact)
-    base = ck["record"]["run_s"] if ck else 0
+    extended_course = None
+    segment = (ck or {}).get("extension")
+    if args.extend_from:
+        extended_course, segment = waypoint_trial.transfer(ck)
+    base = ck["record"]["run_s"] if ck and not args.extend_from else 0
     iteration = ck["iteration"] if ck else 0
     same_code = ck and ck.get("source") == source and (
         ck.get("runner") == runner or (
@@ -83,24 +90,26 @@ def train(args, pub, ck, deadline):
         )
     )
     if ck and (
-        (not same_code and not graph_resume(ck, runner))
+        (not args.extend_from and not same_code and not graph_resume(ck, runner))
         or ck["learner"].get("wheel_wm_version") != WHEEL_WM_VERSION
         or ck.get("continue_on_contact", False) != args.continue_on_contact
         or (args.continue_on_contact and ck.get("block_seconds") != args.block_seconds)
         or ck.get("toy_limit_n") != args.limit_n
-        or ck.get("budget_s") != args.budget
+        or (not args.extend_from and ck.get("budget_s") != args.budget)
         or ck["record"].get("reward_profile", "legacy") != args.reward_profile
     ):
         raise ValueError("Resume requires matching source, curriculum, budget, limit and reward settings")
     warmup = Warmup.resolve(args, ck)
     phases = TrainingPhases(warmup)
-    warmup_s = ck["record"]["warmup_s"] if ck else 0.
+    warmup_s = ck["record"]["warmup_s"] if ck and not args.extend_from else 0.
     curriculum = success = None
     initial = None
     if args.continue_on_contact:
         curriculum = ContactCurriculum.restore(
             ck["contact_curriculum"] if ck else None, args.contact_course,
         )
+        if extended_course is not None:
+            curriculum = extended_course
         if args.init_from:
             initial = load(args.init_from)
             check_checkpoint(initial, args.dr_profile)
@@ -144,6 +153,8 @@ def train(args, pub, ck, deadline):
             env = ManagerBasedRlEnv(cfg, device=device)
             legs = env.action_manager.get_term("legs")
             legs.task.reward_profile = args.reward_profile
+            legs.task.event_weight = args.event_weight
+            legs.task.risk_feedback = args.risk_feedback == "on"
             if agent is None:
                 agent = Learner(legs.task, device)
                 if initial:
@@ -169,8 +180,12 @@ def train(args, pub, ck, deadline):
         schedule = TrainingSchedule.for_update(max(1, policy_it))
         legs.task.schedule = schedule
         if curriculum:
-            legs.task.contact_cost_scale = penalty_scale(policy_elapsed, policy_budget)
-            actor_lr = 3e-5 if policy_elapsed < 0.55 * policy_budget else 1e-5
+            if segment:
+                legs.task.contact_cost_scale = 1.0
+                actor_lr = segment["actor_lr"]
+            else:
+                legs.task.contact_cost_scale = penalty_scale(policy_elapsed, policy_budget)
+                actor_lr = 3e-5 if policy_elapsed < 0.55 * policy_budget else 1e-5
         else:
             actor_lr = success.actor_lr()
         if warming:
@@ -202,6 +217,8 @@ def train(args, pub, ck, deadline):
             metrics.update(
                 **summary, continue_on_contact=True,
                 exploration_rho=0.,
+                event_weight=args.event_weight, risk_feedback=args.risk_feedback,
+                effective_event_weight=legs.task.contact_cost_scale * args.event_weight,
                 exploration_std=.10 if warming else .05,
                 contact_cost_scale=legs.task.contact_cost_scale, init_iteration=init_iteration,
                 init_wm_transferred=init_wm_transferred,
@@ -257,13 +274,16 @@ def train(args, pub, ck, deadline):
             **metrics,
             **losses,
         )
+        if segment:
+            record.update(extend_iteration=segment["iteration"], lifetime_s=segment["prior_s"] + record["run_s"])
         line = json.dumps(record, allow_nan=False)
         with (args.out / "metrics.jsonl").open("a") as f:
             f.write(line + "\n")
         final = now + max(1.0, now - start) >= deadline or record["run_s"] >= args.budget
         boundary = iteration in (warmup.wm_only_iters, warmup.wm_only_iters + 1,
                                  warmup.fpm_bootstrap, warmup.fpm_bootstrap + 1)
-        if final or boundary or now >= publish_at:
+        snapshot = iteration == args.snapshot_at
+        if final or boundary or snapshot or now >= publish_at:
             save(
                 args.out,
                 dict(
@@ -277,7 +297,7 @@ def train(args, pub, ck, deadline):
                     iteration=iteration,
                     wheel_kd=legs.kd,
                     rng=torch.get_rng_state(),
-                    budget_s=args.budget, warmup=asdict(warmup),
+                    budget_s=args.budget, warmup=asdict(warmup), extension=segment,
                     **({"strict_course": asdict(success)} if success else {}),
                     continue_on_contact=args.continue_on_contact,
                     block_seconds=args.block_seconds,
@@ -292,6 +312,11 @@ def train(args, pub, ck, deadline):
                     record=record,
                 ),
             )
+            if snapshot:
+                target = args.out / f"iteration-{iteration}.pt"
+                tmp = target.with_suffix(".tmp")
+                shutil.copyfile(args.out / "latest.pt", tmp)
+                tmp.replace(target)
             pub.publish(record, final)
             print(line, flush=True)
             publish_at = now + args.sync_seconds
@@ -332,7 +357,15 @@ def main():
     Warmup.add_options(parser)
     add_option(parser)
     waypoints.add_option(parser)
+    source.add_argument("--extend-from", type=Path, help="Add a new training budget to the original 32-toy 07dbf27 run")
+    parser.add_argument("--risk-feedback", choices=("on", "shadow"), help="Include the learned risk penalty in imagination or fit only")
+    parser.add_argument("--event-weight", type=float, help="Penalty for a new toy-contact event before the common ramp")
+    parser.add_argument("--snapshot-at", type=int, help="Keep a standalone checkpoint at this absolute update")
     args = parser.parse_args()
+    if args.snapshot_at is not None and args.snapshot_at < 1:
+        parser.error("--snapshot-at must be positive")
+    if (args.risk_feedback is not None or args.event_weight is not None) and not args.continue_on_contact:
+        parser.error("Risk feedback and event weight require --continue-on-contact")
     cuda = torch.device(args.device).type == "cuda"
     if args.num_envs is None:
         args.num_envs = int(os.getenv("NUM_ENVS", "2048" if cuda else "64"))
@@ -355,7 +388,12 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     if any((args.out / name).exists() for name in ("progress.json", "metrics.jsonl", "episodes.jsonl", "latest.pt", "dr_resolved.json")):
         raise FileExistsError("Use a fresh output directory")
-    ck = load(args.resume) if args.resume else None
+    path = args.resume or args.extend_from
+    ck = load(path) if path else None
+    try:
+        waypoint_trial.configure(args, ck)
+    except ValueError as exc:
+        parser.error(str(exc))
     pub = Publisher(args.out, ck["iteration"] if ck else 0)
     try:
         with timed_defaults(cuda):

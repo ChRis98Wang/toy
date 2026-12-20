@@ -254,7 +254,7 @@ class LegAction(ActionTerm):
             episode = self.episodes.finish_step(after[0][:, 0] - self.before[0][:, 0])
             cost = self.task.contact_cost_scale * collision_cost(
                 episode["toy_events"], episode["toy_event_severity_delta"],
-                episode["toy_contact_s"], episode["toy_impulse_ns"],
+                episode["toy_contact_s"], episode["toy_impulse_ns"], event_weight=self.task.event_weight,
             )
             # Keep progress, the goal and the transition to the next control
             # step. A fall, an exit or a blocked target still ends the episode.

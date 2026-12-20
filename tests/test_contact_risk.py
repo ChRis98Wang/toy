@@ -82,3 +82,27 @@ def test_imagined_hit_cost_preserves_all_discounts_and_returns_gradients():
     # Increasing sole clearance lowers the added cost through the swept probes.
     grad, = torch.autograd.grad(after - before, p)
     assert torch.isfinite(grad).all() and grad[0, 0, 1] < 0.
+
+
+def test_shadow_keeps_fit_but_removes_cost_from_imagination():
+    task = Task(seed=101, toys=16, gait="cat-smooth")
+    task.risk_feedback = False
+    task.contact_cost_scale = 1.
+    agent = Learner(task, "cpu", hidden=16)
+    agent.policy_batch = 1
+    risk = agent._add_contact_risk()
+    risk.positives.fill_(64)
+    risk.negatives.fill_(64)
+    p = torch.tensor([[[0., 0., .40]]])
+    q = task.home.view(1, 1, -1)
+    state = p, torch.eye(3)[None, None], p * 0, p * 0, q, q * 0
+    toy = task.toys[3]
+    p[..., :2] += p.new_tensor([toy.x, toy.y + toy.a + .025]) - task.feet(state)[..., 0, :2]
+    batch = dict(s=state, prev_action=torch.zeros(1, 1, 12), phase=torch.zeros(1, 1),
+                 contact=torch.ones(1, 1, 4), done=torch.zeros(1, 1, dtype=torch.bool))
+    with torch.no_grad():
+        shadow, _, _, _, info = agent._imagine(batch)
+        assert risk.mix().item() == 1. and info["imagined_contact_risk_cost"] == 0.
+        task.risk_feedback = True
+        active, _, _, _, info = agent._imagine(batch)
+        assert info["imagined_contact_risk_cost"] > 0. and active > shadow
