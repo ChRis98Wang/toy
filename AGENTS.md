@@ -1,5 +1,11 @@
 # Toy T1 Agent 交接
 
+## experiment/isaaclab-3.1-tgi
+
+本机和 194 均用 [Isaac Lab 3.1 验收说明](ISAACLAB_31.md)，使用独立虚拟环境，手动启动无教师 Trot Risk 严格课程。两机同时启用物理步图和 Actor 前反向图。不得沿用旧的 TOY_CUDA_GRAPH=0 或拆分微批设置。检查两个扫描阶段的真实回放次数。未经 GPU 验收不得宣称已提速或已部署。保留公司 GPU 手动启动与私有资产限制。下文原安装和回放命令仅供父分支 mjlab 环境使用。
+
+## 父分支
+
 `experiment/tgi-no-teacher-risk` 只覆盖 toy 原生 TGI 的 T1 小跑避障仿真，使用 mjlab 和 MuJoCo Warp。与 Shoumen 守门分开维护奖励、控制器和权重。公司 GPU 由操作者手动启动。不要自动开 Colab、长训或改真机。
 
 [无教师 Trot + Risk](README.md#无教师-trot--risk) 使用严格课程、`trot-clearance` 和 `--toy-risk expected`。省略此选项会关闭 Risk。不得同时传 `--continue-on-contact`。恢复训练需匹配风险模式与超限阈值。

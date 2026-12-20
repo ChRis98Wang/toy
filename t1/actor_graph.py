@@ -33,6 +33,21 @@ def count(name, default):
     return value
 
 
+def resolve_lab_graph(backend, cuda, requested):
+    """Require both graphs on Lab CUDA unless explicitly running a diagnostic."""
+    available = backend == "isaaclab" and cuda
+    if requested and not available:
+        raise ValueError("--lab-graph requires --backend isaaclab and CUDA")
+    if not available or requested is False:
+        return False
+    if os.getenv("TOY_CUDA_GRAPH", "1") != "1":
+        raise ValueError("Lab CUDA requires TOY_CUDA_GRAPH=1. Remove the old override.")
+    batch = count("IMAGINATION_BATCH", 4096)
+    if count("IMAGINATION_MICROBATCH", batch) < batch:
+        raise ValueError("Lab CUDA graphs require IMAGINATION_MICROBATCH >= IMAGINATION_BATCH")
+    return True
+
+
 def schedule_inputs(task, device):
     """Update the same addresses every iteration, including during a linear ramp."""
     s = task.schedule
@@ -130,6 +145,7 @@ class ActorGraph:
 
     def __init__(self, device):
         self.enabled = device.type == "cuda" and os.getenv("TOY_CUDA_GRAPH", "0") == "1"
+        self.required = False
         self.stream = None
         self.captures = self.replays = 0
         self.reset()
@@ -141,6 +157,8 @@ class ActorGraph:
 
     def run(self, agent, batch, starts):
         if not self.enabled:
+            if self.required:
+                raise RuntimeError("Required Actor CUDA graph is disabled")
             return _backward(agent, batch, starts)
         device, task = agent.device, agent.task
         inputs = _inputs(batch)
@@ -192,7 +210,7 @@ class ActorGraph:
                 self.reset()
                 agent.optimizers["policy"].zero_grad(set_to_none=True)
                 self.enabled, self.status = False, "capture_failed"
-                if torch.cuda.is_current_stream_capturing():
+                if self.required or torch.cuda.is_current_stream_capturing():
                     raise
                 # capture_end often reports only "previous error during capture".
                 # Preserve the original operator and traceback as well.

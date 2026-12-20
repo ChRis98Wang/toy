@@ -77,6 +77,12 @@ def test_oom_retries_same_starts_once_before_optimizer(monkeypatch):
     with pytest.warns(RuntimeWarning, match="retrying"):
         assert agent._actor_backward({}) == "ok"
     assert calls == [8, 4]
+    calls.clear()
+    agent.actor_graph.required = True
+    agent.imagination_microbatch = 8
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        agent._actor_backward({})
+    assert calls == [8]
 
 
 def _actor_case(d):
@@ -142,6 +148,10 @@ def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
     agent.fpm_active = True
     sample()
     assert agent.actor_graph.status == "warming" and agent.actor_graph.graph is None
+    for _ in range(4):
+        sample()
+    assert agent.actor_graph.status == "replay"
+    assert (agent.actor_graph.captures, agent.actor_graph.replays) == (2, 4)
 
 
 def test_cuda_timed_defaults_never_leak(monkeypatch):

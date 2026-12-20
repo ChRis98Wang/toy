@@ -35,10 +35,6 @@ class LabEnv:
             if profile == "dynamics"
             else ("geom_friction",)
         )
-        if torch.device(device).type == "cuda":
-            torch.cuda.set_device(device)
-            wp.init()
-            wp.set_stream(wp.stream_from_torch(torch.cuda.current_stream(device)))
         self.ctx = context(xml, n, device, self.physics_dt, fields, args.lab_graph)
         try:
             self.sim = self.ctx.backend_manager
@@ -130,4 +126,7 @@ class LabEnv:
         self.reset(legs.transition["done"])
 
     def close(self):
+        # Warp owns the buffers referenced by the scene-specific physics graph.
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
         SimulationContext.clear_instance()

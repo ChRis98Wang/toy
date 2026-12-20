@@ -483,7 +483,7 @@ class Learner:
             try:
                 return self._actor_chunks(batch, starts)
             except torch.cuda.OutOfMemoryError:
-                if self.device.type != "cuda" or self.imagination_microbatch <= 1:
+                if self.actor_graph.required or self.device.type != "cuda" or self.imagination_microbatch <= 1:
                     raise
             # Outside the exception handler the failed autograd tape can be
             # freed. No optimizer has stepped. Retry all starts, never truncate.
@@ -501,6 +501,8 @@ class Learner:
             metrics.pop("imagined_alive_steps", None)
             metrics["imagination_microbatch"] = metrics["imagination_batch"]
             return x, target, mask, metrics
+        if self.actor_graph.required:
+            raise RuntimeError("Cannot split a required Actor CUDA graph into eager microbatches")
         # The requested batch may be split or have a short final group.
         # Keep sample weighting and one global clip, never reuse static outputs.
         if self.actor_graph.enabled:

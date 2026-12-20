@@ -11,6 +11,8 @@ from isaaclab.utils import configclass
 
 
 class ToyPhysics(PhysicsManager):
+    graph_warmup_ticks = 5
+
     def initialize(self, sim_context):
         super().initialize(sim_context)
         self.graph = None
@@ -58,7 +60,7 @@ class ToyPhysics(PhysicsManager):
         mjw.forward(self.wp_model, self.wp_data)
 
     def step(self):
-        if self._cfg.graph and self._device.startswith("cuda") and self.ticks >= 5:
+        if self._cfg.graph and self._device.startswith("cuda") and self.ticks >= self.graph_warmup_ticks:
             if self.graph is None:
                 self.graph = self.capture(lambda: mjw.step(self.wp_model, self.wp_data))
             wp.capture_launch(self.graph)

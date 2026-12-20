@@ -24,7 +24,7 @@ from t1.gait_cost import TrainingSchedule
 from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION, Learner
 from t1.task import ACTION_CONTRACT, DEFAULT_REWARD, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.timing import StepTimer
-from t1.actor_graph import schedule_inputs, timed_defaults
+from t1.actor_graph import resolve_lab_graph, schedule_inputs, timed_defaults
 from t1.compile_utils import compile_report
 from t1.warmup import TrainingPhases, Warmup
 from t1.train import load, save, source_hash, stack, statistics
@@ -156,6 +156,7 @@ def train(args, pub, ck, deadline):
             legs.task.reward_profile = args.reward_profile
             if agent is None:
                 agent = Learner(legs.task, device)
+                agent.actor_graph.required = args.lab_graph
                 agent.configure_toy_risk(args.toy_risk)
                 if initial:
                     init_wm_transferred = init_from(agent, legs, initial)
@@ -192,6 +193,8 @@ def train(args, pub, ck, deadline):
             schedule_inputs(legs.task, agent.device)
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
+        physics_before = getattr(env.sim, "replays", 0)
+        actor_before = agent.actor_graph.replays
         rows, infos = [], []
         for _ in range(args.rollout + prefill):
             state = legs.policy_state()
@@ -204,6 +207,12 @@ def train(args, pub, ck, deadline):
                 noise = advance_exploration(noise, legs.transition["done"])
             rows.append(legs.transition)
             infos.append(legs.info)
+        physics_replays = getattr(env.sim, "replays", 0) - physics_before
+        if args.lab_graph:
+            eager_ticks = env.sim.graph_warmup_ticks if reset else 0
+            expected = max(0, len(rows) * env.cfg.decimation - eager_ticks)
+            if physics_replays != expected:
+                raise RuntimeError(f"Expected {expected} physics graph replays, got {physics_replays}")
         batch, info = stack(rows), stack(infos)
         if agent.timing:
             agent.timing.mark("collect")
@@ -257,7 +266,9 @@ def train(args, pub, ck, deadline):
             source=source,
             runner=runner,
             backend=args.backend, lab_graph_requested=args.lab_graph,
-            physics_graph_replays=getattr(env.sim,"replays",0),
+            physics_graph_replays=getattr(env.sim, "replays", 0),
+            physics_replays_this_iter=physics_replays,
+            actor_replays_this_iter=agent.actor_graph.replays - actor_before,
             elapsed_s=round(now - start, 3),
             steps_per_s=round(args.num_envs * len(rows) / max(now - start, 1e-6), 1),
             num_envs=args.num_envs, rollout=args.rollout, wm_batch=agent.wm_batch,
@@ -332,7 +343,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-iters", type=int, help="Optional update cap for a short simulation check")
     parser.add_argument("--backend", choices=("mjlab","isaaclab"),default="mjlab")
-    parser.add_argument("--lab-graph",action="store_true", help="Capture MJWarp physics after five eager substeps")
+    parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=None,
+                        help="Require physics and Actor graphs (default on Isaac Lab CUDA). "
+                             "--no-lab-graph disables physics capture and relaxes Actor checks.")
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--budget", type=float, default=86400)
     parser.add_argument("--out", type=Path, required=True)
@@ -362,8 +375,10 @@ def main():
     cuda = torch.device(args.device).type == "cuda"
     if args.max_iters is not None and args.max_iters < 1:
         parser.error("--max-iters must be positive")
-    if args.lab_graph and (args.backend != "isaaclab" or not cuda):
-        parser.error("--lab-graph requires --backend isaaclab and CUDA")
+    try:
+        args.lab_graph = resolve_lab_graph(args.backend, cuda, args.lab_graph)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.num_envs is None:
         args.num_envs = int(os.getenv("NUM_ENVS", "2048" if cuda else "64"))
     if args.continue_on_contact and args.toy_risk != "off":
@@ -393,13 +408,16 @@ def main():
             deadline = time.monotonic() + args.seconds
             if cuda and args.backend == "isaaclab":
                 # Warp capture requires a non-default stream. Keep Torch on it too.
+                import warp as wp
+
+                wp.init()
                 with torch.cuda.device(args.device):
                     parent = torch.cuda.current_stream()
                     stream = torch.cuda.Stream()
                     stream.wait_stream(parent)
-                    with torch.cuda.stream(stream):
+                    with torch.cuda.stream(stream), wp.ScopedStream(wp.stream_from_torch(stream)):
                         train(args, pub, ck, deadline)
-                    stream.synchronize()
+                        stream.synchronize()
             else:
                 train(args, pub, ck, deadline)
     except BaseException as exc:
