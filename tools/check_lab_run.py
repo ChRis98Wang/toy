@@ -1,0 +1,164 @@
+"""Offline acceptance for a fresh Waypoint Cat Risk Lab CUDA smoke test.
+
+Read only your own training directory. No simulator, T1 XML or GPU is needed.
+Expect --wm-only-iters 1 --fpm-bootstrap 6 with both CUDA graphs enabled.
+"""
+import argparse
+from collections import Counter
+import json
+import math
+from pathlib import Path
+import pickle
+
+
+PHASES = ("model_warmup", "fixed_scan", "learned_scan")
+FAULTS = ("numeric_reset", "epa_reset", "excluded_lanes", "lab_epa_hits", "lab_badqacc_hits", "lab_nonfinite_hits")
+LIMITS = ("lab_iterations_hits", "lab_ls_iterations_hits")
+PEAKS = ("torch_peak_allocated_mib", "torch_peak_reserved_mib")
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def finite(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def describe(rows):
+    seconds = sorted(r["elapsed_s"] for r in rows)
+
+    def percentile(q):
+        p = (len(seconds) - 1) * q
+        i = int(p)
+        return round(seconds[i] + (p - i) * (seconds[math.ceil(p)] - seconds[i]), 4)
+
+    return {
+        "samples": len(rows),
+        "elapsed_s_p50": percentile(.5),
+        "elapsed_s_p95": percentile(.95),
+        "steps_per_s": round(sum(r["steps"] for r in rows) / sum(seconds), 1),
+    }
+
+
+def audit(rows, num_envs, min_iters):
+    require(len(rows) >= min_iters > 0, f"Need {min_iters} complete iterations, got {len(rows)}")
+    require(num_envs > 0, "Expected a positive environment count")
+    settings = dict(backend="isaaclab", lab_task="cat-waypoint-risk", gait="cat-smooth",
+                    action_contract="world_ik_v1", reward_profile="stable-progress",
+                    dr_profile="deploy", waypoint_mode="fan", contact_course="progressive",
+                    risk_feedback="on", physics_wm="timed", lab_graph_requested=True, lab_contact_reduction="warp",
+                    num_envs=num_envs, continue_on_contact=True, wm_only_iters=1, fpm_bootstrap=6,
+                    init_iteration=None)
+    stable = {phase: [] for phase in PHASES[1:]}
+    fpm_updates = Counter()
+    solver_limits = Counter()
+    peaks = {}
+    previous_scene = None
+    physics = captures = replays = 0
+    for i, r in enumerate(rows, 1):
+        phase = PHASES[0 if i == 1 else 1 if i <= 6 else 2]
+        expected = dict(settings, iteration=i, training_phase=phase, fpm_active=i > 6,
+                        policy_iteration=i-1, bptt_steps=0 if i == 1 else 32,
+                        **dict.fromkeys(FAULTS, 0))
+        for key, value in expected.items():
+            require(key in r and r[key] == value,
+                    f"#{i} {key} expected {value}, got {r.get(key, 'missing')}")
+        for key in LIMITS:
+            if key in r:
+                require(type(r[key]) is int and r[key] >= 0, f"#{i} invalid {key}")
+                solver_limits[key] += r[key]
+        for key in PEAKS:
+            if key in r:
+                require(finite(r[key]) and r[key] >= 0, f"#{i} invalid {key}")
+                peaks[key] = max(peaks.get(key, 0), r[key])
+        losses = ["wm_loss", "fpm_loss", "wm_grad", "reward"]
+        if i > 1:
+            losses += ["risk_bce", "policy_loss", "critic_loss", "policy_grad"]
+        for key in losses:
+            require(finite(r.get(key)), f"#{i} missing or nonfinite {key}")
+        require(finite(r.get("wm_updates")) and r["wm_updates"] > 0, f"#{i} missing WM update")
+        # A short warm-up can lack touchdown labels. Require real FPM
+        # updates in each policy phase, not at every single iteration.
+        require(finite(r.get("fpm_updates")) and r["fpm_updates"] >= 0, f"#{i} invalid fpm_updates")
+        fpm_updates[phase] += r["fpm_updates"]
+        require(finite(r.get("elapsed_s")) and r["elapsed_s"] > 0, f"#{i} invalid elapsed_s")
+        require(finite(r.get("actor_lr")) and (r["actor_lr"] == 0 if i == 1 else r["actor_lr"] > 0),
+                f"#{i} wrong Actor LR")
+        require(r["steps"] == num_envs * (r["rollout"] + r["prefill_steps"]), f"#{i} step count")
+        # The simulator graph is scene-local. Warm-up -> fixed scan rebuilds it.
+        scene = (r["stage"], r["seed"], i == 1)
+        fresh = scene != previous_scene
+        previous_scene = scene
+        ticks = 5 * (r["steps"] // num_envs - int(fresh))
+        physics = ticks if fresh else physics + ticks
+        require(ticks > 0 and r["physics_replays_this_iter"] == ticks
+                and r["physics_graph_replays"] == physics, f"#{i} physics replay mismatch")
+
+        # Actor counters are cumulative across both phase and scene changes.
+        captured = r["graph_captures"] - captures
+        replayed = r["graph_replays"] - replays
+        require(captured in (0, 1) and replayed in (0, 1) and captured <= replayed
+                and replayed == r["actor_replays_this_iter"], f"#{i} Actor counters disagree")
+        if i == 1:
+            require(replayed == 0 and r["actor_graph"] == "idle" and "policy_loss" not in r,
+                    "Actor updated during model warm-up")
+        else:
+            require(r["actor_graph"] == ("replay" if replayed else "warming"),
+                    f"#{i} missing Actor graph replay or eager fallback")
+            if replayed:
+                require(captured == (fresh or rows[i-2]["actor_graph"] != "replay" or i == 7),
+                        f"#{i} expected capture on first replay only")
+            if replayed and not captured and not fresh:
+                stable[phase].append(r)
+        captures, replays = r["graph_captures"], r["graph_replays"]
+    for phase, samples in stable.items():
+        require(samples, f"No stable double graph replay in {phase}")
+        require(fpm_updates[phase], f"No successful FPM updates in {phase}")
+    require(captures >= 2, "Expected separate fixed and learned scan captures")
+    return dict(iterations=len(rows), num_envs=num_envs, captures=captures, actor_replays=replays,
+                warmup=describe(rows[:1]), stable_replay={k: describe(v) for k, v in stable.items()},
+                fpm_updates=dict(fpm_updates), solver_limits=dict(solver_limits), sampled_gpu_peaks=peaks)
+
+
+def check_run(folder, num_envs=2048, min_iters=20):
+    with (folder / "metrics.jsonl").open() as f:
+        rows = [json.loads(line) for line in f]
+    report = audit(rows, num_envs, min_iters)
+    last = rows[-1]
+    progress = json.loads((folder / "progress.json").read_text())
+    require(progress.get("status") == "finished" and progress.get("start") == 0
+            and progress.get("record") == last, "Expected finished progress.json matching the final row")
+    path = folder / "latest.pt"
+    require(path.stat().st_size > 0, "Empty latest.pt")
+    import torch
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    require(checkpoint["iteration"] == last["iteration"] and checkpoint["record"] == last
+            and checkpoint["format"] == "qyro_t1_tgi_v1"
+            and checkpoint["backend"] == last["backend"] and checkpoint["lab_task"] == last["lab_task"],
+            "latest.pt does not match metrics.jsonl")
+    learner = checkpoint["learner"]
+    require(learner["physics_mode"] == last["physics_wm"] and learner["action_contract"] == last["action_contract"]
+            and learner["fpm_active"], "Incompatible final learner")
+    for key in ("policy", "critic", "wm", "fpm", "contact_risk"):
+        weights = [x for x in learner[key].values() if torch.is_tensor(x) and x.is_floating_point() and x.numel()]
+        require(weights and all(torch.isfinite(x).all() for x in weights), f"Empty or nonfinite {key} in latest.pt")
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_dir", type=Path)
+    parser.add_argument("--num-envs", type=int, default=2048)
+    parser.add_argument("--min-iters", type=int, default=20)
+    args = parser.parse_args()
+    try:
+        report = check_run(args.run_dir, args.num_envs, args.min_iters)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as error:
+        parser.exit(1, f"FAIL {error}\n")
+    print(json.dumps({"status": "PASS", **report}, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

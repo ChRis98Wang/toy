@@ -6,7 +6,7 @@ from t1 import leg_ik, robot, world_reference as reference
 
 
 class Guidance:
-    """Explicit diagnostic controller, isolated from the learned policy."""
+    """Run the same controller as the learned policy with zero correction."""
 
     def __init__(self, task, count):
         self.task = task
@@ -21,12 +21,13 @@ class Guidance:
 
     @torch.no_grad()
     def act(self, state, phase, placement=True, clearance=True):
+        zero = self.held.new_zeros((*phase.shape, 12))
         if not placement and not clearance:
-            return self.task.reference_action(self.task.advance(phase))
+            return zero
         self.held = reference.prepare(self.task, state, phase, self.held,
                                       placement=placement, clearance=clearance)
         if placement:
-            action, valid = reference.compose(self.task, state, phase, self.held)
+            action, valid = reference.compose(self.task, state, phase, self.held, zero)
         else:
             # Isolate the vertical clearance ablation. The nominal gait owns XY.
             nominal = self.task.gait.reference(self.task.advance(phase))
@@ -40,7 +41,7 @@ class Guidance:
             ik, valid, _ = leg_ik.solve(*state[:2], targets)
             valid |= lift == 0
             correction = torch.where((lift > 0)[..., None], ik - nominal.unflatten(-1, (4, 3)), 0.)
-            action = self.task.encode_targets(nominal + correction.flatten(-2))
+            action = correction.flatten(-2) / self.task.scale
         self.blocked = ~valid
         self.target_xy = self.held[..., :2].clone()
         self.target_xy.masked_fill_((self.held[..., 6] < 0.)[..., None], float("nan"))

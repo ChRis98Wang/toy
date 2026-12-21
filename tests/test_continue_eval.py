@@ -9,7 +9,7 @@ import pytest
 import torch
 from mjlab.envs import ManagerBasedRlEnv
 
-from t1.task import TROT_CLEARANCE
+from t1.task import DEFAULT_REWARD
 from tools import strict
 
 
@@ -38,7 +38,7 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
 
     monkeypatch.setattr(strict, "ManagerBasedRlEnv", TwoHitsThenFinish)
     args = SimpleNamespace(
-        device="cpu", toys=2, limit_n=0.5, checkpoint=[], dr_profile="off", guidance=False, reference=True, steps=4,
+        device="cpu", gait="cat", toys=2, limit_n=0.5, checkpoint=[], dr_profile="off", guidance=False, steps=4,
     )
     original, _ = list(strict.evaluate(args, seed=101))
     assert original["reason"] == "toy_termination" and original["steps"] == 1
@@ -49,6 +49,8 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
     assert plain == [
         {k: v for k, v in row.items() if k not in ("trace_file", "pre_event")} for row in (hit, clean)
     ]
+    assert hit["gait"] == clean["gait"] == "cat"
+    assert sum(hit["support_steps"]) == sum(clean["support_steps"]) == 3
     assert hit["steps"] == clean["steps"] == 3
     assert hit["outcome"] == "contact_goal" and hit["contact_goal"] and not hit["clean_goal"]
     assert clean["outcome"] == "clean_goal" and clean["clean_goal"] and not clean["contact_goal"]
@@ -60,6 +62,7 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
     for key in ("first_time_s", "first_force_n", "first_distance_m", "first_substep", "clock_stance"):
         assert hit[key] == original[key]
     with np.load(tmp_path / hit["trace_file"]) as z:
+        assert z["gait"] == "cat"
         assert not z["toy_termination"].any()
         assert z["toy_events"][0] and z["toy_events"][1]
         assert (z["toy_collision_cost"][:2] > 0).all() and z["toy_collision_cost"][-1] == 0
@@ -70,11 +73,6 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
         assert z["toy_event_peak_delta_n"].sum() / hit["toy_events"] == pytest.approx(hit["mean_event_peak_n"])
     all_phases, phase_zero, phase_half = strict._summary_groups([hit, clean])
     assert all_phases["goals"] == 2 and all_phases["goal_rate"] == 1
-    assert all_phases["rear_width_cm"] == pytest.approx((hit["rear_width_cm"] + clean["rear_width_cm"]) / 2)
-    soft = dict(hit, toy_events=2, peak_force_n=60.)
-    hard = dict(hit, toy_events=2, peak_force_n=60.01)
-    many = dict(hit, toy_events=3, peak_force_n=40.)
-    assert strict._contact_summary([soft, hard, many, clean])["gentle_goal_rate"] == .5
     assert all_phases["clean_goals"] == all_phases["contact_goals"] == 1
     assert all_phases["clean_goal_rate"] == all_phases["contact_goal_rate"] == 0.5
     assert all_phases["episodes_with_contact"] == 1
@@ -92,24 +90,24 @@ def test_continue_eval_preserves_first_hit_and_distinguishes_goals(monkeypatch, 
 def test_contact_eval_cli_empty_course(monkeypatch, tmp_path):
     output = tmp_path / "empty.jsonl"
     monkeypatch.setattr(sys, "argv", [
-        "strict", "eval", "--reference", "--continue-on-contact", "--toys", "0", "--steps", "2",
+        "strict", "eval", "--gait", "cat", "--continue-on-contact", "--toys", "0", "--steps", "2",
         "--seeds", "101", "--output", str(output), "--no-trace",
     ])
     strict.main()
     report = json.loads((tmp_path / "empty-summary.json").read_text())
+    assert report["gait"] == "cat"
     assert report["continue_on_contact"]
     assert all(r["reason"] == "timeout" and r["toy_events"] == 0 and r["toy_ids"] == []
                for r in map(json.loads, output.read_text().splitlines()))
     group = report["groups"][0]
     assert group["goal_rate"] == group["clean_goal_rate"] == group["contact_goal_rate"] == 0
     assert group["mean_toy_contact_s"] == group["max_peak_force_n"] == 0
-    assert group["gentle_goal_rate"] == 0
 
 
 def test_resume_requires_matching_contact_mode(monkeypatch, tmp_path):
-    ck = dict(record=dict(reward_profile=TROT_CLEARANCE), toy_limit_n=0.5)
+    ck = dict(record=dict(reward_profile=DEFAULT_REWARD), toy_limit_n=0.5)
     monkeypatch.setattr(strict, "load", lambda _: ck)
-    argv = ["strict", "train", "--out", str(tmp_path), "--resume", "model.pt"]
+    argv = ["strict", "train", "--gait", "cat", "--out", str(tmp_path), "--resume", "model.pt"]
     monkeypatch.setattr(sys, "argv", [*argv, "--continue-on-contact"])
     with pytest.raises(ValueError, match="continue-on-contact"):
         strict.main()
@@ -121,11 +119,7 @@ def test_resume_requires_matching_contact_mode(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="limit-n"):
         strict.main()
     monkeypatch.setattr(sys, "argv", [*argv, "--continue-on-contact", "--reward-profile", "legacy"])
-    with pytest.raises(ValueError, match="trot-clearance"):
-        strict.main()
-    monkeypatch.setattr(sys, "argv", [*argv, "--continue-on-contact"])
-    ck["record"]["forward_start"] = True  # Older running course, different critic targets.
-    with pytest.raises(ValueError, match="Older reward"):
+    with pytest.raises(ValueError, match="stable-progress"):
         strict.main()
 
 
@@ -136,3 +130,11 @@ def test_contact_training_preserves_previous_episode_log(monkeypatch, tmp_path):
     with pytest.raises(FileExistsError, match="new --out"):
         strict.main()
     assert log.read_text() == "keep"
+
+
+def test_continuing_training_rejects_trot(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", [
+        "strict", "train", "--continue-on-contact", "--gait", "trot", "--out", str(tmp_path),
+    ])
+    with pytest.raises(ValueError, match="--gait cat"):
+        strict.main()

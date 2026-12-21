@@ -136,13 +136,13 @@ def train(args, publisher, ck, deadline):
                 agent.task = task
             current = scene
         prefill = phases.begin(agent, it + 1, reset=reset)
-        # Slow the actor while the dynamics model catches up with the new course.
+        # Slow the residual actor while the dynamics model catches up with the new course.
         actor_lr = 0. if warming else (1e-5 if name == "flat" else 3e-5)
         for group in agent.optimizers["policy"].param_groups:
             group["lr"] = actor_lr
         rows, infos = [], []
         for _ in range(args.rollout + prefill):
-            action = agent.act(env.state(), env.prev, env.phase, remaining=env.remaining, noise_std=.075)
+            action = agent.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining, noise_std=.075)
             row, info = env.step(action)
             rows.append(row)
             infos.append(info)

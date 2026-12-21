@@ -30,8 +30,11 @@ class ToyContacts:
             episodes.observe(worlds, toy_ids, magnitudes, self.limit_n)
         maximum = force.new_zeros(self.n * 13)
         maximum.scatter_reduce_(0, index, magnitudes, reduce="amax")
-        by_body = maximum.view(self.n, 13)
-        if episodes is not None:
+        self.observe_peaks(substep, maximum.view(self.n, 13), record_feet=episodes is not None)
+
+    def observe_peaks(self, substep, by_body, *, record_feet):
+        """Consume the maximum single toy contact per body in this physics tick."""
+        if record_feet:
             foot_hits = by_body[:, :4] > self.limit_n
             self.foot_hits = foot_hits if self.foot_hits is None else self.foot_hits | foot_hits
         peak, body = by_body.max(dim=-1)
@@ -117,6 +120,12 @@ class ToyEpisodes:
             0, index.clamp(0, force.numel() - 1),
             torch.where(valid & (magnitudes > limit_n), magnitudes, 0.0), reduce="amax",
         )
+        self.observe_peaks(force)
+
+    def observe_peaks(self, force):
+        """Consume thresholded per-toy maxima, including a zero for each quiet tick."""
+        if not self.num_toys:
+            return
         hit = force > 0
         self.new_events += (hit & (self.active_peak == 0)).sum(-1)
         self.seen |= hit

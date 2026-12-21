@@ -87,7 +87,8 @@ def test_deploy_solver_parameters_and_lane_reset():
 
 def test_deploy_spawn_and_actual_floor_contacts():
     with world() as (env, legs, dr):
-        lo, hi = robot.action_limits(legs.qpos)
+        from t1.leg_ik import limits
+        lo, hi = limits(legs.qpos)
         leg = legs.qpos[:, [d + 1 for d in dr.leg_dofs]]
         assert (leg >= lo.flatten()).all() and (leg <= hi.flatten()).all()
         assert 0.1 < dr.init_leg.abs().max() <= 0.200001

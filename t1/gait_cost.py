@@ -1,4 +1,4 @@
-"""Differentiable foot geometry and timing for continuing T1 walking (FL FR RL RR)."""
+"""Differentiable foot geometry and timing for T1 walking (FL FR RL RR)."""
 
 from dataclasses import dataclass
 
@@ -18,20 +18,23 @@ class TrainingSchedule:
     gait: float = 1.
     target: float = 1.
     approach: float = 1.
-    wheel: float = 1.
     allow_demote: bool = True
+
+    @property
+    def wheel(self):
+        return self.approach
 
     @classmethod
     def for_update(cls, iteration):
-        # Use the one-based update number, including on resume and layout changes.
+        # One-based learner update. Restoring the iteration restores the ramp.
         if iteration <= WARMUP_UPDATES:
-            return cls(.20, .10, .20, .20, allow_demote=False)
+            return cls(.20, .10, .20, allow_demote=False)
         if iteration < 3000:
             u = (iteration - WARMUP_UPDATES) / (3000 - WARMUP_UPDATES)
-            return cls(.20 + .40 * u, .10 + .50 * u, .20 + .50 * u, .20 + .50 * u)
+            return cls(.20 + .40 * u, .10 + .50 * u, .20 + .50 * u)
         if iteration < 5000:
             u = (iteration - 3000) / 2000
-            return cls(.60 + .40 * u, .60 + .40 * u, .70 + .30 * u, .70 + .30 * u)
+            return cls(.60 + .40 * u, .60 + .40 * u, .70 + .30 * u)
         return cls()
 
 
@@ -52,11 +55,15 @@ def _excess(delta, slack):
     return F.smooth_l1_loss(excess, torch.zeros_like(excess), beta=.020, reduction="none")
 
 
+def _is_cat(gait):
+    return getattr(gait, "name", "trot") in ("cat", "cat-smooth")
+
+
 class GaitEnvelope:
     """Soft bounds on measured feet. Never synthesize actions or restrict the IK search."""
 
     def __init__(self, gait, nominal, neutral_y):
-        cat = gait.name == "cat-smooth"
+        cat = _is_cat(gait)
         # The four nominal touchdown points belong to DIFFERENT instants.
         # In particular, cat rear feet include opposite phases of a lateral sway.
         self.center = torch.stack((nominal[:, 0] - .5 * gait.stride, neutral_y), -1)
@@ -80,31 +87,32 @@ class GaitEnvelope:
 
 
 def phase_cost(expected, contact, z):
-    """Score each leg's soft clock and keep a missing stance foot close to the floor."""
-    miss = (expected - contact).square()
-    # If the WM contact gate is saturated, a hovering foot still has a height gradient.
-    firm = ((expected - .65) / .35).relu()
-    floating = firm * _excess(z, .004)
-    return .9 * miss.mean(-1) + .4 * miss.amax(-1) + 12. * floating.mean(-1)
+    """Track all feet and the worst foot even if WM contact saturates."""
+    error = (expected - contact).square()
+    # Retain a direction through FK when a stance leg hovers or a wheel stays
+    # planted in mid-swing. Fade out near exchange, allowing tracking delay.
+    stance = ((expected - .70) / .30).relu()
+    swing = ((.30 - expected) / .30).relu()
+    height = stance * (z - .004).relu() + swing * (.015 - z).relu()
+    # Half scale at 2 cm. Bound the extra cost without clipping the gradient.
+    return .60 * error.mean(-1) + .25 * error.amax(-1) + .40 * (height / (.020 + height)).mean(-1)
 
 
-def landing_cost(gait, next_phase, tracking, valid):
-    """Track a locked world point even when the policy skips the scheduled touchdown."""
-    # Score only the end of swing and the 80 ms lock after nominal touchdown.
-    # A foot can travel freely through mid-swing. The triangular weight is
-    # independent of predicted contact, so unloading cannot erase a large error.
-    dt = (gait._leg_phase(next_phase) - (1. - gait.duty)) / gait.hz
-    before = min(.080, .5 * (1. - gait.duty) / gait.hz)
-    window = (1. - torch.where(dt < 0., -dt / before, dt / .080)).relu()
-    return .65 * (window * valid * tracking / .040).sum(-1)
+def coordination_cost(gait, expected, contact):
+    """Score load sharing from solver contacts or continuous WM probabilities."""
+    if _is_cat(gait):
+        # At handoff either exchanging leg can carry the third support.
+        # Limit each leg's credit to its clock weight: a planted swing foot
+        # cannot substitute for a missing support or earn a push toward ground.
+        missing = (expected - contact).relu()
+        supported = (expected - missing).sum(-1)
+        deficit = (3. - supported).relu()
+        return .90 * deficit / (1. + deficit) + .20 * missing.amax(-1).square()
 
-
-def approach_cost(probes):
-    """Warn every approaching limb separately, including the two passive wheels."""
-    # Probe order from robot.toy_probes: forefeet, front shanks, distal ends,
-    # hubs, 5 rim samples per wheel, rear shanks, thighs and base.
-    front = probes[..., :6].unflatten(-1, (3, 2)).amin(-2)
-    rims = probes[..., 8:18].unflatten(-1, (2, 5)).amin(-1)
-    rear = torch.minimum(rims, torch.minimum(probes[..., 6:8], probes[..., 18:20]))
-    gap = torch.cat((front, rear), -1)
-    return .40 * torch.sigmoid((.020 - gap) / .010).sum(-1)
+    # Each diagonal follows its own soft clock, including the overlap between
+    # beats. In stance correct the lighter partner, in swing the dragging one.
+    front, rear = contact[..., :2], contact[..., 2:].flip(-1)
+    required = expected[..., :2]
+    missing = (required - torch.minimum(front, rear)).relu()
+    dragging = (torch.maximum(front, rear) - required).relu()
+    return .42 * missing.square().sum(-1) + .30 * dragging.square().sum(-1)

@@ -28,7 +28,7 @@ def main():
     p.add_argument("--seed", type=int, help="Override the training layout seed")
     p.add_argument("--mixed-start", action="store_true", help="Probe a collision-free interior start")
     p.add_argument(
-        "--reference", action="store_true", help="Evaluate the open-loop gait baseline without the policy"
+        "--reference", action="store_true", help="Evaluate the clock and IK without the policy"
     )
     opts = p.parse_args()
     if opts.steps < 1:
@@ -46,9 +46,8 @@ def main():
         replay_fan_seed=cfg["seed"] if mode == "fan" else None, replay_profile=opts.dr_profile,
         replay_dynamics_seed=cfg["seed"] if opts.dr_profile != "off" else None,
     )
-    if not opts.reference:
-        learner = Learner(task, opts.device, ck["hidden"])
-        learner.load_state_dict(ck["learner"])
+    learner = Learner(task, opts.device, ck["hidden"])
+    learner.load_state_dict(ck["learner"])
     display = nullcontext()
     if opts.viewer:
         from mujoco import viewer
@@ -68,10 +67,9 @@ def main():
             state = env.state()
             if env.feedback is not None:
                 state = env.feedback.observe(state)
-            if opts.reference:
-                a = task.reference_action(task.advance(env.phase))
-            else:
-                a = learner.act(state, env.prev, env.phase, remaining=env.remaining, route=env.route)
+            a = torch.zeros_like(env.prev) if opts.reference else learner.act(
+                state, env.prev, env.phase, env.held, remaining=env.remaining, route=env.route
+            )
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)

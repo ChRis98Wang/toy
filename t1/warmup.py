@@ -60,7 +60,24 @@ class Warmup:
 # layouts into the current policy or its 32-step imagination starts.
 _KEYS = ("s", "next_s", "action", "prev_action", "phase", "contact", "next_contact", "remaining",
          "done", "forces", "wheel_toy_hit", "wheel_forces", "wheel_toy_forces", "wheel_torque",
-         "route", "next_route", "wheel_params", "dr_delay", "dr_prev_target", "dr_previous", "dr_obs_delay", "dr_bias", "dr_intensity")
+         "route", "next_route", "wheel_params", "dr_delay", "dr_prev_target", "dr_previous", "dr_obs_delay", "dr_bias", "dr_intensity",
+         "dr_physics")
+
+
+def clean_lanes(batch, rejected):
+    """Keep complete, chronological lanes and exclude every faulty training label."""
+    if not rejected:
+        return batch
+    done = batch["done"]
+    keep = [i for i in range(done.shape[1]) if i not in rejected]
+    if not keep:
+        raise FloatingPointError("No valid TGI lanes left after solver faults")
+    ids = torch.tensor(keep, device=done.device)
+
+    def take(x):
+        return tuple(map(take, x)) if isinstance(x, tuple) else x.index_select(1, ids)
+
+    return {key: take(value) for key, value in batch.items()}
 
 
 class ModelReplay:
@@ -68,8 +85,9 @@ class ModelReplay:
 
     def __init__(self):
         self.data = {}
+        self.quarantine = {}
 
-    def append(self, batch):
+    def append(self, batch, rejected=()):
         def extend(old, new):
             if isinstance(new, tuple):
                 return tuple(extend(old[i] if old else None, x) for i, x in enumerate(new))
@@ -78,7 +96,14 @@ class ModelReplay:
             return torch.cat((old[len(new) - 200:], new.detach()))
 
         self.data = {k: extend(self.data.get(k), batch[k]) for k in _KEYS if k in batch}
-        return self.data
+        # Never splice trajectories of different robots. A bad lane stays
+        # out of supervised training until all its affected rows aged out.
+        if not rejected and not self.quarantine:
+            return self.data
+        steps = len(batch["done"])
+        self.quarantine = {k: v - steps for k, v in self.quarantine.items() if v > steps}
+        self.quarantine.update(dict.fromkeys(rejected, 200))
+        return clean_lanes(self.data, self.quarantine)
 
 
 class TrainingPhases:
@@ -102,11 +127,11 @@ class TrainingPhases:
         self.prefill = max(cfg.warmup_steps, agent.wm_window + 1) if prefill else 0
         return self.prefill
 
-    def update(self, agent, batch):
+    def update(self, agent, batch, *, rejected=()):
         cfg = self.config
-        replay = self.replay.append(batch) if self.replay is not None else None
+        replay = self.replay.append(batch, rejected) if self.replay is not None else None
         stats = agent.update(
-            batch, model_only=self.warming, replay=replay,
+            clean_lanes(batch, rejected), model_only=self.warming, replay=replay,
             wm_batches=cfg.warmup_wm_batches if self.warming else 1,
             fpm_steps=cfg.warmup_fpm_steps if replay is not None else 1,
         )

@@ -50,7 +50,7 @@ def test_replay_window_is_chronological_and_layout_local():
 
 def test_real_warmup_then_resume_and_activate():
     torch.manual_seed(17)
-    task = Task("cpu", toys=0)
+    task = Task("cpu", toys=0, gait="cat-smooth")
     sim = Simulator(task, 3, "cpu")
     agent = Learner(task, "cpu", hidden=32)
     agent.wm_batch = 12
@@ -61,6 +61,7 @@ def test_real_warmup_then_resume_and_activate():
     batch = stack([sim.step(.1 * torch.randn(3, 12))[0] for _ in range(n)])
     result = phases.update(agent, batch)
     assert result["wm_updates"] == result["fpm_updates"] == 2
+    assert result["wm_window"] == 8 and result["wheel_wm_version"] == 1
     assert result["fpm_label_share"] > 0 and result["replay_steps"] == 104
     assert result["bptt_steps"] == 0 and "policy_grad" not in result
     for name in ("policy", "critic"):
@@ -73,18 +74,24 @@ def test_real_warmup_then_resume_and_activate():
     clone.policy_batch = 4
     clone.wm_batch = 8
     assert not clone.fpm_active
+    obs = clone.proprio(batch["s"], batch["prev_action"], batch["phase"], batch.get("remaining"))
+    xy = clone._scan(batch["s"], obs, phase=batch["phase"])[..., -16:-8]
+    torch.testing.assert_close(xy, task.envelope.center.flatten().expand_as(xy))
     for i in (301, 1501):
         phases = TrainingPhases(cfg)
         phases.begin(clone, i, reset=True)
         result = phases.update(clone, batch)
         assert result["fpm_active"] == (i == 1501)
+        if i == 301:
+            assert (clone.policy.extra_norm.var[-16:-8] >= .05**2).all()
+            assert (clone.critic.norm.var[-19:-11] >= .05**2).all()
         assert result["bptt_steps"] == 32 and result["wm_window"] == 8
         assert result["policy_grad"] > 0 and result["critic_loss"] > 0
         assert clone.optimizers["policy"].state and clone.optimizers["critic"].state
 
 
 def test_no_fpm_step_on_missing_contacts_or_short_history():
-    task = Task("cpu", toys=0)
+    task = Task("cpu", toys=0, gait="cat-smooth")
     sim = Simulator(task, 2, "cpu")
     agent = Learner(task, "cpu", hidden=16)
     agent.wm_batch = 4

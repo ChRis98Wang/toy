@@ -50,7 +50,7 @@
 
 ### 从捕获失败的存档恢复
 
-同一分支的上一版 `e260d46` 可用原始 `assets/t1.xml` 和 Git 历史直接续训。保留原 `tools.strict_timed` 参数与总预算，换一个新的 `--out`，加 `--resume /原输出目录/latest.pt`，去掉 `--init-from`。校验只放行这次修复对应的源码和运行器组合。若本地只有浅克隆，须先取回该提交。保存的训练轮次、网络、优化器和课程会恢复，仿真环境和 CUDA 图会重新建立。
+同一分支的上一版 `7270e61` 可用原始 `assets/t1.xml` 和 Git 历史直接续训。保留原 `tools.strict_timed` 参数与总预算，换一个新的 `--out`，加 `--resume /原输出目录/latest.pt`，去掉 `--init-from`。校验只放行这次修复对应的源码和运行器组合。若本地只有浅克隆，须先取回该提交。保存的训练轮次、网络、优化器和课程会恢复，仿真环境和 CUDA 图会重新建立。
 
 可在同一环境单独运行 `TOY_COMPILE=1 .venv/bin/python -m pytest -q tests/test_actor_graph.py`。CUDA 测试要求真实捕获、两次重放与普通路径对齐，同时验证人为触发捕获失败后还能生成随机数。没有 GPU 时这两项会跳过。
 

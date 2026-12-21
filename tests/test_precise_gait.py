@@ -1,17 +1,37 @@
-"""Footprint avoidance, terrain adaptation and gait stability in trot."""
+"""Footprint avoidance, terrain adaptation and gait stability in cat-smooth."""
 
 import pytest
 import torch
 
 from qyro_t1.guidance import Guidance
 from t1 import robot
+from t1.gait import Cat, SmoothCat
 from t1.learner import Learner
 from t1.task import Task
 
 
+def test_clock_and_ik_are_continuous_at_transfers():
+    g = SmoothCat("cpu")
+    phase = (torch.arange(4000, dtype=torch.float64) + .5) / 4000
+    stance, wave, _ = g.clock(phase)
+    assert stance.sum(1).min() == 3
+    assert (stance.roll(1, 0) & ~stance).nonzero()[:, 1].tolist() == [2, 0, 3, 1]
+    q = torch.tensor(robot.QPOS0[7:], dtype=torch.float64).repeat(len(phase), 1)
+    ref = g.reference(phase)
+    q[:, robot.ACTUATED_INDICES] = ref
+    foot = robot.feet(q.new_zeros(3), torch.eye(3, dtype=q.dtype), q)
+    nominal_z = -g.z.double() - q.new_tensor(robot.RADII)
+    torch.testing.assert_close(foot[..., 2], nominal_z + g.lift * wave, atol=2e-6, rtol=0.)
+    # One command every 20 ms, including the phase wrap.
+    def jerk_proxy(gait):
+        dt = gait.hz * .02
+        return (gait.reference(phase + dt) + gait.reference(phase - dt) - 2 * gait.reference(phase)).abs().max()
+    assert jerk_proxy(g) < 0.8 * jerk_proxy(Cat("cpu"))
+
+
 @pytest.mark.parametrize("leg", [0, 2])
 def test_airborne_projection_is_free_but_touchdown_uses_full_outline(leg):
-    task = Task(toys=16, seed=101)
+    task = Task(gait="cat-smooth", toys=16, seed=101)
     t = task.toys[3]
     clearance = task.landing_clearance
     R = torch.eye(3)[None]
@@ -41,7 +61,7 @@ def test_airborne_projection_is_free_but_touchdown_uses_full_outline(leg):
 
 
 def test_touchdown_event_charges_only_the_loaded_foot_at_the_endpoint():
-    task = Task(toys=16, seed=101)
+    task = Task(gait="cat-smooth", toys=16, seed=101)
     t = task.toys[3]
     p = torch.tensor([[0., 0., .38]])
     q, R = task.home[None], torch.eye(3)[None]
@@ -70,48 +90,51 @@ def test_touchdown_event_charges_only_the_loaded_foot_at_the_endpoint():
 
 
 def test_locked_aim_matches_teacher_at_liftoff_and_releases_per_leg():
-    task = Task(toys=16, seed=101)
+    task = Task(gait="cat-smooth", toys=16, seed=101)
     p = torch.tensor([[.52, 0., .38]])
     R = torch.eye(3)[None]
     q = task.home[None]
     state = p, R, p * 0., p * 0., q, q * 0.
-    phase = torch.tensor([.035])
+    phase = torch.tensor([.012])
     guide = Guidance(task, 1)
     guide.act(state, phase)
     plan = task.aim(p, R, phase)
-    torch.testing.assert_close(plan[:, 0, :2], guide.target_xy[:, 0])
+    torch.testing.assert_close(plan[:, 2, :2], guide.target_xy[:, 2])
     shift = torch.tensor([[.08, -.02, 0.]])
     moved = task.aim(p + shift, R, phase + .09, plan)
-    torch.testing.assert_close(moved[:, 0], plan[:, 0])
-    assert not torch.equal(moved[:, 2], plan[:, 2])
-    released = task.aim(p + shift, R, phase + .61, plan)
-    assert not torch.equal(released[:, 0], plan[:, 0])
+    torch.testing.assert_close(moved[:, 2], plan[:, 2])
+    assert not torch.equal(moved[:, 0], plan[:, 0])
+    released = task.aim(p + shift, R, phase + .32, plan)
+    assert not torch.equal(released[:, 2], plan[:, 2])
 
 
-def test_direct_actor_has_no_external_swing_lift():
-    task = Task(toys=0)
+def test_new_actor_does_not_duplicate_the_ik_swing_lift():
+    task = Task(gait="cat-smooth", toys=0)
     agent = Learner(task, "cpu", hidden=8)
     with torch.no_grad():
         agent.policy.net[-1].weight.zero_()
         agent.policy.net[-1].bias.zero_()
-    phase = torch.tensor([.217])
+    phase = torch.tensor([.125])
     p = torch.tensor([[0., 0., .38]])
     q, R = task.home[None], torch.eye(3)[None]
     state = p, R, p * 0., p * 0., q, q * 0.
     obs = task.proprio(state, torch.zeros(1, 12), phase)
-    flat = torch.zeros(1, 332)
+    flat = torch.zeros(1, 340)
     high = flat.clone()
-    high[0, 3 * 81 + 40] = -.065
+    high[0, 2 * 81 + 40] = -.065
     assert agent.policy(obs, flat).abs().max() == 0
-    # Even a high toy patch cannot inject a scripted lift into a zero policy.
+    # New policies must not lift twice. The world reference owns the arc.
     assert not agent.policy(obs, high).any()
-    old = Learner(Task(precision=False, toys=0), "cpu", hidden=8)
+    old = Learner(Task(gait="cat", toys=0), "cpu", hidden=8)
+    # Construct an actual archived 5x5 actor. Fresh cat runs now use 9x9.
+    old._build(8, 3e-4, legacy=False, coarse_scan=True)
+    assert old.policy.extra_norm.mean.numel() == 116
     with pytest.raises(ValueError, match="scan size"):
         agent.load_state_dict(old.state_dict())
 
 
 def test_teacher_lifts_over_the_toy_and_stays_low_on_open_ground():
-    task = Task(toys=16, seed=101)
+    task = Task(gait="cat-smooth", toys=16, seed=101)
     toy = task.toys[3]
     x = torch.tensor([[[toy.x, toy.y + .02]] * 4])
     R = torch.eye(3)[None]

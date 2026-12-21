@@ -25,7 +25,7 @@ def _rollout():
 
 def _record(out, batch, info, iteration=1):
     return record_episodes(out, batch, info, iteration=iteration, seed=2001, toys=16,
-                           stage="continue-16", limit_n=0.5)
+                           stage="continue-16", limit_n=0.5, gait="cat")
 
 
 def test_ongoing_contacts_count_now_but_episode_counts_only_on_completion(tmp_path):
@@ -71,6 +71,7 @@ def test_ongoing_contacts_count_now_but_episode_counts_only_on_completion(tmp_pa
     assert metrics["episode_mean_peak_force_n"] == pytest.approx(35 / 3)
     assert metrics["episode_goal_rate"] == pytest.approx(2 / 3)
     assert metrics["episode_clean_goal_rate"] == metrics["episode_contact_goal_rate"] == 1 / 3
+    assert all(r["gait"] == "cat" for r in rows)
     assert [r["reason"] for r in rows] == ["goal", "goal", "fall"]
     assert [r["toy_ids"] for r in rows] == [["toy_009"], [], ["toy_007"]]
     assert rows[0]["contact_goal"] and rows[0]["steps"] == 41

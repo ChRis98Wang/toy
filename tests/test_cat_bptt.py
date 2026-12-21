@@ -9,8 +9,14 @@ from t1.task import Task
 def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(71)
-        task = Task("cpu", seed=101, toys=16)
+        task = Task("cpu", seed=101, toys=16, gait="cat-smooth")
         agent = Learner(task, "cpu", hidden=32)
+    # The first perturbation moves a foot by less than one micrometre. Compute
+    # only grid coordinates in double precision to avoid bilinear rounding.
+    # The actor, dynamics, reward and all gradients still use float32.
+    field = task.landing_clearance.field
+    query = field.query
+    monkeypatch.setattr(field, "query", lambda xy: query(xy.double()).to(xy))
     agent.policy_batch = 3
     wm = agent.wm
     # The initial WM output layer is zero. Give the actual WM a small lateral
@@ -93,8 +99,7 @@ def test_final_landing_toy_reaches_first_action_unless_cut(monkeypatch):
     assert not first[1:].any()
 
     # Recompute the whole rollout, including selected landing positions.
-    # Keep the displacement above float32 height-map coordinate rounding.
-    eps = 1e-2
+    eps = 5e-3
     with torch.no_grad():
         finite_difference = (run(eps) - run(-eps)) / (2 * eps)
     torch.testing.assert_close(first[0, 0], finite_difference, rtol=0.03, atol=1e-6)

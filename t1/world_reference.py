@@ -1,7 +1,9 @@
-"""Geometric scoring helpers and a separate diagnostic IK baseline.
+"""Functional, world-frame swing reference shared by the solver and TGI.
 
-The seven-value swing snapshot belongs solely to the diagnostic controller.
-Training stores just [goal world x, goal world y, validity flag] for scoring.
+Snapshot per leg: [goal world x,y, flag, lift-off world x,y,z, extra height].
+The flag is 0 before initialization, +1 for a legal goal and -1 when blocked.
+No mutable controller state lives in the learner. A mid-swing imagination
+starts from the same snapshot as its source transition.
 """
 
 import torch
@@ -9,6 +11,7 @@ import torch
 from . import leg_ik
 from .eth.rotations import yaw_mat
 
+CONTRACT = "world_ik_v1"
 WIDTH = 7
 DT = 0.020
 
@@ -41,7 +44,7 @@ def extra_lift(task, start_xyz, goal_xy, R):
         return clearance.lift(task, start, goal_xy, R)
     # Older gaits have no clearance field. Sweep a strip along the path.
     along = torch.linspace(0., 1., 13, device=R.device, dtype=R.dtype)[:, None]
-    side = R.new_tensor([-.030, -.015, 0., .015, .030])[:, None]
+    side = torch.arange(-2, 3, device=R.device, dtype=R.dtype)[:, None] * .015
     path = torch.lerp(start[..., None, :], goal_xy[..., None, :], along)
     points = path[..., None, :] + side * yaw_mat(R)[..., None, None, None, :2, 1]
     return task.hm.query(points).amax((-2, -1)).clamp(0., getattr(task.gait, "extra_lift", .035))
@@ -73,8 +76,20 @@ def prepare(task, S, phase, held=None, *, placement=True, clearance=True):
     return plan
 
 
-def compose(task, S, phase, plan):
-    """Encode the diagnostic IK baseline in the same normalized space as the simulator."""
+def limit_action(task, next_phase, encoded_action):
+    """Only bound the combined command by physical joint and actuator limits."""
+    lo, hi = leg_ik.limits(encoded_action)
+    nominal = task.gait.reference(next_phase)
+    return encoded_action.clamp((lo.flatten() - nominal) / task.scale,
+                                (hi.flatten() - nominal) / task.scale)
+
+
+def compose(task, S, phase, plan, residual, *, return_base=False):
+    """World IK + bounded policy correction, encoded for the existing 12-D WM.
+
+    Never clip the IK component to the policy's unit box. Only the correction
+    uses this box. On an invalid leg the policy retains its nominal gait base.
+    """
     g = task.gait
     p, R = S[:2]
     next_phase = task.advance(phase)
@@ -91,7 +106,10 @@ def compose(task, S, phase, plan):
     bump = (4. * t * (1. - t)).square()
     start = plan[..., 3:6]
     xy = torch.lerp(start[..., :2], plan[..., :2], blend[..., None])
-    z = start[..., 2] * (1. - blend) + (g.lift + plan[..., 6]) * bump
+    # Broaden only the obstacle-dependent arc. Its peak and both endpoint
+    # slopes stay unchanged, including on the rear wheels. Flat gait is intact.
+    extra = plan[..., 6].relu() * (1.75 - .75 * bump)
+    z = start[..., 2] * (1. - blend) + (g.lift + extra) * bump
     feet = torch.cat((xy, z[..., None]), -1)
     ik, feasible, _ = leg_ik.solve(p, R, feet)
     # Ease back into the branch-specific support stroke after touchdown.
@@ -105,4 +123,9 @@ def compose(task, S, phase, plan):
     valid = (weight == 0.) | ((plan[..., 2] > 0) & feasible)
     mix = torch.where(valid, weight, 0.)[..., None]
     base = torch.lerp(nominal.unflatten(-1, (4, 3)), ik, mix).flatten(-2)
-    return task.encode_targets(base), valid
+    lo, hi = leg_ik.limits(nominal)
+    target = (base + task.scale * residual.clamp(-1., 1.)).clamp(lo.flatten(), hi.flatten())
+    result = (target - nominal) / task.scale, valid
+    if return_base:
+        return *result, (base - nominal) / task.scale
+    return result

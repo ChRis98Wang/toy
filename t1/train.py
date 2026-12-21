@@ -18,7 +18,7 @@ from .waypoints import REACHED
 from .gait_cost import REWARD_VERSION, local_feet, spans
 from .learner import Learner
 from .sim import Simulator
-from .task import ACTION_CONTRACT, Task
+from .task import Task
 
 
 def source_hash():
@@ -41,29 +41,28 @@ def stack(rows):
     }
 
 
-def _completed_steps(batch, touchdown, x_before, fp):
-    """Signed X travel in cm for complete, unloaded swings within this rollout."""
-    tick = torch.arange(len(fp), device=fp.device)[:, None, None]
-    loaded = batch["next_contact"] >= 0.5
-
-    def last(mask):
-        return torch.where(mask, tick, -1).cummax(0).values[:-1]
-
-    # At touchdown t, look only through t-1. A terminal touchdown is valid,
-    # but no loaded sample or episode reset may interrupt the measured swing.
-    lift = last((batch["contact"] >= 0.5) & ~loaded)
-    stop = last(loaded | batch["done"][..., None])
-    high = last(~loaded & (fp[..., 2] >= 0.01))
-    complete = touchdown[1:] & (lift > stop) & (high >= lift)
-    start_x = x_before.gather(0, lift.clamp_min(0))
-    return 100 * (fp[1:, ..., 0] - start_x), complete
+GEOMETRY = ("front_width", "rear_width", "fore_hind_span")
 
 
-def gait_counts(stance, loaded, landed, info):
-    """Per-foot sums and denominators for both rollouts and first-episode eval."""
-    valid = landed & info["target_valid"]
-    error_cm = torch.where(valid, 100 * info["error"], 0.)
-    return torch.stack((stance & loaded, stance, ~stance & ~loaded, ~stance, error_cm, valid), -2)
+def support_rates(counts):
+    """Per-step and per-foot rates, also used after pooling episode counts."""
+    support = counts["support_steps"]
+    n = sum(support)
+    rates = dict(
+        three_plus_rate=sum(support[3:]) / n,
+        clock_match_rate=counts["clock_match_steps"] / n,
+    )
+    for metric, window in (("diagonal_match", "diagonal"), ("handoff_under_three", "handoff")):
+        samples = counts[window + "_steps"]
+        rates[metric + "_rate"] = counts[metric + "_steps"] / samples if samples else None
+    stance = counts["stance_samples_per_foot"]
+    for metric, samples in (("stance_loaded", stance), ("swing_unloaded", [n - k for k in stance])):
+        hits = counts[metric + "_steps_per_foot"]
+        rates[metric + "_per_foot"] = [h / k if k else None for h, k in zip(hits, samples)]
+        rates[metric + "_rate"] = sum(hits) / sum(samples) if sum(samples) else None
+    rates["swing_samples"] = 4 * n - sum(stance)
+    rates["swing_unloaded"] = sum(counts["swing_unloaded_steps_per_foot"])
+    return rates
 
 
 def _host_metrics(values, rates=None):
@@ -96,31 +95,49 @@ def _masked_mean(x, mask, count=None):
     return torch.stack((total / n.clamp_min(1), n))
 
 
-def _gait_totals(counts, geometry):
-    values = dict(_gait_counts=counts.reshape(3, 2, 4))
-    if geometry is not None:
-        cm = 100 * geometry.reshape(-1, 3)
-        values["_geometry"] = torch.stack((cm.mean(0), cm.quantile(.95, dim=0)))
-    return values
+def _gait_totals(geometry, stance, loaded):
+    """Measure simultaneous feet and actual contact against the hard command clock."""
+    stance, loaded = stance.reshape(-1, 4), loaded.reshape(-1, 4)
+    matched = (stance == loaded).all(-1)
+    # FL/RR or FR/RL alone. A wrong pair cannot pass by matching the foot count.
+    fl, fr, rl, rr = stance.unbind(-1)
+    diagonal = (fl == rr) & (fr == rl) & (fl != fr)
+    handoff = stance.all(-1)
+    support = loaded.sum(-1)
+    events = torch.stack((
+        *(support == k for k in range(5)),
+        matched, diagonal, diagonal & matched, handoff, handoff & (support < 3),
+    )).sum(1)
+    legs = torch.stack((stance, stance & loaded, ~stance & ~loaded)).sum(1)
+    cm = 100 * geometry.reshape(-1, 3)
+    return dict(_events=events, _legs=legs, _geometry=torch.stack((cm.mean(0), cm.quantile(.95, dim=0))))
 
 
 def _format_gait(metrics):
-    if "_geometry" in metrics:
-        mean, p95 = metrics.pop("_geometry")
-        for key, avg, tail in zip(("front_width", "rear_width", "fore_hind_span"), mean, p95):
-            metrics[key + "_cm"] = avg
-            metrics[key + "_p95_cm"] = tail
-    pairs = metrics.pop("_gait_counts")
-    for key, (total, n) in zip(("stance_loaded", "swing_unloaded", "field_target_error_cm"), pairs):
-        metrics[key + "_per_foot"] = [v / k if k else None for v, k in zip(total, n)]
-        if key != "field_target_error_cm":
-            metrics[key + "_rate"] = sum(total) / sum(n) if sum(n) else None
+    events = metrics.pop("_events")
+    scheduled, carried, free = metrics.pop("_legs")
+    result = dict(
+        support_steps=events[:5],
+        clock_match_steps=events[5],
+        diagonal_steps=events[6],
+        diagonal_match_steps=events[7],
+        handoff_steps=events[8],
+        handoff_under_three_steps=events[9],
+        stance_samples_per_foot=scheduled,
+        stance_loaded_steps_per_foot=carried,
+        swing_unloaded_steps_per_foot=free,
+    )
+    result.update(support_rates(result))
+    mean, p95 = metrics.pop("_geometry")
+    for key, avg, tail in zip(GEOMETRY, mean, p95):
+        result[key + "_cm"] = avg
+        result[key + "_p95_cm"] = tail
+    metrics.update(result)
     return metrics
 
 
-def gait_statistics(counts, geometry):
-    """Reduce one rollout or one lane. Keep missing phase/foot measurements null."""
-    return _format_gait(_host_metrics(_gait_totals(counts, geometry)))
+def gait_statistics(geometry, stance, loaded):
+    return _format_gait(_host_metrics(_gait_totals(geometry, stance, loaded)))
 
 
 @torch.no_grad()
@@ -170,8 +187,8 @@ def statistics(task, batch, info):
     n_landed = landed.sum()
     values = dict(
         reward=batch["reward"].mean(),
-        plan_valid_rate=info["target_valid"].float().mean(),
-        action_rms=batch["action"].square().mean().sqrt(),
+        ik_valid_rate=info["ik_valid"].float().mean(),
+        residual_rms=info["residual"].square().mean().sqrt(),
         proximity_cost=info["proximity_cost"].mean(),
         survival_reward=info["survival_reward"].mean(),
         progress_reward=info["progress_reward"].mean(),
@@ -194,27 +211,13 @@ def statistics(task, batch, info):
     )
     if "target_blocked" in info:
         values["target_guard_stops"] = info["target_blocked"].sum(dtype=torch.long)
-    if "net_vx" in info:
-        speed = info["net_vx"]
-        stance, _, _ = task.gait.clock(task.advance(batch["phase"]))
-        loaded = batch["next_contact"] >= 0.5
-        dx_cm, complete = _completed_steps(batch, td, task.feet(batch["s"])[..., 0], fp)
-        p, R = batch["next_s"][:2]
-        geometry = spans(local_feet(fp[..., :2], p, R)) if R is not None else None
-        values.update(_gait_totals(gait_counts(stance, loaded, landed, info).sum((0, 1)), geometry))
-        for key in ("spread_cost", "phase_cost", "approach_cost", "wheel_stumble_cost"):
-            if key in info:
-                values[key] = info[key].mean()
-        values.update(
-            net_forward_mps=speed.mean(),
-            stall_rate=(speed < 0.02).float().mean(),
-            reverse_rate=(speed < -0.02).float().mean(),
-            completed_steps_per_foot=complete.sum((0, 1)),
-            stall_reward=info["stall_reward"].mean(),
-            swing_forward_reward=info["swing_forward_reward"].mean(),
-            push_reward=info["push_reward"].mean(),
-        )
-        rates["step_length_cm"] = _masked_mean(dx_cm, complete)
+    stance = task.gait.clock(task.advance(batch["phase"]))[0]
+    geometry = spans(local_feet(fp[..., :2], *batch["next_s"][:2]))
+    values.update(_gait_totals(geometry, stance, batch["next_contact"] >= .5))
+    costs = ("spread_cost", "coordination_cost", "phase_cost", "approach_cost", "target_window_cost", "wheel_stumble_cost")
+    for key in costs:
+        if key in info:
+            values[key] = info[key].mean()
     if "landing_toy_cost" in info:
         for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost"):
             values[key] = info[key].mean()
@@ -243,21 +246,22 @@ def statistics(task, batch, info):
         )
 
     metrics = _host_metrics(values, rates)
-    metrics.update(
-        action_contract=ACTION_CONTRACT,
-        gait=task.gait.name,
-        gait_hz=task.gait.hz,
-        stance_duty=task.gait.duty,
-        actor_input_dim=56 + 4 * (len(task.patch) + 2),
-        touchdown_count=sum(metrics["per_foot"]),
-    )
+    metrics["touchdown_count"] = sum(metrics["per_foot"])
     metrics.setdefault("target_guard_stops", 0)
     if "route" in batch:
         metrics["field_width_m"] = 2 * task.half_width
-    if "net_vx" in info:
-        _format_gait(metrics)
-        metrics["gait_reward_version"] = REWARD_VERSION
-        metrics["completed_step_count"] = sum(metrics["completed_steps_per_foot"])
+    _format_gait(metrics)
+    if "spread_cost" in info:
+        schedule = task.schedule
+        metrics.update(gait_reward_version=REWARD_VERSION, gait_cost_scale=schedule.gait,
+                    target_window_scale=schedule.target, approach_cost_scale=schedule.approach,
+                    wheel_cost_scale=schedule.wheel)
+        # Preserve unweighted component means for comparisons across updates.
+        metrics["weighted_aux_cost"] = (
+            schedule.gait * (metrics["spread_cost"] + metrics["phase_cost"] + metrics["coordination_cost"])
+            + schedule.target * metrics.get("target_window_cost", 0.)
+            + schedule.approach * metrics["approach_cost"]
+        )
     return metrics
 
 
@@ -299,16 +303,12 @@ def options():
     return args
 
 
-def load(path, *, expected_gait="trot"):
+def load(path):
     ck = torch.load(path, map_location="cpu", weights_only=True)
     if ck.get("format") != "qyro_t1_tgi_v1":
         raise ValueError("Unexpected checkpoint format")
     if ck["source"] != source_hash():
         print("Source files changed since checkpoint. Check model compatibility.", flush=True)
-    if ck["learner"].get("action_contract") != ACTION_CONTRACT:
-        raise ValueError(f"Incompatible action contract. This branch requires {ACTION_CONTRACT}.")
-    if any(ck[key].get("gait", "trot") != expected_gait for key in ("task", "learner")):
-        raise ValueError(f"Expected a direct {expected_gait} policy")
     return ck
 
 
@@ -332,11 +332,8 @@ def main():
             if f.exists():
                 f.rename(archive / filename)
     cfg = {k: getattr(args, k) for k in ("seed", "toys", "frequency", "duty", "speed", "lift")}
-    cfg["precision"] = True
     start = 0
     if ck:
-        if not ck["task"]["precision"]:
-            raise ValueError("Use the original revision to resume a 5x5 checkpoint")
         cfg = ck["task"]
         args.hidden, args.wheel_kd = ck["hidden"], ck["wheel_kd"]
         start = ck["iteration"]
@@ -363,7 +360,7 @@ def main():
         prefill = phases.begin(agent, it, reset=switch)
         rows, infos = [], []
         for _ in range(args.rollout + prefill):
-            a = agent.act(env.state(), env.prev, env.phase, remaining=env.remaining, noise_std=args.noise)
+            a = agent.act(env.state(), env.prev, env.phase, env.held, remaining=env.remaining, noise_std=args.noise)
             row, info = env.step(a)
             rows.append(row)
             infos.append(info)

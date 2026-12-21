@@ -103,6 +103,23 @@ class ImpulseWorldModel(nn.Module):
         self.in_norm = RunningNorm(self.in_dim)
         self.out_norm = RunningNorm(self.dyn_dim, eps=1e-4)
 
+    def enable_drive(self, mode):
+        """Attach before moving to the GPU or constructing the WM optimizer.
+
+        Local RNG scope keeps the policy, critic, FPM and rollout stream
+        identical at initialization across ablations. Only the WM is widened.
+        """
+        from ..physics_wm import Drive
+        with torch.random.fork_rng(devices=[]):
+            self.drive = Drive(mode)
+            if self.drive.extra_dim:
+                first = self.net[0]
+                wider = MLPLinear(self.in_dim + self.drive.extra_dim, first.out_features)
+                with torch.no_grad():
+                    wider.weight[:, :self.in_dim].copy_(first.weight)
+                    wider.bias.copy_(first.bias)
+                self.net[0] = wider
+
     @staticmethod
     def inputs(S, terrain, action, previous_action, phase):
         angle = phase * (2 * torch.pi)
@@ -126,7 +143,13 @@ class ImpulseWorldModel(nn.Module):
     def step_full(self, S, terrain, action, previous_action, phase, geo, return_wheels=False):
         """Return the successor state, foot logits, world forces and per-body load probabilities."""
         p, R, v, w, q, qd = S
-        y = self.net(self.in_norm(self.inputs(S, terrain, action, previous_action, phase)))
+        features = self.in_norm(self.inputs(S, terrain, action, previous_action, phase))
+        if hasattr(self, "drive"):
+            if "drive_features" not in geo:
+                raise ValueError("Use the sampled deploy context with a physics-conditioned WM")
+            if self.drive.extra_dim:
+                features = torch.cat((features, geo["drive_features"]), -1)
+        y = self.net(features)
         free, contact, mapping, objects = y.split(
             (self.dyn_dim, 4 * self.nb, self.dyn_dim * self.nq, 40), dim=-1
         )

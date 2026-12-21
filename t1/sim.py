@@ -13,6 +13,7 @@ from .dynamics import DeployDynamics, EpisodeDynamics
 from .eth.rotations import quat_to_mat
 from .feedback import Feedback
 from .wheel_labels import WheelLabels
+from .world_reference import WIDTH, limit_action
 
 LEGS = ("FL", "FR", "RL", "RR")
 DT = 0.02
@@ -93,8 +94,9 @@ class Simulator:
             )
         self.steps = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.phase = torch.zeros(num_envs, device=device)
-        self.held = self.phase.new_zeros(num_envs, 4, 3)  # training-only world XY and validity
+        self.held = self.phase.new_zeros(num_envs, 4, WIDTH)
         self.prev = torch.zeros(num_envs, 12, device=device)
+        self.prev_residual = self.prev.clone()
         self.initial = torch.tensor(robot.QPOS0, device=device, dtype=torch.float32)
         self.groups = torch.tensor(contact_groups(self.model), device=device)
         self.ctrl_lo, self.ctrl_hi = torch.tensor(
@@ -148,7 +150,7 @@ class Simulator:
         self.held[idx] = 0.
         self.qpos[idx] = self.initial
         self.qvel[idx] = 0
-        self.prev[idx] = 0
+        self.prev[idx] = self.prev_residual[idx] = 0
         self.steps[idx] = 0
         self.contact[idx] = 1.0
         # Start on either diagonal. Keep the initial double support window.
@@ -158,7 +160,7 @@ class Simulator:
             inside = torch.rand(n, 1, device=self.device) < 0.65
             self.qpos[idx, :2] = torch.where(inside, starts, 0.0)
         self.phase[idx] = torch.randint(0, 2, (n,), device=self.device).float() * 0.5
-        self.ctrl[idx] = self.task.action_home
+        self.ctrl[idx] = self.task.gait.reference(self.phase[idx])
         if self.feedback is not None:
             self.dynamics.initialise(lanes)
             self.feedback.reset(lanes, self.dynamics.intensity)
@@ -197,7 +199,7 @@ class Simulator:
         s, prev, phase, contact = self.state(), self.prev, self.phase, self.contact
         remaining = self.remaining
         phase1 = self.task.advance(phase)
-        a = self.task.clip_action(a)
+        a = limit_action(self.task, phase1, a)
         target = self.task.targets(phase1, a).clamp(self.ctrl_lo, self.ctrl_hi)
         if self.feedback is None:
             self.ctrl[:] = target
@@ -218,7 +220,7 @@ class Simulator:
         c1, wheel = self.wheel_labels.finish_step(force, SUBSTEPS)
         reward, done, bad, info = self.task.reward(
             s, s1, a, prev, phase, contact, c1,
-            remaining=remaining, held=self.held,
+            prev_residual=self.prev_residual, remaining=remaining, held=self.held,
             external_failure=self.toy_contacts.first > 0 if self.toy_contacts is not None else None,
             route=self.route,
         )
@@ -233,6 +235,7 @@ class Simulator:
             next_s=s1,
             action=a,
             prev_action=prev,
+            prev_residual=self.prev_residual,
             phase=phase,
             remaining=remaining,
             contact=contact,
@@ -251,11 +254,14 @@ class Simulator:
                 dr_bias=fb.bias.clone(), dr_intensity=fb.intensity.clone(),
                 dr_previous=torch.cat([x.flatten(1) for x in (fb.sensed or s)], -1),
             )
+            if getattr(self.task, "physics_wm", False):
+                batch["dr_physics"] = self.dynamics.physics_context()
         if self.route is not None:
             batch["route"] = self.route
             self.route = waypoints.advance(self.route, s1)
             batch["next_route"] = self.route.clone()
         self.held = info["landing_plan"].clone()
+        self.prev_residual = info["residual"].clone()
         self.prev, self.phase, self.contact = a.clone(), phase1.clone(), c1.clone()
         ids = done.nonzero(as_tuple=True)[0]
         if ids.numel():

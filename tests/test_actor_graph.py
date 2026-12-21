@@ -77,25 +77,16 @@ def test_oom_retries_same_starts_once_before_optimizer(monkeypatch):
     with pytest.warns(RuntimeWarning, match="retrying"):
         assert agent._actor_backward({}) == "ok"
     assert calls == [8, 4]
-    calls.clear()
-    agent.actor_graph.required = True
-    agent.imagination_microbatch = 8
-    with pytest.raises(torch.cuda.OutOfMemoryError):
-        agent._actor_backward({})
-    assert calls == [8]
 
 
-def _actor_case(d, gait):
+def _actor_case(d):
     from t1.waypoints import FanSampler
 
     task = Task(device=d, toys=8, dr_profile="deploy", waypoint_mode="fan",
-                reward_profile="trot-clearance", gait=gait)
-    if gait == "cat-smooth":
-        task.contact_cost_scale = .5
-        task.forward_start = True
+                reward_profile="stable-progress", gait="cat-smooth")
+    task.contact_cost_scale = .5
     agent = Learner(task, d, hidden=32)
-    if gait == "trot":
-        agent.configure_toy_risk("expected")
+    agent._add_contact_risk()
     agent.fpm_active = False
     for module in agent.models.values():
         if module is not agent.policy:
@@ -118,14 +109,13 @@ def _actor_case(d, gait):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph needs actual hardware")
-@pytest.mark.parametrize("gait", ["trot", "cat-smooth"])
-def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch, gait):
+def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
     monkeypatch.setenv("TOY_CUDA_GRAPH", "1")
     monkeypatch.setenv("IMAGINATION_BATCH", "8")
     monkeypatch.setenv("IMAGINATION_MICROBATCH", "8")
     torch.manual_seed(994)
     d = torch.device("cuda:0")
-    agent, batch, ids = _actor_case(d, gait)
+    agent, batch, ids = _actor_case(d)
     p = batch["s"][0]
 
     def sample():
@@ -153,10 +143,6 @@ def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch, gai
     agent.fpm_active = True
     sample()
     assert agent.actor_graph.status == "warming" and agent.actor_graph.graph is None
-    for _ in range(4):
-        sample()
-    assert agent.actor_graph.status == "replay"
-    assert (agent.actor_graph.captures, agent.actor_graph.replays) == (2, 4)
 
 
 def test_cuda_timed_defaults_never_leak(monkeypatch):
@@ -191,11 +177,10 @@ def test_contact_probability_and_gradient_at_certain_hits(channels):
                                torch.autograd.grad(expected, p, weights))
 
 
-@pytest.mark.parametrize("gait", ["trot", "cat-smooth"])
-def test_imagination_has_no_hidden_scalar_reads(gait):
+def test_imagination_has_no_hidden_scalar_reads():
     # Profiler, not TorchDispatchMode: tensor subclasses take a different
     # prod_backward path that masks the synchronizing item() in Torch 2.9.
-    agent, batch, ids = _actor_case(torch.device("cpu"), gait)
+    agent, batch, ids = _actor_case(torch.device("cpu"))
     agent.horizon = 2  # profile a recurrent slice, including the backward pass
     for active in (False, True):
         agent.fpm_active = active

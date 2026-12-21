@@ -85,9 +85,6 @@ class TestTask(unittest.TestCase):
         self.assertEqual(self.task.wm_dim, 246)
         self.assertEqual(self.task.joint_mask.shape, (13, 14))
         self.assertEqual(int(self.task.joint_mask[:, [9, 13]].sum()), 2)
-        self.assertEqual(b["wheel_forces"].shape, (40, 4, 2, 4, 3))
-        self.assertEqual(b["wheel_toy_hit"].shape, (40, 4, 2, 4))
-        self.assertEqual(learner.wm.jmask.shape, (21, 14))
         self.assertEqual(b["forces"].shape, (40, 4, 13, 3))
 
 

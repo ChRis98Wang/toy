@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from t1.course import START, FINISH
+from t1.gait import GAITS, gait_settings
 from t1.learner import Learner
 from t1.robot import LEGS
 from t1.sim import DT, replay_waypoint_mode
@@ -78,20 +79,21 @@ def options(argv=None):
                    help="Fan route only. GUI defaults to random per episode, headless to layout. "
                         "An integer fixes a route stream without changing toys or dynamics.")
     p.add_argument("--limit-n", type=float, help="Terminate on toy contact above this force in N")
-    p.add_argument("--checkpoint", type=Path, help="TGI policy checkpoint (default: latest local run)")
+    p.add_argument("--checkpoint", type=Path, help="Default is the latest received Colab weights")
+    p.add_argument("--gait", choices=GAITS, help="Use a reference gait or verify the checkpoint gait")
     p.add_argument(
         "--training-scene", action="store_true", help="Use the terrain saved in the checkpoint"
     )
     p.add_argument("--toys", type=int, help="Override toy count, 0..128 (default 112)")
     p.add_argument("--seed", type=int, help="Override layout seed (default 7)")
     p.add_argument(
-        "--phase", type=float, choices=[0.0, 0.5], help="Initial diagonal phase, in cycles"
+        "--phase", type=float, choices=[0.0, 0.5], help="Initial gait phase, in cycles"
     )
     p.add_argument(
         "--mixed-start", action="store_true", help="Allow collision-free starts inside the field"
     )
     p.add_argument("--viewer", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--reference", action="store_true", help="Run the open-loop gait baseline without a policy")
+    p.add_argument("--reference", action="store_true", help="Use clock + IK only")
     p.add_argument("--camera", choices=CAMERAS, default="follow")
     p.add_argument("--body", choices=BODIES, default=BODIES[0], help="Selected contact body")
     p.add_argument(
@@ -104,7 +106,7 @@ def options(argv=None):
         type=int,
         metavar="N",
         default=0,
-        help="Print FPM, observations and the active command, per-foot height scans and model vs solver every N steps",
+        help="Print FPM, observations and the active command, four foot scans and model vs solver every N steps",
     )
     p.add_argument("--steps", type=int, default=900, help="Maximum control steps per episode")
     p.add_argument("--paused", action="store_true", help="Start paused to inspect the scene")
@@ -112,7 +114,7 @@ def options(argv=None):
         "--waypoint", action=argparse.BooleanOptionalAction, default=True,
         help="Show the goal gate, bearing and remaining distance (W toggles)",
     )
-    p.add_argument("--marks", action="store_true", help="Show scoring targets and latest landings")
+    p.add_argument("--marks", action="store_true", help="Show nominal targets and latest landings")
     p.add_argument("--once", action="store_true", help="Exit after one episode instead of looping")
     p.add_argument(
         "--speed", type=float, default=1.0, help="Playback rate, e.g. 0.5 for slow motion"
@@ -140,18 +142,31 @@ def options(argv=None):
 
 
 def configuration(args):
-    path = args.checkpoint
-    if path is None and not args.reference:
-        candidates = (
-            Path("runs/strict-current/latest.pt"),
-            Path("runs/current/latest.pt"),
-            Path("runs/latest.pt"),
-        )
-        path = next((p for p in candidates if p.is_file()), None)
-        if path is None:
-            raise SystemExit("No local policy found. Use ./play.sh --reference for the gait alone.")
+    path = args.checkpoint or next(
+        (
+            p
+            for p in (
+                Path("runs/strict-current/latest.pt"),
+                Path("runs/current/latest.pt"),
+                Path("runs/latest.pt"),
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if not path and not args.reference:
+        raise SystemExit("No downloaded weights yet. Use ./play.sh --reference for the gait alone.")
     ck = load(path) if path else None
+    if (ck and not args.reference and args.diagnostics and args.dr_profile != "deploy"
+            and ck["learner"].get("physics_mode", "baseline") != "baseline"):
+        raise SystemExit("Conditioned WM diagnostics require --dr-profile deploy. "
+                         "Omit --diagnostics for policy-only playback.")
     cfg = ck["task"].copy() if ck else {}
+    if args.gait and args.reference:
+        cfg.pop("gait", None)
+        cfg.update(gait_settings(args.gait))
+    elif args.gait and args.gait != cfg.get("gait", "trot"):
+        raise SystemExit("The checkpoint gait differs from --gait. Use --reference for clock + IK alone.")
     if not args.training_scene:
         cfg.update(toys=112, seed=7)
     for k in ("toys", "seed"):
@@ -231,7 +246,7 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
             text += f"\nWP ({x:.2f}, {y:+.2f}) m    {distance:.2f} m away    yaw {np.degrees(waypoint['target_yaw_rad']):+.0f} deg"
             text += f"\nRoute seed {waypoint['seed']}    N new route    R replay"
     if marks:
-        text += "\nWhite scoring target    green precise    red toy hit    amber miss"
+        text += "\nWhite target    green precise    red toy hit    amber miss"
     right = ["Leg targets (rad)     roll     pitch     knee", "Clock / contact"]
     for i, leg in enumerate(LEGS):
         angles = control["leg_targets_rad"][leg]
@@ -242,7 +257,7 @@ def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, 
         right.append(f"{leg}    {a}/{b}        " + "     ".join(f"{val:+.2f}" for val in angles))
     text += "\n" + "\n".join(right)
     if (layers.fpm or layers.grid) and "TGI" in title:
-        text += "\nPink scan centres    navy / yellow grid"
+        text += "\nPink centre    navy / yellow scan"
     if layers.bodies or layers.forces:
         text += "\nLime body    cyan WM    orange mjlab"
     grid = mujoco.mjtGridPos
@@ -293,13 +308,17 @@ def run(args):
     )
     layers = Layers(args)
     learner = None
-    tag = "Reference gait"
+    tag = "Clock + IK"
     if not args.reference:
         learner = Learner(task, "cpu", ck["hidden"])
         learner.load_state_dict(ck["learner"])
         tag = f"TGI iter {ck['iteration']}"
         tag += "   FPM" if learner.fpm_active else "   fixed scans"
-    title = f"T1   {task.gait.name}   {tag}    {cfg['toys']} toys   seed {cfg['seed']}"
+        if not learner.wm_available:
+            tag += "   legacy WM disabled"
+        elif learner.physics_dim and env.feedback is None:
+            tag += "   policy only (WM needs --dr-profile deploy)"
+    title = f"T1   {tag}    {cfg.get('gait', 'trot')}    {cfg['toys']} toys   seed {cfg['seed']}"
     title += f"   {mode}"
     if env.dynamics is not None:
         dr = env.dynamics
@@ -330,7 +349,7 @@ def run(args):
             reset = True
             resample = shuffle
             env.phase.fill_(phase)
-            env.ctrl[:] = task.action_home
+            env.ctrl[:] = task.gait.reference(env.phase)
             if env.feedback is not None:
                 # A requested replay phase may differ from the random reset phase.
                 env.feedback.previous_target.copy_(env.ctrl)
@@ -456,8 +475,9 @@ def run(args):
                                 target=waypoint.get("target_xy_m"), yaw=waypoint.get("target_yaw_rad", 0.),
                             )
                         scene_layers(window.user_scn, frame, layers)
-                        if marks and infos:
-                            markers(window.user_scn, infos[-1]["landing_plan"], last)
+                        if marks:
+                            plan = infos[-1]["landing_plan"] if infos else task.aim(state[0], state[1], env.phase)
+                            markers(window.user_scn, plan, last)
                     if show_hud:
                         hud(
                             window,
@@ -498,6 +518,7 @@ def run(args):
                     json.dumps(
                         dict(
                             controller=tag, dr_profile=args.dr_profile, waypoint_mode=mode, waypoint_seed=fan_seed,
+                            gait=cfg.get("gait", "trot"),
                             steps=t,
                             x_m=float(pos[0]),
                             waypoint=waypoint,

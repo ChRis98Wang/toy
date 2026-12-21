@@ -102,3 +102,23 @@ def test_original_pass_always_counts_even_with_outliers():
     rows = [episode()] * 50 + [episode(20, 1000)] * 15 + [episode(0, 0, False)] * 35
     assert block(course, rows)["block_gate_result"] == "pass"
     assert block(course, rows)["block_next_toys"] == 24
+
+
+@pytest.mark.parametrize(("events", "peak", "next_toys"), [
+    (6, 210, 16), (7, 180, 8), (5, 211, 8), (4, 300, 16),
+])
+def test_recovery_on_frequent_moderate_hits_or_frequent_hard_hits(events, peak, next_toys):
+    course = ContactCurriculum.restore(None, None)
+    for _ in range(2):
+        assert block(course, [episode(events, peak)] * 32)["block_next_toys"] == 16
+    assert block(course, [episode(events, peak)] * 32)["block_next_toys"] == next_toys
+
+
+def test_frequent_hits_alone_do_not_trigger_recovery():
+    course = ContactCurriculum.restore(None, None)
+    for rows in ([episode(9, 180, False)] * 36 + [episode(9, 180)] * 64,
+                 [episode()] * 10 + [episode(9, 180)] * 90):
+        for _ in range(3):
+            result = block(course, rows)
+            assert result["block_impact_streak"] == 0
+            assert result["block_next_toys"] == 16

@@ -76,7 +76,7 @@ def test_sector_sign_sources_support_and_release():
 
 
 def test_warp_floor_and_riser_forces_are_separate(monkeypatch):
-    from t1 import task
+    from t1 import robot, task
     from t1.course import Toy
     from t1.sim import Simulator
 
@@ -112,7 +112,10 @@ def test_warp_floor_and_riser_forces_are_separate(monkeypatch):
         return result
 
     monkeypatch.setattr(env, "forces", record)
-    row, _ = env.step(torch.zeros(2, 12))
+    # Cancel the moving IK reference so both wheels start in forward slip.
+    home = env.task.home[list(robot.ACTUATED_INDICES)]
+    reference = env.task.gait.reference(env.task.advance(env.phase))
+    row, _ = env.step((home - reference) / env.task.scale)
     forces = row["wheel_forces"]
     toy = row["wheel_toy_forces"]
     torch.testing.assert_close(forces.sum(-2), row["forces"][:, 2:4], atol=1e-4, rtol=1e-5)

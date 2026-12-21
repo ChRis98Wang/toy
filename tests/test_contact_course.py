@@ -9,6 +9,7 @@ import torch
 
 from qyro_t1.curriculum import ContactCurriculum, LEVELS, penalty_scale
 from t1.contact_cost import body_gaps, collision_cost, imagined_cost
+from t1.gait import gait_settings
 from t1.learner import Learner
 from t1.task import Task
 from tools.strict_timed import init_from
@@ -79,20 +80,38 @@ def test_real_cost_and_imagined_per_body_force_gate():
 
 
 def test_warm_start_transfers_shared_features_only():
-    task = Task("cpu", toys=0)
+    task = Task("cpu", toys=0, **gait_settings("cat"))
     agent = Learner(task, "cpu")
-    settings = dict(frequency=1.65, duty=.6, speed=.2, lift=.079)
+    settings = gait_settings("cat")
     legs = SimpleNamespace(kd=.5, settings=settings)
     ck = dict(task=settings, learner=agent.state_dict(), hidden=1024, wheel_kd=.5)
     new = Learner(task, "cpu")
     critic_initial = new.critic.net[0].weight.detach().clone()
-    init_from(new, legs, ck)
+    assert init_from(new, legs, ck)
     for k in ("policy", "wm", "fpm"):
         torch.testing.assert_close(agent.models[k].net[0].weight, new.models[k].net[0].weight)
     torch.testing.assert_close(new.critic.net[0].weight, critic_initial)
     assert all(not opt.state for opt in new.optimizers.values())
-    with pytest.raises(ValueError):
-        init_from(new, legs, {**ck, "task": {**settings, "gait": "cat"}})
+    # An old 396D checkpoint has obsolete contact heads and WM optimizer.
+    old = dict(ck["learner"])
+    old.pop("wheel_wm_version")
+    old.pop("fpm_active")
+    old["wm"] = {"net.0.weight": torch.zeros(1)}
+    fresh = Learner(task, "cpu")
+    initial = fresh.wm.net[0].weight.detach().clone()
+    assert not init_from(fresh, legs, {**ck, "learner": old})
+    torch.testing.assert_close(fresh.wm.net[0].weight, initial)
+    for k in ("policy", "fpm"):
+        torch.testing.assert_close(agent.models[k].net[0].weight, fresh.models[k].net[0].weight)
+    fresh.load_state_dict(old)
+    assert not fresh.wm_available and fresh.fpm_active
+    with pytest.raises(ValueError, match="evaluation-only"):
+        fresh.update({})
+    with pytest.raises(ValueError, match="uninitialized"):
+        fresh.state_dict()
+    for wrong in [gait_settings("trot"), {**settings, "frequency": 0.5}]:
+        with pytest.raises(ValueError):
+            init_from(new, legs, {**ck, "task": wrong})
 
 
 def test_publisher_sends_only_new_completed_episodes(tmp_path):
@@ -109,3 +128,16 @@ def test_publisher_sends_only_new_completed_episodes(tmp_path):
                 assert "episodes.jsonl" not in z.namelist()
             else:
                 assert z.read("episodes.jsonl").decode() == str(i) + "\n"
+
+
+def test_event_weight_changes_onset_not_sustained_drag_or_force_penalties():
+    assert collision_cost(2, 1., .02, .4, event_weight=3.75) - collision_cost(2, 1., .02, .4) == pytest.approx(2.5)
+    gaps = torch.tensor([[.002, -.004]], requires_grad=True)
+    forces = torch.full((1, 2, 3), 10.)
+    normal, occupancy = imagined_cost(gaps, forces, 0., .02)
+    strong, _ = imagined_cost(gaps, forces, 0., .02, event_weight=3.75)
+    torch.testing.assert_close(strong - normal, 1.25 * occupancy.sum(-1))
+    assert (torch.autograd.grad((strong - normal).sum(), gaps)[0] < 0).all()
+    normal, _ = imagined_cost(gaps, forces, occupancy, .02)
+    strong, _ = imagined_cost(gaps, forces, occupancy, .02, event_weight=3.75)
+    torch.testing.assert_close(strong, normal)

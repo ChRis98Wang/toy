@@ -305,7 +305,8 @@ def physics_panel(f, layers):
         side = f.scan.shape[-1]
         cell = min(12, 65 // side)
         pitch = np.linalg.norm(f.xyz[0, 1, :2] - f.xyz[0, 0, :2]) * 100
-        label(d, (14, 346), f"FPM  /  {side}x{side}  /  {pitch:.3g} cm pitch", PINK, 15, True)
+        centre = "FPM" if f.fpm_active else "Fixed"
+        label(d, (14, 346), f"{centre}  /  {side}x{side}  /  {pitch:.3g} cm pitch", PINK, 15, True)
         for leg, pts in enumerate(f.xyz):
             x = 18 + 82 * leg
             label(d, (x + 17, 369), LEGS[leg], INK, 13, True)
@@ -337,7 +338,7 @@ def proprio_panel(f):
     d = ImageDraw.Draw(img)
     title = "Reference proprioception"
     if f.scan is not None:
-        title = f"Actor inputs   {f.obs.size} + {f.scan.size} + {f.foothold_xy.size}"
+        title = f"Actor inputs   {f.obs.size} + {f.scan.size}" + ("" if f.legacy else " + 8 + 8")
     label(d, (14, 10), title, AQUA, 16, True)
     label(d, (14, 37), "Before running normalization", MUTED)
     obs = f.obs
@@ -351,7 +352,7 @@ def proprio_panel(f):
         (
             ("sin(q-home)   roll / pitch / knee / wheel", 9),
             ("qd x .05", 23),
-            ("Previous normalized action", 37),
+            ("Previous encoded action", 37),
         )
     ):
         y = 144 + i * 96
@@ -360,6 +361,9 @@ def proprio_panel(f):
             n = 4 if k >= 2 and i < 2 else 3
             label(d, (14, y + 18 + 18 * k), f"{LEGS[k]}   {values(base + start, n)}", INK, 13)
     label(d, (14, 428), f"Phase      {values(49, 2)}")
-    label(d, (14, 448), f"Goal XY m  {values(51, 2)}   {obs[55]:.2f} s", AQUA, 13)
-    label(d, (14, 467), f"Yaw error  sin {obs[53]:+.3f}  cos {obs[54]:+.3f}", AQUA, 13)
+    if obs.size == 56:
+        label(d, (14, 448), f"Goal XY m  {values(51, 2)}   {obs[55]:.2f} s", AQUA, 13)
+        label(d, (14, 467), f"Yaw error  sin {obs[53]:+.3f}  cos {obs[54]:+.3f}", AQUA, 13)
+    else:
+        label(d, (14, 452), f"Tracking   {values(51, 3)}")
     return img

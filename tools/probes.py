@@ -8,9 +8,10 @@ import torch
 import warp as wp
 
 from qyro_t1.contacts import ToyContacts
-from t1 import robot, wheel_dynamics
+from t1 import robot
 from t1.eth.rotations import yaw_mat
 from t1.sim import SUBSTEPS, Simulator
+from t1.world_reference import limit_action
 from t1.task import Task
 
 BODIES = (
@@ -27,16 +28,18 @@ BODIES = (
 class PlayTask(Task):
     """Tap the actual policy scan call, without running another FPM or choosing a reward target."""
 
-    def proprio(self, state, prev, phase, remaining=None, *, route=None):
-        self.observed = super().proprio(state, prev, phase, remaining=remaining, route=route)
+    def proprio(self, state, prev, phase, remaining=None, *, legacy=False, route=None):
+        self.observed = super().proprio(state, prev, phase, remaining=remaining, legacy=legacy, route=route)
         return self.observed
 
-    def scan_at(self, state, xy):
-        values = super().scan_at(state, xy)
+    def scan(self, state, offsets, *, patch=None):
+        patch = self.patch if patch is None else patch
+        values = super().scan(state, offsets, patch=patch)
         self.scan_values = values
+        # Offsets have already been rotated from yaw-local to world XY by Learner._scan.
+        xy = self.feet(state)[..., :2] + offsets
         rotation = yaw_mat(state[1])[..., :2, :2].transpose(-1, -2)
-        self.foothold_xy = (xy - state[0][..., None, :2]) @ rotation.transpose(-1, -2)
-        points = xy.unsqueeze(-2) + (self.patch @ rotation).unsqueeze(-3)
+        points = xy.unsqueeze(-2) + (patch @ rotation).unsqueeze(-3)
         self.scan_xyz = torch.cat((points, self.hm.query(points)[..., None]), -1)
         return values
 
@@ -116,7 +119,7 @@ class Frame:
     measured: np.ndarray | None = None
     measured_point: np.ndarray | None = None
     errors: np.ndarray | None = None
-    foothold_xy: np.ndarray | None = None
+    legacy: bool = False
     fpm_active: bool = True
     remaining_s: float = 0.
     wheel_point: np.ndarray | None = None
@@ -125,6 +128,7 @@ class Frame:
     wheel_torque: np.ndarray | None = None
     measured_wheel: np.ndarray | None = None
     measured_torque: np.ndarray | None = None
+
 
     @property
     def fpm(self):
@@ -149,8 +153,7 @@ class Frame:
     def report(self):
         return dict(
             proprio=self.obs.tolist(),
-            actor_command=None if self.scan is None else self.obs[51:].tolist(),
-            actor_foothold_xy_m=None if self.foothold_xy is None else self.foothold_xy.tolist(),
+            actor_command=self.obs[51:].tolist(),
             remaining_s=self.remaining_s,
             fpm_active=self.fpm_active,
             fpm_xyz_m=None if not self.fpm_active or self.fpm is None else self.fpm.tolist(),
@@ -160,7 +163,6 @@ class Frame:
             wm_force_N=None if self.predicted is None else self.predicted.tolist(),
             mj_force_N=None if self.measured is None else self.measured.tolist(),
             wm_contact_xyz_m=self.point.tolist(),
-            wheel_slots=["floor", "bottom", "top", "front", "back"],
             wheel_contact_xyz_m=self.wheel_point.tolist(),
             wheel_gap_m=self.wheel_gap.tolist(),
             wm_wheel_force_N=None if self.wheel_force is None else self.wheel_force.tolist(),
@@ -183,13 +185,13 @@ def predict(env, model, state):
     observed = env.feedback.observe(state) if env.feedback is not None else state
     if model is None:
         task.proprio(observed, env.prev, env.phase, remaining=env.remaining, route=env.route)
-        action = task.reference_action(task.advance(env.phase))
+        action = torch.zeros_like(env.prev)
     else:
-        action = model.act(observed, env.prev, env.phase, remaining=env.remaining, route=env.route)
+        action = model.act(observed, env.prev, env.phase, env.held, remaining=env.remaining, route=env.route)
         xyz = array(task.scan_xyz)
-        side = isqrt(len(task.patch))
+        side = isqrt(xyz.shape[1])
         scan = array(task.scan_values).reshape(4, side, side)
-    action = task.clip_action(action)
+    action = limit_action(task, task.advance(env.phase), action)
     terrain, geo = task.wm_inputs(state)
     points, gaps = array(geo["x"]), array(geo["phi"])
     wheel_point, wheel_gap = array(geo["wheel"]["point"]), array(geo["wheel"]["gap"])
@@ -198,18 +200,21 @@ def predict(env, model, state):
     closest = (np.arange(2), wheel_gap.argmin(axis=-1))
     points[2:4], gaps[2:4] = wheel_point[closest], wheel_gap[closest]
     wheel_force = wheel_torque = None
-    if model is not None:
-        # Match training. Only the actor sees noisy feedback, and the WM
-        # receives the effective delayed action without changing the command.
-        wm_action = action
+    # Policy-only playback is valid without a deploy reset. Never feed raw
+    # actions to a torque-conditioned WM or fabricate nominal DR features.
+    if model is not None and model.wm_available and (not model.physics_dim or env.feedback is not None):
+        dr = {}
         if env.feedback is not None:
-            geo = wheel_dynamics.with_episode(geo, env.dynamics.wheel_params())
-            wm_action = wheel_dynamics.effective_action(
-                task, action, env.phase, env.feedback.previous_target, env.feedback.cmd_ticks[:, None] / SUBSTEPS
-            )
-        successor, _, f, prob, wheel = model.wm.step_full(
-            state, terrain, wm_action, env.prev, env.phase, geo, True
+            dr.update(wheel_params=env.dynamics.wheel_params(),
+                      dr_prev_target=env.feedback.previous_target,
+                      dr_delay=env.feedback.cmd_ticks[:, None] / SUBSTEPS)
+            if model.physics_dim:
+                dr["dr_physics"] = env.dynamics.physics_context()
+        prediction, _ = model._transition(
+            state, action, env.prev, env.phase, dr, dr.get("dr_prev_target"),
+            model._physics_latent(dr), inputs=(terrain, geo),
         )
+        successor, _, f, prob, wheel = prediction
         wheel_force, wheel_torque = array(wheel["force"]), array(wheel["torque"])
         force, load = array(f), array(prob)
     foot, body, _, axes = robot.kinematics(state[0], state[1], state[4])
@@ -226,7 +231,7 @@ def predict(env, model, state):
         force,
         load,
         successor,
-        foothold_xy=array(task.foothold_xy) if model is not None else None,
+        legacy=model is not None and model.legacy,
         fpm_active=model is not None and model.fpm_active,
         remaining_s=float(env.remaining[0]),
         wheel_point=wheel_point, wheel_gap=wheel_gap, wheel_force=wheel_force, wheel_torque=wheel_torque,

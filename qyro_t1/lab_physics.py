@@ -1,21 +1,26 @@
 """Headless Isaac Lab 3.1 PhysicsManager for the original Toy MJCF and contact IDs."""
 
+import gc
 from types import SimpleNamespace
 
 import mujoco
 import mujoco_warp as mjw
+import torch
 import warp as wp
 from isaaclab.physics import PhysicsCfg, PhysicsManager
 from isaaclab.sim import SimulationCfg, SimulationContext
 from isaaclab.utils import configclass
 
+from .lab_faults import LIMITS, SUBSTEPS, SolverFaults, epa_workspace
+
 
 class ToyPhysics(PhysicsManager):
-    graph_warmup_ticks = 5
+    graph_warmup_ticks = SUBSTEPS
 
     def initialize(self, sim_context):
         super().initialize(sim_context)
         self.graph = None
+        self.post_step = None
         self.replays = self.ticks = 0
         self.num_envs = self._cfg.worlds
         self.mj_model = m = mujoco.MjModel.from_xml_string(self._cfg.xml)
@@ -39,7 +44,9 @@ class ToyPhysics(PhysicsManager):
                 )
             )
         self.wp_model = mjw.put_model(m, batch_sizes=sizes)
+        self.wp_model.opt.warn_overflow &= ~LIMITS
         self.wp_data = mjw.make_data(m, nworld=self.num_envs, nconmax=64, njmax=256)
+        self.faults = SolverFaults(self.wp_data)
         self.data = SimpleNamespace(
             **{k: wp.to_torch(getattr(self.wp_data, k)) for k in ("qpos", "qvel", "ctrl", "xfrc_applied")}
         )
@@ -57,16 +64,56 @@ class ToyPhysics(PhysicsManager):
         mjw.reset_data(self.wp_model, self.wp_data)
 
     def forward(self):
-        mjw.forward(self.wp_model, self.wp_data)
+        with epa_workspace():
+            self.wp_data.overflow.zero_()
+            mjw.forward(self.wp_model, self.wp_data)
+
+    def _solve(self):
+        # Unlike Newton, raw MJWarp 4.1 leaves overflow bits set until reset.
+        # Clear before each solve, including on graph replay, to count hits once.
+        with epa_workspace():
+            self.wp_data.overflow.zero_()
+            mjw.step(self.wp_model, self.wp_data)
+        if self.post_step is not None:
+            self.post_step()
+        self.faults.record()
+
+    def check_step(self):
+        # Isaac Lab also calls this after every tick. No readback or allocation:
+        # LabEnv consumes the sticky masks with its 20 ms reset decision.
+        return self.faults.fatal, self.faults.local
+
+    def capture(self, fn):
+        # The headless trainer already binds Warp and Torch to one non-default
+        # stream. Keep that dependency and use Lab Newton's thread-local mode.
+        if not self._device.startswith("cuda"):
+            return super().capture(fn)
+        stream = wp.get_stream(self._device)
+        if not stream.cuda_stream or stream.cuda_stream != torch.cuda.current_stream(self._device).cuda_stream:
+            raise RuntimeError("Toy physics graph requires one shared non-default Warp and Torch stream")
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with wp.ScopedCapture(stream=stream, capture_mode=wp.CaptureMode.THREAD_LOCAL) as capture:
+                fn()
+            return capture.graph
+        finally:
+            if enabled:
+                gc.enable()
+
+    def after_replay(self, num_steps):
+        self.ticks += num_steps
+        self.replays += num_steps
+        return num_steps
 
     def step(self):
         if self._cfg.graph and self._device.startswith("cuda") and self.ticks >= self.graph_warmup_ticks:
             if self.graph is None:
-                self.graph = self.capture(lambda: mjw.step(self.wp_model, self.wp_data))
+                self.graph = self.capture(self._solve)
             wp.capture_launch(self.graph)
             self.replays += 1
         else:
-            mjw.step(self.wp_model, self.wp_data)
+            self._solve()
         self.ticks += 1
         return 1
 

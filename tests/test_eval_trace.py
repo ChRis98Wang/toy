@@ -57,7 +57,6 @@ def test_trace_matches_physics_and_stops_before_autoreset(monkeypatch, tmp_path)
         toys=16,
         limit_n=0.5,
         guidance=False,
-        reference=True,
         steps=3,
         checkpoint=[],
         dr_profile="off",
@@ -144,19 +143,12 @@ def test_trace_loader_accepts_optional_streams_and_rejects_paths(tmp_path):
     assert load_trace(tmp_path, {}) is None
 
 
-@pytest.mark.parametrize("baselines", [False, True])
 @torch.no_grad()
-def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypatch, tmp_path, baselines):
+def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypatch, tmp_path):
     task = Task("cpu", seed=101, toys=16)
     agents = [strict.Learner(task, "cpu", hidden=8) for _ in range(2)]
-    if not baselines:
-        from qyro_t1.guidance import Guidance
-
-        def unexpected(*args, **kwargs):
-            pytest.fail("Policy-only eval called a comparison controller")
-
-        monkeypatch.setattr(Guidance, "__init__", unexpected)
-        monkeypatch.setattr(Task, "reference_action", unexpected)
+    # A shared scene must use each checkpoint's own grid, including old 5x5 actors.
+    agents[1]._build(8, 3e-4, legacy=False, coarse_scan=True)
     checkpoints = {}
     for index, agent in enumerate(agents):
         # Distinct offsets and norms expose lane swaps or use of the environment's own agent.
@@ -167,19 +159,13 @@ def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypa
         )
     monkeypatch.setattr(strict, "load", checkpoints.__getitem__)
     args = SimpleNamespace(
-        device="cpu", toys=16, limit_n=0.5, guidance=baselines, reference=baselines, steps=3,
+        device="cpu", toys=16, limit_n=0.5, guidance=True, steps=3,
         checkpoint=list(checkpoints), dr_profile="off", trace_dir=tmp_path,
     )
     rows = list(strict.evaluate(args, seed=101))
-    assert len(rows) == (12 if baselines else 4)
-    assert {r["controller_mode"] for r in rows} == (
-        {"reference", "policy", *strict.GUIDANCE_MODES} if baselines else {"policy"}
-    )
+    assert len(rows) == 12
     for row in rows:
         with np.load(tmp_path / row["trace_file"], allow_pickle=False) as z:
-            assert z["schema_version"] == 5
-            assert z["action_contract"] == "direct_joint_v1"
-            assert "actor_safe_delta_m" not in z and "actor_residual" not in z
             np.testing.assert_equal(z["control_phase"][0], row["phase"])
             np.testing.assert_allclose(z["remaining_s"], [.06, .04, .02], atol=1e-7)
             assert z["waypoint_command"].shape == (3, 5)
@@ -191,40 +177,31 @@ def test_trace_records_actual_actor_input_for_each_checkpoint_and_phase(monkeypa
             assert bool(z["policy_obs_present"]) == (row["controller_mode"] == "policy")
             if row["controller_mode"] != "policy":
                 assert "actor_terrain" not in z
-                if row["controller_mode"] == "reference":
-                    phase = torch.from_numpy(z["command_phase"])
-                    np.testing.assert_allclose(z["action_requested"], task.reference_action(phase).numpy())
                 continue
             j = row["checkpoint_index"]
-            assert row["controller_index"] == int(baselines) + j
-            assert row["controller"] == f"{j}.pt@{j}"
             policy = agents[j].policy
-            assert z["obs_proprio_field_widths"].sum() == z["actor_proprio"].shape[1] == 56
+            assert z["obs_proprio_field_widths"].sum() == z["actor_proprio"].shape[1] == agents[j].proprio_dim
             np.testing.assert_array_equal(z["actor_command"], z["actor_proprio"][:, 51:])
-            np.testing.assert_array_equal(z["actor_command"], z["waypoint_command"])
-            assert z["actor_terrain"].shape == (3, 324)
-            assert z["actor_foothold_xy_m"].shape == (3, 8)
-            np.testing.assert_array_equal(z["obs_terrain_patch_xy_m"], agents[j].task.patch.numpy())
+            if agents[j].proprio_dim == 56:
+                np.testing.assert_array_equal(z["actor_command"], z["waypoint_command"])
+            width = (324, 100)[j]
+            assert z["actor_terrain"].shape == (3, width)
+            np.testing.assert_array_equal(z["obs_terrain_patch_xy_m"], agents[j].scan_patch.numpy())
             np.testing.assert_array_equal(z["actor_proprio"][:, 6:9], z["projected_gravity"][::5])
             np.testing.assert_array_equal(z["actor_proprio"][:, 37:49], z["action_previous"])
             np.testing.assert_allclose(z["fpm_offset_local_m"], 0.01 * (j + 1))
             pro, scan = map(torch.from_numpy, (z["actor_proprio"], z["actor_terrain"]))
-            scan = torch.cat((scan, torch.from_numpy(z["actor_foothold_xy_m"])), -1)
+            scan = torch.cat((scan, torch.from_numpy(z["actor_foothold_xy_m"]),
+                              torch.from_numpy(z["actor_safe_delta_m"])), -1)
+            assert scan.shape == (3, width + 16)
             normalized = torch.cat((policy.obs_norm(pro), policy.extra_norm(scan)), -1)
-            assert normalized.shape == (3, 388)
             np.testing.assert_array_equal(z["actor_input_normalized"], normalized.numpy())
-            np.testing.assert_allclose(z["actor_action"], policy(pro, scan).numpy(), atol=1e-6)
-            bounded = task.clip_action(torch.from_numpy(z["actor_action"]))
-            np.testing.assert_allclose(z["action_requested"], bounded.numpy(), atol=1e-6)
+            np.testing.assert_allclose(z["actor_residual"], policy(pro, scan).numpy(), atol=1e-6)
             np.testing.assert_array_equal(z["action_requested"], z["action_applied"])
-            command = z["action_home_rad"] + z["action_scale_rad"] * z["action_applied"]
-            np.testing.assert_allclose(z["q_cmd"][::5], command, atol=1e-6)
-
-
-def test_eval_requires_explicit_controller(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["strict", "eval"])
-    with pytest.raises(SystemExit, match="2"):
-        strict.main()
+            applied = torch.from_numpy(z["action_applied"])
+            phase = torch.from_numpy(z["command_phase"])
+            command = agents[j].task.targets(phase, applied)
+            np.testing.assert_allclose(z["q_cmd"][::5], command.numpy(), atol=1e-6)
 
 
 def test_trace_output_defaults_and_explicit_overrides(monkeypatch, tmp_path):
@@ -238,7 +215,7 @@ def test_trace_output_defaults_and_explicit_overrides(monkeypatch, tmp_path):
     monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
 
     def run(*args):
-        monkeypatch.setattr(sys, "argv", ["strict", "eval", "--reference", "--seeds", "101", *map(str, args)])
+        monkeypatch.setattr(sys, "argv", ["strict", "eval", "--seeds", "101", *map(str, args)])
         strict.main()
 
     run()
@@ -256,7 +233,7 @@ def test_trace_output_defaults_and_explicit_overrides(monkeypatch, tmp_path):
 def test_eval_density_sweep_uses_disjoint_traces_and_groups(monkeypatch, tmp_path):
     output = tmp_path / "sweep.jsonl"
     monkeypatch.setattr(sys, "argv", [
-        "strict", "eval", "--reference", "--toys", "16", "112", "--steps", "1",
+        "strict", "eval", "--toys", "16", "112", "--steps", "1",
         "--seeds", "101", "--output", str(output),
     ])
     strict.main()
@@ -309,7 +286,7 @@ def test_summary_separates_matching_labels_and_weights_landings():
 def test_sweep_preflights_outputs_without_partial_writes(monkeypatch, tmp_path):
     def run(*options):
         monkeypatch.setattr(sys, "argv", [
-            "strict", "eval", "--reference", "--toys", "16", "112", "--seeds", "101", *map(str, options),
+            "strict", "eval", "--toys", "16", "112", "--seeds", "101", *map(str, options),
         ])
         strict.main()
 
@@ -339,9 +316,10 @@ def test_launch_stability_training_requires_fixed_start():
 
 
 @torch.no_grad()
-def test_bounded_action_and_scoring_state_survive_manager_and_direct_reset():
+def test_encoded_action_survives_manager_and_direct_reset():
     from qyro_t1.registry import env_cfg
     from t1.sim import Simulator
+    from t1.world_reference import WIDTH
 
     cfg = env_cfg(play=True, toys=0)
     cfg.episode_length_s = 0.04
@@ -353,29 +331,28 @@ def test_bounded_action_and_scoring_state_survive_manager_and_direct_reset():
         sim.phase.zero_()
         legs.phase.zero_()
         action = torch.zeros_like(legs.prev)
+        # A feasible 0.25 rad roll exceeds the old unit action bound.
         action[:, 0] = 1.25
-        bounded = legs.task.clip_action(action)
-        assert bounded.abs().max() <= 1
         env.step(action)
         row, _ = sim.step(action)
         for data in (legs.transition, row):
             torch.testing.assert_close(data["remaining"], torch.tensor([.04]))
-            assert data["held"].shape == (1, 4, 3)
+            assert data["held"].shape == (1, 4, WIDTH)
             assert not data["held"].any()
-            torch.testing.assert_close(data["action"], bounded)
-        plan = legs.held.clone()
-        assert plan.any() and bounded.any()
+            torch.testing.assert_close(data["action"], action)
+        plan, residual = legs.held.clone(), legs.prev_residual.clone()
+        assert plan.any() and residual.any()
         env.step(action)
         row, _ = sim.step(action)
         for data in (legs.transition, row):
             assert data["done"].all()
             torch.testing.assert_close(data["remaining"], torch.tensor([.02]))
             torch.testing.assert_close(data["held"], plan)
-            torch.testing.assert_close(data["prev_action"], bounded)
+            torch.testing.assert_close(data["prev_residual"], residual)
             assert data["next_held"].any()
         for controller in (legs, sim):
             torch.testing.assert_close(controller.remaining, torch.tensor([.04]))
             assert not controller.held.any()
-            assert not controller.prev.any()
+            assert not controller.prev_residual.any()
     finally:
         env.close()

@@ -7,6 +7,7 @@ import torch
 from .compile_utils import compile_cuda
 from .domain import DYNAMICS_VERSION, sub_seed
 from .eth.rotations import quat_to_mat
+from .physics_context import pack_context, torque_limits
 
 # Match the T1 Newton reference ranges in SI units. These are simulation priors.
 GAIN_SCALE = (0.8, 1.2)
@@ -251,6 +252,7 @@ class DeployDynamics(EpisodeDynamics):
         toy = [i for i in range(m.ngeom) if m.geom(i).name.split("/")[-1].startswith("toy_")]
         self.toy_xyz = self.pulse.new_tensor(m.geom_pos[toy])
         self.toy_radius = self.pulse.new_tensor(m.geom_rbound[toy])
+        self._physics = None  # Allocate only for the physics-conditioned WM.
 
     def reset(self, ids):
         if not len(ids):
@@ -320,6 +322,39 @@ class DeployDynamics(EpisodeDynamics):
         self.period[ids] = period
         self.start[ids] = (uniform() * period.clamp_max(self.latest_start + 1)).long()
         self.pulse[ids] = scale * uniform((-1., 1.), 6) * self.bounds
+        if self._physics is not None:
+            self._physics[ids] = self._read_physics(ids)
+
+    def _read_physics(self, ids):
+        """Read back the live per-world solver fields after a deploy reset."""
+        default, model = self.sim.get_default_field, self.sim.model
+        payload = self.payload[ids]
+        mass = model.body_mass[ids, 1:]  # Tensor indexing makes this an independent copy.
+        mass[:, self.base - 1] -= payload
+        mass = mass / default("body_mass")[1:].clamp_min(1e-12)
+        inertia = model.body_inertia[ids, 1:, 0] / default("body_inertia")[1:, 0].clamp_min(1e-12)
+        ratio = self.fixed_share + (1 - self.fixed_share) * inertia[:, self._wheel_mass]
+        passive = []
+        for field, upper in LEG_ADDITIONS.items():
+            nominal = default(field)[self._leg_dofs]
+            actual = getattr(model, field)[ids[:, None], self._leg_dofs]
+            passive.append((actual - nominal) / (.2 * nominal + upper))
+        return pack_context(
+            kp=model.actuator_gainprm[ids, :, 0], kd=-model.actuator_biasprm[ids, :, 2],
+            offset=self.offset[ids], limits=self._physics_limits, mass=mass, inertia=inertia,
+            com=model.body_ipos[ids, 1:] - default("body_ipos")[1:], payload=payload,
+            passive=passive, restitution=self.restitution[ids],
+            wheel=torch.cat((ratio, model.geom_friction[ids, self.floor, :3:2]), dim=-1),
+        )
+
+    def physics_context(self):
+        """Snapshot the old episode's parameters before automatic partial resets."""
+        if self._physics is None:
+            # A first inference-mode rollout can be followed by ordinary resets.
+            with torch.inference_mode(False), torch.no_grad():
+                self._physics_limits = torque_limits(self.sim.mj_model, self.device)
+                self._physics = self._read_physics(torch.arange(self.sim.num_envs, device=self.device))
+        return self._physics.clone()
 
     def apply(self, base_quat):
         super().apply(base_quat)
@@ -336,7 +371,8 @@ class DeployDynamics(EpisodeDynamics):
         pose = data.qpos[ids]
         leg = self._leg_qpos
         home = pose[:, leg]
-        lo, hi = robot.action_limits(pose)
+        from .leg_ik import limits
+        lo, hi = limits(pose)
         pose[:, leg] = (home + self.init_leg[ids]).clamp(lo.flatten(), hi.flatten())
         pos, rot, q = pose[:, :3], quat_to_mat(pose[:, 3:7]), pose[:, 7:]
         feet, _, _, axes = robot.kinematics(pos, rot, q)

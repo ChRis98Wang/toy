@@ -7,8 +7,7 @@ from t1.task import Task
 
 
 def test_reward_fullgraph_and_live_curriculum(monkeypatch):
-    task = Task(toys=1, waypoint_mode="fan")
-    task.forward_start = True
+    task = Task(toys=1, gait="cat-smooth", waypoint_mode="fan")
     n = 5
     p = torch.tensor([[.11, .03, .37]]).repeat(n, 1)
     R = torch.eye(3).repeat(n, 1, 1)

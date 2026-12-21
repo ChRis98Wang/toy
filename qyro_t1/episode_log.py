@@ -8,7 +8,7 @@ import torch
 
 
 @torch.no_grad()
-def record_episodes(out: Path, batch, info, *, iteration, seed, toys, stage, limit_n):
+def record_episodes(out: Path, batch, info, *, iteration, seed, toys, stage, limit_n, gait):
     """Append pre-reset snapshots and return (rollout metrics, completed rows).
 
     Per-step totals include ongoing episodes. Episode means include only the
@@ -20,6 +20,8 @@ def record_episodes(out: Path, batch, info, *, iteration, seed, toys, stage, lim
     )).tolist()
     t, env = batch["done"].nonzero(as_tuple=True)
     reasons = ("target_blocked", "fall", "outside", "goal", "timeout")
+    if "numeric_reset" in info:
+        reasons = ("numeric_reset", *reasons)
     fields = (
         "episode_steps", "episode_dx_m", "episode_toy_events", "episode_unique_toys",
         "episode_toy_contact_s", "episode_peak_toy_force_n", "episode_mean_event_peak_n",
@@ -28,16 +30,17 @@ def record_episodes(out: Path, batch, info, *, iteration, seed, toys, stage, lim
     snapshots = torch.stack([t, env, *(info[key][t, env] for key in fields + reasons)], -1).tolist()
     masks = info["episode_toy_mask"][t, env].tolist()
     rows = []
-    for tick, lane, steps, dx, events, unique, seconds, peak, mean_peak, impulse, *flags in snapshots:
+    for snapshot, mask in zip(snapshots, masks, strict=True):
+        tick, lane, steps, dx, events, unique, seconds, peak, mean_peak, impulse, *flags = snapshot
         reason = next(name for name, ended in zip(reasons, flags) if ended)
         reached = reason == "goal"
         rows.append(dict(
             iteration=iteration, rollout_step=int(tick) + 1, env_id=int(lane),
-            seed=seed, toys=toys, stage=stage, limit_n=limit_n,
+            seed=seed, toys=toys, stage=stage, limit_n=limit_n, gait=gait,
             steps=int(steps), dx_m=dx, reason=reason, goal=reached,
             clean_goal=reached and not events, contact_goal=reached and bool(events),
             toy_events=int(events), unique_toys=int(unique), toy_contact_s=seconds,
-            toy_ids=[f"toy_{j:03d}" for j, hit in enumerate(masks[len(rows)]) if hit],
+            toy_ids=[f"toy_{j:03d}" for j, hit in enumerate(mask) if hit],
             peak_toy_force_n=peak, mean_event_peak_n=mean_peak if events else None,
             toy_impulse_ns=impulse,
         ))

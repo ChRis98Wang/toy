@@ -10,12 +10,14 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from t1.course import layout
 from t1.visual import display_model
+from tools.overlay import draw_waypoint
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--toys", type=int, default=112)
+    p.add_argument("--waypoint", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--out", type=Path, default=Path("runs/course.png"))
     args = p.parse_args()
     model = display_model(layout(args.seed, args.toys))
@@ -26,10 +28,12 @@ def main():
     mujoco.mj_forward(model, data)
     cam = mujoco.MjvCamera()
     mujoco.mjv_defaultCamera(cam)
-    cam.lookat[:] = [1.13, 0, 0.09]
-    cam.distance, cam.azimuth, cam.elevation = 2.8, 68.0, -37.0
+    cam.lookat[:] = [1.36, 0, 0.09]
+    cam.distance, cam.azimuth, cam.elevation = 3.1, 68.0, -37.0
     with mujoco.Renderer(model, width=1500, height=850) as renderer:
         renderer.update_scene(data, camera=cam)
+        if args.waypoint:
+            draw_waypoint(renderer.scene, data.qpos)
         args.out.parent.mkdir(exist_ok=True, parents=True)
         Image.fromarray(renderer.render()).save(args.out)
     print(args.out)

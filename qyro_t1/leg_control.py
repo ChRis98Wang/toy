@@ -1,19 +1,20 @@
-"""Shared Toy action, contact and transition logic for both simulation backends."""
+"""Shared world-IK controller and TGI transitions for mjlab and Isaac Lab."""
 
 import numpy as np
 import torch
 import warp as wp
 
-
 from t1 import robot, waypoints
-from t1.forward_history import advance_history, empty_history
 from t1.learner import Learner
-from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
-from t1.task import Task
 from t1.wheel_labels import WheelLabels
 from t1.wheel_dynamics import stumble_cost
+from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
+from t1.task import DEFAULT_REWARD, Task
+from t1.world_reference import WIDTH, limit_action
 from .contacts import ToyContacts, ToyEpisodes
 from t1.contact_cost import collision_cost
+from t1.contact_geometry import grouped_gaps
+from t1.contact_risk import hit_cost
 
 
 class LegControl:
@@ -27,7 +28,10 @@ class LegControl:
         self.settings, self.kd = settings, kd
         self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile, waypoint_mode=cfg.waypoint_mode)
         self.task.wheel_kd = kd
-        self.agent = None if getattr(env, "lab_backend", False) else Learner(self.task, self.device)
+        # Lab's timed runner owns one learner across scenes. mjlab also
+        # exposes the standalone action manager for play and evaluation.
+        lab = getattr(env, "lab_backend", False)
+        self.agent = None if lab else Learner(self.task, self.device)
         self.n, self.sim = env.num_envs, env.sim
         self.dynamics = self.feedback = self._observed = None
         if cfg.waypoint_mode not in ("straight", "fan"):
@@ -35,28 +39,30 @@ class LegControl:
         self.fan = (waypoints.FanSampler(cfg.layout_seed, cfg.paired, self.device)
                     if cfg.waypoint_mode == "fan" else None)
         self.route = None
-        if getattr(env, "lab_backend", False):
+        self._lab_ctrl = self.sim.data.ctrl if lab else None
+        if lab:
+            # Lab uses the original MJCF directly and verifies actuator order.
             self.model = self.sim.mj_model
         else:
             self.model, _ = create_model(self.task.toys, kd)
-        # mjlab prefixes names with 'robot/'. Confirm indices before using the
-        # unprefixed model to assign ground, toy and 13 robot contact groups.
-        actual = self.sim.mj_model
-        for kind, count in (("joint", "njnt"), ("geom", "ngeom"), ("actuator", "nu")):
+            # mjlab prefixes names with 'robot/'. Confirm indices before using the
+            # unprefixed model to assign ground, toy and 13 robot contact groups.
+            actual = self.sim.mj_model
+            for kind, count in (("joint", "njnt"), ("geom", "ngeom"), ("actuator", "nu")):
 
-            def names(m):
-                return [
-                    getattr(m, kind)(i).name.removeprefix("robot/")
-                    for i in range(getattr(m, count))
-                ]
+                def names(m):
+                    return [
+                        getattr(m, kind)(i).name.removeprefix("robot/")
+                        for i in range(getattr(m, count))
+                    ]
 
-            if names(self.model) != names(actual):
-                raise ValueError(f"Unexpected mjlab {kind} order")
-        if not (np.array_equal(self.model.geom_size, actual.geom_size)
-                and np.array_equal(self.model.geom_pos, actual.geom_pos)):
-            raise ValueError("Toy collision geometry differs from the task height map")
-        if not np.array_equal(self.model.geom_bodyid, actual.geom_bodyid):
-            raise ValueError("Contact body order changed")
+                if names(self.model) != names(actual):
+                    raise ValueError(f"Unexpected mjlab {kind} order")
+            if not (np.array_equal(self.model.geom_size, actual.geom_size)
+                    and np.array_equal(self.model.geom_pos, actual.geom_pos)):
+                raise ValueError("Toy collision geometry differs from the task height map")
+            if not np.array_equal(self.model.geom_bodyid, actual.geom_bodyid):
+                raise ValueError("Contact body order changed")
         if env.cfg.decimation != SUBSTEPS or not np.isclose(env.step_dt, DT):
             raise ValueError("T1 checkpoints require five 4 ms substeps")
         self.groups = torch.tensor(contact_groups(self.model), device=self.device)
@@ -65,7 +71,6 @@ class LegControl:
         self.episodes = None
         if cfg.continue_on_contact:
             self.task.contact_cost_scale = 1.0
-            self.task.forward_start = True
             self.episodes = ToyEpisodes(self.n, self.device, len(self.task.toys), DT / SUBSTEPS)
             # Geometry order was checked above. The floor and robot map to -1.
             ids = np.full(self.model.ngeom, -1, dtype=np.int64)
@@ -88,12 +93,11 @@ class LegControl:
         self.spawns = self.find_spawns() if cfg.mixed_start and self.task.toys else None
         self.initial = torch.tensor(robot.QPOS0, device=self.device, dtype=torch.float32)
         self.prev = torch.zeros(self.n, self.action_dim, device=self.device)
+        self.prev_residual = self.prev.clone()
         self.action = self.prev.clone()
         self.contact = torch.ones(self.n, 4, device=self.device)
         self.phase = torch.zeros(self.n, device=self.device)
-        if self.task.forward_start:
-            self.forward_history = empty_history(self.phase)
-        self.held = self.phase.new_zeros(self.n, 4, 3)  # training-only world XY and validity
+        self.held = self.phase.new_zeros(self.n, 4, WIDTH)
         self.external_block = torch.zeros(self.n, dtype=torch.bool, device=self.device)
 
     @property
@@ -111,12 +115,10 @@ class LegControl:
             ids = torch.arange(self.n, device=self.device)[ids]
         if self.episodes is not None:
             self.episodes.reset(ids)
-        if self.task.forward_start:
-            self.forward_history[ids] = 0.
         self.held[ids] = 0.
         self.qpos[ids] = self.initial
         self.qvel[ids] = 0
-        self.prev[ids] = self.action[ids] = 0
+        self.prev[ids] = self.prev_residual[ids] = self.action[ids] = 0
         self.contact[ids] = 1
         n = len(ids)
         if self.spawns is not None:
@@ -141,11 +143,13 @@ class LegControl:
         """Synchronize the delay line after choosing the episode's start phase."""
         if ids is None:
             ids = torch.arange(self.n, device=self.device)
-        targets = self._entity.data.joint_pos_target
-        targets[ids[:, None], self.actuated] = self.task.action_home
-
+        target = self.task.gait.reference(self.phase[ids])
+        if self._lab_ctrl is not None:
+            self._lab_ctrl[ids] = target
+        else:
+            self._entity.data.joint_pos_target[ids[:, None], self.actuated] = target
         if self.feedback is not None:
-            self.feedback.previous_target[ids] = targets[ids[:, None], self.actuated]
+            self.feedback.previous_target[ids] = target
 
     @torch.no_grad()
     def policy_state(self):
@@ -160,7 +164,7 @@ class LegControl:
     def actor_obs(self):
         state = self.policy_state()
         obs = self.agent.proprio(state, self.prev, self.phase, route=self.route, remaining=self.remaining)
-        return torch.cat((obs, self.agent._scan(state, obs)), -1)
+        return torch.cat((obs, self.agent._scan(state, obs, self.held, phase=self.phase)), -1)
 
     @torch.no_grad()
     def critic_obs(self):
@@ -177,7 +181,8 @@ class LegControl:
         # mjlab increments episode_length_buf before finish_step.
         self.before_remaining = self.remaining
         self.next_phase = self.task.advance(self.phase)
-        self.action = self.task.clip_action(actions)
+        # The action contains the IK displacement as well as the policy correction.
+        self.action = limit_action(self.task, self.next_phase, actions)
         target = self.task.targets(self.next_phase, self.action).clamp(self.lo, self.hi)
         # An explicit guidance failure requests a short hold before termination.
         self.target_blocked = self.external_block.clone()
@@ -199,6 +204,8 @@ class LegControl:
         )
 
     def sample_forces(self):
+        if getattr(self, "fast_contacts", None) is not None:
+            return self.fast_contacts.consume(self.substep, self.toy_contacts, self.episodes)
         result = self.forces()
         if self.toy_contacts is not None:
             # Simulator.forces populated the solver wrench buffer for this substep.
@@ -222,8 +229,8 @@ class LegControl:
             self.dynamics.apply(self.qpos[:, 3:7])
         sent = (self.target if self.feedback is None
                 else self.feedback.command(self.target, self.substep - 1, sequence=self._commands))
-        if getattr(self._env,"lab_backend",False):
-            self.sim.data.ctrl.copy_(sent)
+        if getattr(self, "_lab_ctrl", None) is not None:
+            self._lab_ctrl.copy_(sent)
         else:
             self._entity.data.joint_pos_target.index_copy_(1, self.actuated, sent)
 
@@ -232,22 +239,18 @@ class LegControl:
         force, toy = acc[..., :3] / SUBSTEPS, acc[..., 3] > 0
         after = self.state()
         contact, wheel = self.wheel_labels.finish_step(force, SUBSTEPS)
-        # The solver has sampled all five substeps. Suppress survival, progress
-        # and clock credit on a strict collision, even on a simultaneous goal.
+        # The solver has now sampled all five substeps. Suppress the two new
+        # bonuses even on a simultaneous goal without changing failure priority.
         strict = self.toy_contacts is not None and self.episodes is None
-        risk = self.agent.toy_risk_mode != "off"
-        if risk and not strict:
-            raise ValueError("Toy risk requires strict solver contact labels")
         collision = self.toy_contacts.first > 0 if strict else False
         failed = self.target_blocked | collision
-        window = {}
-        if self.task.forward_start:
-            dx = after[0][:, 0] - self.before[0][:, 0]
-            window["net_vx"], next_history = advance_history(self.forward_history, dx)
+        # Legacy evaluation profiles need no training labels or swept reward.
+        sweep = (self.episodes is not None and self.task.toy_field is not None
+                 and self.task.reward_profile == DEFAULT_REWARD)
         reward, done, _, self.info = self.task.reward(
             self.before, after, self.action, self.prev, self.phase, self.contact, contact,
-            remaining=self.before_remaining,
-            external_failure=failed, route=self.route, held=self.held, return_toy_gaps=risk, **window,
+            prev_residual=self.prev_residual, remaining=self.before_remaining,
+            external_failure=failed, route=self.route, held=self.held, sweep=sweep,
         )
         # Charge a failure once even if a blocked target, goal and impact coincide.
         already_failed = self.info["fall"] | self.info["outside"] | collision
@@ -262,16 +265,20 @@ class LegControl:
             episode = self.episodes.finish_step(after[0][:, 0] - self.before[0][:, 0])
             cost = self.task.contact_cost_scale * collision_cost(
                 episode["toy_events"], episode["toy_event_severity_delta"],
-                episode["toy_contact_s"], episode["toy_impulse_ns"],
+                episode["toy_contact_s"], episode["toy_impulse_ns"], event_weight=self.task.event_weight,
             )
             # Keep progress, the goal and the transition to the next control
             # step. A fall, an exit or a blocked target still ends the episode.
+            # process_actions creates a fresh guard every interval. Unlike a
+            # debounced event, continuing contact is a positive label each time.
+            hit = guard.first > 0
+            risk_cost = hit_cost(hit, self.task.contact_cost_scale)
             stumble = self.task.schedule.wheel * stumble_cost(wheel["wheel_toy_hit"])
             cost = cost + stumble
             self.info["wheel_stumble_cost"] = stumble
-            reward = reward - cost
+            reward = reward - cost - risk_cost
             self.info.update(
-                **episode, toy_collision_cost=cost,
+                **episode, toy_collision_cost=cost, contact_risk_cost=risk_cost,
                 toy_termination=torch.zeros_like(done),
                 first_toy_substep=guard.first, first_toy_body=guard.body,
                 first_toy_force_n=guard.first_force, peak_toy_force_n=guard.peak,
@@ -282,13 +289,14 @@ class LegControl:
         timeout = self._env.episode_length_buf >= self._env.max_episode_length
         self.info.update(toy_hit=toy.any(-1), foot_toy=toy[:, :4], timeout=timeout)
         if self.episodes is not None:
-            self.info.update(toy_hit=guard.first > 0, foot_toy=guard.foot_hits)
+            self.info.update(toy_hit=hit, foot_toy=guard.foot_hits)
         # Preserve terminal data before mjlab resets any subset of the batch.
         self.transition = dict(
             s=self.before,
             next_s=after,
             action=self.action.clone(),
             prev_action=self.prev,
+            prev_residual=self.prev_residual,
             phase=self.phase,
             remaining=self.before_remaining,
             contact=self.contact,
@@ -298,18 +306,11 @@ class LegControl:
             done=done | timeout,
             **wheel,
         )
-        if risk:
-            # Snapshot the actual force-threshold crossing before auto-reset.
-            # Timeouts, blocked targets and ordinary floor contacts are not hits.
-            self.transition.update(
-                toy_gaps=self.info["toy_gaps"], toy_termination=self.info["toy_termination"],
-            )
-        if self.task.forward_start:
-            # Store the pre-action window so an imagined rollout can branch here.
-            self.transition["forward_history"] = self.forward_history
-            self.forward_history = next_history
         self.transition.update(held=self.held, next_held=self.info["landing_plan"])
+        if sweep:
+            self.transition.update(toy_hit=hit, toy_gaps=grouped_gaps(self.info.pop("probe_gaps")))
         self.held = self.info["landing_plan"].clone()
+        self.prev_residual = self.info["residual"].clone()
         if self.route is not None:
             # Snapshot both sides of a switch before any lane auto-resets.
             next_route = waypoints.advance(self.route, after)
@@ -323,5 +324,8 @@ class LegControl:
                 dr_bias=fb.bias.clone(), dr_intensity=fb.intensity.clone(),
                 dr_previous=torch.cat([part.flatten(1) for part in fb.sensed], -1),
             )
+            if getattr(self.task, "physics_wm", False):
+                # Keep the transition independent of the next lane reset.
+                self.transition["dr_physics"] = self.dynamics.physics_context()
         self.prev, self.phase, self.contact = self.action.clone(), self.next_phase, contact.clone()
         return end

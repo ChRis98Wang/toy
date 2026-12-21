@@ -131,7 +131,7 @@ class ContactCurriculum:
         if (
             self.mode == "progressive" and self.levels[self.level] == 16
             and 100 * self.goals >= 65 * n and 100 * self.gentle < 10 * n
-            and self.events > 4 * n and self.peak_sum > 210 * n
+            and (self.events > 6 * n or (self.events > 4 * n and self.peak_sum > 210 * n))
         ):
             return "high_impact"
         return None

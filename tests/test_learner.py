@@ -55,7 +55,7 @@ def test_fixed_horizon_and_full_return_gradient():
     torch.testing.assert_close(value.grad[-1], torch.tensor([0.99**32]))
 
 
-def test_blocked_candidates_only_zero_the_privileged_delta(monkeypatch):
+def test_blocked_scan_and_legacy_evaluation(monkeypatch):
     from t1.learner import Learner
     from t1.task import Task
 
@@ -66,12 +66,14 @@ def test_blocked_candidates_only_zero_the_privileged_delta(monkeypatch):
     state = (pos, rot, pos * 0, pos * 0, task.home[None], task.home[None] * 0)
     prev, phase = torch.zeros(1, 12), torch.zeros(1)
     obs = task.proprio(state, prev, phase)
-    clear = agent._scan(state, obs)
     monkeypatch.setattr(task.toy_footprint, "contains", lambda x: torch.ones_like(x[..., 0], dtype=torch.bool))
     scan = agent._scan(state, obs)
-    assert scan.shape == (1, 332) and torch.isfinite(scan).all()
-    torch.testing.assert_close(scan, clear)
-    assert scan[:, -8:].any()  # predicted XY is still available
-    critic = agent._critic_features(state, prev, phase, torch.ones(1, 4))
-    assert critic.shape == (1, 453) and torch.isfinite(critic).all()
-    assert not critic[:, -11:-3].any()
+    assert scan.shape == (1, 340) and torch.isfinite(scan).all()
+    assert not scan[:, -8:].any()
+    assert torch.isfinite(agent._critic_features(state, prev, phase, torch.ones(1, 4))).all()
+    agent._build(32, 3e-4, legacy=True)
+    old = agent.state_dict()
+    clone = Learner(task, "cpu", hidden=32)
+    clone.load_state_dict(old)
+    assert clone._scan(state, obs).shape == (1, 100)
+    torch.testing.assert_close(agent.act(state, prev, phase), clone.act(state, prev, phase))

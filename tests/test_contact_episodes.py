@@ -134,12 +134,13 @@ def test_physics_contact_continues_but_exit_and_fall_still_reset():
 
     from qyro_t1.registry import env_cfg
 
-    cfg = env_cfg(play=True, seed=7, toys=16, continue_on_contact=True, limit_n=0.5)
+    cfg = env_cfg(play=True, seed=7, toys=16, continue_on_contact=True, limit_n=0.5, gait="cat")
     cfg.scene.num_envs = 4
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         env.reset()
         legs = env.action_manager.get_term("legs")
+        assert legs.task.gait.name == "cat"
         legs.phase.zero_()
         # Lane 0 touches a central toy. Lane 1 is clear. For the same physical
         # impact test, lane 2 is outside the bounds and lane 3 pitched forward.
@@ -148,8 +149,6 @@ def test_physics_contact_continues_but_exit_and_fall_still_reset():
         for lane, toy_idx in ((0, 3), (2, 5), (3, 3)):
             toy = legs.task.toys[toy_idx]
             legs.qpos[lane, :3] += torch.tensor([toy.x, toy.y, toy.h - 0.008]) - feet[lane]
-        # Supply forward motion explicitly. A zero direct action holds home.
-        legs.qvel[0, 0] = 0.20
         env.sim.forward()
         actions = torch.zeros(4, 12)
         _, reward, terminated, timeout, _ = env.step(actions)
@@ -168,7 +167,10 @@ def test_physics_contact_continues_but_exit_and_fall_still_reset():
             row["s"], row["next_s"], row["action"], row["prev_action"],
             row["phase"], row["contact"], row["next_contact"],
         )
-        torch.testing.assert_close(reward, base - info["toy_collision_cost"])
+        assert torch.equal(row["toy_hit"], info["toy_hit"])
+        assert row["toy_gaps"].shape == (4, 3)
+        torch.testing.assert_close(info["contact_risk_cost"], torch.tensor([1.2, 0., 1.2, 1.2]))
+        torch.testing.assert_close(reward, base - info["toy_collision_cost"] - info["contact_risk_cost"])
         assert info["progress_reward"][0] > 0 and info["survival_reward"][0] > 0
 
         # Continuing the same physical contact incurs drag but no second onset.
@@ -176,6 +178,8 @@ def test_physics_contact_continues_but_exit_and_fall_still_reset():
         assert legs.info["episode_steps"].tolist() == [2, 2, 1, 1]
         assert legs.info["episode_toy_events"].tolist() == [1, 0, 0, 0]
         assert legs.info["toy_hit"][0] and legs.info["toy_events"][0] == 0
+        assert legs.transition["toy_hit"].tolist() == [True, False, False, False]
+        assert legs.info["contact_risk_cost"][0].item() == pytest.approx(1.2)
         assert legs.info["toy_collision_cost"][0] > 0
         assert legs.info["episode_dx_m"][0] > info["episode_dx_m"][0]
     finally:

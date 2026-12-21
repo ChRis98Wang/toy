@@ -17,32 +17,24 @@ from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
 
 from qyro_t1 import STRICT_ID
 from qyro_t1.contacts import DEFAULT_LIMIT_N
-from qyro_t1.curriculum import gentle_goal
-from qyro_t1.registry import env_cfg
-from qyro_t1.runner import add_toy_risk_option, check_toy_risk
+from qyro_t1.guidance import Guidance
+from qyro_t1.registry import env_cfg, resolve_gait
 from t1 import robot
 from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, manifest
-from t1.gait_cost import REWARD_VERSION, local_feet, spans
+from t1.gait import GAITS
+from t1.foot_scan import scan_metrics
+from t1.gait_cost import local_feet, spans
 from t1.learner import Learner
-from t1.sim import DT
-from t1.task import DEFAULT_REWARD, REWARD_PROFILES, STABLE_PROGRESS, TROT_CLEARANCE
 from t1.warmup import Warmup
-from t1.train import gait_counts, gait_statistics, load
+from t1.sim import DT
+from t1.task import DEFAULT_REWARD, REWARD_PROFILES
+from t1.train import GEOMETRY, gait_statistics, load, support_rates
 from tools.eval_trace import EvalPhysics
 from tools.probes import BODIES
 
 
 GUIDANCE_MODES = ("clearance", "placement", "both")
-
-
-def _controller_modes(args):
-    # An ordinary checkpoint evaluation has no reference or guided lanes.
-    modes = ["reference"] if args.reference else []
-    modes.extend(["policy"] * len(args.checkpoint))
-    if args.guidance:
-        modes.extend(GUIDANCE_MODES)
-    return modes
 
 
 def _trace_name(toys, seed_index, seed, lane):
@@ -55,11 +47,10 @@ def train(args):
     if any((args.out / n).exists() for n in ("latest.pt", "metrics.jsonl", "episodes.jsonl", "dr_resolved.json")):
         raise FileExistsError("Select a new --out directory to preserve previous weights")
     continuing = getattr(args, "continue_on_contact", False)
-    if continuing and args.reward_profile != TROT_CLEARANCE:
-        raise ValueError("--continue-on-contact training requires --reward-profile trot-clearance")
+    if continuing and args.reward_profile != DEFAULT_REWARD:
+        raise ValueError("--continue-on-contact training requires --reward-profile stable-progress")
     ck = load(args.resume) if args.resume else None
-    check_toy_risk(args.toy_risk, args.reward_profile, args.limit_n, ck, continuing=continuing)
-    if ck is not None:
+    if ck:
         check_checkpoint(ck, args.dr_profile)
         if ck.get("waypoint_mode", "straight") != getattr(args, "waypoint_mode", "straight"):
             raise ValueError("Resume requires the original waypoint mode")
@@ -69,25 +60,24 @@ def train(args):
             raise ValueError("Resume requires the same --limit-n for contact scoring")
         if ck.get("record", {}).get("reward_profile", "legacy") != args.reward_profile:
             raise ValueError("Resume requires the same --reward-profile as the training run")
-        if continuing and ck.get("record", {}).get("gait_reward_version") != REWARD_VERSION:
-            raise ValueError("Older reward checkpoint. Use tools/contact_course.sh SECONDS CHECKPOINT to warm start.")
+    gait = resolve_gait(args.gait, [ck] if ck else [], continuing=continuing, training=True)
+    if continuing and gait not in ("cat", "cat-smooth"):
+        raise ValueError("--continue-on-contact training requires --gait cat or cat-smooth")
     cfg = env_cfg(
         limit_n=args.limit_n, seed=args.seed, toys=args.toys, dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"),
-        continue_on_contact=continuing,
+        gait=gait, continue_on_contact=continuing,
     )
     cfg.scene.num_envs = args.num_envs
     cfg.actions["legs"].mixed_start = not args.start_line_only
     opts = asdict(load_rl_cfg(STRICT_ID))
     opts["num_steps_per_env"] = args.rollout
-    opts["warmup"] = asdict(Warmup.resolve(args, ck))
+    opts["warmup"] = asdict(Warmup.resolve(args, ck if args.resume else None))
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=None)
     try:
-        legs = env.unwrapped.action_manager.get_term("legs")
-        legs.task.reward_profile = args.reward_profile
-        legs.agent.configure_toy_risk(args.toy_risk)
+        env.unwrapped.action_manager.get_term("legs").task.reward_profile = args.reward_profile
         runner = load_runner_cls(STRICT_ID)(env, opts, args.out, args.device)
-        if ck is not None:
-            runner.load_checkpoint(ck)
+        if args.resume:
+            runner.load(args.resume)
         runner.learn(args.iters)
     finally:
         env.close()
@@ -95,40 +85,34 @@ def train(args):
 
 @torch.no_grad()
 def evaluate(args, seed, seed_index=0):
-    # Pair both mirrored starts at the same starting line for every controller.
+    # Pair both start phases at the same starting line for every controller.
     continuing = getattr(args, "continue_on_contact", False)
+    checkpoints = [load(path) for path in args.checkpoint]
+    gait = resolve_gait(getattr(args, "gait", None), checkpoints, continuing=continuing)
     cfg = env_cfg(
         play=True, limit_n=args.limit_n, seed=seed, toys=args.toys, dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"),
-        continue_on_contact=continuing,
+        gait=gait, continue_on_contact=continuing,
     )
-    controller_modes = _controller_modes(args)
-    first_policy = int(args.reference)
-    cfg.scene.num_envs = n = 2 * len(controller_modes)
+    modes = GUIDANCE_MODES if args.guidance else ()
+    cfg.scene.num_envs = n = 2 * (1 + len(args.checkpoint) + len(modes))
     # mjlab takes ceil(duration / dt). Avoid an extra tick from float rounding.
     cfg.episode_length_s = math.nextafter(args.steps * DT, 0.)
     env = ManagerBasedRlEnv(cfg, device=args.device)
     physics = None
     try:
         legs = env.action_manager.get_term("legs")
-        legs.task.reward_profile = getattr(args, "reward_profile", STABLE_PROGRESS)
-        agents, labels = [], controller_modes.copy()
-        training_profiles = []
-        for path in args.checkpoint:
-            ck = load(path)
-            if ck["wheel_kd"] != legs.kd or any(
-                ck["task"][k] != legs.settings[k] for k in ("frequency", "speed", "lift", "duty")
-            ):
-                raise ValueError(f"Gait or damping mismatch for {path}")
+        legs.task.reward_profile = getattr(args, "reward_profile", DEFAULT_REWARD)
+        agents, labels = [], ["reference"]
+        training_profiles = [None]
+        for path, ck in zip(args.checkpoint, checkpoints):
             agent = Learner(legs.task, args.device, ck["hidden"])
             agent.load_state_dict(ck["learner"])
-            labels[first_policy + len(agents)] = f"{path.name}@{ck['iteration']}"
+            labels.append(f"{path.name}@{ck['iteration']}")
             agents.append(agent)
             training_profiles.append(ck.get("record", {}).get("reward_profile"))
-        guided = {}
-        if args.guidance:
-            from qyro_t1.guidance import Guidance
-
-            guided = {mode: Guidance(legs.task, 2) for mode in GUIDANCE_MODES}
+        guided = {mode: Guidance(legs.task, 2) for mode in modes}
+        labels.extend(modes)
+        controller_modes = ["reference", *(["policy"] * len(agents)), *modes]
         env.reset()
         metadata = {} if args.dr_profile == "off" else {
             "domain": manifest(env, args.dr_profile, seed, args.toys, evaluation=True)
@@ -142,7 +126,7 @@ def evaluate(args, seed, seed_index=0):
             hits, cross_track = torch.zeros_like(switches), torch.zeros_like(switches)
         trace_dir = getattr(args, "trace_dir", None)
         physics = EvalPhysics(env, legs, args.steps, record=trace_dir is not None)
-        for j, agent in enumerate(agents, start=first_policy):
+        for j, agent in enumerate(agents, start=1):
             physics.capture_policy(agent, 2 * j)
         live = torch.ones(n, dtype=torch.bool, device=args.device)
         landings = torch.zeros(n, dtype=torch.long, device=args.device)
@@ -150,22 +134,20 @@ def evaluate(args, seed, seed_index=0):
         precise_cm = torch.zeros_like(landings)
         overlaps = torch.zeros_like(landings)
         toy_landings = torch.zeros_like(landings)
-        if continuing:
-            geometry = legs.prev.new_empty(args.steps, n, 3)
-            counts = legs.prev.new_zeros(n, 6, 4)
+        geometry = legs.prev.new_empty(args.steps, n, 3)
+        scheduled = torch.empty(args.steps, n, 4, device=args.device, dtype=torch.bool)
+        loaded = torch.empty_like(scheduled)
         for step in range(1, args.steps + 1):
             action = torch.zeros_like(legs.prev)
             state = legs.state()
             observed = legs.policy_state()
-            if args.reference:
-                action[:2] = legs.task.reference_action(legs.task.advance(legs.phase[:2]))
-            for j, agent in enumerate(agents, start=first_policy):
+            for j, agent in enumerate(agents, start=1):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = agent.act(
-                    tuple(x[sl] for x in observed), legs.prev[sl], legs.phase[sl],
+                    tuple(x[sl] for x in observed), legs.prev[sl], legs.phase[sl], legs.held[sl],
                     route=None if legs.route is None else legs.route[sl], remaining=legs.remaining[sl],
                 )
-            for j, (mode, controller) in enumerate(guided.items(), start=first_policy + len(agents)):
+            for j, (mode, controller) in enumerate(guided.items(), start=1 + len(agents)):
                 sl = slice(2 * j, 2 * j + 2)
                 action[sl] = controller.act(
                     tuple(x[sl] for x in state),
@@ -187,20 +169,20 @@ def evaluate(args, seed, seed_index=0):
                 switches += changed
                 hits += changed & (info["route_distance_m"] < waypoints.REACHED)
                 cross_track += info["route_cross_track_m"] * live
+            # mjlab rounds durations up. E.g. (14 * 0.02) / 0.02 can exceed 14,
+            # so close every remaining lane at the requested integer step count.
             stop = live.clone() if step == args.steps else live & (terminated | timeout)
             feet = legs.task.feet(b["next_s"])
+            geometry[step - 1] = spans(local_feet(feet[..., :2], *b["next_s"][:2]))
+            stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
+            scheduled[step - 1] = stance
+            loaded[step - 1] = b["next_contact"] >= .5
             x = feet[..., 0]
             td = live[:, None] & info["touchdown"] & (x >= 0.30) & (x <= 2.90)
-            if continuing:
-                # Only include the first episode, up to and including its terminal transition.
-                geometry[step - 1] = spans(local_feet(feet[..., :2], *b["next_s"][:2]))
-                stance = legs.task.gait.clock(legs.task.advance(b["phase"]))[0]
-                samples = gait_counts(stance, b["next_contact"] >= .5, td, info)
-                counts += samples * live[:, None, None]
             landings += td.sum(-1)
             safe = td & info["target_valid"] & ~info["unsafe"] & ~info["foot_toy"]
             precise += (safe & (info["error"] <= 0.05)).sum(-1)
-            if legs.task.precision:
+            if legs.task.smooth:
                 precise_cm += (safe & (info["error"] <= 0.01)).sum(-1)
                 overlaps += (info["landing_overlap"] & td).sum(-1)
                 toy_landings += (info["foot_toy"] & td).sum(-1)
@@ -215,7 +197,6 @@ def evaluate(args, seed, seed_index=0):
                 contact_leg = robot.LEGS[body % 4] if 0 <= body < 12 else "base" if body == 12 else None
                 controller = i // 2
                 mode = controller_modes[controller]
-                checkpoint = controller - first_policy if mode == "policy" else None
                 steering = {}
                 if "route" in b:
                     steering = dict(
@@ -224,18 +205,22 @@ def evaluate(args, seed, seed_index=0):
                     )
                 row = dict(
                     **metadata, **steering,
+                    # Include this lane's terminal interval, never its auto-reset trajectory.
+                    **gait_statistics(geometry[:step, i], scheduled[:step, i], loaded[:step, i]),
                     seed=seed,
                     toys=args.toys,
                     limit_n=args.limit_n,
-                    gait=legs.task.gait.name,
-                    gait_hz=legs.task.gait.hz,
                     controller=labels[controller],
                     controller_index=controller,
                     controller_mode=mode,
-                    training_reward_profile=training_profiles[checkpoint] if checkpoint is not None else None,
+                    **(scan_metrics(agents[controller - 1]) if mode == "policy" else {}),
+                    training_reward_profile=training_profiles[controller] if mode == "policy" else None,
                     reward_profile=legs.task.reward_profile,
+                    gait=gait,
+                    gait_hz=legs.task.gait.hz,
+                    stance_duty=legs.task.gait.duty,
                     explicit_targets=mode in ("placement", "both"),
-                    checkpoint_index=checkpoint,
+                    checkpoint_index=controller - 1 if mode == "policy" else None,
                     phase=0.5 * (i % 2),
                     steps=step,
                     max_steps=args.steps,
@@ -254,12 +239,11 @@ def evaluate(args, seed, seed_index=0):
                     first_force_n=event.get("first_force_n", 0.0),
                     peak_force_n=float(info["peak_toy_force_n"][i]),
                 )
-                if legs.task.precision:
+                if legs.task.smooth:
                     row.update(precise_1cm=int(precise_cm[i]), landing_overlaps=int(overlaps[i]),
                                toy_landings=int(toy_landings[i]))
                 if continuing:
                     count = int(info["episode_toy_events"][i])
-                    row.update(gait_statistics(counts[i], geometry[:step, i]))
                     row.update(
                         continue_on_contact=True,
                         toy_events=count,
@@ -300,17 +284,10 @@ def _contact_summary(group):
     goals = sum(r["reason"] == "goal" for r in group)
     net_m = sum(r["dx_m"] for r in group)
     touched_goals = sum(r["contact_goal"] for r in group)
-    gentle = sum(gentle_goal(r["reason"] == "goal", r["toy_events"], r["peak_force_n"]) for r in group)
-    geometry = {}
-    for key in ("front_width_cm", "rear_width_cm", "fore_hind_span_cm"):
-        if key in group[0]:
-            geometry[key] = fmean(r[key] for r in group)
     return dict(
         continue_on_contact=True,
         goals=goals,
         goal_rate=goals / len(group),
-        gentle_goal_rate=gentle / len(group),
-        **geometry,
         contact_goals=touched_goals,
         contact_goal_rate=touched_goals / len(group),
         episodes_with_contact=sum(r["toy_events"] > 0 for r in group),
@@ -328,6 +305,33 @@ def _contact_summary(group):
         mean_dx_m=net_m / len(group),
         events_per_net_m=count / net_m if net_m > 0 else None,
     )
+
+
+def _gait_summary(group):
+    """Weight support by valid samples and mean widths by actual control steps."""
+    if "clock_match_steps" not in group[0]:
+        # Old episode records did not track leg-specific denominators.
+        support = [sum(col) for col in zip(*(r.get("support_steps", []) for r in group))]
+        swings = sum(r.get("swing_samples", 0) for r in group)
+        return dict(
+            support_steps=support,
+            three_plus_rate=sum(support[3:]) / sum(support) if sum(support) else None,
+            swing_unloaded_rate=sum(r["swing_unloaded"] for r in group) / swings if swings else None,
+        )
+    totals = {}
+    for key in ("support_steps", "stance_samples_per_foot", "stance_loaded_steps_per_foot",
+                "swing_unloaded_steps_per_foot"):
+        totals[key] = [sum(col) for col in zip(*(r[key] for r in group))]
+    for key in ("clock_match_steps", "diagonal_steps", "diagonal_match_steps",
+                "handoff_steps", "handoff_under_three_steps"):
+        totals[key] = sum(r[key] for r in group)
+    totals.update(support_rates(totals))
+    # Do not average episode percentiles. P95 is available on each episode.
+    steps = sum(totals["support_steps"])
+    for name in GEOMETRY:
+        key = name + "_cm"
+        totals[key] = sum(r[key] * r["steps"] for r in group) / steps
+    return totals
 
 
 def _summary_groups(rows):
@@ -356,6 +360,7 @@ def _summary_groups(rows):
                 )
             yield dict(
                 **extra,
+                **_gait_summary(group),
                 toys=toys,
                 controller_index=index,
                 controller=first["controller"],
@@ -388,7 +393,8 @@ def _prepare_outputs(args, parser):
         if args.trace_dir is None and not args.no_trace:
             args.trace_dir = args.output.with_name(args.output.stem + "-traces")
     if args.trace_dir:
-        lanes = 2 * len(_controller_modes(args))
+        modes = len(GUIDANCE_MODES) if args.guidance else 0
+        lanes = 2 * (1 + len(args.checkpoint) + modes)
         files.extend(
             args.trace_dir / _trace_name(toys, i, seed, lane)
             for toys in args.toys
@@ -412,19 +418,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     training = modes.add_parser("train")
+    Warmup.add_options(training)
     testing = modes.add_parser("eval")
     for mode in (training, testing):
-        # Keep evaluation scores comparable with previous runs.
-        default_reward = DEFAULT_REWARD if mode is training else STABLE_PROGRESS
-        mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=default_reward)
+        mode.add_argument("--gait", choices=GAITS, help="Fresh cat training defaults to cat-smooth (9x9). Evaluation and resume infer the checkpoint gait.")
+        mode.add_argument("--reward-profile", choices=REWARD_PROFILES, default=DEFAULT_REWARD)
         mode.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
         mode.add_argument(
             "--continue-on-contact", action="store_true",
             help="Score over-limit toy contacts throughout the episode instead of ending on first contact",
         )
         mode.add_argument("--device", default="cpu" if mode is testing else "cuda:0")
-    Warmup.add_options(training)
-    add_toy_risk_option(training)
     training.add_argument("--toys", type=int, default=112)
     training.add_argument("--resume", type=Path)
     training.add_argument("--iters", type=int, default=10)
@@ -437,10 +441,7 @@ def main():
         "--toys", type=int, nargs="+", default=[112],
         help="One or more toy counts for the same seeds and controllers (e.g. 16 32 64 96 112)",
     )
-    testing.add_argument("--checkpoint", nargs="+", type=Path, default=[])
-    testing.add_argument(
-        "--reference", action="store_true", help="Include a separate open-loop gait baseline"
-    )
+    testing.add_argument("--checkpoint", nargs="*", type=Path, default=[])
     testing.add_argument("--seeds", nargs="+", type=int, default=[101, 102, 103])
     testing.add_argument("--steps", type=int, default=900)
     testing.add_argument("--output", type=Path, help="Episode JSONL plus a sibling <stem>-summary.json")
@@ -451,7 +452,7 @@ def main():
     )
     trace.add_argument("--no-trace", action="store_true", help="Skip NPZ traces and keep the episode and summary results")
     testing.add_argument(
-        "--guidance", action="store_true", help="Include three separate IK comparison baselines"
+        "--guidance", action="store_true", help="Compare clearance and terrain-guided placement"
     )
     add_option(training)
     add_option(testing, evaluation=True)
@@ -466,15 +467,11 @@ def main():
         args.waypoint_mode = next(iter(modes), "straight")
     torch.set_num_threads(2)
     if args.mode == "train":
-        if args.continue_on_contact and args.toy_risk != "off":
-            parser.error("--toy-risk requires strict training without --continue-on-contact")
         if min(args.iters, args.num_envs, args.rollout) < 1:
             parser.error("iterations, environments and rollout length must be positive")
         return train(args)
     if not 1 <= args.steps <= 900:
         parser.error("steps must be between 1 and 900")
-    if not _controller_modes(args):
-        parser.error("eval requires --checkpoint PATH, --reference or --guidance")
     if len(set(args.toys)) != len(args.toys) or any(not 0 <= n <= 128 for n in args.toys):
         parser.error("--toys must contain distinct counts between 0 and 128")
     summary_path = _prepare_outputs(args, parser)
@@ -494,6 +491,7 @@ def main():
             seeds=args.seeds,
             max_steps=args.steps,
             limit_n=args.limit_n,
+            gait=rows[0]["gait"] if rows else args.gait or "trot",
             reward_profile=args.reward_profile,
             dr_profile=args.dr_profile, waypoint_mode=getattr(args, "waypoint_mode", "straight"),
             groups=list(_summary_groups(rows)),

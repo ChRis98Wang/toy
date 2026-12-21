@@ -5,9 +5,9 @@ import torch
 from .wheel_dynamics import any_contact
 
 
-def collision_cost(events, severity, duration_s, impulse_ns):
+def collision_cost(events, severity, duration_s, impulse_ns, *, event_weight=2.5):
     """Charge each onset and log peak once, plus a drag cost until separation."""
-    return 2.5 * events + 1.5 * severity + 20.0 * duration_s + 0.1 * impulse_ns
+    return event_weight * events + 1.5 * severity + 20.0 * duration_s + 0.1 * impulse_ns
 
 
 def body_gaps(probes):
@@ -21,7 +21,7 @@ def body_gaps(probes):
     ), -1)
 
 
-def imagined_cost(gaps, forces, previous, dt, *, wheel=None):
+def imagined_cost(gaps, forces, previous, dt, *, wheel=None, event_weight=2.5):
     """Use predicted wheel toy forces only. Other bodies retain the swept proxy."""
     occupancy = torch.sigmoid(-gaps / 0.005)
     magnitude = forces.norm(dim=-1)
@@ -36,6 +36,6 @@ def imagined_cost(gaps, forces, previous, dt, *, wheel=None):
     onset = (occupancy - previous).relu()
     cost = collision_cost(
         onset.sum(-1), (onset * torch.log1p(magnitude / 20.0)).sum(-1),
-        dt * occupancy.amax(-1), dt * (occupancy * magnitude).sum(-1),
+        dt * occupancy.amax(-1), dt * (occupancy * magnitude).sum(-1), event_weight=event_weight,
     )
     return cost, occupancy.detach()

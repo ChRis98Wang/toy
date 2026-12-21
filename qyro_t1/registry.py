@@ -20,14 +20,34 @@ from mjlab.viewer import ViewerConfig
 
 from t1 import robot
 from t1.course import course_half_width, layout, scene_xml
+from t1.gait import gait_key, gait_settings
 from . import STRICT_ID, TASK_ID
 from .contacts import DEFAULT_LIMIT_N
 from .domain import events
 from .runner import TgiRunner
 
 # The same layout and gait must be used for the MJCF and all neural terrain queries.
-TASK = dict(seed=7, toys=112, frequency=1.65, duty=0.6, speed=0.20, lift=0.079, precision=True)
+TASK = dict(seed=7, toys=112, **gait_settings("trot"))
 KD = 0.5
+
+
+def resolve_gait(requested, checkpoints, *, continuing=False, training=False):
+    """All lanes in a registered task share a single reference trajectory."""
+    if not checkpoints:
+        if training and requested in (None, "cat"):
+            if requested == "cat":
+                print("Fresh --gait cat runs use cat-smooth (9x9). Old checkpoints retain their original gait.")
+            return "cat-smooth"
+        return requested or ("cat-smooth" if continuing else "trot")
+    name = requested or checkpoints[0]["task"].get("gait", "trot")
+    expected = gait_key(gait_settings(name))
+    for ck in checkpoints:
+        if gait_key(ck["task"]) != expected or ck["wheel_kd"] != KD:
+            raise ValueError(
+                f"Checkpoint gait or damping differs from {name}. "
+                "Use the matching --gait and evaluate different gaits separately."
+            )
+    return name
 
 
 def make_spec(seed=7, count=112, dr_profile="off", waypoint_mode="straight"):
@@ -48,11 +68,13 @@ class LegActionCfg(ActionTermCfg):
     dr_profile: str = "off"
     waypoint_mode: str = "straight"
     paired: bool = False
+    gait: str = "trot"
 
     def build(self, env):
         from .control import LegAction
 
-        return LegAction(self, env, dict(TASK, seed=self.layout_seed, toys=self.toy_count), KD)
+        settings = dict(seed=self.layout_seed, toys=self.toy_count, **gait_settings(self.gait))
+        return LegAction(self, env, settings, KD)
 
 
 def collector_phase(env):
@@ -88,7 +110,7 @@ def toy_contact(env):
 
 def env_cfg(
     play=False, *, waypoint_mode="straight", limit_n=None, seed=7, toys=112,
-    dr_profile="off", continue_on_contact=False, collect_only=False,
+    dr_profile="off", gait="trot", continue_on_contact=False, collect_only=False,
 ):
     if collect_only and play:
         raise ValueError("collect_only is for timed training, not playback")
@@ -136,6 +158,7 @@ def env_cfg(
                 dr_profile=dr_profile,
                 waypoint_mode=waypoint_mode,
                 paired=play,
+                gait=gait,
             )
         },
         observations={

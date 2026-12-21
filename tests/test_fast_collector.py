@@ -18,7 +18,7 @@ def test_observations_are_minimal_only_for_explicit_collection():
 def _rollout(collect_only):
     cfg = env_cfg(
         collect_only=collect_only, dr_profile="deploy", waypoint_mode="fan",
-        limit_n=.5, seed=2000, toys=16,
+        limit_n=.5, seed=2000, toys=16, gait="cat-smooth", continue_on_contact=True,
     )
     cfg.scene.num_envs = 2
     cfg.seed = 2000
@@ -26,7 +26,6 @@ def _rollout(collect_only):
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         legs = env.action_manager.get_term("legs")
-        legs.agent.configure_toy_risk("expected")
         calls = {"actor_obs": 0, "critic_obs": 0}
 
         def count(name, original):

@@ -61,8 +61,20 @@ def test_cuda_lab_graph():
                 ctx.reset()
                 sim = ctx.backend_manager
                 sim.data.qpos[:, 2].copy_(torch.tensor([.09, .25], device="cuda:0"))
-                for _ in range(12):
+                # Feed transient flags from the same stream during replay. The
+                # capture-time slot and sample must not freeze into the graph.
+                flags = torch.zeros(2, dtype=torch.int32, device="cuda:0")
+                source = wp.from_torch(flags)
+                sim.post_step = lambda: wp.copy(sim.wp_data.overflow, source)
+                for tick in range(12):
+                    flags[1].fill_(int(mjw.OverflowType.EPA_HORIZON) if tick == 7 else 0)
                     ctx.step(render=False)
+                    if tick == 9:
+                        fatal, local = sim.check_step()
+                        assert not fatal.any() and local.tolist() == [False, True]
+                        assert sim.faults.history[:, 1].nonzero().flatten().tolist() == [2]
+                assert not sim.check_step()[1].any()
+                assert sim.faults.stats()["lab_epa_hits"] == 1
                 assert sim.replays == (7 if graph else 0)
                 results.append(sim.data.qpos.clone())
                 stream.synchronize()
