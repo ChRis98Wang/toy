@@ -55,12 +55,15 @@ def test_batched_touchdown_scan_respects_terminal_landing():
         torch.testing.assert_close(values[k], torch.where(known[..., None], latch - foot[k, ..., :2], 0.))
 
 
-def test_oom_retries_same_starts_once_before_optimizer(monkeypatch):
+@pytest.mark.parametrize("required", [True, False])
+def test_oom_retries_same_starts_once_before_optimizer(monkeypatch, required):
     agent = Learner.__new__(Learner)
     ids = torch.arange(8)
     agent.device = torch.device("cuda")
     agent.imagination_microbatch = 8
     agent.actor_graph = ActorGraph(agent.device)
+    agent.actor_graph.required = required
+    agent.actor_graph.status = "warming"
     calls = []
     agent._starts = lambda batch: ids
     agent.optimizers = {"policy": SimpleNamespace(zero_grad=lambda **kwargs: None)}
@@ -77,6 +80,61 @@ def test_oom_retries_same_starts_once_before_optimizer(monkeypatch):
     with pytest.warns(RuntimeWarning, match="retrying"):
         assert agent._actor_backward({}) == "ok"
     assert calls == [8, 4]
+
+
+@pytest.mark.parametrize("status", ["capturing", "capture_failed", "replay"])
+def test_required_graph_does_not_retry_oom_after_warming(status):
+    agent = Learner.__new__(Learner)
+    agent.device = torch.device("cuda")
+    agent.actor_graph = ActorGraph(agent.device)
+    agent.actor_graph.required = True
+    agent.actor_graph.status = status
+    agent.imagination_microbatch = 4
+    agent._starts = lambda batch: torch.arange(8)
+
+    def fail(batch, ids):
+        raise torch.cuda.OutOfMemoryError("do not retry")
+
+    agent._actor_chunks = fail
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="do not retry"):
+        agent._actor_backward({})
+
+
+def test_graph_chunks_copy_static_outputs_before_reuse():
+    agent = Learner.__new__(Learner)
+    agent.policy = torch.nn.Linear(1, 1, bias=False)
+    agent.optimizers = {"policy": torch.optim.SGD(agent.policy.parameters(), lr=.1)}
+    agent.imagination_microbatch = 2
+    calls = []
+    x, y, mask = torch.zeros(2, 2, 1), torch.zeros(2, 2), torch.zeros(2, 2, dtype=torch.bool)
+    grad = torch.zeros_like(agent.policy.weight)
+    report = dict(imagined_return=torch.tensor(0.), imagined_reward=torch.tensor(0.),
+                  imagination_batch=torch.tensor(2.))
+
+    def run(learner, batch, ids, *, first_chunk, last_chunk):
+        calls.append((first_chunk, last_chunk))
+        assert learner.policy.weight.grad is None
+        learner.policy.weight.grad = grad.fill_(ids.float().mean())
+        x[..., 0].copy_(ids)
+        y.copy_(ids * 3)
+        mask[0].fill_(True)
+        mask[1].copy_(ids < 2)
+        report["imagined_return"].copy_(ids.float().mean())
+        report["imagined_reward"].copy_(y[mask].mean())
+        return x, y, mask, report
+
+    agent.actor_graph = SimpleNamespace(required=True, enabled=True, run=run)
+    ids = torch.tensor([0, 1, 4, 5, 2, 3])
+    features, target, alive, stats = agent._actor_chunks({}, ids)
+    assert calls == [(True, False), (False, False), (False, True)]
+    assert features[0, :, 0].tolist() == ids.tolist()
+    assert target[1].tolist() == (3 * ids).tolist()
+    assert torch.equal(alive[1], ids < 2)
+    assert stats["imagined_reward"] == target[alive].mean()
+    assert stats["imagined_return"] == ids.float().mean()
+    assert stats["imagination_batch"] == 6 and stats["imagination_microbatch"] == 2
+    grad.zero_()
+    assert agent.policy.weight.grad.item() == pytest.approx(2.5)
 
 
 def _actor_case(d):
@@ -108,14 +166,39 @@ def _actor_case(d):
     return agent, batch, ids
 
 
+def test_cpu_full_horizon_split_matches_one_actor_update(monkeypatch):
+    """Run real Cat + Risk BPTT through the graph aggregation path without CUDA."""
+    from t1.actor_graph import _backward
+
+    torch.manual_seed(994)
+    agent, batch, ids = _actor_case(torch.device("cpu"))
+    batch["dr_intensity"].zero_()  # Ignore differences in grouping of noise draws.
+    batch["remaining"][0, :3] = torch.tensor([.02, .10, .16])
+    agent.actor_graph.required = True
+    monkeypatch.setattr(agent.actor_graph, "run",
+                        lambda agent, batch, starts, **kwargs: _backward(agent, batch, starts))
+
+    def run(micro):
+        agent.imagination_microbatch = micro
+        x, y, mask, stats = agent._actor_chunks(batch, ids)
+        assert stats.pop("imagination_microbatch") == micro
+        grads = torch.cat([p.grad.flatten() for p in agent.policy.parameters()])
+        assert grads.norm() > 0 and len(x) == 32
+        return x, y, mask, stats, grads
+
+    torch.testing.assert_close(run(4), run(8), atol=2e-4, rtol=1e-4)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph needs actual hardware")
-def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
+@pytest.mark.parametrize("micro", [8, 4])
+def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch, micro):
     monkeypatch.setenv("TOY_CUDA_GRAPH", "1")
     monkeypatch.setenv("IMAGINATION_BATCH", "8")
-    monkeypatch.setenv("IMAGINATION_MICROBATCH", "8")
+    monkeypatch.setenv("IMAGINATION_MICROBATCH", str(micro))
     torch.manual_seed(994)
     d = torch.device("cuda:0")
     agent, batch, ids = _actor_case(d)
+    agent.actor_graph.required = True
     p = batch["s"][0]
 
     def sample():
@@ -124,19 +207,21 @@ def test_full_horizon_cuda_graph_replays_new_data_and_gradients(monkeypatch):
         return x.clone(), y.clone(), mask.clone(), stats["imagined_return"].clone(), grads
     for _ in range(3):
         sample()
+    assert agent.actor_graph.warmed == 3 and agent.actor_graph.captures == 0
     for i in range(2):
         ids = ids.roll(1)
         p[..., 0].add_(.05)
-        agent.actor_graph.enabled = False
+        agent.actor_graph.enabled = agent.actor_graph.required = False
         before = torch.cuda.get_rng_state(d)
         expected = sample()
         after = torch.cuda.get_rng_state(d)
         assert not torch.equal(before, after)
         torch.cuda.set_rng_state(before, d)
-        agent.actor_graph.enabled = True
+        agent.actor_graph.enabled = agent.actor_graph.required = True
         actual = sample()
         assert torch.equal(after, torch.cuda.get_rng_state(d))
-        assert agent.actor_graph.replays == i + 1
+        assert agent.actor_graph.replays == (i + 1) * (8 // micro)
+        assert agent.actor_graph.captures == 1
         torch.testing.assert_close(actual, expected, atol=2e-4, rtol=1e-4)
         torch.nn.utils.clip_grad_norm_(agent.policy.parameters(), 1.)
         agent.optimizers["policy"].step()

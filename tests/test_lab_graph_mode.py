@@ -18,9 +18,13 @@ def test_lab_defaults(monkeypatch):
     assert not resolve("mjlab", True, None)
     with pytest.raises(ValueError, match="requires"):
         resolve("isaaclab", False, True)
-    monkeypatch.setenv("IMAGINATION_MICROBATCH", "512")
+    assert actor_graph.lab_microbatch(4096) == 2048
+    assert actor_graph.lab_microbatch(512) == 512
+    monkeypatch.setenv("IMAGINATION_MICROBATCH", "1500")
     with pytest.raises(ValueError, match="MICROBATCH"):
         resolve("isaaclab", True, None)
+    monkeypatch.setenv("IMAGINATION_MICROBATCH", "512")
+    assert resolve("isaaclab", True, None)
     monkeypatch.setenv("IMAGINATION_BATCH", "512")
     assert resolve("isaaclab", True, None)
     monkeypatch.setenv("TOY_CUDA_GRAPH", "0")

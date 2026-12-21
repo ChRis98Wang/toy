@@ -55,6 +55,7 @@ def audit(rows, num_envs, min_iters):
     fpm_updates = Counter()
     solver_limits = Counter()
     peaks = {}
+    free_end = []
     previous_scene = None
     physics = captures = replays = 0
     for i, r in enumerate(rows, 1):
@@ -73,6 +74,11 @@ def audit(rows, num_envs, min_iters):
             if key in r:
                 require(finite(r[key]) and r[key] >= 0, f"#{i} invalid {key}")
                 peaks[key] = max(peaks.get(key, 0), r[key])
+        if "gpu_free_end_mib" in r:
+            free = r["gpu_free_end_mib"]
+            require(finite(free) and finite(r.get("gpu_total_mib")) and 0 <= free <= r["gpu_total_mib"],
+                    f"#{i} invalid device memory sample")
+            free_end.append(free)
         losses = ["wm_loss", "fpm_loss", "wm_grad", "reward"]
         if i > 1:
             losses += ["risk_bce", "policy_loss", "critic_loss", "policy_grad"]
@@ -99,7 +105,16 @@ def audit(rows, num_envs, min_iters):
         # Actor counters are cumulative across both phase and scene changes.
         captured = r["graph_captures"] - captures
         replayed = r["graph_replays"] - replays
-        require(captured in (0, 1) and replayed in (0, 1) and captured <= replayed
+        batch, micro = r.get("configured_imagination_batch"), r.get("configured_microbatch")
+        require(type(batch) is int and type(micro) is int and batch > 0 and micro > 0,
+                f"#{i} invalid Actor batch settings")
+        micro = min(batch, micro)
+        require(batch % micro == 0 and batch == rows[0]["configured_imagination_batch"],
+                f"#{i} inconsistent Actor batch settings")
+        if i > 1:
+            require(r.get("imagination_batch") == batch and r.get("imagination_microbatch") == micro,
+                    f"#{i} Actor did not process all requested starts")
+        require(captured in (0, 1) and replayed in (0, batch // micro) and captured <= replayed
                 and replayed == r["actor_replays_this_iter"], f"#{i} Actor counters disagree")
         if i == 1:
             require(replayed == 0 and r["actor_graph"] == "idle" and "policy_loss" not in r,
@@ -118,6 +133,8 @@ def audit(rows, num_envs, min_iters):
         require(fpm_updates[phase], f"No successful FPM updates in {phase}")
     require(captures >= 2, "Expected separate fixed and learned scan captures")
     return dict(iterations=len(rows), num_envs=num_envs, captures=captures, actor_replays=replays,
+                imagination_batch=batch, imagination_microbatch=micro, replays_per_update=batch // micro,
+                min_sampled_gpu_free_end_mib=min(free_end, default=None),
                 warmup=describe(rows[:1]), stable_replay={k: describe(v) for k, v in stable.items()},
                 fpm_updates=dict(fpm_updates), solver_limits=dict(solver_limits), sampled_gpu_peaks=peaks)
 

@@ -20,8 +20,7 @@ DT = 0.020
 def reachable(candidates, p, R):
     """Grid IK at the anticipated landing pose, with per-leg lead removed."""
     xy = candidates.transpose(-3, -2)
-    xyz = torch.cat((xy, torch.zeros_like(xy[..., :1])), dim=-1)
-    _, valid, _ = leg_ik.solve(p.unsqueeze(-2), R.unsqueeze(-3), xyz)
+    valid = leg_ik.ground_reachable(xy, p, R)
     return valid.transpose(-1, -2)
 
 

@@ -36,4 +36,9 @@ class StepTimer:
                 ("peak_allocated", torch.cuda.max_memory_allocated), ("peak_reserved", torch.cuda.max_memory_reserved),
             ):
                 result[f"torch_{key}_mib"] = round(counter(self.device) / (1024**2), 1)
+            # Device-wide snapshot (including desktop, Warp and graph pools).
+            # This is sampled at iteration end and is not a free-memory minimum.
+            free, total = torch.cuda.mem_get_info(self.device)
+            result["gpu_free_end_mib"] = round(free / (1024**2), 1)
+            result["gpu_total_mib"] = round(total / (1024**2), 1)
         return result

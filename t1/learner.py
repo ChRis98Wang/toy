@@ -562,14 +562,22 @@ class Learner:
             try:
                 return self._actor_chunks(batch, starts)
             except torch.cuda.OutOfMemoryError:
-                if self.actor_graph.required or self.device.type != "cuda" or self.imagination_microbatch <= 1:
+                if self.device.type != "cuda" or min(self.imagination_microbatch, len(starts)) <= 1:
+                    raise
+                # The eager priming pass can safely be discarded. Never retry a
+                # failed capture/replay, or turn off a required Lab graph.
+                if self.actor_graph.required and self.actor_graph.status != "warming":
                     raise
             # Outside the exception handler the failed autograd tape can be
             # freed. No optimizer has stepped. Retry all starts, never truncate.
             self.actor_graph.reset()
             self.optimizers["policy"].zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
-            self.imagination_microbatch = min(self.imagination_microbatch, len(starts)) // 2 or 1
+            size = min(self.imagination_microbatch, len(starts)) // 2
+            if self.actor_graph.required:
+                while len(starts) % size:
+                    size -= 1
+            self.imagination_microbatch = size
             warnings.warn(f"Actor OOM, retrying all {len(starts)} starts in chunks of "
                           f"{self.imagination_microbatch}", RuntimeWarning)
 
@@ -580,20 +588,46 @@ class Learner:
             metrics.pop("imagined_alive_steps", None)
             metrics["imagination_microbatch"] = metrics["imagination_batch"]
             return x, target, mask, metrics
-        if self.actor_graph.required:
-            raise RuntimeError("Cannot split a required Actor CUDA graph into eager microbatches")
-        # The requested batch may be split or have a short final group.
-        # Keep sample weighting and one global clip, never reuse static outputs.
-        if self.actor_graph.enabled:
+        graph = self.actor_graph
+        if graph.required and len(starts) % self.imagination_microbatch:
+            raise ValueError("A required Actor graph needs equally sized start groups")
+        if graph.enabled and not graph.required:
             self.actor_graph.reset()
             self.actor_graph.status = "split_eager"
-        chunks = []
-        for ids in starts.split(self.imagination_microbatch):
-            loss, x, target, alive, metrics = self._imagine(batch, ids)
-            (loss * (len(ids) / len(starts))).backward()
-            chunks.append((x, target, alive, metrics))
-        features, targets, masks, reports = zip(*chunks)
-        n = torch.stack([m.sum() for m in masks])
+        outputs, reports, counts = None, [], []
+        grads = {}
+        groups = starts.split(self.imagination_microbatch)
+        for i, ids in enumerate(groups):
+            weight = len(ids) / len(starts)
+            if graph.required:
+                # Every replay overwrites the same gradient and output storage.
+                # Accumulate into independent buffers before queuing the next one.
+                self.optimizers["policy"].zero_grad(set_to_none=True)
+                x, target, alive, metrics = graph.run(
+                    self, batch, ids, first_chunk=i == 0, last_chunk=i == len(groups) - 1,
+                )
+                for p in self.policy.parameters():
+                    if p.grad is not None:
+                        if p not in grads:
+                            grads[p] = p.grad.detach().mul(weight)
+                        else:
+                            grads[p].add_(p.grad.detach(), alpha=weight)
+                metrics = {k: v.detach().clone() for k, v in metrics.items()}
+            else:
+                loss, x, target, alive, metrics = self._imagine(batch, ids)
+                (loss * weight).backward()
+                del loss
+            if outputs is None:
+                outputs = tuple(t.new_empty((t.size(0), len(starts), *t.shape[2:]))
+                                for t in (x, target, alive))
+            for dest, src in zip(outputs, (x, target, alive), strict=True):
+                dest.narrow(1, i * self.imagination_microbatch, len(ids)).copy_(src.detach())
+            reports.append(metrics)
+            counts.append(alive.sum())
+            del x, target, alive, src
+        for p, grad in grads.items():
+            p.grad = grad
+        n = torch.stack(counts)
         sizes = torch.stack([r["imagination_batch"] for r in reports])
         stats = {}
         for k in reports[0]:
@@ -601,7 +635,7 @@ class Learner:
             stats[k] = (torch.stack([r[k] for r in reports]) * weights).sum() / weights.sum()
         stats["imagination_batch"] = sizes.sum().float()
         stats["imagination_microbatch"] = sizes.max().float()
-        return torch.cat(features, 1), torch.cat(targets, 1), torch.cat(masks, 1), stats
+        return *outputs, stats
 
     def _update_policy_and_critic(self, batch):
         task, critic = self.task, self.critic
@@ -622,6 +656,7 @@ class Learner:
                 critic.norm.var[-19:-11].clamp_min_(.05**2)
             values = critic(X1)
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
+            del X1, values
         frozen = (self.wm, critic, self.fpm)
         if "contact_risk" in self.models:
             frozen += (self.models["contact_risk"],)
@@ -690,6 +725,7 @@ class Learner:
                     # The last 8 values are IK target deltas. Only the
                     # preceding FPM centres stay fixed throughout bootstrap.
                     self.policy.extra_norm.var[-16:-8].clamp_min_(.05**2)
+                del measured, obs
             stats.update(self._update_policy_and_critic(batch))
         return dict(zip(stats, torch.stack(tuple(stats.values())).tolist()), **scan,
                     wheel_wm_version=WHEEL_WM_VERSION)

@@ -20,7 +20,7 @@ from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manif
 from t1.gait import GAITS, gait_key, gait_settings
 from t1.gait_cost import TrainingSchedule
 from t1.timing import StepTimer
-from t1.actor_graph import resolve_lab_graph, schedule_inputs, timed_defaults
+from t1.actor_graph import lab_microbatch, resolve_lab_graph, schedule_inputs, timed_defaults
 from t1.physics_wm import MODES, VERSION as PHYSICS_VERSION
 from t1.physics_context import PHYSICS_DIM
 from t1.compile_utils import compile_report
@@ -235,6 +235,8 @@ def train(args, pub, ck, deadline):
                 if lab:
                     agent.actor_graph.enabled = agent.actor_graph.required = args.lab_graph
                     agent.actor_graph.status = "idle" if args.lab_graph else "off"
+                    if args.lab_graph:
+                        agent.imagination_microbatch = lab_microbatch(agent.policy_batch)
                 if initial:
                     init_wm_transferred = init_from(agent, legs, initial)
                     initial = None
@@ -251,6 +253,11 @@ def train(args, pub, ck, deadline):
             current = scene
         # Sample at phase handovers and at regular intervals. Exclude scene creation.
         sample_time = next_it in (1, warmup.wm_only_iters + 1, warmup.fpm_bootstrap + 1) or next_it % 25 == 0
+        # Include capture and first stable replay in the short Lab acceptance run.
+        if args.lab_graph and agent.actor_graph.warmed == 3 and agent.actor_graph.graph is None:
+            sample_time = True
+        if args.lab_graph and next_it in (warmup.wm_only_iters + 5, warmup.fpm_bootstrap + 5):
+            sample_time = True
         agent.timing = StepTimer(device) if sample_time else None
         prefill = phases.begin(agent, next_it, reset=reset)
         policy_elapsed = 0. if warming else max(0., elapsed - warmup_s)
@@ -291,7 +298,11 @@ def train(args, pub, ck, deadline):
                 expected = max(0, len(rows) * env.cfg.decimation - eager_ticks)
                 if physics_replays != expected:
                     raise RuntimeError(f"Expected {expected} physics graph replays, got {physics_replays}")
-            batch, info = stack(rows), stack(infos)
+            n_rows = len(rows)
+            batch = stack(rows)
+            del rows
+            info = stack(infos)
+            del infos
         except Exception:
             # A rollout never updates parameters. Only here (before the
             # optimizer) is the previous shallow state_dict safe to save.
@@ -324,13 +335,17 @@ def train(args, pub, ck, deadline):
             )
         elif not warming:
             metrics.update(success.observe(batch, info, allow_demote=schedule.allow_demote))
+        toy_terminations = info["toy_termination"].sum()
+        max_toy_force = info["peak_toy_force_n"].max()
+        del info
         if agent.timing:
             agent.timing.mark("metrics")
         losses = phases.update(agent, batch, rejected=env.rejected if lab else ())
         if args.lab_graph and not warming:
             actor_replays = agent.actor_graph.replays - actor_before
-            if agent.actor_graph.status != "warming" and actor_replays != 1:
-                raise RuntimeError(f"Expected one Actor graph replay, got {actor_replays}")
+            expected = 0 if agent.actor_graph.status == "warming" else agent.policy_batch // agent.imagination_microbatch
+            if actor_replays != expected:
+                raise RuntimeError(f"Expected {expected} Actor graph replays, got {actor_replays}")
         if agent.timing:
             metrics.update(agent.timing.report())
             metrics.update(compile_report())
@@ -348,9 +363,10 @@ def train(args, pub, ck, deadline):
             metrics.update(curriculum.finish_rollout(
                 run_s - warmup_s, args.block_seconds, allow_demote=schedule.allow_demote,
             ))
+        del batch
         record = dict(
             iteration=iteration,
-            steps=args.num_envs * len(rows),
+            steps=args.num_envs * n_rows,
             stage=name,
             toys=toys,
             seed=seed,
@@ -364,7 +380,7 @@ def train(args, pub, ck, deadline):
             physics_replays_this_iter=physics_replays,
             actor_replays_this_iter=agent.actor_graph.replays - actor_before,
             elapsed_s=round(now - start, 3),
-            steps_per_s=round(args.num_envs * len(rows) / max(now - start, 1e-6), 1),
+            steps_per_s=round(args.num_envs * n_rows / max(now - start, 1e-6), 1),
             num_envs=args.num_envs, rollout=args.rollout, wm_batch=agent.wm_batch,
             configured_imagination_batch=agent.policy_batch,
             configured_microbatch=agent.imagination_microbatch,
@@ -378,8 +394,8 @@ def train(args, pub, ck, deadline):
             gait=gait,
             reward_profile=legs.task.reward_profile,
             toy_limit_n=args.limit_n,
-            toy_terminations=int(info["toy_termination"].sum()),
-            max_toy_force_n=float(info["peak_toy_force_n"].max()),
+            toy_terminations=int(toy_terminations),
+            max_toy_force_n=float(max_toy_force),
             **metrics,
             **losses,
         )

@@ -24,6 +24,8 @@ def smoke():
                    lab_graph_requested=True, lab_contact_reduction="warp", training_phase=phase, fpm_active=i > 6,
                    wm_only_iters=1, fpm_bootstrap=6, init_iteration=None, actor_lr=0 if i == 1 else 3e-5,
                    policy_iteration=i-1, bptt_steps=0 if i == 1 else 32,
+                   configured_imagination_batch=4096, configured_microbatch=4096,
+                   imagination_batch=0 if i == 1 else 4096, imagination_microbatch=4096,
                    stage="continue-16", seed=2000, rollout=40, prefill_steps=0, steps=2048*40,
                    elapsed_s=100 if not replay or i in (5, 10) else 2,
                    wm_loss=.5, fpm_loss=0., wm_updates=1, fpm_updates=int(i>1), wm_grad=1., reward=1., lab_iterations_hits=10,
@@ -83,6 +85,24 @@ def test_does_not_accept_missing_or_bad_metrics(key, bad):
 def test_first_capture_is_not_steady_replay():
     with pytest.raises(ValueError, match="learned_scan"):
         audit(smoke()[:10], 2048, 10)
+
+
+@pytest.mark.parametrize("micro", [2048, 1024])
+def test_split_replay_needs_all_groups(micro):
+    rows = smoke()
+    rows[4].update(gpu_free_end_mib=2200, gpu_total_mib=24000)
+    rows[5].update(gpu_free_end_mib=3100, gpu_total_mib=24000)
+    for r in rows:
+        r["configured_microbatch"] = r["imagination_microbatch"] = micro
+        r["actor_replays_this_iter"] *= 4096 // micro
+        r["graph_replays"] *= 4096 // micro
+    result = audit(rows, 2048, 20)
+    assert result["captures"] == 2 and result["replays_per_update"] == 4096 // micro
+    assert result["min_sampled_gpu_free_end_mib"] == 2200
+    rows[-1]["actor_replays_this_iter"] -= 1
+    rows[-1]["graph_replays"] -= 1
+    with pytest.raises(ValueError, match="counters"):
+        audit(rows, 2048, 20)
 
 
 def test_need_fpm_updates_before_scan_mode_switch():

@@ -24,7 +24,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3
 export WARP_CACHE_PATH="$HOME/.cache/warp-toy-lab31"
 mkdir -p "$WARP_CACHE_PATH"
 export TOY_CUDA_GRAPH=1 TOY_COMPILE=1 TOY_FUSED_WM=1 TOY_NET_PRECISION=fp32
-export WM_BATCH=1024 IMAGINATION_BATCH=4096 IMAGINATION_MICROBATCH=4096
+export WM_BATCH=1024 IMAGINATION_BATCH=4096 IMAGINATION_MICROBATCH=2048
 python - <<'PY'
 from importlib.metadata import version
 from pathlib import Path
@@ -57,7 +57,19 @@ python -m tools.check_lab_run "$check" --num-envs 2048 --min-iters 20
 
 通过标准包括 5 个物理子步均有记录、固定和学习扫描各自捕图并持续回放、模型更新和损失有效、无隔离环境、存档轮次与指标一致。首个场景及每次换场的首个控制周期用来预热物理图。每次切换扫描或场景后用 3 次真实 Actor 更新预热，第 4 次捕获并回放。课程切换会重新分配碰撞与地形数据。短测期间没有触发重置时，`reset_replays_this_iter` 可以为零。
 
-若图失败，保留第一次错误和当时的 `metrics.jsonl`。仅诊断时使用 `--no-lab-graph` 关闭 Lab 物理、重置和 Actor 图，或单独以 `TOY_COMPILE=0` 定位 Inductor。正式配置要求完整微批，显存不够会报错。需要降低负载时将两个想象批量一起改为 2048，换目录重测。不要只改微批。Torch 显存指标不包含全部 Warp 显存。
+### 共享桌面的 4090
+
+以实际空闲显存为准。单卡桌面保留原有显示进程。使用上面的 4096 个想象起点、2048 微批，每次更新复用一张固定形状的 Actor 图，两组各展开 32 步。分组保存 Critic 特征、目标与掩码，按起点数加权累积策略梯度，合并后只裁剪和更新一次。步级指标按有效步数加权。噪声按组抽取，切换微批时相同种子不保证逐元素相同。学习扫描和固定扫描使用各自的图。
+
+| 总起点 | 微批 | 稳定期每轮 Actor 回放 | 建议用途 |
+|---:|---:|---:|---|
+| 4096 | 2048 | 2 | 共享显卡先测这个配置 |
+| 4096 | 1024 | 4 | 显存仍紧张时重测 |
+| 4096 | 4096 | 1 | 独占显卡且实测余量够时对比吞吐 |
+
+旧终端可能保留 4096 微批，须重新执行上面的 export。微批小于总起点时必须整除。Actor 捕获前的三轮预热若出现显存不足，会清理未完成的梯度并用更小的等长微批重做同一组起点。捕获或回放失败会保留错误并退出。若降档导致固定扫描缺少稳定回放样本，按实际微批换目录再测。正式训练手动导出短测通过的微批值。不要用短测权重续训。
+
+短测报告中 `replays_per_update` 应与稳定期日志的 `actor_replays_this_iter` 一致。检查 `sampled_gpu_peaks` 中的 Torch 分配及预留峰值。它们不包含全部 Warp 和桌面开销。`min_sampled_gpu_free_end_mib` 为计时轮末整卡空闲量的最小采样值，轮内还可能更低。比较两个档位时看同一扫描阶段的 `stable_replay` 吞吐。遇到错误请保留第一次报错和当时的 `metrics.jsonl`。仅诊断时使用 `--no-lab-graph` 关闭 Lab 物理、重置和 Actor 图，或单独以 `TOY_COMPILE=0` 定位 Inductor。
 
 ## 3. 从零训练 24 小时
 

@@ -6,6 +6,7 @@ import mujoco
 import torch
 
 from . import robot
+from .compile_utils import compile_cuda
 
 
 @cache
@@ -59,13 +60,19 @@ def solve(p, R, feet_world):
     Reject singular, out-of-range and missing targets per leg. Callers must
     gate on validity before using the bounded result as a command.
     """
-    hips, knees, centers, down, lateral, a, b, bias = _geometry(p.device, p.dtype)
-    lo, hi = limits(p)
+    geometry = _geometry(p.device, p.dtype)
+    hips, _, _, down, *_ = geometry
     # A blocked planner target can be NaN. Mask before matmul so that even
     # masked-out targets cannot contaminate the gradient w.r.t. orientation.
     finite = torch.isfinite(feet_world).all(-1)
     soles = torch.where(finite[..., None], feet_world, 0.)
     xyz = (soles + down - p[..., None, :]) @ R - hips
+    return _solve_local(xyz, finite, geometry, limits(p))
+
+
+def _joint_solution(xyz, finite, geometry, bounds):
+    *_, lateral, a, b, bias = geometry
+    lo, hi = bounds
     x, y, z = xyz.unbind(-1)
 
     # In the sagittal plane prior to roll, the centre is (x, lateral, -depth).
@@ -81,6 +88,14 @@ def solve(p, R, feet_world):
     pitch = torch.atan2(-x, depth) - torch.atan2(b * bent.sin(), a + b * bent.cos())
     raw = torch.stack((roll, pitch, bent - bias), -1)
     q = raw.clamp(lo, hi)
+    valid = (finite & (depth_sq > 1e-8) & (cosine.abs() < 1 - 1e-6)
+             & ((q - raw).abs() <= 1e-6).all(-1))
+    return q, valid
+
+
+def _solve_local(xyz, finite, geometry, bounds):
+    _, knees, centers, *_ = geometry
+    q, valid = _joint_solution(xyz, finite, geometry, bounds)
 
     # Verify the clipped solution using the actual T1 offsets, including
     # the front shank's x bias and the different rear wheel centre offsets.
@@ -88,6 +103,34 @@ def solve(p, R, feet_world):
     fk = robot._rotate_roll(roll, robot._rotate_pitch(pitch, knees)
                             + robot._rotate_pitch(pitch + knee, centers))
     error = (fk - xyz).norm(dim=-1)
-    valid = (finite & (depth_sq > 1e-8) & (cosine.abs() < 1 - 1e-6)
-             & ((q - raw).abs() <= 1e-6).all(-1) & (error <= 1e-4))
-    return q, valid, error
+    return q, valid & (error <= 1e-4), error
+
+
+@compile_cuda
+def _ground_tile(xy, p, R, geometry, bounds):
+    hips, _, _, down, *_ = geometry
+    # Ground soles have z=0. Keep solve's 4x3 matmul for rounding near limits.
+    # Non-finite rows cannot affect another leg and this path has no gradient.
+    rel_xy = xy - p[..., None, None, :2]
+    rel_z = down[:, 2] - p[..., 2, None]
+    rel = torch.cat((rel_xy, rel_z[..., None, :, None].expand_as(rel_xy[..., :1])), -1)
+    xyz = rel @ R.unsqueeze(-3) - hips
+    del rel, rel_xy, rel_z
+    return _solve_local(xyz, torch.isfinite(xy).all(-1), geometry, bounds)[1]
+
+
+# At FP32 this is 4 MiB of input, or roughly 33 MiB of eager IK scratch.
+_MAX_TILE_VALUES = 1 << 20
+
+
+@torch.no_grad()
+def ground_reachable(xy, p, R):
+    """Validity for [..., candidates, legs, 2] without retaining a grid of solutions."""
+    geometry, bounds = _geometry(p.device, p.dtype), limits(p)
+    # The grid is independent along its candidate axis. Tile by shape only, so
+    # the same kernel sequence replays even when the leg validity flags change.
+    if xy.numel() <= _MAX_TILE_VALUES:
+        return _ground_tile(xy, p, R, geometry, bounds)
+    count = (xy.numel() + _MAX_TILE_VALUES - 1) // _MAX_TILE_VALUES
+    return torch.cat([_ground_tile(part, p, R, geometry, bounds)
+                      for part in xy.chunk(count, dim=-3)], dim=-2)

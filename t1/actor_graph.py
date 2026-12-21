@@ -33,6 +33,17 @@ def count(name, default):
     return value
 
 
+def lab_microbatch(batch):
+    """Keep one fixed graph shape. Leave room for the desktop on a shared 4090."""
+    default = batch
+    while default > 2048 and default % 2 == 0:
+        default //= 2
+    size = min(batch, count("IMAGINATION_MICROBATCH", default))
+    if batch % size:
+        raise ValueError("Lab CUDA graph IMAGINATION_MICROBATCH must divide IMAGINATION_BATCH")
+    return size
+
+
 def resolve_lab_graph(backend, cuda, requested):
     """Require both graphs on Lab CUDA unless explicitly running a diagnostic."""
     available = backend == "isaaclab" and cuda
@@ -42,9 +53,7 @@ def resolve_lab_graph(backend, cuda, requested):
         return False
     if os.getenv("TOY_CUDA_GRAPH", "1") != "1":
         raise ValueError("Lab CUDA requires TOY_CUDA_GRAPH=1. Remove the old override.")
-    batch = count("IMAGINATION_BATCH", 4096)
-    if count("IMAGINATION_MICROBATCH", batch) < batch:
-        raise ValueError("Lab CUDA graphs require IMAGINATION_MICROBATCH >= IMAGINATION_BATCH")
+    lab_microbatch(count("IMAGINATION_BATCH", 4096))
     return True
 
 
@@ -155,7 +164,7 @@ class ActorGraph:
         self.key = self.graph = self.batch = self.ids = self.outputs = self.grads = None
         self.warmed = 0
 
-    def run(self, agent, batch, starts):
+    def run(self, agent, batch, starts, *, first_chunk=True, last_chunk=True):
         if not self.enabled:
             if self.required:
                 raise RuntimeError("Required Actor CUDA graph is disabled")
@@ -179,9 +188,11 @@ class ActorGraph:
                     if self.warmed < 3:
                         self.status = "warming"
                         result = _backward(agent, inputs, starts)
-                        self.warmed += 1
+                        # Count real updates, never capture in the middle of one.
+                        self.warmed += int(last_chunk)
                     else:
-                        result = self._replay(agent, inputs, starts)
+                        self.status = "capturing" if self.graph is None else "replay"
+                        result = self._replay(agent, inputs, starts, first_chunk=first_chunk)
             finally:
                 current.wait_stream(self.stream)
             # The critic and optimizer use these tensors on the caller stream.
@@ -192,7 +203,7 @@ class ActorGraph:
                     t.record_stream(current)
             return result
 
-    def _replay(self, agent, inputs, starts):
+    def _replay(self, agent, inputs, starts, *, first_chunk=True):
         params = tuple(agent.policy.parameters())
         if self.graph is None:
             try:
@@ -220,7 +231,9 @@ class ActorGraph:
                 # Outside the exception handler so the failed tape can die.
                 return _backward(agent, inputs, starts)
         else:
-            _copy(self.batch, inputs)
+            # The rollout is immutable until every start group has run.
+            if first_chunk:
+                _copy(self.batch, inputs)
             self.ids.copy_(starts)
         self.graph.replay()
         self.status = "replay"
