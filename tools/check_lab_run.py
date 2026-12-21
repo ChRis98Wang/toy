@@ -170,6 +170,21 @@ def audit(rows, num_envs, min_iters, *, require_rebuild=False, lab_task=None):
                     f"{phase} has no active DR encoder during steady replay")
         dr = dict(encoder_grad_max=max(r["wm_dr_encoder_grad"] for r in rows),
                   latent_std_max=max(r["wm_dr_latent_std"] for r in rows))
+        # Older pre-diagnostic logs remain readable. This is a wiring check,
+        # not a requirement that an untrained WM already benefit from DR.
+        probes = [r for r in rows if "wm_probe_n" in r]
+        if probes:
+            keys = ("wm_probe_dyn1", "wm_probe_swapped_code_dyn1", "wm_probe_swapped_dr_dyn1")
+            for r in probes:
+                require(not r.get("wm_probe_nonfinite") and type(r["wm_probe_n"]) is int
+                        and 2 <= r["wm_probe_n"] <= num_envs
+                        and all(finite(r.get(k)) and r[k] >= 0 for k in keys),
+                        f"#{r['iteration']} invalid paired DR probe")
+            n = sum(r["wm_probe_n"] for r in probes)
+            dr["paired"] = {"samples": n, **{
+                k.removeprefix("wm_probe_"): sum(r[k] * r["wm_probe_n"] for r in probes) / n
+                for k in keys
+            }}
         for group in ("full", "weak"):
             n = sum(r[f"wm_{group}_starts"] for r in rows)
             dr[group] = dict(starts=n, dyn1=sum(r[f"wm_{group}_dyn1_sum"] for r in rows) / n if n else None)

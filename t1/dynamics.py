@@ -238,6 +238,8 @@ class DeployDynamics(EpisodeDynamics):
         self._wheel_dofs = torch.tensor(self.wheel_dofs, device=self.device)
         self._wheel_axes = torch.tensor(robot.WHEEL_INDICES, device=self.device)
         self._wheel_links = torch.tensor(self.wheel_links, device=self.device)
+        self._hub_offset = None
+        self.hub_guard = torch.zeros(sim.num_envs, dtype=torch.bool, device=self.device)
         self._wheel_mass = self._wheel_links - 1
         self._wheel_default = sim.get_default_field("body_inertia")[self._wheel_links, 0]
         self.intensity = torch.ones_like(self.restitution)
@@ -361,6 +363,25 @@ class DeployDynamics(EpisodeDynamics):
         # Only advance this lane's schedule once its 50 ms pulse has ended.
         self.start.add_(self.period * (self.tick == self.start + math.ceil(self.pulse_ticks)))
 
+    def _rear_hubs_close(self, origins, axle):
+        if self._hub_offset is None:
+            m = self.sim.mj_model
+            # Inboard shank cylinders are coaxial with the wheel joints. Use
+            # the solver's own offsets and sizes, including the left/right signs.
+            prefix = "robot/" if m.body(1).name.startswith("robot/") else ""
+            hubs = [m.geom(prefix + leg + "_knee_1").id for leg in ("RL", "RR")]
+            self._hub_offset = self.pulse.new_tensor(m.geom_pos[hubs, 1] - m.body_pos[self.wheel_links, 1])
+            self._hub_radius, self._hub_half = self.pulse.new_tensor(m.geom_size[hubs, :2]).unbind(-1)
+        # A floor-safe joint draw can still put the rear hubs inside each
+        # other. Require a separating plane along their centre line, with
+        # 1 mm clearance. Only reset candidates are filtered, never actions.
+        hub = origins + self._hub_offset[:, None] * axle
+        delta = hub[:, 0] - hub[:, 1]
+        normal = torch.nn.functional.normalize(delta, dim=-1)
+        cosine = (normal[:, None] * axle).sum(-1).abs().clamp_max(1)
+        extent = self._hub_half * cosine + self._hub_radius * (1 - cosine.square()).sqrt()
+        return delta.norm(dim=-1) < extent.sum(-1) + .001
+
     def initialise(self, ids):
         """Called after nominal spawn selection. Avoid burying a tilted rim at reset."""
         from . import robot
@@ -375,10 +396,13 @@ class DeployDynamics(EpisodeDynamics):
         lo, hi = limits(pose)
         pose[:, leg] = (home + self.init_leg[ids]).clamp(lo.flatten(), hi.flatten())
         pos, rot, q = pose[:, :3], quat_to_mat(pose[:, 3:7]), pose[:, 7:]
-        feet, _, _, axes = robot.kinematics(pos, rot, q)
+        feet, _, origins, axes = robot.kinematics(pos, rot, q)
+        axle = axes[:, self._wheel_axes]
+        unsafe = self._rear_hubs_close(origins[:, self._wheel_axes], axle)
+        self.hub_guard[ids] = unsafe
         z = feet[..., 2].clone()
         # Support of a finite cylinder along world -Z, including both rim edges.
-        az = axes[:, self._wheel_axes, 2].abs().clamp_max(1)
+        az = axle[..., 2].abs().clamp_max(1)
         z[:, 2:] += robot.RADII[2] * (1 - (1 - az.square()).sqrt()) - 0.015 * az
         lift = (0.001 - z.amin(-1)).clamp_min(0)
         pose[:, 2] += lift
@@ -388,8 +412,9 @@ class DeployDynamics(EpisodeDynamics):
             _, probes, radii = robot.toy_probes(pos, rot, q, whole_body=True)
             distance = torch.cdist(probes, self.toy_xyz, compute_mode="donot_use_mm_for_euclid_dist")
             near = (distance <= radii[:, None] + self.toy_radius + 0.005).any(dim=(1, 2))
-            pose = torch.where(near[:, None], data.qpos[ids], pose)
-            lift = torch.where(near, 0., lift)
+            unsafe = unsafe | near
+        pose = torch.where(unsafe[:, None], data.qpos[ids], pose)
+        lift = torch.where(unsafe, 0., lift)
         data.qpos[ids] = pose
         data.qvel[ids[:, None], self._wheel_dofs] = self.init_wheel[ids]
         self.init_leg[ids] = pose[:, leg] - home
@@ -427,7 +452,7 @@ class DeployDynamics(EpisodeDynamics):
             "pulse_period_s": PULSE_PERIOD_S,
             "initial_leg_offset_rad": (-INITIAL_LEG_RAD, INITIAL_LEG_RAD),
             "initial_wheel_speed_rad_s": (-INITIAL_WHEEL_RAD_S, INITIAL_WHEEL_RAD_S),
-            "initial_pose_guard": "joint limits, floor lift, nominal pose near toys",
+            "initial_pose_guard": "joint limits, floor lift, nominal pose near toys or overlapping rear hubs",
         })
         m = self.sim.model
         samples = {
@@ -443,6 +468,7 @@ class DeployDynamics(EpisodeDynamics):
             "initial_leg_offset_rad": self.init_leg,
             "initial_wheel_speed_rad_s": self.init_wheel,
             "initial_base_lift_m": self.init_lift,
+            "initial_rear_hub_guard": self.hub_guard,
             "pulse_period_ticks": self.period,
         }
         data["readback_first_lanes"].update({

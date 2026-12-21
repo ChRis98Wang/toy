@@ -30,9 +30,25 @@ _RUNNERS = {
 }
 
 
+# 21ff739 -> rear hub reset guard and passive Cat diagnostics. The learner,
+# domain vector, optimizer layouts and action contract are unchanged.
+_HUB_PARENT = "21ff739725e33038ae4e4b3ed364b51370f50de3"
+_HUB_PATCH = "3d9a4d28b5500f3fd6832f8cb1dc4f74a3ef0e6b9329dd125a56efa70146b0a8"
+_HUB_RUNNERS = {
+    "40c7916d5f19f9b9b304d56c4ed7974ed6037d9c4612b41a0acf3f7aa943a468":
+        "c88cd381f1b5984365a33dd8cbbdf47e04a822a498b0d26b05fde189ffdc29b0",
+    "258cadd35f2d9664ea650208cbb22b556f6b4b4527629f852b04c744f925eb25":
+        "cb572bed0b7903903e7866a80670fd82ce4c0a523def064643e8588dad50c681",
+}
+
+
 def graph_resume(ck, runner):
     """Match the previous source using the local private XML and pinned Git blobs."""
-    if _RUNNERS.get(ck.get("runner")) != runner:
+    if _HUB_RUNNERS.get(ck.get("runner")) == runner:
+        parent, patch, changed = _HUB_PARENT, _HUB_PATCH, ("t1/dynamics.py",)
+    elif _RUNNERS.get(ck.get("runner")) == runner:
+        parent, patch, changed = _PARENT, _PATCH, _CHANGED
+    else:
         return False
     root = Path(__file__).resolve().parents[1]
     current = hashlib.sha256()
@@ -42,13 +58,13 @@ def graph_resume(ck, runner):
         key = name.encode() + b"\0"
         data = path.read_bytes()
         current.update(key + data)
-        if name in _CHANGED:
+        if name in changed:
             try:
                 data = subprocess.check_output(
-                    ["git", "--no-replace-objects", "cat-file", "blob", _PARENT + ":" + name],
+                    ["git", "--no-replace-objects", "cat-file", "blob", parent + ":" + name],
                     cwd=root, stderr=subprocess.DEVNULL, timeout=10,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
-                raise ValueError(f"Fetch parent {_PARENT} locally to resume its checkpoint") from exc
+                raise ValueError(f"Fetch parent {parent} locally to resume its checkpoint") from exc
         previous.update(key + data)
-    return current.hexdigest() == _PATCH and previous.hexdigest() == ck.get("source")
+    return current.hexdigest() == patch and previous.hexdigest() == ck.get("source")

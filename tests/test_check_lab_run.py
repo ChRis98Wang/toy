@@ -155,6 +155,13 @@ def test_c_smoke_checks_physics_encoder_in_both_policy_phases():
     result = audit(rows, 2048, 20, lab_task=task)
     assert result["wm_dr"]["full"] == dict(starts=1200., dyn1=.1)
     assert result["wm_dr"]["weak"] == dict(starts=400., dyn1=.05)
+    for r, n, value in ((rows[1], 2, 4.), (rows[7], 6, 2.)):
+        r.update(wm_probe_n=n, wm_probe_dyn1=value, wm_probe_swapped_code_dyn1=1.,
+                 wm_probe_swapped_dr_dyn1=3.)
+    assert audit(rows, 2048, 20)["wm_dr"]["paired"] == dict(
+        samples=8, dyn1=2.5, swapped_code_dyn1=1., swapped_dr_dyn1=3.)
+    with pytest.raises(ValueError, match="paired DR probe"):
+        audit([rows[0], dict(rows[1], wm_probe_nonfinite=True), *rows[2:]], 2048, 20)
     with pytest.raises(ValueError, match="wm_input_dim"):
         audit([dict(rows[0], wm_input_dim=312), *rows[1:]], 2048, 20)
     for r in rows[6:]:

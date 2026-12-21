@@ -25,7 +25,7 @@ from t1.physics_wm import MODES, VERSION as PHYSICS_VERSION
 from t1.physics_context import PHYSICS_DIM
 from t1.compile_utils import compile_report
 from t1.warmup import TrainingPhases, Warmup
-from tools import waypoint_trial
+from tools import cat_diagnostics, waypoint_trial
 from tools.graph_resume import graph_resume, lab_scene_resume
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
 from tools.timed_train import Publisher
@@ -96,6 +96,7 @@ def digest(continuing=False):
     for file in [Path(__file__), *sorted((root / "qyro_t1").glob("*.py"))]:
         h.update(file.name.encode() + b"\0" + file.read_bytes())
     h.update(Path(waypoint_trial.__file__).read_bytes())
+    h.update(Path(cat_diagnostics.__file__).read_bytes())
     if not continuing:
         h.update((root / "tools/strict_course.py").read_bytes())
     return h.hexdigest()
@@ -205,6 +206,7 @@ def train(args, pub, ck, deadline):
     publish_at = begin
     env = agent = current = last_completed = None
     lab = args.backend == "isaaclab"
+    cat_checks = args.lab_task == waypoint_trial.LAB_C_TASK
     while time.monotonic() < deadline:
         start = time.monotonic()
         elapsed = base + start - begin
@@ -356,6 +358,8 @@ def train(args, pub, ck, deadline):
                     stage=name, limit_n=args.limit_n, gait=gait,
                 )
                 curriculum.observe(episodes)
+                if cat_checks:
+                    metrics.update(cat_diagnostics.arrival_counts(episodes))
             metrics.update(
                 **summary, continue_on_contact=True,
                 exploration_rho=0.,
@@ -370,9 +374,15 @@ def train(args, pub, ck, deadline):
         toy_terminations = info["toy_termination"].sum()
         max_toy_force = info["peak_toy_force_n"].max()
         del info
+        # Outside capture and before fitting this rollout. Do not sample
+        # a quarantined scene or a cold, unnormalised model.
+        if cat_checks and next_it > 1 and not env.rejected and (policy_it == 1 or next_it % 25 == 0):
+            metrics.update(cat_diagnostics.dr_probe(agent, batch, next_it))
         if agent.timing:
             agent.timing.mark("metrics")
         losses = phases.update(agent, batch, rejected=env.rejected if lab else ())
+        if cat_checks and not warming:
+            metrics.update(cat_diagnostics.risk_readout(losses))
         if args.lab_graph and not warming:
             actor_replays = agent.actor_graph.replays - actor_before
             expected = 0 if agent.actor_graph.status == "warming" else agent.policy_batch // agent.imagination_microbatch
