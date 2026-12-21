@@ -17,10 +17,10 @@ git log -1 --oneline
 nvidia-smi --query-gpu=index,uuid,name,driver_version,memory.used --format=csv
 ```
 
-用一张已确认空闲、分配给本实验的卡。以下以物理 GPU 3 为例，进程内映射成 cuda:0。若调度器已隔离 GPU，保留调度器的绑定。依赖版本见 [requirements-lab31.txt](requirements-lab31.txt)。现有环境先检查，缺包时另建 Python 3.12 环境，用 `uv pip install --torch-backend cu130 -r requirements-lab31.txt`。驱动、Warp JIT、显存和图回放都以上机测试为准。
+用一张已确认空闲、分配给本实验的卡。以下以单卡桌面的 GPU 0 为例，进程内映射成 cuda:0。若调度器已隔离 GPU，保留调度器的绑定。依赖版本见 [requirements-lab31.txt](requirements-lab31.txt)。现有环境先检查，缺包时另建 Python 3.12 环境，用 `uv pip install --torch-backend cu130 -r requirements-lab31.txt`。驱动、Warp JIT、显存和图回放都以上机测试为准。
 
 ```bash
-export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
 export WARP_CACHE_PATH="$HOME/.cache/warp-toy-lab31"
 mkdir -p "$WARP_CACHE_PATH"
 export TOY_CUDA_GRAPH=1 TOY_COMPILE=1 TOY_FUSED_WM=1 TOY_NET_PRECISION=fp32
@@ -44,15 +44,16 @@ python -m pytest -q -rs tests/test_lab_physics.py tests/test_lab_faults.py tests
 
 ## 2. 先过一次正式规模的短测
 
-跑 20 轮，覆盖第 10 轮以后的求解、自动重置、固定扫描和 FPM 扫描。仅短测把阶段切换提前。不要拿短测存档续正式训练。验收器读取自己生成的本地权重、逐轮日志和进度文件，分别给出两个扫描阶段稳定回放时的吞吐和 P50/P95 耗时。第一次编译与捕获单独看，不能拿它估算全天速度。
+跑 20 轮，覆盖第 10 轮以后的求解、自动重置、固定扫描和 FPM 扫描。仅短测把阶段切换提前。`--lab-rebuild-check` 在第 7 轮开始前主动销毁已运行过 Actor 图的场景，再用同一布局重建，验证两套图都能重新工作。此项仅限新建短测，正式课程按原计划换场。不要拿短测存档续正式训练。验收器读取自己生成的本地权重、逐轮日志和进度文件，分别给出两个扫描阶段稳定回放时的吞吐和 P50/P95 耗时。第一次编译与捕获单独看，不能拿它估算全天速度。
 
 ```bash
-check="runs/lab-check-$(date +%s)"
+envs=2048
+check="runs/lab-check-$envs-$(date +%s)"
 python -m tools.strict_timed --lab-task cat-waypoint-risk --device cuda:0 --lab-graph \
   --physics-wm timed --risk-feedback on --event-weight 2.5 \
-  --num-envs 2048 --rollout 40 --seconds 3600 --max-iters 20 \
+  --num-envs "$envs" --rollout 40 --seconds 3600 --max-iters 20 --lab-rebuild-check \
   --wm-only-iters 1 --fpm-bootstrap 6 --out "$check" &&
-python -m tools.check_lab_run "$check" --num-envs 2048 --min-iters 20
+python -m tools.check_lab_run "$check" --num-envs "$envs" --min-iters 20 --require-rebuild
 ```
 
 通过标准包括 5 个物理子步均有记录、固定和学习扫描各自捕图并持续回放、模型更新和损失有效、无隔离环境、存档轮次与指标一致。首个场景及每次换场的首个控制周期用来预热物理图。每次切换扫描或场景后用 3 次真实 Actor 更新预热，第 4 次捕获并回放。课程切换会重新分配碰撞与地形数据。短测期间没有触发重置时，`reset_replays_this_iter` 可以为零。
@@ -97,6 +98,27 @@ python -m tools.strict_timed --lab-task cat-waypoint-risk --device cuda:0 --lab-
 timed 按 0、8、12、16、20 ms 切换上条和本条关节目标。按子步起点的匀速近似计算 `q(t) = q0 + t·qd0`，使用含电机强度的增益计算 `clip(Kp·(q_cmd - q(t) + offset) - Kd·qd0)`。一个控制周期仍由 WM 预测一次状态转移。接触造成的子步加速度由模型学习。20 ms 延迟时，本条指令对当期驱动力矩的导数为零，下一周期经历史目标传回。冻结 WM 参数时保留对状态和动作的反传。
 
 ## 4. 故障与恢复
+
+### 换场时 Warp 无法分配显存
+
+课程结算后即使维持当前难度也会换种子。新布局前先保存最近完整更新与下一布局，停止使用旧的物理图、重置图和 Actor 图，释放旧的监督回放和梯度，清理 Torch 与 Warp 未用显存。正常训练步不执行这套清理。日志中的 `lab_free_before_release_mib` 和 `lab_free_after_release_mib` 分别记录拆场前及创建下一场前的整卡空闲量。训练目录短测报告的 `scene_rebuild` 提供同样信息。
+
+在 2048 环境、每环境 64 个接触、32 次 CCD 迭代的配置下，`epa_pr` 单块需要 249 MiB。它随环境数线性变化。若此处仍然内存不足，优先把上方短测的 `envs` 换成 1536 或 1024。保留碰撞缓冲上限、迭代数、32 步反传与 4096 个想象起点。环境数减半后每轮新采样量也减半，需比较稳定回放的每秒采样量和同等时间内的策略效果。
+
+### 从 3bfdeaa 的正式存档续训
+
+补丁对上一版 Lab 训练器做了精确兼容匹配。保留原模型、XML、训练预算和课程设置。可调整并行环境数量。环境、回放数据与图重新构建，五个网络及优化器、课程和预热进度从存档读取。将 `old` 换为原正式任务目录，确认当前虚拟环境和 GPU 绑定正确。下面沿用 24 小时总预算，训练器扣除已完成时间。
+
+```bash
+old="runs/原正式任务目录"
+export TOY_CUDA_GRAPH=1 TOY_COMPILE=1 TOY_FUSED_WM=1 TOY_NET_PRECISION=fp32
+export WM_BATCH=1024 IMAGINATION_BATCH=4096 IMAGINATION_MICROBATCH=2048
+python -m tools.strict_timed --lab-task cat-waypoint-risk --device cuda:0 --lab-graph \
+  --resume "$old/latest.pt" --physics-wm timed --num-envs 1024 --rollout 40 \
+  --seconds 86400 --budget 86400 --snapshot-at 10000 --out "runs/lab-resume-$(date +%s)"
+```
+
+### 求解器异常
 
 参考 [Forget-Me-Not 的 EPA 修复](https://github.com/ChRis98Wang/forget-me-not/commit/051db6f635a031e522620520ba9bc1d10fc5f15c)。针对固定的 MJWarp 4.1 版本，在求解和捕获期间临时把 EPA horizon 从 24 扩到至少 64，随后恢复模块常量。保留已有的接触和约束容量。物理图同时捕获接触解码、轮端分区、13 个部位的力和每个玩具的峰力归约。图回放保持五次指令与推力写入，使用 Lab 3.1 的 `after_replay` 每个控制周期统一计时。局部重置图复用掩码地址，随机抽样在图外。每个控制步仍有一次完成标志读回，监督更新和优化器在图外。
 

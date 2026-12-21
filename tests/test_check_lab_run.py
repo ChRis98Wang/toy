@@ -87,6 +87,27 @@ def test_first_capture_is_not_steady_replay():
         audit(smoke()[:10], 2048, 10)
 
 
+def test_rebuild_after_an_active_actor_recreates_the_physics_graph():
+    rows = smoke()
+    with pytest.raises(ValueError, match="Missing Lab scene rebuild"):
+        audit(rows, 2048, 20, require_rebuild=True)
+    r = rows[6]
+    r.update(lab_rebuild_check=True, lab_scene_reset=True, lab_free_before_release_mib=300.,
+             lab_free_after_release_mib=13120.)
+    with pytest.raises(ValueError, match="physics replay mismatch"):
+        audit(rows, 2048, 20, require_rebuild=True)
+    r["physics_replays_this_iter"] -= 5
+    calls = 0
+    for row in rows[6:]:
+        calls += row["physics_replays_this_iter"]
+        row["physics_graph_replays"] = calls
+    report = audit(rows, 2048, 20, require_rebuild=True)
+    assert report["scene_rebuild"] == dict(iteration=7, free_before_mib=300., free_after_mib=13120.)
+    del r["lab_free_after_release_mib"]
+    with pytest.raises(ValueError, match="rebuild memory"):
+        audit(rows, 2048, 20)
+
+
 @pytest.mark.parametrize("micro", [2048, 1024])
 def test_split_replay_needs_all_groups(micro):
     rows = smoke()

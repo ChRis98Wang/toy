@@ -56,6 +56,14 @@ class ToyPhysics(PhysicsManager):
     def get_default_field(self, name):
         return self.defaults[name]
 
+    def close(self):
+        try:
+            super().close()
+        finally:
+            # Lab's base close clears callbacks and the simulation reference.
+            # The contact decoder and solver graph are owned by this subclass.
+            self.graph = self.post_step = None
+
     def get_scene_data_backend(self):
         # No USD scene or visualizer consumers in this headless collector.
         return None

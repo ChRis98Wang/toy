@@ -1,8 +1,16 @@
-"""One-time compatibility with the preceding CUDA graph patch."""
+"""Narrow checkpoint compatibility for verified graph and scene changes."""
 
 import hashlib
 from pathlib import Path
 import subprocess
+
+
+def lab_scene_resume(ck, runner):
+    """3bfdeaa -> scene cleanup only. The caller also requires the exact T1/XML hash."""
+    return (ck.get("backend") == "isaaclab" and ck.get("lab_task") == "cat-waypoint-risk"
+            and ck.get("continue_on_contact") is True
+            and ck.get("runner") == "5ba2daee8e958f1be195324876abda573cc755945941b3bfe60debc72c04d690"
+            and runner == "442f6220ae8e2686268d2457465803f28d1be423c7a61b31829fa2d56015203f")
 
 
 _PARENT = "7270e61550ce80679bba3a83ee05b935ed220407"

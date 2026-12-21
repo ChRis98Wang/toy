@@ -65,6 +65,16 @@ def test_lab_resume_guards():
         cli.validate_resume(ck, args, "world_ik_v1")
 
 
+def test_rebuild_is_opt_in_and_smoke_only(monkeypatch, tmp_path):
+    flags = ("--lab-task", cli.LAB_TASK, "--lab-rebuild-check", "--wm-only-iters", "1",
+             "--fpm-bootstrap", "6", "--max-iters", "20")
+    assert arguments(monkeypatch, tmp_path / "smoke", *flags).lab_rebuild_check
+    with pytest.raises(SystemExit):
+        arguments(monkeypatch, tmp_path, *flags, "--resume", "latest.pt")
+    with pytest.raises(SystemExit):
+        arguments(monkeypatch, tmp_path, *flags[:-2])
+
+
 def test_mjlab_actor_transfer_must_retrain_new_wm():
     ck = {"learner": {}}  # First-generation WM has no physics_mode key.
     quick = cli.Warmup(wm_only_iters=1)

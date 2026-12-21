@@ -1,5 +1,6 @@
 """Isaac Lab 3.1 headless collector. TGI owns the learning loop."""
 
+import gc
 import json
 from types import SimpleNamespace
 import torch
@@ -16,6 +17,56 @@ from t1.sim import DT, SUBSTEPS
 from .leg_control import LegControl
 from .lab_contacts import FastContacts
 from .lab_physics import context
+
+
+def _release_cuda_pools(device):
+    """Drain deferred graph frees once per layout, outside both captures."""
+    dev = wp.get_device(str(device))
+    # Warp's async allocator and its captured allocations have separate
+    # caches. Temporarily return unused async pages at the sync below.
+    threshold = wp.get_mempool_release_threshold(dev) if dev.is_mempool_supported else 0
+    if threshold:
+        wp.set_mempool_release_threshold(dev, 0)
+    try:
+        wp.synchronize_device(dev)
+        torch.cuda.empty_cache()
+        # Graph destruction callbacks are asynchronous. A second Warp sync
+        # drains deferred actions, which a Torch stream sync alone won't do.
+        wp.synchronize_device(dev)
+        # Warp 1.20.1 exposes cudaDeviceGraphMemTrim through its native core.
+        from warp._src import context as warp_context
+        trim = getattr(warp_context.runtime.core, "wp_cuda_device_graph_mem_trim", None)
+        if trim is not None:
+            trim(dev.ordinal)
+    finally:
+        if threshold:
+            wp.set_mempool_release_threshold(dev, threshold)
+
+
+def release_scene(env, agent, phases):
+    """Drop scene ownership before allocating the next MJWarp solver workspace."""
+    device = agent.device
+    cuda = device.type == "cuda"
+    if cuda:
+        free_before = torch.cuda.mem_get_info(device)[0]
+    env.close()
+    # Single-batch replay may leave .grad pointing into the graph's private pool.
+    # All optimizers have stepped and zero their own gradients on the next update.
+    for optimizer in agent.optimizers.values():
+        optimizer.zero_grad(set_to_none=True)
+    agent.actor_graph.reset()
+    agent.task = None
+    # TrainingPhases.begin(reset=True) would otherwise discard this *after*
+    # constructing the next scene. Never join rollouts across layouts.
+    phases.replay = None
+    gc.collect()
+    if not cuda:
+        return {}
+    with torch.cuda.device(device):
+        _release_cuda_pools(device)
+        free_after = torch.cuda.mem_get_info(device)[0]
+    return dict(lab_free_before_release_mib=round(free_before / 2**20, 1),
+                lab_free_after_release_mib=round(free_after / 2**20, 1))
 
 
 class LaneReset:
@@ -241,7 +292,15 @@ class LabEnv:
             self.reset(done, ids=indices.to(self.device, non_blocking=True))
 
     def close(self):
-        # Warp owns the buffers referenced by the scene-specific physics graph.
+        if self.ctx is None:
+            return
+        # Warp owns the buffers referenced by both scene-specific graphs.
+        # Finish all readers before breaking the graph and callback references.
         if torch.device(self.device).type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
-        SimulationContext.clear_instance()
+            wp.synchronize_device(self.device)
+        reset = getattr(self, "reset_lanes", None)
+        if reset is not None:
+            reset.graph = None
+        if SimulationContext.instance() is self.ctx:
+            SimulationContext.clear_instance()
+        self.reset_lanes = self.action_manager = self.legs = self.sim = self.ctx = None

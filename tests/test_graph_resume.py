@@ -8,6 +8,18 @@ import pytest
 from tools import graph_resume as migration
 
 
+def test_lab_scene_migration_matches_only_the_verified_runner_pair():
+    from tools.strict_timed import digest
+
+    ck = dict(backend="isaaclab", lab_task="cat-waypoint-risk", continue_on_contact=True,
+              runner="5ba2daee8e958f1be195324876abda573cc755945941b3bfe60debc72c04d690")
+    current = digest(True)
+    assert migration.lab_scene_resume(ck, current)
+    for k, v in dict(backend="mjlab", lab_task=None, continue_on_contact=False, runner="different").items():
+        assert not migration.lab_scene_resume({**ck, k: v}, current)
+    assert not migration.lab_scene_resume(ck, "different")
+
+
 def test_resume_only_previous_graph_patch(tmp_path, monkeypatch):
     (tmp_path / "assets").mkdir()
     (tmp_path / "t1").mkdir()

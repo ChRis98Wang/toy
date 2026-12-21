@@ -42,7 +42,7 @@ def describe(rows):
     }
 
 
-def audit(rows, num_envs, min_iters):
+def audit(rows, num_envs, min_iters, *, require_rebuild=False):
     require(len(rows) >= min_iters > 0, f"Need {min_iters} complete iterations, got {len(rows)}")
     require(num_envs > 0, "Expected a positive environment count")
     settings = dict(backend="isaaclab", lab_task="cat-waypoint-risk", gait="cat-smooth",
@@ -56,6 +56,7 @@ def audit(rows, num_envs, min_iters):
     solver_limits = Counter()
     peaks = {}
     free_end = []
+    rebuild = None
     previous_scene = None
     physics = captures = replays = 0
     for i, r in enumerate(rows, 1):
@@ -93,9 +94,21 @@ def audit(rows, num_envs, min_iters):
         require(finite(r.get("actor_lr")) and (r["actor_lr"] == 0 if i == 1 else r["actor_lr"] > 0),
                 f"#{i} wrong Actor LR")
         require(r["steps"] == num_envs * (r["rollout"] + r["prefill_steps"]), f"#{i} step count")
-        # The simulator graph is scene-local. Warm-up -> fixed scan rebuilds it.
+        # The simulator graph is scene-local. The optional smoke check also
+        # tears down a scene with an active Actor graph before learned scans.
         scene = (r["stage"], r["seed"], i == 1)
-        fresh = scene != previous_scene
+        check = r.get("lab_rebuild_check", False)
+        if check:
+            require(i == 7 and stable["fixed_scan"] and rows[i-2]["actor_graph"] == "replay",
+                    f"#{i} expected a rebuild after stable fixed-scan replay")
+            before, after = r.get("lab_free_before_release_mib"), r.get("lab_free_after_release_mib")
+            require(finite(before) and before >= 0 and finite(after) and after >= 0,
+                    f"#{i} missing rebuild memory samples")
+            require(r.get("lab_scene_reset") is True and r["actor_graph"] == "warming",
+                    f"#{i} missing rebuild or Actor warm-up")
+            rebuild = dict(iteration=i, free_before_mib=before, free_after_mib=after)
+        fresh = scene != previous_scene or check
+        require(r.get("lab_scene_reset", fresh) == fresh, f"#{i} unexpected scene reset")
         previous_scene = scene
         ticks = 5 * (r["steps"] // num_envs - int(fresh))
         physics = ticks if fresh else physics + ticks
@@ -132,17 +145,19 @@ def audit(rows, num_envs, min_iters):
         require(samples, f"No stable double graph replay in {phase}")
         require(fpm_updates[phase], f"No successful FPM updates in {phase}")
     require(captures >= 2, "Expected separate fixed and learned scan captures")
+    require(not require_rebuild or rebuild is not None, "Missing Lab scene rebuild check")
     return dict(iterations=len(rows), num_envs=num_envs, captures=captures, actor_replays=replays,
+                scene_rebuild=rebuild,
                 imagination_batch=batch, imagination_microbatch=micro, replays_per_update=batch // micro,
                 min_sampled_gpu_free_end_mib=min(free_end, default=None),
                 warmup=describe(rows[:1]), stable_replay={k: describe(v) for k, v in stable.items()},
                 fpm_updates=dict(fpm_updates), solver_limits=dict(solver_limits), sampled_gpu_peaks=peaks)
 
 
-def check_run(folder, num_envs=2048, min_iters=20):
+def check_run(folder, num_envs=2048, min_iters=20, *, require_rebuild=False):
     with (folder / "metrics.jsonl").open() as f:
         rows = [json.loads(line) for line in f]
-    report = audit(rows, num_envs, min_iters)
+    report = audit(rows, num_envs, min_iters, require_rebuild=require_rebuild)
     last = rows[-1]
     progress = json.loads((folder / "progress.json").read_text())
     require(progress.get("status") == "finished" and progress.get("start") == 0
@@ -169,9 +184,10 @@ def main():
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--num-envs", type=int, default=2048)
     parser.add_argument("--min-iters", type=int, default=20)
+    parser.add_argument("--require-rebuild", action="store_true")
     args = parser.parse_args()
     try:
-        report = check_run(args.run_dir, args.num_envs, args.min_iters)
+        report = check_run(args.run_dir, args.num_envs, args.min_iters, require_rebuild=args.require_rebuild)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as error:
         parser.exit(1, f"FAIL {error}\n")
     print(json.dumps({"status": "PASS", **report}, indent=2, allow_nan=False))

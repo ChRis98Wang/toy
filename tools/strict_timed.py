@@ -26,7 +26,7 @@ from t1.physics_context import PHYSICS_DIM
 from t1.compile_utils import compile_report
 from t1.warmup import TrainingPhases, Warmup
 from tools import waypoint_trial
-from tools.graph_resume import graph_resume
+from tools.graph_resume import graph_resume, lab_scene_resume
 from tools.strict_course import CONTACT_MIGRATION, StrictCourse
 from tools.timed_train import Publisher
 
@@ -152,7 +152,7 @@ def train(args, pub, ck, deadline):
     base = ck["record"]["run_s"] if ck and not args.extend_from else 0
     iteration = ck["iteration"] if ck else 0
     same_code = ck and ck.get("source") == source and (
-        ck.get("runner") == runner or (
+        ck.get("runner") == runner or lab_scene_resume(ck, runner) or (
             args.continue_on_contact and (ck.get("runner"), runner) == CONTACT_MIGRATION
         )
     )
@@ -202,13 +202,24 @@ def train(args, pub, ck, deadline):
         # A fresh environment prevents partially completed mixed-start episodes
         # and their auto-reset state from entering the first scored layout.
         scene = (stage, warming)
-        reset = scene != current
+        # The optional fresh smoke run rebuilds the same layout *after* a
+        # captured Actor has run. A normal warm-up handover can't test this.
+        rebuild_check = args.lab_rebuild_check and next_it == 7
+        reset = scene != current or rebuild_check
+        scene_stats = {}
         if reset:
             if env is not None:
-                agent.actor_graph.reset()
-                env.close()
-                env = legs = None
-                gc.collect()
+                if lab:
+                    from qyro_t1.lab_env import release_scene
+                    legs = None
+                    scene_stats = release_scene(env, agent, phases)
+                    env = None
+                    print(f"Lab scene transition #{next_it} seed={seed} toys={toys} {scene_stats}", flush=True)
+                else:
+                    agent.actor_graph.reset()
+                    env.close()
+                    env = legs = None
+                    gc.collect()
             if args.backend == "isaaclab":
                 from qyro_t1.lab_env import LabEnv
                 env = LabEnv(args, seed, toys, warming)
@@ -252,7 +263,7 @@ def train(args, pub, ck, deadline):
             write_manifest(args.out, env, args.dr_profile, seed, toys, stage=name)
             current = scene
         # Sample at phase handovers and at regular intervals. Exclude scene creation.
-        sample_time = next_it in (1, warmup.wm_only_iters + 1, warmup.fpm_bootstrap + 1) or next_it % 25 == 0
+        sample_time = reset or next_it in (warmup.wm_only_iters + 1, warmup.fpm_bootstrap + 1) or next_it % 25 == 0
         # Include capture and first stable replay in the short Lab acceptance run.
         if args.lab_graph and agent.actor_graph.warmed == 3 and agent.actor_graph.graph is None:
             sample_time = True
@@ -292,6 +303,7 @@ def train(args, pub, ck, deadline):
                 env.step(action)
                 rows.append(legs.transition)
                 infos.append(legs.info)
+            del state, action
             physics_replays = getattr(env.sim, "replays", 0) - physics_before
             if args.lab_graph:
                 eager_ticks = env.sim.graph_warmup_ticks if reset else 0
@@ -315,7 +327,8 @@ def train(args, pub, ck, deadline):
             agent.timing.mark("collect")
         metrics = statistics(legs.task, batch, info)
         if lab:
-            metrics.update(env.fault_stats(), lab_contact_reduction="warp")
+            metrics.update(env.fault_stats(), lab_contact_reduction="warp", lab_scene_reset=reset,
+                           lab_rebuild_check=rebuild_check, **scene_stats)
         if curriculum:
             summary = {}
             if not warming:
@@ -410,7 +423,10 @@ def train(args, pub, ck, deadline):
         boundary = iteration in (warmup.wm_only_iters, warmup.wm_only_iters + 1,
                                  warmup.fpm_bootstrap, warmup.fpm_bootstrap + 1)
         snapshot = iteration == args.snapshot_at
-        publish = final or boundary or snapshot or now >= publish_at
+        # Save the next layout and the last complete update before teardown,
+        # even if allocating the next environment fails before collection.
+        layout_change = lab and metrics.get("block_decision") in ("hold", "promote", "demote")
+        publish = final or boundary or snapshot or layout_change or now >= publish_at
         if lab or publish:
             last_completed = dict(
                 **pack_checkpoint(args.dr_profile),
@@ -469,6 +485,8 @@ def main():
     parser.add_argument("--physics-wm", choices=MODES,
                         help="WM ablation (default timed on Lab, baseline on mjlab)")
     parser.add_argument("--max-iters", type=int, help="Cap additional rollout updates for a smoke test")
+    parser.add_argument("--lab-rebuild-check", action="store_true",
+                        help="Fresh Lab smoke test only: rebuild the scene before iteration 7")
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--budget", type=float, default=86400)
     parser.add_argument("--out", type=Path, required=True)
@@ -505,6 +523,11 @@ def main():
         parser.error(str(exc))
     if args.max_iters is not None and args.max_iters < 1:
         parser.error("--max-iters must be positive")
+    if args.lab_rebuild_check and (
+        args.backend != "isaaclab" or args.resume or args.init_from
+        or (args.wm_only_iters, args.fpm_bootstrap, args.max_iters) != (1, 6, 20)
+    ):
+        parser.error("--lab-rebuild-check requires a fresh Lab run with --wm-only-iters 1 --fpm-bootstrap 6 --max-iters 20")
     if args.snapshot_at is not None and args.snapshot_at < 1:
         parser.error("--snapshot-at must be positive")
     if (args.risk_feedback is not None or args.event_weight is not None) and not args.continue_on_contact:
