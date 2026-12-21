@@ -4,36 +4,41 @@ import math
 import random
 import time
 
+from .probe import recent_decisions
 from .service import Source
 
-# Each curriculum lists (iterations before the last sample, new toy count).
+# Preserve the seeded reward transients independently of the window boundaries.
+# (Name, latest iteration, steps/s, ages of temporary dips, initial and final levels.)
 _TASKS = (
-    ("Trot · Risk", 2352, 12800, ((499, 8), (295, 16), (164, 24), (61, 32))),
-    ("Waypoint Trot", 2260, 10920, ((499, 6), (354, 8), (91, 16))),
-    ("Waypoint Cat", 2108, 9480, ((499, 8), (276, 16), (47, 24))),
-    ("Trot · Strict", 2564, 14620, ((499, 16), (324, 24), (116, 32))),
-    ("Cat · Wheel WM", 2182, 6200, ((499, 4), (388, 8), (28, 16))),
+    ("Trot · Risk", 2352, 12800, (499, 295, 164, 61), 8, 32),
+    ("Waypoint Trot", 2260, 10920, (499, 354, 91), 4, 16),
+    ("Waypoint Cat", 2108, 9480, (499, 276, 47), 8, 24),
+    ("Trot · Strict", 2564, 14620, (499, 324, 116), 16, 32),
+    ("Cat · Wheel WM", 2182, 6200, (499, 388, 28), 8, 16),
 )
+_STRICT = (4, 8, 16, 32, 64)
+_WINDOW = 4096
+# Only the three progressive levels visited in this fixture.
+_CONTACT = {8: (0.25, 2.0, 160), 16: (0.12, 3.5, 200), 24: (0.18, 3.5, 200)}
 
 
 def _trace(i, final, tail):
     """Generate the same seeded samples for any chosen tail length."""
-    _, _, speed, curriculum = _TASKS[i]
+    _, _, speed, dips, toys, plateau = _TASKS[i]
     seed = 2100 + i + (100 if final != _TASKS[i][1] else 0)
     rng = random.Random(seed)
     contact = i in (2, 4)
-    layout = {final - age: toys for age, toys in curriculum}
+    levels = tuple(_CONTACT) if contact else _STRICT
+    episodes = goals = clean = gentle = events = streak = closed = 0
+    elapsed = peak = distance = 0.0
     rows = []
     progress_noise = load_noise = model_noise = 0.0
     run_s = (final - 500) * 81920 / speed
     for step in range(final - 499, final + 1):
-        if step in layout:
-            toys = layout[step]
+        if final - step in dips:
             start = step
-            episodes = goals = clean = 0
-            elapsed = 0.0
 
-        # Correlated noise, a transient dip on a harder layout, then recovery.
+        # Correlated noise, a transient dip, then recovery.
         progress_noise = progress_noise * 0.90 + rng.gauss(0, 0.016)
         model_noise = model_noise * 0.82 + rng.gauss(0, 0.007)
         load_noise = load_noise * 0.86 + rng.gauss(0, 0.005)
@@ -45,8 +50,15 @@ def _trace(i, final, tail):
             fps *= 0.94
         dt = 81920 / fps
         run_s += dt
-        reward = (3.14, 2.46, 1.98, 2.81, 1.36)[i] + (0.92, 0.75, 0.53, 0.88, 0.69)[i] * skill
-        wm = (0.42, 0.54, 0.72, 0.33, 0.87)[i] + 0.31 * (1 - progress) + 0.06 * transition + model_noise
+        reward = (3.14, 2.46, 1.98, 2.81, 1.36)[i] + (0.92, 0.75, 0.53, 0.88, 0.69)[
+            i
+        ] * skill
+        wm = (
+            (0.42, 0.54, 0.72, 0.33, 0.87)[i]
+            + 0.31 * (1 - progress)
+            + 0.06 * transition
+            + model_noise
+        )
         row = dict(
             iteration=step,
             seed=seed,
@@ -55,6 +67,12 @@ def _trace(i, final, tail):
             wheel_wm_version=1,
             num_envs=2048,
             rollout=40,
+            steps=81920,
+            continue_on_contact=contact,
+            toy_limit_n=0.5,
+            actor_lr=3e-5,
+            waypoint_mode="fan",
+            action_contract="direct_joint_v1",
             steps_per_s=round(fps, 2),
             elapsed_s=round(dt, 4),
             policy_iteration=step - 300,
@@ -65,17 +83,35 @@ def _trace(i, final, tail):
             stage=("continue-" if contact else "strict-") + str(toys),
             reward=round(reward + rng.gauss(0, 0.012), 4),
             net_forward_mps=round(0.107 + 0.025 * reward + rng.gauss(0, 0.002), 4),
-            field_target_error_cm=round(11 + i * 1.1 - 5.8 * skill + rng.gauss(0, 0.125), 3),
+            field_target_error_cm=round(
+                11 + i * 1.1 - 5.8 * skill + rng.gauss(0, 0.125), 3
+            ),
             # Representative subterms for testing point-in-time feedback.
             progress_reward=round(0.48 * reward, 4),
             survival_reward=round(0.30 + 0.14 * skill, 4),
             spread_cost=round(0.40 - 0.21 * skill, 4),
             phase_cost=round(0.43 - 0.12 * skill, 4),
             toy_collision_cost=round(0.12 - 0.06 * skill, 4),
+            landing_cost=round(0.56 - 0.28 * skill, 4),
+            stall_rate=round(0.068 - 0.05 * skill, 4),
+            reverse_rate=round(0.026 - 0.018 * skill, 4),
+            gait_agreement=round(0.69 + 0.10 * skill, 4),
+            swing_unloaded_per_foot=[
+                round(v + 0.08 * skill, 3) for v in (0.78, 0.76, 0.66, 0.75)
+            ],
+            stance_loaded_per_foot=[
+                round(v + 0.10 * skill, 3) for v in (0.68, 0.66, 0.51, 0.67)
+            ],
+            wheel_stumble_rate=[
+                round(toys * v * (1 - 0.2 * skill), 6) for v in (0.00013, 0.00008)
+            ],
+            wheel_force_error_n=round(2.8 * wm, 3),
             stance_slip_mps=round(0.10 - 0.04 * skill, 4),
             front_width_p95_cm=round(36 - 6 * skill, 2),
             rear_width_p95_cm=round(32 - 5 * skill, 2),
-            completed_steps_per_foot=[round(364 + skill * 60 + 16 * math.sin(step + j)) for j in range(4)],
+            completed_steps_per_foot=[
+                round(364 + skill * 60 + 16 * math.sin(step + j)) for j in range(4)
+            ],
             wm_loss=round(wm, 5),
             wm_dyn=round(wm * 0.72 + rng.gauss(0, 0.003), 5),
             policy_grad=round(200 + 192 * wm + rng.gauss(0, 12), 2),
@@ -96,44 +132,141 @@ def _trace(i, final, tail):
                 critic_ms=72,
             )
 
-        # Aggregate episode counts within each sample window, resetting on promotion.
+        # Keep the original random draw sequence so point-in-time rewards are stable.
         n = rng.randint(98, 141)
+        if not contact:
+            n = min(n, _WINDOW - episodes)
         elapsed += dt
         episodes += n
-        rate = (0.55, 0.48, 0.74, 0.50, 0.64)[i] + 0.22 * skill - 0.09 * transition
-        goals += min(n, round(n * rate + rng.gauss(0, 2.5)))
-        promotion = step + 1 in layout
-        end = promotion or (elapsed >= 600 if contact else episodes >= 4096)
-        decision = "promote" if promotion else "hold" if end else "collect"
-        if promotion:
-            row["block_next_toys" if contact else "strict_next_toys"] = layout[step + 1]
+        # Early windows pass. At the final level, strict runs hover around
+        # the threshold and the two contact runs miss different checks.
+        rate = 0.72
+        if not contact and toys == plateau:
+            rate = {0: (0.54, 0.63), 1: (0.66, 0.57), 3: (0.64, 0.50)}[i][closed % 2]
+        successes = min(n, max(0, round(n * (rate + 0.06 * skill) + rng.gauss(0, 2.5))))
+        goals += successes
+        end = (elapsed >= 600 and episodes >= 32) if contact else episodes == _WINDOW
+        landings = sum(row["completed_steps_per_foot"]) + 410
+        row.update(
+            falls=step % 3,
+            outside=step % 2,
+            target_guard_stops=0,
+            field_landings=landings,
+            field_precise_rate=round(landings * (0.31 + 0.21 * skill)) / landings,
+            field_precise_1cm_rate=round(landings * (0.04 + 0.05 * skill)) / landings,
+            field_toy_rate=round(landings * toys * 0.0007) / landings,
+            field_landing_overlap_rate=round(landings * toys * 0.0006) / landings,
+        )
+        if i in (0, 2):
+            actual = toys * (0.00021 if contact else 0.00002) * (1 - 0.26 * skill)
+            row.update(
+                real_toy_rate=actual,
+                predicted_toy_rate=actual * 0.69,
+                risk_brier=actual * 0.87,
+            )
+            if contact:
+                row.update(
+                    risk_feedback="on",
+                    event_weight=2.5,
+                    imagined_contact_risk_cost=actual * 1.65,
+                )
+            else:
+                row.update(toy_risk="expected", imagined_hazard=actual * 0.75)
         if contact:
-            clean += max(0, round(n * (0.15 * skill + (0.19 if i == 2 else 0.07)) + rng.gauss(0, 2)))
-            gentle = clean + round(episodes * (0.065 + 0.015 * skill))
+            required, event_limit, peak_limit = _CONTACT[toys]
+            clean_rate = 0.05 if toys == 24 else 0.24
+            clean_n = min(
+                successes,
+                max(0, round(n * (clean_rate + 0.04 * skill) + rng.gauss(0, 2))),
+            )
+            clean += clean_n
+            gentle_n = min(successes, clean_n + round(n * 0.055))
+            gentle += gentle_n
+            high = successes - gentle_n
+            # Synthetic, mutually exclusive causes for the expanded summary.
+            many, hard = high // 5, high // 8
+            row.update(
+                episodes_completed=n,
+                _episodes={
+                    "gentle": gentle_n,
+                    "events_only": many,
+                    "force_only": hard,
+                    "both": high - many - hard,
+                    "fall": row["falls"],
+                    "outside": row["outside"],
+                    "timeout": n - successes - row["falls"] - row["outside"],
+                    "target_blocked": 0,
+                },
+            )
+            event_rate = 1.6 if toys < plateau else (4.1 if i == 4 else 3.0)
+            events += round(n * event_rate * (1 - 0.1 * skill))
+            peak += n * (125 + toys - 32 * skill)
+            distance += successes * 3.12 + (n - successes) * 1.75
+            gate = "pass"
+            if goals / episodes < 0.65:
+                gate = "goal_rate"
+            elif gentle / episodes < required:
+                gate = "gentle_rate"
+            elif gentle / episodes < 0.50 and events / episodes > event_limit:
+                gate = "mean_events"
+            elif gentle / episodes < 0.50 and peak / episodes > peak_limit:
+                gate = "mean_peak"
+            passed = gate == "pass"
             row.update(
                 contact_course="progressive",
+                contact_cost_scale=1.0,
                 block_episodes=episodes,
-                block_goal_rate=round(goals / episodes, 5),
-                block_gentle_goal_rate=round(gentle / episodes, 5),
-                block_clean_goal_rate=round(clean / episodes, 5),
-                block_mean_toy_events=round(3.45 - 1.3 * skill, 3),
-                block_mean_peak_force_n=round(198 - 60 * skill, 2),
-                block_elapsed_s=round(elapsed, 2),
+                block_goal_rate=goals / episodes,
+                block_gentle_goal_rate=gentle / episodes,
+                block_clean_goal_rate=clean / episodes,
+                block_mean_toy_events=events / episodes,
+                block_mean_peak_force_n=peak / episodes,
+                block_events_per_net_m=events / distance,
+                block_elapsed_s=round(elapsed, 3),
                 block_min_seconds=600,
-                block_decision=decision,
+                block_required_gentle_rate=required,
+                block_mean_events_limit=event_limit,
+                block_mean_peak_limit_n=peak_limit,
+                block_gate_result=gate,
+                block_impact_streak=0,
             )
         else:
+            passed = 100 * goals >= 65 * _WINDOW
             row.update(
                 strict_episodes=episodes,
-                strict_success_rate=round(goals / episodes, 5),
-                strict_window=4096,
-                strict_decision=decision,
+                strict_successes=goals,
+                strict_success_rate=goals / episodes,
+                strict_rate_min=goals / _WINDOW,
+                strict_rate_max=(goals + _WINDOW - episodes) / _WINDOW,
+                strict_window=_WINDOW,
+                strict_complete=end,
+                strict_level=levels.index(toys),
+                strict_pending=min(2048, _WINDOW - episodes),
             )
-        rows.append(row)
+        decision = "collect"
         if end:
-            episodes = goals = clean = 0
-            elapsed = 0.0
+            streak = streak + 1 if passed else 0
+            decision = "hold"
+            if streak == 2:
+                toys = levels[levels.index(toys) + 1]
+                streak = 0
+                decision = "promote"
+            closed += 1
+            seed += 1
+            episodes = goals = clean = gentle = events = 0
+            elapsed = peak = distance = 0.0
+        prefix = "block_" if contact else "strict_"
+        row[prefix + "decision"] = decision
+        row[prefix + "next_toys"] = toys
+        row[prefix + "streak"] = streak
+        row[prefix + "demote_guard"] = False
+        rows.append(row)
     return rows[-tail:]
+
+
+def _samples(i, final, tail):
+    rows = _trace(i, final, 500)
+    return dict(rows=rows[-tail:], decisions=recent_decisions([], rows[:-tail]))
 
 
 def examples(args):
@@ -147,7 +280,7 @@ def examples(args):
         )
         runs, gpus = [], []
         for gpu in devices:
-            title, final, _, _ = _TASKS[i]
+            title, final = _TASKS[i][:2]
             gpus.append(
                 dict(
                     id=gpu,
@@ -180,7 +313,7 @@ def examples(args):
                     gpu_ids=[gpu],
                     pids=[21021 + i * 167],
                     progress={"status": "running", "through": final - 11},
-                    rows=_trace(i, final, args.tail),
+                    **_samples(i, final, args.tail),
                 )
             )
             i += 1
@@ -196,8 +329,11 @@ def examples(args):
                         events=False,
                         gpu_ids=[],
                         pids=[],
-                        progress={"status": status, "through": final if status == "finished" else final - 12},
-                        rows=_trace(task, final, args.tail),
+                        progress={
+                            "status": status,
+                            "through": final if status == "finished" else final - 12,
+                        },
+                        **_samples(task, final, args.tail),
                     )
                 )
         src.ingest(dict(time=now, runs=runs, gpus=gpus))

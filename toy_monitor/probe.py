@@ -31,10 +31,54 @@ _TEXT = set(
     """
     stage gait source runner action_contract dr_profile reward_profile waypoint_mode
     actor_graph net_precision training_phase contact_course block_gate_result
-    block_decision block_demotion_reason strict_decision toy_risk
+    block_decision block_demotion_reason strict_decision strict_demotion_reason toy_risk risk_feedback
 """.split()
 )
 _MAX_BYTES = 32 * 1024 * 1024
+_DECISION_LIMIT = 8
+_CLOSED = re.compile(rb'"(?:strict|block)_decision"\s*:\s*"(?:hold|promote|demote)"')
+# Only a small projection leaves the sampler for decisions before the chart tail.
+# In particular, never emit source hashes, arbitrary log text or per-step tensors.
+_WINDOW_FIELDS = frozenset(
+    """
+    iteration seed stage toys training_phase contact_course continue_on_contact gait
+    reward_profile dr_profile waypoint_mode action_contract wheel_wm_version toy_limit_n
+    risk_feedback toy_risk event_weight effective_event_weight start_line_probability
+    applied_start_line_probability num_envs rollout actor_lr contact_cost_scale extend_iteration
+    wm_batch configured_imagination_batch configured_microbatch net_precision actor_graph bptt_steps
+    wm_window imagination_batch imagination_microbatch actor_input_dim gait_reward_version
+    strict_window strict_episodes strict_successes strict_pending strict_success_rate
+    strict_level strict_decision strict_next_toys strict_demote_guard strict_demotion_reason
+    strict_complete strict_streak strict_rate_min strict_rate_max
+    block_episodes block_goal_rate block_clean_goal_rate block_gentle_goal_rate
+    block_mean_toy_events block_mean_peak_force_n block_events_per_net_m
+    block_gate_result block_required_gentle_rate block_mean_events_limit block_mean_peak_limit_n
+    block_elapsed_s block_min_seconds block_decision block_next_toys block_demote_guard
+    block_demotion_reason block_streak block_impact_streak
+""".split()
+)
+
+
+def recent_decisions(previous, rows):
+    """A repeated iteration replaces its old decision, even if no longer closed."""
+    kept = {r["iteration"]: r for r in previous}
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("iteration")) is not int:
+            continue
+        i = row["iteration"]
+        if any(
+            row.get(key) in ("hold", "promote", "demote")
+            for key in ("strict_decision", "block_decision")
+        ):
+            kept[i] = {
+                k: v
+                for k, v in row.items()
+                if k in _WINDOW_FIELDS
+                and (v is None or type(v) in (str, int, float, bool))
+            }
+        else:
+            kept.pop(i, None)
+    return [kept[i] for i in sorted(kept)[-_DECISION_LIMIT:]]
 
 
 def _roots(pattern):
@@ -145,10 +189,14 @@ def _progress(path):
     through = last.get("through") if isinstance(last, dict) else None
     status = value.get("status")
     message = str(value.get("error") or "")[:300]
-    if re.search(r"(?i)password|token|secret|authorization|api[_-]?key|command |--[a-z]", message):
+    if re.search(
+        r"(?i)password|token|secret|authorization|api[_-]?key|command |--[a-z]", message
+    ):
         message = "错误信息可能含敏感参数，请在训练机上查看"
     return dict(
-        status=status if status in ("running", "starting", "finished", "error") else None,
+        status=status
+        if status in ("running", "starting", "finished", "error")
+        else None,
         through=through if type(through) is int else None,
         start=value.get("start") if type(value.get("start")) is int else None,
         error=message,
@@ -164,7 +212,10 @@ def _metric(v, warnings, depth=0):
             warnings.append("日志含非有限数值或过大的整数")
         return valid
     return (
-        depth < 2 and isinstance(v, list) and len(v) <= 32 and all(_metric(x, warnings, depth + 1) for x in v)
+        depth < 2
+        and isinstance(v, list)
+        and len(v) <= 32
+        and all(_metric(x, warnings, depth + 1) for x in v)
     )
 
 
@@ -180,7 +231,11 @@ def _row(line, warnings):
     return {
         k: v
         for k, v in value.items()
-        if len(k) <= 96 and (_metric(v, warnings) or (k in _TEXT and isinstance(v, str) and len(v) <= 128))
+        if len(k) <= 96
+        and (
+            _metric(v, warnings)
+            or (k in _TEXT and isinstance(v, str) and len(v) <= 128)
+        )
     }
 
 
@@ -204,23 +259,43 @@ def _delta(stream, previous, tail, warnings):
     base = 0 if reset else pos
     floor = max(base, end - _MAX_BYTES)
     blocks, start, count = [], end, 0
-    while start > floor and (not reset or count <= tail):
+    # On the first read, collect enough completed windows for a course log.
+    # Keep the same 32 MiB bound and avoid decoding older per-step rows.
+    course, closed = False, 0
+    while start > floor and (
+        not reset or count <= tail or (course and closed <= _DECISION_LIMIT)
+    ):
         length = min(65536, start - floor)
         start -= length
         stream.seek(start)
         chunk = stream.read(length)
         if len(chunk) != length:
             raise OSError("metrics.jsonl 读取时发生截断")
+        if reset and b'_decision"' in chunk:
+            course = True
+            closed += len(_CLOSED.findall(chunk))
         blocks.append(chunk)
         count += chunk.count(b"\n")
     if start > base and start == floor and (not reset or count <= tail):
         warnings.append("日志过大，仅读取末尾 32 MiB")
     buf = b"".join(reversed(blocks))
+    del blocks
     # Commit the cursor only up to the last newline. Retry a partial line next poll.
     pos = start + buf.rfind(b"\n") + 1
     lines = buf.split(b"\n")[:-1]
+    del buf
     if start > base:
         lines = lines[1:]
+
+    def older_decisions():
+        for line in lines[:-tail]:
+            if _CLOSED.search(line):
+                try:
+                    yield _row(line, warnings)
+                except (ValueError, RecursionError):
+                    continue
+
+    history = recent_decisions((), older_decisions()) if reset and course else []
     rows, invalid = [], 0
     for line in lines[-tail:] if reset else lines:
         try:
@@ -229,7 +304,12 @@ def _delta(stream, previous, tail, warnings):
             invalid += 1
     if invalid:
         warnings.append("跳过 %d 条无法解析的记录" % invalid)
-    return rows, dict(file=identity, pos=pos, check=_fingerprint(stream, pos)), reset
+    return (
+        rows,
+        dict(file=identity, pos=pos, check=_fingerprint(stream, pos)),
+        reset,
+        history,
+    )
 
 
 def _smi(query):
@@ -273,7 +353,9 @@ def _out_dir(pid):
 def _devices(runs, warnings):
     gpus, by_uuid = [], {}
     try:
-        for fields in _smi("gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu"):
+        for fields in _smi(
+            "gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu"
+        ):
             if len(fields) != 7 or _number(fields[0]) is None:
                 continue
             index, uuid, name, util, used, total, temp = fields
@@ -318,10 +400,12 @@ def collect(config):
     tail = max(1, int(config.get("tail", 500)))
     cursors = config.get("cursors", {})
     runs, warnings = {}, []
-    for stamp, path, metrics, events in _discover(root, depth, limit, warnings, config.get("exclude")):
+    for stamp, path, metrics, events in _discover(
+        root, depth, limit, warnings, config.get("exclude")
+    ):
         notes = []
         previous = cursors.get(str(path)) or {}
-        rows, cursor, reset = [], {}, not previous or "file" in previous
+        rows, cursor, reset, history = [], {}, not previous or "file" in previous, []
         try:
             progress = _progress(path)
         except (OSError, ValueError, RecursionError):
@@ -330,7 +414,7 @@ def collect(config):
         if metrics:
             try:
                 with _open(path / "metrics.jsonl") as stream:
-                    rows, cursor, reset = _delta(stream, previous, tail, notes)
+                    rows, cursor, reset, history = _delta(stream, previous, tail, notes)
             except (OSError, ValueError):
                 notes.append("metrics.jsonl 读取失败")
                 cursor, reset = previous, False
@@ -342,6 +426,7 @@ def collect(config):
             mtime=stamp,
             progress=progress,
             rows=rows,
+            decisions=history,
             cursor=cursor,
             reset=reset,
             events=events,
@@ -350,7 +435,9 @@ def collect(config):
             warning="。".join(notes),
         )
     gpus = _devices(runs, warnings) if config.get("gpu", True) else []
-    return dict(time=time.time(), runs=list(runs.values()), gpus=gpus, warnings=warnings)
+    return dict(
+        time=time.time(), runs=list(runs.values()), gpus=gpus, warnings=warnings
+    )
 
 
 if __name__ == "__main__":

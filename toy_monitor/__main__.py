@@ -7,11 +7,12 @@ import json
 import re
 import signal
 import threading
-import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .feedback import _label
 from .service import Source, asset, check_problems, feedback_at, view
 from .tb import Mirror
 
@@ -51,7 +52,12 @@ def options(argv=None):
     p.add_argument("--timeout", type=int, default=40, help="单次 SSH 超时（秒）")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--demo", action="store_true", help="仅用内置模拟数据展示五个任务")
-    p.add_argument("--once", action="store_true", help="单次采集，向标准输出写 JSON，随后退出")
+    p.add_argument(
+        "--brief", action="store_true", help="采集一次，只输出在训任务的诊断简报"
+    )
+    p.add_argument(
+        "--once", action="store_true", help="单次采集，向标准输出写 JSON，随后退出"
+    )
     p.add_argument(
         "--check",
         action="store_true",
@@ -73,6 +79,8 @@ def options(argv=None):
         p.error("无效范围，请检查深度、间隔、端口、轮数或任务数量")
     if a.demo and (a.config or a.ssh or a.local or a.tb_dir):
         p.error("演示模式不能与真实来源或 TensorBoard 输出混用")
+    if a.brief and (a.once or a.check or a.tb_dir):
+        p.error("--brief 单独输出诊断，不能与 --once、--check 或 --tb-dir 同用")
     if a.check and (a.demo or a.tb_dir):
         p.error("--check 只核对实际来源，不能与 --demo 或 --tb-dir 合用")
     if a.require_plan and not a.check:
@@ -80,8 +88,14 @@ def options(argv=None):
     sources = []
     try:
         if a.config:
-            data = json.loads(a.config.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
-            if not isinstance(data, dict) or not isinstance(data.get("sources"), list) or not data["sources"]:
+            data = json.loads(
+                a.config.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys
+            )
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("sources"), list)
+                or not data["sources"]
+            ):
                 p.error("配置须包含非空 sources 数组")
             if set(data) != {"sources"}:
                 p.error("配置顶层仅支持 sources")
@@ -102,7 +116,9 @@ def options(argv=None):
             from importlib.util import find_spec
 
             if find_spec("tensorboard") is None:
-                p.error("导出事件需要本机安装 tensorboard。可先去掉 --tb-dir 直接监测 JSONL。")
+                p.error(
+                    "导出事件需要本机安装 tensorboard。可先去掉 --tb-dir 直接监测 JSONL。"
+                )
         sources = [Source(spec, a) for spec in sources]
         if len({s.spec["name"] for s in sources}) != len(sources):
             p.error("来源名称重复。请用通配目录或在配置文件中给不同目录起独立名称。")
@@ -114,38 +130,23 @@ def options(argv=None):
 
 
 def report_text(state):
-    text = [
-        "Toy 多卡训练简报" + ("（演示数据）" if state["demo"] else ""),
-        time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(state["now"])),
+    history = state.get("scope") == "history"
+    runs = [r for r in state["runs"] if history or r["active"]]
+    stamp = datetime.fromtimestamp(state["now"], timezone(timedelta(hours=8)))
+    header = "Toy 多卡训练简报" + ("（演示数据）" if state["demo"] else "")
+    lines = [
+        f"{header} · {stamp:%Y-%m-%d %H:%M:%S} 北京时间 · {'历史' if history else '在训'} {len(runs)} 项"
     ]
-    states = dict(
-        error="异常",
-        finished="完成",
-        offline="离线",
-        stale="日志滞后",
-        waiting="待数据",
-        live="最近更新",
-    )
-    for host in state["hosts"]:
-        text.append("\n" + host["name"] + (" · 连接异常" if host["online"] is False else ""))
-        text.extend("• " + w for w in host["warnings"])
-        text.extend("• " + w for w in host["checks"])
-        for r in state["runs"]:
-            if r["host"] != host["name"]:
-                continue
-            x = r["latest"]
-            allocation = r["allocation"]
-            planned = ",".join(map(str, allocation["expected"])) or "—"
-            observed = ",".join(map(str, allocation["observed"])) or "—"
-            fps = f"{r['sps']:,.0f} 步/秒" if r["sps"] is not None else "吞吐未知"
-            text.append(
-                f"{r['name']} · {states[r['state']]} · 第 {x.get('iteration', '—')} 轮"
-                f" · 玩具 {x.get('toys', '—')} · {fps} · 图{r['graph']}"
+    for h in state["hosts"]:
+        if not h["online"]:
+            lines.append(
+                _label(h["name"]) + (" 离线" if h["online"] is False else " 首次采集中")
             )
-            text.append(f"GPU 计划 {planned} · 实测 {observed} · {allocation['message']}")
-            text.append(r["summary"])
-            text.extend("• " + w for w in r["alerts"] if w != allocation["message"])
-    return "\n".join(text) + "\n"
+    if runs:
+        lines.append("各自训练窗，非统一评估。严格只计起点回合，轻碰达标含无碰撞到达。")
+    for r in runs:
+        lines.extend(("", r["diagnosis"]["brief"]))
+    return "\n".join(lines) + "\n"
 
 
 def handler(get_view, get_feedback=None):
@@ -185,11 +186,18 @@ def handler(get_view, get_feedback=None):
                 if item is None:
                     return self.send_error(404, "Iteration not in cache")
                 mime = "application/json"
-                data = json.dumps(item, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+                data = json.dumps(
+                    item, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode()
             elif url.path in ("/api/state", "/summary.txt"):
                 params = parse_qs(url.query, keep_blank_values=True)
                 scopes = params.get("scope", [""])
-                if len(scopes) != 1 or scopes[0] not in ("", "active", "history", "catalog"):
+                if len(scopes) != 1 or scopes[0] not in (
+                    "",
+                    "active",
+                    "history",
+                    "catalog",
+                ):
                     return self.send_error(400, "Invalid scope")
                 scope = scopes[0]
                 metric = params.get("metric", [""])[0][:160]
@@ -215,8 +223,14 @@ def handler(get_view, get_feedback=None):
                         allow_nan=False,
                         separators=(",", ":"),
                     ).encode()
-                    encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
-                    if scope and len(data) > 4096 and any(e.strip() == "gzip" for e in encodings):
+                    encodings = (
+                        self.headers.get("Accept-Encoding", "").lower().split(",")
+                    )
+                    if (
+                        scope
+                        and len(data) > 4096
+                        and any(e.strip() == "gzip" for e in encodings)
+                    ):
                         data = gzip.compress(data, compresslevel=1)
                         compress = True
             else:
@@ -260,21 +274,30 @@ def main(argv=None):
         return view(sources, a, metric, a.demo, scope=scope, include=include)
 
     try:
-        if a.once or a.check:
+        if a.once or a.check or a.brief:
             if not a.demo:
                 with concurrent.futures.ThreadPoolExecutor() as pool:
                     list(pool.map(lambda source: source.poll(), sources))
             snapshot = current()
+            if a.brief:
+                print(report_text(snapshot), end="")
+                return int(any(not h["online"] for h in snapshot["hosts"]))
             if a.check:
                 snapshot["checks"] = check_problems(snapshot, a.require_plan)
             print(json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
-            return int(bool(snapshot.get("checks")) or any(not h["online"] for h in snapshot["hosts"]))
+            return int(
+                bool(snapshot.get("checks"))
+                or any(not h["online"] for h in snapshot["hosts"])
+            )
         with ThreadingHTTPServer(
-            ("127.0.0.1", a.port), handler(current, lambda rid, step: feedback_at(sources, rid, step))
+            ("127.0.0.1", a.port),
+            handler(current, lambda rid, step: feedback_at(sources, rid, step)),
         ) as web:
             if not a.demo:
                 for source in sources:
-                    worker = threading.Thread(target=source.loop, args=(stop,), daemon=True)
+                    worker = threading.Thread(
+                        target=source.loop, args=(stop,), daemon=True
+                    )
                     worker.start()
             print(f"Toy · http://127.0.0.1:{a.port}   Ctrl+C 退出", flush=True)
             signal.signal(signal.SIGTERM, signal.default_int_handler)

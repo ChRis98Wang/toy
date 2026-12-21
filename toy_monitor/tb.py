@@ -23,6 +23,9 @@ _TB_NAMES = {
 _TB_STATES = {
     "training_phase": ("model_warmup", "fixed_scan", "learned_scan"),
     "actor_graph": ("off", "idle", "warming", "replay", "split_eager", "capture_failed"),
+    "risk_feedback": ("on", "shadow"),
+    "toy_risk": ("off", "shadow", "expected"),
+    "strict_demotion_reason": ("low_goal",),
     "contact_course": ("classic", "progressive"),
     "strict_decision": ("collect", "hold", "promote", "demote", "warmup"),
     "block_decision": ("collect", "hold", "promote", "demote", "warmup"),

@@ -11,7 +11,9 @@ from toy_monitor.demo import examples
 from toy_monitor.service import feedback_at, view
 
 
-@unittest.skipUnless(os.environ.get("TOY_TEST_CHROMIUM"), "optional Playwright browser test")
+@unittest.skipUnless(
+    os.environ.get("TOY_TEST_CHROMIUM"), "optional Playwright browser test"
+)
 class DashboardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -24,7 +26,8 @@ class DashboardTest(unittest.TestCase):
             return view(sources, args, metric, True, scope, include)
 
         server = ThreadingHTTPServer(
-            ("127.0.0.1", 0), handler(snapshot, lambda rid, step: feedback_at(sources, rid, step))
+            ("127.0.0.1", 0),
+            handler(snapshot, lambda rid, step: feedback_at(sources, rid, step)),
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cls.addClassCleanup(server.server_close)
@@ -95,7 +98,9 @@ class DashboardTest(unittest.TestCase):
         p.locator("#reset").click()
         p.select_option("#metric", "actor_ms")
         p.wait_for_selector('#charts [data-key="actor_ms"] .trace')
-        self.assertEqual(p.locator("#charts .chart").first.get_attribute("data-key"), "actor_ms")
+        self.assertEqual(
+            p.locator("#charts .chart").first.get_attribute("data-key"), "actor_ms"
+        )
         p.select_option("#range", "50")
         p.locator('[data-panel="verify"]').click()
         self.assertEqual(p.locator(".proof").count(), 5)
@@ -103,13 +108,17 @@ class DashboardTest(unittest.TestCase):
         p.locator("#deck input").nth(1).check()
         for width in (1920, 1366, 1100, 900, 768, 650, 390, 320):
             p.set_viewport_size(dict(width=width, height=890))
-            p.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+            p.evaluate(
+                "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))"
+            )
             self.assertEqual(p.evaluate("document.documentElement.scrollWidth"), width)
 
     def test_active_history_and_selected_export(self):
         p = self.page
         p.locator("#addHistory").click()
-        p.locator("#historyChoices label").filter(has_text="早期基线").locator("input").check()
+        p.locator("#historyChoices label").filter(has_text="早期基线").locator(
+            "input"
+        ).check()
         p.locator("#applyHistory").click()
         p.wait_for_selector("#hero .pick")
         self.assertEqual(p.locator("#deck .job").count(), 6)
@@ -177,3 +186,39 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("Trot · Risk", p.input_value("#feedbackText"))
         p.keyboard.press("Escape")
         self.assertTrue(p.locator("#zoom").is_visible())
+
+    def test_overview_and_copy_visible_brief(self):
+        p = self.page
+        p.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+          value: {writeText: async t => window.copied = t}, configurable:true})""")
+        self.assertEqual(p.locator("#trend .trace").count(), 5)
+        self.assertIn("严格需", p.inner_text("#spot"))
+        self.assertIn("0.048%", p.inner_text("#measurements"))
+        p.click('[data-trend="block_gentle_goal_rate"]')
+        self.assertEqual(p.locator("#trend .trace").count(), 2)
+        p.locator("#deck .only").nth(2).click()
+        self.assertEqual(p.locator("#trend .trace").count(), 1)
+        self.assertIn("碰后到达", p.inner_text("#spot"))
+        self.assertIn("轻碰距18%", p.inner_text("#spot"))
+        p.locator("#trend .trace circle").last.click()
+        self.assertIn("Waypoint Cat", p.input_value("#feedbackText"))
+        p.keyboard.press("Escape")
+        p.click('[data-view="list"]')
+        self.assertTrue(p.is_visible("#runs"))
+        p.click('[data-view="cards"]')
+        self.assertTrue(p.is_visible("#deck"))
+        p.fill("#search", "Waypoint Cat")
+        p.click("#copyBrief")
+        report = p.evaluate("window.copied")
+        for item in (
+            "Waypoint Cat",
+            "最近结算",
+            "仅次数超限",
+            "FPM误差",
+            "步态一致",
+            "单步接触",
+            "模拟数据",
+        ):
+            self.assertIn(item, report)
+        self.assertNotIn("Trot", report)
+        self.assertNotIn("/demo/", report)

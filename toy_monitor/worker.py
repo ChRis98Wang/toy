@@ -3,6 +3,7 @@
 from pathlib import Path
 
 if __package__:
+    from .episode_stats import attach_episode_counts
     from .probe import collect
     from .tb import read_events
 
@@ -11,6 +12,7 @@ def sample(settings):
     packet = collect(settings)
     for run in packet["runs"]:
         if not run["events"]:
+            attach_episode_counts(run)
             continue
         path = run["path"]
         old = settings.get("event_cursors", {}).get(path)

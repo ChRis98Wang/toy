@@ -3,7 +3,10 @@
 import re
 from statistics import median
 
+from .episode_stats import episode_line
+from .gates import gates
 from .insights import _course, _graph, _number, _phase, _sps
+from .signals import _tail, signals
 
 _STATES = {
     "live": "更新中",
@@ -14,7 +17,13 @@ _STATES = {
     "offline": "离线",
     "history": "指定轮次",
 }
-_DECISIONS = {"collect": "收集中", "hold": "维持", "promote": "升级", "demote": "降级", "warmup": "预热"}
+_DECISIONS = {
+    "collect": "收集中",
+    "hold": "维持",
+    "promote": "升级",
+    "demote": "降级",
+    "warmup": "预热",
+}
 _GATES = dict(
     goal_rate="到达率不足",
     gentle_rate="轻碰达标率不足",
@@ -24,6 +33,12 @@ _GATES = dict(
     **{"pass": "通过"},
 )
 _SETUP = [
+    "risk_feedback",
+    "toy_risk",
+    "event_weight",
+    "start_line_probability",
+    "source",
+    "runner",
     "stage",
     "toys",
     "seed",
@@ -64,6 +79,7 @@ _METRICS = {
     ),
     "代价": (
         "spread_cost 外张",
+        "weighted_aux_cost 加权辅助",
         "phase_cost 相位",
         "landing_cost 落点",
         "toy_collision_cost 碰撞",
@@ -111,10 +127,13 @@ _ALIASES = {
 
 def _label(value):
     # Only the two display labels and short profile names can contribute free text.
-    if not isinstance(value, str) or not re.fullmatch(r"[\w .·+()（）#—-]{1,80}", value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[\w .·+()（）#—-]{1,80}", value
+    ):
         return "—"
     if re.search(
-        r"(?i)token|password|secret|bearer|api[_-]?key|gh[pousr]_|github_pat_|\bsk-|[a-z0-9]{32}", value
+        r"(?i)token|password|secret|bearer|api[_-]?key|gh[pousr]_|github_pat_|\bsk-|[a-z0-9]{32}",
+        value,
     ):
         return "—"
     return value.strip() or "—"
@@ -188,7 +207,9 @@ def _course_lines(rows):
             if _number(r.get(key)):
                 checks.append(label + " " + _fmt(r[key], key.endswith("_rate")))
         if _number(r.get("block_elapsed_s")) and _number(r.get("block_min_seconds")):
-            checks.append(f"已收集 {_fmt(r['block_elapsed_s'])}/{_fmt(r['block_min_seconds'])}秒")
+            checks.append(
+                f"已收集 {_fmt(r['block_elapsed_s'])}/{_fmt(r['block_min_seconds'])}秒"
+            )
         if checks:
             lines.append("，".join(checks))
     reference = None
@@ -206,7 +227,12 @@ def _course_lines(rows):
         if i == len(rows) - 1:
             continue
         eligible = empty or (comparable and action in ("hold", "promote", "demote"))
-        if eligible and not reference and _number(old.get(counter)) and old[counter] > 0:
+        if (
+            eligible
+            and not reference
+            and _number(old.get(counter))
+            and old[counter] > 0
+        ):
             label = "最近非空窗" if empty else "上一结算窗"
             reference = (
                 f"{label} #{_fmt(old.get('iteration'))} 玩具 {_fmt(old.get('toys'))} "
@@ -221,7 +247,23 @@ def _course_lines(rows):
     return lines
 
 
+def valid_sample(row, key):
+    if key == "fpm_xy_error_m":
+        return row.get("fpm_updates") != 0 and row.get("fpm_label_share") != 0
+    if key in (
+        "field_target_error_cm",
+        "field_precise_rate",
+        "field_precise_1cm_rate",
+        "field_toy_rate",
+        "field_landing_overlap_rate",
+    ):
+        return row.get("field_landings") != 0
+    return True
+
+
 def _scalar(row, key):
+    if not valid_sample(row, key):
+        return None
     x = _sps(row) if key == "steps_per_s" else row.get(key)
     if _number(x):
         return x
@@ -246,7 +288,12 @@ def _current(row):
         for spec in _METRICS[group]:
             key, label = spec.split()
             if key != "reward" and _number(row.get(key)):
-                terms.append(label + ("代价" if group == "代价" else "奖励") + " " + _fmt(row[key]))
+                terms.append(
+                    label
+                    + ("代价" if group == "代价" else "奖励")
+                    + " "
+                    + _fmt(row[key])
+                )
     if terms:
         result += "\n本轮分项 · " + "，".join(terms)
     return result
@@ -261,7 +308,9 @@ def _stat(window, key):
             values.append(x)
     if values:
         mid = median(values)
-        result = f"{mid:.0f}" if key == "steps_per_s" and mid < 1e10 else _fmt(mid, rate)
+        result = (
+            f"{mid:.0f}" if key == "steps_per_s" and mid < 1e10 else _fmt(mid, rate)
+        )
         return result if len(values) == len(window) else f"{result}({len(values)}条)"
     return "—"
 
@@ -281,7 +330,11 @@ def _trends(same):
                 parts.append(label + " " + (before + "→" if previous else "") + now)
         if parts:
             lines.append(name + " · " + "，".join(parts))
-    return [f"{heading}中位数（按已知配置分段，— 表示缺失）", *lines] if lines else ["缺少有效训练指标"]
+    return (
+        [f"{heading}中位数（按已知配置分段，— 表示缺失）", *lines]
+        if lines
+        else ["缺少有效训练指标"]
+    )
 
 
 def _feet(r):
@@ -299,11 +352,116 @@ def _feet(r):
                 for leg in ("FL", "FR", "RL", "RR")
             ]
         if any(_number(x) for x in values):
-            parts.append(label + " " + "/".join(_fmt(x, "loaded" in key) for x in values))
+            parts.append(
+                label + " " + "/".join(_fmt(x, "loaded" in key) for x in values)
+            )
     return "本轮 FL/FR/RL/RR · " + "，".join(parts) if parts else ""
 
 
-def feedback_text(card, rows) -> str:
+def _details(card, rows):
+    result = gates(card, rows)
+    same = _tail(rows) if rows else []
+    result["episodes"] = episode_line(same[::-1])
+    result["signals"] = signals(rows, detailed=True)
+    row = rows[-1] if rows else {}
+    settings = []
+    for key, label in (
+        ("risk_feedback", "风险反馈"),
+        ("toy_risk", "风险模式"),
+        ("event_weight", "事件权重"),
+        ("effective_event_weight", "生效权重"),
+        ("contact_cost_scale", "接触系数"),
+        ("risk_mix", "风险混合"),
+        ("applied_start_line_probability", "起点采样"),
+        ("actor_lr", "策略学习率"),
+        ("extend_iteration", "续训起点"),
+    ):
+        x = row.get(key)
+        if _number(x):
+            settings.append(label + " " + _fmt(x, key.endswith("probability")))
+        elif key in ("risk_feedback", "toy_risk") and x in (
+            "shadow",
+            "on",
+            "off",
+            "expected",
+        ):
+            settings.append(label + " " + x)
+    result["settings"] = "，".join(settings)
+    return result
+
+
+def diagnosis(card, rows):
+    """The board, summary and point-in-time inspector use the same evidence."""
+    d = _details(card, rows)
+    row = rows[-1] if rows else {}
+    header = f"{_label(card.get('name'))} · {_label(card.get('host'))} · {_STATES.get(card['state'], '待确认')}"
+    if card.get("active"):
+        header += " · " + card["allocation"]["message"]
+        if card.get("sharing"):
+            header += " · 共卡"
+    nums = [f"#{_fmt(row.get('iteration'))}"]
+    for key, label in (
+        ("toys", "玩具"),
+        ("seed", "种子"),
+        ("imagination_batch", "想象"),
+        ("imagination_microbatch", "微批"),
+    ):
+        if _number(row.get(key)):
+            nums.append(label + " " + _fmt(row[key]))
+    if _number(card.get("sps")):
+        nums.append(f"{card['sps']:,.0f} 步/s")
+    if _number(card.get("saved")):
+        nums.append("已保存 #" + _fmt(card["saved"]))
+    if "actor_graph" in row:
+        nums.append("CUDA 图" + card["graph"])
+    if _phase(row) != "—":
+        nums.append(_phase(row))
+    window = _snapshot(row, d["strict"]) if _course(row) != "—" else ""
+    tests = []
+    if (
+        not d["strict"]
+        and _number(row.get("block_episodes"))
+        and row["block_episodes"] > 0
+    ):
+        for field, label, suffix in (
+            ("block_required_gentle_rate", "轻碰≥", ""),
+            ("block_mean_events_limit", "场均次数≤", "次"),
+            ("block_mean_peak_limit_n", "平均峰力≤", "N"),
+        ):
+            if _number(row.get(field)):
+                tests.append(label + _fmt(row[field], field.endswith("rate")) + suffix)
+        if _number(row.get("block_events_per_net_m")):
+            window += "，每净米事件 " + _fmt(row["block_events_per_net_m"])
+    gate = d["gate"]
+    if d["remaining"] and not d["strict"] and d["remaining"] != "已结算":
+        gate = " · ".join((gate, d["remaining"]))
+    if tests:
+        gate += " · 本档 " + "，".join(tests)
+    if (
+        d["strict"]
+        and d["remaining"]
+        and "余下" not in gate
+        and d["remaining"] not in ("已收齐", "已结算")
+    ):
+        gate += " · " + d["remaining"]
+    evidence = [gate, d["trail"], d["settings"], d["episodes"]]
+    if (
+        not d["episodes"]
+        and _course(row) in ("接触", "渐进")
+        and _number(row.get("block_episodes"))
+        and row["block_episodes"] > 0
+    ):
+        evidence.append("无匹配逐回合数据，无法区分超次、超力和未到达原因")
+    lines = [header, " · ".join(nums), window, *evidence, *d["signals"]]
+    if not rows:
+        lines = [header, "等待训练记录"]
+    elif not window and not d["signals"]:
+        lines.append(_current(row))
+    d["brief"] = "\n".join(x for x in lines if x)
+    return d
+
+
+def feedback_text(card, rows, details=None) -> str:
     """Export one run using observed devices and a contiguous, comparable tail."""
     observed = (card.get("allocation") or {}).get("observed") or []
     gpu = ",".join(str(i) for i in observed if type(i) is int and i >= 0) or "未核实"
@@ -326,9 +484,7 @@ def feedback_text(card, rows) -> str:
         if same and not _same_setup(row, r):
             break
         same.append(row)
-    progress += (
-        f" · 阶段 {_phase(r)} · 课程 {_course(r)} · 玩具 {_fmt(r.get('toys'))} · 种子 {_fmt(r.get('seed'))}"
-    )
+    progress += f" · 阶段 {_phase(r)} · 课程 {_course(r)} · 玩具 {_fmt(r.get('toys'))} · 种子 {_fmt(r.get('seed'))}"
     config = []
     for key, label in (
         ("gait", "步态"),
@@ -349,10 +505,29 @@ def feedback_text(card, rows) -> str:
         ("bptt_steps", "BPTT"),
     ):
         x = r.get(key)
-        value = _label(x) if key in ("gait", "reward_profile", "dr_profile", "waypoint_mode") else _fmt(x)
+        value = (
+            _label(x)
+            if key in ("gait", "reward_profile", "dr_profile", "waypoint_mode")
+            else _fmt(x)
+        )
         if value != "—":
             config.append(label + " " + value)
     if "actor_graph" in r:
         config.append("CUDA Graph " + _graph(rows, []))
-    lines = [title, progress, _current(r), "，".join(config), *_course_lines(rows), *_trends(same), _feet(r)]
+    d = details or _details(card, rows)
+    lines = [
+        title,
+        progress,
+        _current(r),
+        "，".join(config),
+        d["settings"],
+        *_course_lines(rows),
+        d["gate"],
+        d["remaining"],
+        d["trail"],
+        d["episodes"],
+        *d["signals"],
+        *_trends(same),
+        _feet(r),
+    ]
     return "\n".join(line for line in lines if line)

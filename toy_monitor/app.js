@@ -19,6 +19,7 @@
     finished: '完成',
   }
   const metrics = {
+    reach_rate: '到达率',
     reward: '仿真奖励',
     success_rate: '成功率',
     mean_episode_length: '平均回合长度',
@@ -80,6 +81,7 @@
     return null
   }
   function pick(ids) {
+    onlyPicks = true
     prefs[scope] = new Set(ids)
     if (scope === 'active') for (const id of pinned) if (!prefs.active.has(id)) pinned.delete(id)
     try {
@@ -110,6 +112,7 @@
   const isRate = (k) => /_rate$|_share$|gait_agreement$/.test(k)
   function value(k, y) {
     if (!num(y)) return '—'
+    if (['real_toy_rate', 'predicted_toy_rate'].includes(k)) return fmt(y * 100, 3) + '%'
     if (isRate(k)) return pct(y)
     if (Math.abs(y) < 0.001 && y !== 0) return y.toExponential(2)
     return fmt(y, k === 'steps_per_s' || k === 'toys' ? 0 : Math.abs(y) > 10 ? 2 : 3)
@@ -125,85 +128,287 @@
     if (!hasProcess(r)) return '仅日志'
     return ''
   }
-  function rateInfo(r) {
+  // The card, comparison delta and inspector share one metric and denominator.
+  function score(r) {
     const x = r.latest,
-      strict = r.course === '严格'
+      strict = r.course === '严格',
+      contact = !strict && r.course !== '—'
     const n = strict ? x.strict_episodes : x.block_episodes
-    const reach = strict ? x.strict_success_rate : x.block_goal_rate
-    return [strict ? '严格到达' : '到达率', n === 0 ? '待样本' : pct(reach)]
+    const k = strict
+      ? 'strict_success_rate'
+      : contact
+        ? 'block_gentle_goal_rate'
+        : num(x.success_rate)
+          ? 'success_rate'
+          : 'reward'
+    const v = n === 0 ? null : x[k]
+    const prev = r.diagnosis.previous
+    const delta = num(v) && num(prev) ? (v - prev) * 100 : null
+    return { k, n, v, delta, label: strict ? '严格到达率' : contact ? '轻碰达标率' : metricTitle(k) }
   }
+  function miniChart(r, k) {
+    const a = curve(r, k).slice(-90)
+    const v = a.filter((p) => num(p[1]))
+    if (!v.length) return ''
+    const min = Math.min(...v.map((p) => p[1])),
+      max = Math.max(...v.map((p) => p[1]))
+    const X = (x) => 2 + (106 * (x - a[0][0])) / (a.at(-1)[0] - a[0][0] || 1)
+    const Y = (y) => (max === min ? 22 : 38 - (32 * (y - min)) / (max - min))
+    const id = 'fog-' + r.id
+    const last = v.at(-1)
+    let d = '',
+      area = '',
+      first,
+      prev
+    for (const [x, y] of v) {
+      const cx = X(x).toFixed(1),
+        cy = Y(y).toFixed(1)
+      if (prev == null || prev + 1 !== x) {
+        if (prev != null) area += 'L' + X(prev) + ',47H' + first + 'Z'
+        first = cx
+      }
+      const p = (prev != null && prev + 1 === x ? 'L' : 'M') + cx + ',' + cy
+      area += p
+      d += p
+      prev = x
+    }
+    area += 'L' + X(prev) + ',47H' + first + 'Z'
+    return `<svg viewBox="0 0 112 48" class="tiny" aria-hidden="true">
+      <defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${col(r)}" stop-opacity=".24"/><stop offset="1" stop-color="${col(r)}" stop-opacity=".01"/></linearGradient></defs>
+      <path fill="url(#${id})" d="${area}"/><path stroke="${col(r)}" fill="none" stroke-width="1.85" stroke-linejoin="round" d="${d}"/>
+      <circle cx="${X(last[0])}" cy="${Y(last[1])}" fill="${col(r)}" stroke="white" stroke-width="1.6" r="3.2"/></svg>`
+  }
+  const progressBar = (p) =>
+    `<span class="barTrack"><i style="width:${num(p) ? 100 * Math.min(1, Math.max(0, p)) : 0}%"></i></span>`
+  const deviceIcon =
+    '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg>'
   function card(r) {
     const checked = selected.includes(r),
       x = r.latest,
-      warn = caution(r),
-      g = device(r)
-    const [label, rate] = rateInfo(r)
-    const status = !r.active
-      ? `<span class="archive">历史</span>`
-      : warn
-        ? `<span class="flag">${esc(warn)}</span>`
-        : ''
-    return `<article class="job ${checked ? 'current' : ''}" style="--accent:${col(r)}" data-id="${r.id}">
+      d = r.diagnosis
+    const { k, v, n, label, delta } = score(r)
+    const flag = caution(r)
+    const change = num(delta)
+      ? `<b class="${delta >= 0 ? 'good' : 'warn'}" title="较同档上次结算，百分点">${delta >= 0 ? '↑' : '↓'} ${fmt(Math.abs(delta), 2)} pp</b>`
+      : ''
+    return `<article class="job ${checked ? 'current' : ''} ${r.id === chosen ? 'focused' : ''}" style="--accent:${col(r)}" data-id="${r.id}">
       <button class="only" data-solo="${r.id}" title="只看 ${esc(title(r))} · ${esc(r.path)}" aria-label="只看 ${esc(title(r))}" aria-pressed="${checked && selected.length === 1}">
-        <span class="rack"><i class="light ${r.state}" title="${liveLabel(r)}"></i>${esc(r.host)} <b>${gpu(r)}</b>${status}</span>
-        <strong class="jobname">${esc(r.name)}</strong>
-        <span class="jobstats"><span><b>${fmt(x.iteration)}</b> 轮</span><span>${r.course === '—' ? '奖励' : label} <b>${r.course === '—' ? fmt(x.reward, 2) : rate}</b></span></span>
-        <span class="smallstats"><span>${num(x.toys) ? fmt(x.toys) + ' 玩具' : esc(r.input)}</span><span>${unit(r.sps, ' 步/s', 0)}</span><span>${num(g?.util) ? 'GPU ' + fmt(g.util) + '%' : updated(r)}</span></span>
+        <span class="gpurow"><b class="gpuTag">${deviceIcon}${gpu(r)}</b><span class="fresh"><i class="light ${r.state}"></i>${r.state === 'live' ? '有更新' : liveLabel(r)} <time>${updated(r)}</time></span></span>
+        <span class="idrow"><strong>${esc(r.name)}</strong><small>${esc(r.host)}</small></span>
+        <span class="score"><span><small>${isRate(k) ? '本窗' : ''}${label}</small>
+          <b>${value(k, v)}</b><span class="deltarow">${change}${num(n) ? fmt(n) + ' 回合' : esc(r.phase)}</span></span>
+          ${miniChart(r, k)}</span>
+        <span class="windowReadout"><span><b>${fmt(x.iteration)}</b> 轮</span><strong>${num(d.progress) ? '窗口 ' + pct(d.progress) : esc(r.phase)}</strong></span>
+        ${progressBar(d.progress)}
+        <span class="footrow"><b>${num(x.toys) ? fmt(x.toys) + ' 个玩具' : esc(r.input)}</b><span>${unit(r.sps, ' 步/s', 0)}</span><span class="${flag ? 'warn' : ''}">${esc(flag || d.remaining || r.graph)}</span></span>
       </button>
-      <button class="oneReport" data-report="${r.id}" aria-label="导出 ${esc(title(r))}" title="查看并导出此任务的进度和效果">导出</button>
-      <label class="compare" title="加入或移出曲线对比"><input type="checkbox" aria-label="对比 ${esc(title(r))}" ${checked ? 'checked' : ''}></label>
+      <button class="oneReport" data-report="${r.id}" aria-label="导出 ${esc(title(r))}" title="查看进度与导出"><svg viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5"/></svg></button>
+      <label class="compare" title="勾选曲线对比"><input type="checkbox" aria-label="对比 ${esc(title(r))}" ${checked ? 'checked' : ''}></label>
     </article>`
   }
   function hero() {
-    const h = $('hero')
-    if (!selected.length) {
-      h.innerHTML = `<div class="nochart"><strong>${visible.length ? '选择要看的实验' : data.runs.length ? '没有匹配项' : scope === 'active' ? '当前没有在训任务' : '没有匹配的历史实验'}</strong><p>${visible.length ? '点任务查看关键曲线，或勾选几个实验进行对比。' : data.runs.length ? '请调整筛选条件。' : scope === 'active' ? '等待新日志或 GPU 进程。已结束和停更的实验可在历史页查看。' : '此范围暂无数据。'}</p></div>`
+    if (selected.length === 1) {
+      const r = selected[0]
+      $('hero').innerHTML = key(r) + esc(title(r))
       return
     }
-    if (selected.length > 1) {
-      h.innerHTML = `<div class="bar"><h2>对比 ${selected.length} 个实验</h2><span class="heroKicker">${layout === 'split' ? '同一指标共用刻度' : '按实验颜色叠加'}</span></div>
-      <div class="chips">${selected.map((r) => `<span class="pick"><button title="只看 ${esc(title(r))}" data-solo="${r.id}">${key(r)}${r.active ? '' : '历史 · '}${esc(r.name)}<small>${esc(r.host)} / ${gpu(r)}</small></button><button data-drop="${r.id}" aria-label="移除 ${esc(title(r))}">×</button></span>`).join('')}</div>`
+    $('hero').innerHTML = !selected.length
+      ? '<small>请选择任务查看曲线。</small>'
+      : '<div class="chips">' +
+        selected
+          .map(
+            (r) =>
+              `<span class="pick"><button data-solo="${r.id}">${key(r)}${r.active ? '' : '历史 · '}${esc(r.name)}<small>${esc(r.host)} / ${gpu(r)}</small></button><button data-drop="${r.id}" aria-label="移除 ${esc(title(r))}">×</button></span>`,
+          )
+          .join('') +
+        '</div>'
+  }
+  let trendMetric = 'reach_rate',
+    onlyPicks = false
+  function trend() {
+    const root = $('trend')
+    const group = onlyPicks || scope === 'history' || visible.length > 6 ? selected : visible
+    const list = []
+    const metric = trendMetric
+    const relative = group.length > 1
+    for (const r of group) {
+      const k =
+        metric === 'reach_rate'
+          ? r.course === '严格'
+            ? 'strict_success_rate'
+            : r.course === '—'
+              ? 'success_rate'
+              : 'block_goal_rate'
+          : metric
+      const last = r.latest.iteration
+      if (!num(last)) continue
+      const points = curve(r, k)
+        .slice(-150)
+        .filter(([s]) => s > last - 150)
+        .map(([s, v]) => [relative ? s - last : s, v])
+      if (points.some((p) => num(p[1]))) list.push({ r, points, last, relative, k })
+    }
+    const caption =
+      metric === 'reach_rate' && list.some((s) => s.k === 'strict_success_rate')
+        ? ' · 虚线为严格到达'
+        : metric.startsWith('block_')
+          ? ' · 仅碰后继续'
+          : ''
+    $('trendNote').textContent =
+      (relative ? '末轮对齐' : '实际轮次') + ' · 近 150 轮' + caption + ' · 点曲线看该轮'
+    $('trendScope').hidden = scope === 'history' || visible.length > 6
+    $('trendScope').textContent = onlyPicks ? '查看全部' : '只看勾选'
+    $('trendLegend').innerHTML = list
+      .map(
+        ({ r, k }) =>
+          `<button data-solo="${r.id}" title="${esc(title(r))} · ${esc(metricTitle(k))}">${key(r)}${esc(r.name)}</button>`,
+      )
+      .join('')
+    root.replaceChildren()
+    root.onpointermove = root.onpointerleave = root.onclick = null
+    if (!list.length) {
+      root.innerHTML = '<div class="empty">当前任务没有此指标的有效样本</div>'
       return
     }
-    const r = selected[0],
+    const scale = limits(list, metric)
+    if (isRate(metric)) Object.assign(scale, { ymin: 0, ymax: 1 })
+    figure(root, list, scale, metric, false, false)
+  }
+
+  function results(r) {
+    const { n } = score(r),
+      x = r.latest,
+      strict = r.course === '严格'
+    const goal = strict ? x.strict_success_rate : x.block_goal_rate
+    const clean = x.block_clean_goal_rate
+    if (!num(n) || n <= 0 || !num(goal) || goal < 0 || goal > 1) return '<small>等待有效回合统计</small>'
+    const slices = []
+    if (!strict && num(clean) && clean >= 0 && clean <= goal)
+      slices.push(['无碰到达', clean, '#06a286'], ['碰后到达', goal - clean, '#e2ac41'])
+    else slices.push([strict ? '严格到达' : '到达', goal, '#06a286'])
+    slices.push(['未到达', 1 - goal, '#db6977'])
+    return `<div class="bar"><b>回合结果</b><small>本窗 · ${fmt(n)} 回合</small></div>
+      <div class="stack">${slices.map(([, v, c]) => `<i style="background:${c};width:${v * 100}%"></i>`).join('')}</div>
+      <div class="breakdown">${slices.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} <b>${pct(v)}</b></span>`).join('')}</div>`
+  }
+  function spotlight(r) {
+    $('spot').style.setProperty('--accent', col(r))
+    const d = r.diagnosis,
       x = r.latest,
       g = device(r)
-    const meta = [
-      r.active ? '' : '历史实验',
-      r.host,
-      gpu(r),
-      g?.name,
-      r.pids.length ? 'PID ' + r.pids.join(' / ') : null,
-    ].filter(Boolean)
-    const cells = [
-      ['当前轮次', fmt(x.iteration), '已保存 ' + fmt(r.saved)],
-      [
-        r.course === '—' ? '策略更新' : r.course + '课程',
-        r.course === '—' ? fmt(x.policy_iteration) : unit(x.toys, ' 玩具', 0),
-        r.phase,
-      ],
-      ['单轮耗时', unit(r.seconds, ' s', 2), 'CUDA 图 · ' + r.graph],
-      ...(scope === 'active' && g
-        ? [
-            ['GPU 利用率', unit(g.util, '%'), unit(g.temperature, ' °C') + ' · 整卡'],
-            [
-              '显存占用',
-              num(g.memory_used) ? unit(g.memory_used / 1024, ' GiB') : '—',
-              num(g.memory_total) ? '共 ' + unit(g.memory_total / 1024, ' GiB') : '—',
+    const { label, v, k, n } = score(r)
+    const strict = r.course === '严格'
+    const numerator = strict
+      ? fmt(n) + ' / ' + fmt(x.strict_window) + ' 回合'
+      : fmt(x.block_elapsed_s) + ' / ' + fmt(x.block_min_seconds) + ' 秒'
+    $('spot').innerHTML =
+      `<div class="bar"><h2><span>${gpu(r)}</span> · ${esc(r.name)}</h2><small>${esc(r.input)}</small></div>
+      <p class="verdict">${esc(d.gate || r.summary)}</p>
+      ${results(r)}
+      <div class="courseBox"><div class="bar"><b>${r.course === '—' ? '训练进度' : '课程窗口 · ' + label}</b>
+      <small>${esc(r.course)} · ${num(x.toys) ? fmt(x.toys) + ' 个玩具' : esc(r.phase)}</small></div>
+      ${stats(
+        r.course === '—'
+          ? [
+              ['当前轮次', fmt(x.iteration)],
+              ['保存轮次', fmt(r.saved)],
+              ['策略轮次', fmt(x.policy_iteration)],
+            ]
+          : [
+              ['同档上次结算', pct(d.previous)],
+              ['本窗口', value(k, v)],
+              ['单项门槛', pct(d.threshold)],
             ],
-          ]
-        : [
-            ['训练吞吐', fmt(r.sps), '仿真步 / 秒'],
-            ['日志更新', updated(r), r.input],
-          ]),
-    ]
-    const warning =
-      r.alerts[0] || (r.state === 'live' && !hasProcess(r) ? '仅检测到近期日志，尚未核实进程。' : '')
-    h.innerHTML = `<div class="bar">
-      <div class="jobintro"><h2 title="${esc(r.path)}">${esc(r.name)}</h2><span>${esc(meta.join('  ·  '))}</span></div>
-      <button id="diagnose">训练诊断 ↘</button>
-      </div><div class="heroStats">${cells.map(([k, v, s]) => `<div><small>${esc(k)}</small><strong>${esc(v)}</strong><span>${esc(s)}</span></div>`).join('')}</div>
-      <div class="heroBottom"><span class="runstate"><i class="light ${r.state}"></i>${liveLabel(r)}</span><span class="${warning ? 'caution' : ''}">${esc(warning || r.summary)}</span><time>${updated(r)}</time></div>`
+      )}
+      ${num(d.progress) ? progressBar(d.progress) + '<div class="bar windowFoot"><small>' + numerator + '</small><small>' + esc(d.remaining) + '</small></div>' : ''}</div>`
+    const preciseRate = (v) => (num(v) ? fmt(v * 100, 3) + '%' : '—')
+    const pairs = [
+      ['当前轮次', fmt(x.iteration)],
+      ['已保存', fmt(r.saved)],
+      ['单轮耗时', unit(r.seconds, ' s', 2)],
+      ['训练吞吐', unit(r.sps, ' 步/s', 0)],
+      ['GPU 利用率', unit(g?.util, '%')],
+      ['整卡显存', num(g?.memory_used) ? unit(g.memory_used / 1024, ' GiB', 2) : '—'],
+      ['CUDA 图', r.graph],
+      ['平均峰值力', unit(x.block_mean_peak_force_n, ' N')],
+      ['场均碰撞', unit(x.block_mean_toy_events, ' 次', 2)],
+      ['到达率', pct(x.block_goal_rate)],
+      ['轻碰达标', pct(x.block_gentle_goal_rate)],
+      ['无碰到达', pct(x.block_clean_goal_rate)],
+      ['严格到达', pct(x.strict_success_rate)],
+      ['净前进速度', unit(x.net_forward_mps, ' m/s', 3)],
+      ['步长', unit(x.step_length_cm, ' cm')],
+      ['横向偏差', num(x.route_cross_track_m) ? unit(x.route_cross_track_m * 100, ' cm', 2) : '—'],
+      ['停滞率', pct(x.stall_rate)],
+      ['倒退率', pct(x.reverse_rate)],
+      ['支撑滑移', unit(x.stance_slip_mps, ' m/s', 3)],
+      ['步态一致', pct(x.gait_agreement)],
+      ['落点误差', unit(x.field_target_error_cm, ' cm', 2)],
+      ['精准落足', pct(x.field_precise_rate)],
+      ['踩玩具率', pct(x.field_toy_rate)],
+      [strict ? '碰撞终止实测' : '单步接触实测', preciseRate(x.real_toy_rate)],
+      [strict ? '碰撞终止预测' : '单步接触预测', preciseRate(x.predicted_toy_rate)],
+      ['仿真奖励', fmt(x.reward, 3)],
+      ['加权辅助代价', fmt(x.weighted_aux_cost, 3)],
+      ['WM 损失', fmt(x.wm_loss, 4)],
+      ['FPM 误差', num(x.fpm_xy_error_m) ? unit(x.fpm_xy_error_m * 100, ' cm', 2) : '—'],
+      ['轮力误差', unit(x.wheel_force_error_n, ' N', 2)],
+      ['策略梯度', fmt(x.policy_grad, 2)],
+      ['Critic 损失', fmt(x.critic_loss, 2)],
+    ].filter(([, v]) => v !== '—' && v != null)
+    $('measurements').innerHTML =
+      `<div class="bar"><h2>运行指标</h2><small>${esc(title(r))} · 最新日志与课程窗</small></div>${stats(pairs)}`
+  }
+  function summaries() {
+    const rows = visible.filter((r) => scope === 'history' || r.active)
+    if (!$('manualCopy').hidden && $('manualCopy').dataset.scope !== scope) $('manualCopy').hidden = true
+    $('brief').hidden = !rows.length
+    const opened = new Set([...$('notes').querySelectorAll('details[open]')].map((el) => el.dataset.id))
+    $('notes').innerHTML = rows
+      .map((r) => {
+        const d = r.diagnosis,
+          { label, k, v } = score(r)
+        const check = d.episodes.split(' · 优先')[1]
+        const prefix = [
+          num(r.latest.toys) ? fmt(r.latest.toys) + ' 个玩具' : '',
+          num(r.latest.block_goal_rate) ? '到达 ' + pct(r.latest.block_goal_rate) : '',
+          label + ' ' + value(k, v),
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        return `<details data-id="${r.id}" ${opened.has(r.id) ? 'open' : ''}><summary>
+        <b>${key(r)}${esc(r.name)}</b><span>${prefix}。 ${esc(d.gate || r.summary)}${check ? '。优先' + esc(check) : ''}</span>
+        </summary><pre>${esc(d.brief)}</pre></details>`
+      })
+      .join('')
+    $('copyBrief').onclick = async () => {
+      const stamp = new Date(data.now * 1000).toLocaleString('zh-CN', {
+        timeZone: 'Asia/Shanghai',
+        hour12: false,
+      })
+      const text = [
+        'Toy 多卡训练简报' + (data.demo ? '（模拟数据）' : '') + ' · ' + stamp + ' 北京时间',
+        '当前筛选 · ' +
+          rows.length +
+          ' 项 · 各自训练窗，非统一评估。严格只计起点回合，轻碰达标含无碰撞到达。',
+        ...data.hosts.filter((h) => h.online === false).map((h) => h.name + ' 离线'),
+        ...rows.map((r) => r.diagnosis.brief),
+      ].join('\n\n')
+      $('manualCopy').hidden = true
+      try {
+        await navigator.clipboard.writeText(text)
+        $('copyStatus').textContent = '已复制 ' + rows.length + ' 项'
+      } catch {
+        $('manualCopy').dataset.scope = scope
+        $('manualCopy').hidden = false
+        $('manualCopy').value = text
+        $('manualCopy').select()
+        $('copyStatus').textContent = '已选中，请手动复制'
+      }
+      setTimeout(() => {
+        $('copyStatus').textContent = ''
+      }, 3500)
+    }
   }
   const col = (r) => colorMap.get(r.id),
     attention = (r) =>
@@ -544,18 +749,27 @@
   function figure(el, items, range, k, large, split) {
     const { xmin, xmax, ymin, ymax } = range
     const w = Math.max(198, Math.floor(el.clientWidth)),
-      h = large ? (split ? 195 : Math.min(550, Math.max(240, innerHeight * 0.52))) : split ? 122 : 162
+      h =
+        el.id === 'trend'
+          ? 195
+          : large
+            ? split
+              ? 195
+              : Math.min(550, Math.max(240, innerHeight * 0.52))
+            : split
+              ? 122
+              : 162
     const l = w < 290 ? 44 : 52,
       right = w - 22,
       bottom = h - 25,
       top = 10
     const X = (x) => (xmin === xmax ? (right + l) / 2 : l + ((right - l) * (x - xmin)) / (xmax - xmin))
     const Y = (y) => bottom - ((bottom - top) * (y - ymin)) / (ymax - ymin)
-    const ticks = split ? 2 : large ? 5 : 3
+    const ticks = el.id === 'trend' ? 4 : split ? 2 : large ? 5 : 3
     const decimals = Math.min(6, Math.max(0, Math.ceil(-Math.log10((ymax - ymin) / ticks)) + 1))
     const axis = (y) =>
       isRate(k)
-        ? pct(y)
+        ? value(k, y)
         : k === 'toys'
           ? fmt(y)
           : Math.abs(y) > 1e5 || (Math.abs(y) > 0 && Math.abs(y) < 0.001)
@@ -580,7 +794,12 @@
       xticks,
       (x) => `<text x="${X(x)}" y="${h - 6}" text-anchor="middle">${x}</text>`,
     )
-    const paths = items.map(({ r, points }) => {
+    if (k === 'reach_rate' && items.every((s) => s.k !== 'success_rate' && s.r.diagnosis.threshold != null)) {
+      vertical.push(
+        `<path d="M${l} ${Y(0.65)}H${right}" stroke="#a6b2bf" stroke-dasharray="2 5"/><text x="${l - 7}" y="${Y(0.65) + 3.5}" text-anchor="end">65%</text>`,
+      )
+    }
+    const paths = items.map(({ r, points, k: actual }) => {
       const color = col(r),
         id = 'fill' + ++plotSeq
       let prev,
@@ -618,7 +837,7 @@
         items.length === 1
           ? `<defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".19"/><stop offset="100%" stop-color="${color}" stop-opacity=".018"/></linearGradient></defs><path fill="url(#${id})" d="${fill}"/>`
           : ''
-      return `<g class="trace" data-id="${r.id}" fill="${color}">${shade}<path fill="none" stroke="${color}" stroke-width="${large ? 2.15 : 1.85}" stroke-linecap="round" stroke-linejoin="round" d="${d}"/>${dots}</g>`
+      return `<g class="trace" ${k === 'reach_rate' && actual === 'strict_success_rate' ? 'stroke-dasharray="6 3"' : ''} data-id="${r.id}"  fill="${color}">${shade}<path fill="none" stroke="${color}" stroke-width="${large ? 2.15 : 1.85}" stroke-linecap="round" stroke-linejoin="round" d="${d}"/>${dots}</g>`
     })
     el.innerHTML = `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(heading(k))} · ${esc(items.map((s) => s.r.name).join(' / '))}">${vertical.join('')}${horizontal.join('')}${paths.join('')}<g class="marker"></g></svg><div class="tip" hidden></div>`
     const tip = el.querySelector('.tip'),
@@ -659,13 +878,13 @@
           const a = Math.abs(px - X(step)),
             b = Math.abs(py - Y(v))
           if (a < dx - 1e-6 || (Math.abs(a - dx) < 1e-6 && b < dy)) {
-            best = [s.r, step + (s.relative ? s.last : 0)]
+            best = [s.r, step + (s.relative ? s.last : 0), s.k || k]
             dx = a
             dy = b
           }
         }
       if (best && dx <= Math.max(12, (right - l) / Math.max(1, xmax - xmin) / 2))
-        openReport([best[0]], best[1], k)
+        openReport([best[0]], best[1], best[2])
     }
     el.onpointerleave = () => {
       tip.hidden = true
@@ -713,6 +932,7 @@
       .forEach((el, i) => figure(el, split ? [series[i]] : series, scale, k, large, split))
   }
   function draw() {
+    if (visible.length) trend()
     const keys = priorityMetrics.filter((k) => selected.some((r) => curve(r, k).some((p) => num(p[1]))))
     if (!keys.length && selected.some((r) => curve(r, data.metric).some((p) => num(p[1]))))
       keys.push(data.metric)
@@ -873,6 +1093,7 @@
       held && (focus.tagName === 'INPUT' ? 'input' : focus.matches('.oneReport') ? '.oneReport' : '.only')
     const scroll = $('deck').scrollTop,
       offset = $('deck').scrollLeft
+    $('deck').style.setProperty('--cols', Math.min(5, Math.max(1, visible.length)))
     $('deck').innerHTML = visible.map(card).join('')
     $('deck').scrollTop = scroll
     $('deck').scrollLeft = offset
@@ -904,7 +1125,11 @@
     $('layout').hidden = $('align').hidden = selected.length < 2
     for (const el of $('layout').children)
       el.setAttribute('aria-pressed', String(el.dataset.layout === layout))
-    document.querySelector('.chartbar').hidden = $('inspector').hidden = $('brief').hidden = !selected.length
+    $('overview').hidden = !visible.length
+    const focused = selected.find((r) => r.id === chosen) || visible[0]
+    if (focused) spotlight(focused)
+    $('measurements').hidden = !focused
+    document.querySelector('.chartbar').hidden = $('inspector').hidden = !selected.length
     $('chipsCount').textContent = selected.length ? '已选 ' + selected.length + ' · 点曲线查看该轮' : ''
     options(
       'choose',
@@ -913,13 +1138,7 @@
     )
     draw()
     insight()
-    $('notes').innerHTML = selected
-      .map(
-        (r) => `<div><b>${key(r)}${esc(r.name)}
-      <small>${esc(r.host)} · ${gpu(r)} · ${liveLabel(r)}</small></b><p>${esc(r.summary)}
-      ${r.alerts.length ? '<small class="bad">' + esc(r.alerts.join(' · ')) + '</small>' : ''}</p></div>`,
-      )
-      .join('')
+    summaries()
   }
   function update(s) {
     data = s
@@ -955,7 +1174,7 @@
     $('connection').className = s.demo ? '' : 'ok'
     $('connection').textContent = paused ? '刷新已暂停' : s.demo ? '未连接训练机' : time(s.now) + ' 更新'
     $('download').href = '/summary.txt?scope=' + scope
-    $('download').textContent = scope === 'active' ? '下载全部在训任务简报' : '下载全部历史任务简报'
+    $('download').textContent = scope === 'active' ? '下载在训简报' : '下载历史简报'
     $('download').title = scope === 'active' ? '导出全部在训任务' : '导出全部历史实验'
     options('machine', [['', '全部服务器'], ...s.hosts.map((h) => [h.name, h.name])], $('machine').value)
     const available = [
@@ -989,7 +1208,7 @@
       if (!res.ok) throw Error('HTTP ' + res.status)
       const s = await res.json()
       if (req === serial) {
-        if (s.scope !== scope) throw Error('请使用 V3 监测服务')
+        if (s.scope !== scope || s.runs.some((r) => !r.diagnosis)) throw Error('请使用 V4 监测服务')
         update(s)
       }
     } catch (e) {
@@ -1269,6 +1488,7 @@
     const next = e.target.closest('[data-scope]')?.dataset.scope
     if (!next || next === scope) return
     scope = next
+    onlyPicks = false
     custom = ''
     layout = 'split'
     clearFilters()
@@ -1279,6 +1499,18 @@
       $('empty').textContent = '正在读取…'
     }
     reload()
+  }
+  $('trendTabs').onclick = (e) => {
+    const key = e.target.dataset.trend
+    if (!key) return
+    trendMetric = key
+    for (const el of $('trendTabs').children)
+      el.setAttribute('aria-pressed', String(el.dataset.trend === key))
+    trend()
+  }
+  $('trendScope').onclick = () => {
+    onlyPicks = !onlyPicks
+    trend()
   }
   $('filterBtn').onclick = () => {
     $('filters').hidden = !$('filters').hidden
@@ -1297,22 +1529,29 @@
     }
   }
   $('deck').onchange = (e) => toggle(e.target.closest('.job').dataset.id, e.target.checked)
+  $('viewSwitch').onclick = (e) => {
+    const mode = e.target.closest('button')?.dataset.view
+    if (!mode) return
+    for (const b of $('viewSwitch').children) b.setAttribute('aria-pressed', String(b.dataset.view === mode))
+    $('deck').hidden = mode !== 'cards'
+    $('list').hidden = mode !== 'list'
+  }
   $('selectAll').onchange = (e) => pick(e.target.checked ? visible.map((r) => r.id) : [])
   $('runs').onclick = (e) => {
     const id = e.target.closest('tr')?.dataset.run
     if (!id) return
     if (e.target.matches('input')) toggle(id, e.target.checked)
     else {
-      $('pop').close()
       solo(id)
     }
   }
   $('choose').onchange = (e) => {
     chosen = e.target.value
-    insight()
+    render()
   }
   $('pause').onclick = () => {
     paused = !paused
+    $('pause').setAttribute('aria-pressed', String(paused))
     clearTimeout(timer)
     if (paused) serial++
     $('pause').textContent = paused ? '继续刷新' : '暂停刷新'
@@ -1327,10 +1566,9 @@
   $('machine').onchange = $('status').onchange = $('search').oninput = render
   $('range').onchange = $('align').onchange = draw
   function panel(id, k) {
-    for (const v of ['verify', 'list', 'devices', 'zoom']) $(v).hidden = id !== v
+    for (const v of ['verify', 'devices', 'zoom']) $(v).hidden = id !== v
     $('panelTitle').textContent = {
       verify: '卡号核验',
-      list: '任务列表',
       devices: '全部设备',
       zoom: '曲线详情',
     }[id]

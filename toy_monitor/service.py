@@ -13,8 +13,9 @@ from bisect import bisect_left
 from importlib import resources
 from pathlib import Path
 
-from .feedback import feedback_text
+from .feedback import diagnosis, feedback_text, valid_sample
 from .insights import summarize
+from .probe import _WINDOW_FIELDS, recent_decisions
 from .tb import _tb_components
 from .worker import sample
 
@@ -52,7 +53,10 @@ def validate(source):
             r"[/\w.][/\w.+-]*", str(source.get("python", "python3"))
         ):
             raise ValueError("python 必须是远端 Python 可执行文件名或绝对路径")
-        if type(source.get("port", 22)) is not int or not 1 <= source.get("port", 22) <= 65535:
+        if (
+            type(source.get("port", 22)) is not int
+            or not 1 <= source.get("port", 22) <= 65535
+        ):
             raise ValueError("SSH 端口超出范围")
     labels = source.get("task_names", {})
     if not isinstance(labels, dict) or not all(
@@ -71,7 +75,11 @@ def validate(source):
         if not isinstance(pattern, str) or not pattern.strip():
             raise ValueError("gpu_map 需要非空目录路径或模式")
         ids = value if isinstance(value, list) else [value]
-        if not ids or not all(type(n) is int and n >= 0 for n in ids) or len(set(ids)) != len(ids):
+        if (
+            not ids
+            or not all(type(n) is int and n >= 0 for n in ids)
+            or len(set(ids)) != len(ids)
+        ):
             raise ValueError("gpu_map 的值须为非负整数卡号或不重复的卡号数组")
     return source
 
@@ -80,9 +88,12 @@ def ssh_program(settings):
     # The complete program travels over stdin. No paths or other received data
     # are substituted into the remote shell command. The host needs no checkout.
     files = [
-        asset(name).split('if __name__ == "__main__":')[0] for name in ("probe.py", "tb.py", "worker.py")
+        asset(name).split('if __name__ == "__main__":')[0]
+        for name in ("probe.py", "tb.py", "episode_stats.py", "worker.py")
     ]
-    files = [re.sub(r"(?m)^from __future__ import annotations\s*$", "", s) for s in files]
+    files = [
+        re.sub(r"(?m)^from __future__ import annotations\s*$", "", s) for s in files
+    ]
     return "\n".join(
         [
             "from __future__ import annotations",
@@ -129,7 +140,12 @@ def remote(source, settings, timeout):
 
 
 def finite(v):
-    return type(v) is int and v.bit_length() < 1024 or type(v) is float and math.isfinite(v)
+    return (
+        type(v) is int
+        and v.bit_length() < 1024
+        or type(v) is float
+        and math.isfinite(v)
+    )
 
 
 def safe(v):
@@ -173,7 +189,11 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
     info = summarize(rows)
     last = rows[-1] if rows else {}
     pids = sorted({p for p in run.get("pids", []) if type(p) is int and p > 0})
-    ids = sorted({i for i in run.get("gpu_ids", []) if type(i) is int and i >= 0}) if pids else []
+    ids = (
+        sorted({i for i in run.get("gpu_ids", []) if type(i) is int and i >= 0})
+        if pids
+        else []
+    )
     for old in reversed(rows[:-1]):
         prefix = "strict_" if "strict_decision" in old else "block_"
         action = old.get(prefix + "decision")
@@ -182,7 +202,9 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
             if finite(toys):
                 change = "升至" if action == "promote" else "降至"
                 if last.get(prefix + "decision") not in ("promote", "demote"):
-                    info["summary"] += f" 第 {old['iteration']} 轮{change} {toys:g} 个玩具。"
+                    info["summary"] += (
+                        f" 第 {old['iteration']} 轮{change} {toys:g} 个玩具。"
+                    )
             break
     if run.get("warning"):
         info["alerts"].append(str(run["warning"])[:250])
@@ -207,56 +229,44 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
         "latest": {
             k: v
             for k, v in last.items()
-            if k
+            if k in _WINDOW_FIELDS
+            or k
             in (
-                "iteration",
                 "policy_iteration",
-                "toys",
-                "seed",
-                "stage",
-                "training_phase",
-                "num_envs",
-                "rollout",
-                "gait",
-                "actor_input_dim",
-                "action_contract",
                 "reward",
                 "policy_loss",
                 "wm_loss",
                 "run_s",
                 "net_forward_mps",
-                "toy_risk",
                 "risk_mix",
                 "contact_risk_cost",
-                "continue_on_contact",
-                "wheel_wm_version",
                 "graph_captures",
                 "graph_replays",
-                "actor_graph",
-                "block_episodes",
-                "strict_episodes",
-                "block_goal_rate",
-                "block_gentle_goal_rate",
-                "strict_success_rate",
-                "block_clean_goal_rate",
-                "strict_window",
-                "block_elapsed_s",
-                "block_gate_result",
-                "block_min_seconds",
-                "block_decision",
-                "strict_decision",
                 "field_target_error_cm",
                 "fpm_xy_error_m",
-                "net_precision",
-                "wm_batch",
-                "imagination_batch",
-                "imagination_microbatch",
-                "bptt_steps",
-                "wm_window",
                 "front_width_p95_cm",
                 "rear_width_p95_cm",
                 "stance_slip_mps",
                 "field_precise_rate",
+                "field_landings",
+                "fpm_label_share",
+                "fpm_updates",
+                "route_cross_track_m",
+                "weighted_aux_cost",
+                "step_length_cm",
+                "stall_rate",
+                "reverse_rate",
+                "swing_unloaded_rate",
+                "stance_loaded_rate",
+                "gait_agreement",
+                "field_toy_rate",
+                "real_toy_rate",
+                "predicted_toy_rate",
+                "wheel_force_error_n",
+                "toy_collision_cost",
+                "policy_grad",
+                "critic_loss",
+                "success_rate",
             )
         },
         **info,
@@ -290,7 +300,8 @@ def _bind(host, cards, mapping):
         matches = [
             c
             for c in cards
-            if fnmatch.fnmatchcase(c["path"], pattern) or fnmatch.fnmatchcase(Path(c["path"]).name, pattern)
+            if fnmatch.fnmatchcase(c["path"], pattern)
+            or fnmatch.fnmatchcase(Path(c["path"]).name, pattern)
         ]
         for card in matches:
             plans[card["id"]].add(plan)
@@ -301,10 +312,14 @@ def _bind(host, cards, mapping):
             checks.append(f"{pattern} 的计划卡号不可见 · {_gpu_label(absent)}")
         active = [c for c in matches if c["state"] == "live"]
         if not active:
-            problem = "未找到匹配的任务目录" if not matches else "没有近期更新的活跃任务"
+            problem = (
+                "未找到匹配的任务目录" if not matches else "没有近期更新的活跃任务"
+            )
             checks.append(f"{pattern} · {_gpu_label(plan)} · {problem}")
         elif len(active) > 1:
-            checks.append(f"{pattern} 命中 {len(active)} 个活跃任务，请改用各自的完整目录")
+            checks.append(
+                f"{pattern} 命中 {len(active)} 个活跃任务，请改用各自的完整目录"
+            )
             broad.update(c["id"] for c in active)
 
     for card in cards:
@@ -332,7 +347,9 @@ def _bind(host, cards, mapping):
             status, message = "manual", f"计划 {_gpu_label(expected)}，尚无匹配进程"
         else:
             status, message = "unknown", "无计划或匹配进程"
-        card["allocation"] = dict(expected=expected, observed=observed, status=status, message=message)
+        card["allocation"] = dict(
+            expected=expected, observed=observed, status=status, message=message
+        )
         hint = expected if status == "manual" else []
         card["gpu"] = observed or hint
         card["via"] = "进程" if observed else "手动" if hint else ""
@@ -342,7 +359,9 @@ def _bind(host, cards, mapping):
 
 def _shared_cards(hosts, cards):
     """Surface collisions even when one job is hidden by a UI filter."""
-    devices = {(h["name"], g["id"]): g.get("device_id") for h in hosts for g in h["gpus"]}
+    devices = {
+        (h["name"], g["id"]): g.get("device_id") for h in hosts for g in h["gpus"]
+    }
     users = {}
     for card in cards:
         card["sharing"] = []
@@ -376,7 +395,9 @@ def check_problems(state, require_plan=False):
         for card in live:
             a = card["allocation"]
             label = f"{name} · {card['name']}"
-            if a["status"] != "verified" and (require_plan or a["status"] != "detected"):
+            if a["status"] != "verified" and (
+                require_plan or a["status"] != "detected"
+            ):
                 problems.append(f"{label} · {a['message']}")
             if require_plan:
                 problems.extend(f"{label} 与 {desc}" for desc in card["sharing"])
@@ -399,6 +420,7 @@ class Source:
         self.cursors = {}
         self.events = {}
         self.batches = {}
+        self.decisions = {}
         self.public = (
             {
                 "name": source["name"],
@@ -423,7 +445,11 @@ class Source:
         if self.args.tb_dir and "host" not in self.spec:
             cfg["exclude"] = str(self.args.tb_dir)
         try:
-            packet = remote(self.spec, cfg, self.args.timeout) if "host" in self.spec else sample(cfg)
+            packet = (
+                remote(self.spec, cfg, self.args.timeout)
+                if "host" in self.spec
+                else sample(cfg)
+            )
             self.ingest(packet)
         except Exception as exc:
             host, pairs = self.public
@@ -439,14 +465,22 @@ class Source:
             gpus=packet["gpus"],
             warnings=list(packet.get("warnings", [])),
         )
-        pairs, cursors, events, batches = [], {}, {}, {}
+        pairs, cursors, events, batches, decisions = [], {}, {}, {}, {}
         for run in packet["runs"]:
             path = run["path"]
-            if self.args.tb_dir and "host" not in self.spec and Path(path).is_relative_to(self.args.tb_dir):
+            if (
+                self.args.tb_dir
+                and "host" not in self.spec
+                and Path(path).is_relative_to(self.args.tb_dir)
+            ):
                 continue
             prior = self.batches.get(path, [])
             if run.get("reset"):
                 prior = []
+            prior_decisions = () if run.get("reset") else self.decisions.get(path, ())
+            if run.get("decisions"):
+                prior_decisions = recent_decisions(prior_decisions, run["decisions"])
+            decisions[path] = recent_decisions(prior_decisions, run["rows"])
             rows = combine(prior, run["rows"], self.args.tail)
             if "event_cursor" in run:
                 events[path] = run["event_cursor"]
@@ -456,7 +490,9 @@ class Source:
             batches[path] = rows
             key = None
             if self.mirror and rows and not run["events"]:
-                key = re.sub(r"[^a-zA-Z0-9_-]+", "_", self.spec["name"] + "-" + Path(path).name)[:72]
+                key = re.sub(
+                    r"[^a-zA-Z0-9_-]+", "_", self.spec["name"] + "-" + Path(path).name
+                )[:72]
                 identity = str(cursors[path].get("file", ""))
                 key += "-" + run_id(self.spec["name"], path + ":" + identity)[:10]
                 try:
@@ -467,17 +503,27 @@ class Source:
                     key = None
                     cursors.pop(path, None)
                     events.pop(path, None)
-            card = snapshot_card(self.spec, run, rows, now - packet["time"], key, self.args.stale)
+            card = snapshot_card(
+                self.spec, run, rows, now - packet["time"], key, self.args.stale
+            )
+            card["_decisions"] = decisions[path]
             keys = sorted(
                 {
                     k
                     for r in rows
                     for k, v in r.items()
-                    if finite(v) and k not in ("iteration", "_wall_time") and len(k) < 160
+                    if finite(v)
+                    and k not in ("iteration", "_wall_time")
+                    and len(k) < 160
                 }
             )
             pairs.append((card, rows, keys))
-        self.batches, self.cursors, self.events = batches, cursors, events
+        self.batches, self.cursors, self.events, self.decisions = (
+            batches,
+            cursors,
+            events,
+            decisions,
+        )
         self.public = (host, tuple(pairs))
 
     def loop(self, stop):
@@ -540,13 +586,20 @@ def _series(rows, metric, scoped):
     points = []
     for row in rows:
         value = row.get(metric)
-        if not finite(value) or (count and row.get(count) == 0):
+        if (
+            not finite(value)
+            or (count and row.get(count) == 0)
+            or (scoped and not valid_sample(row, metric))
+        ):
             value = None
         points.append([row["iteration"], value])
     return points
 
 
 def _mask_empty_rates(latest):
+    for key in latest:
+        if not valid_sample(latest, key):
+            latest[key] = None
     for rate, count in _RATE_COUNTS.items():
         if rate in latest and latest.get(count) == 0:
             latest[rate] = None
@@ -565,7 +618,11 @@ def feedback_at(sources, run_id, step):
             if index == len(rows) or rows[index]["iteration"] != step:
                 return None
             latest = safe(
-                {k: v for k, v in rows[index].items() if k not in ("source", "runner", "_wall_time")}
+                {
+                    k: v
+                    for k, v in rows[index].items()
+                    if k not in ("source", "runner") and not k.startswith("_")
+                }
             )
             _mask_empty_rates(latest)
             identity = dict(
@@ -575,8 +632,15 @@ def feedback_at(sources, run_id, step):
                 state="history",
                 active=False,
                 selected_iteration=step,
+                _decisions=[
+                    r for r in card.get("_decisions", ()) if r["iteration"] <= step
+                ],
             )
-            return dict(feedback=feedback_text(identity, rows[: index + 1]), iteration=step, latest=latest)
+            return dict(
+                feedback=feedback_text(identity, rows[: index + 1]),
+                iteration=step,
+                latest=latest,
+            )
     return None
 
 
@@ -635,14 +699,16 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
     for card, rows, names in pairs:
         # Series already contain only finite numbers and nulls. Avoid copying
         # every point again when sanitizing metadata for the JSON encoder.
-        public = safe(card)
+        public = safe({k: v for k, v in card.items() if not k.startswith("_")})
         if scope:
             _mask_empty_rates(public["latest"])
         cards.append(public)
         if scope == "catalog":
             continue
+        if scope or card["active"]:
+            public["diagnosis"] = diagnosis(card, rows)
         if scope:
-            public["feedback"] = feedback_text(public, rows)
+            public["feedback"] = feedback_text(public, rows, public["diagnosis"])
         public["series"] = _series(rows, metric, scope)
         if scope:
             curves = {metric: public["series"]}
