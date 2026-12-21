@@ -88,3 +88,31 @@ def test_init_cannot_relabel_a_different_conditioning_layout():
     ck = {"learner": {"physics_mode": "timed", "physics_dim": 181, "physics_version": 1}}
     with pytest.raises(ValueError, match="incompatible physics WM"):
         cli.validate_warm_start(ck, "timed", cli.Warmup())
+
+
+def test_c_lab_settings_and_transfer(monkeypatch, tmp_path):
+    flags = ("--lab-task", "cat-waypoint-c-dr")
+    args = arguments(monkeypatch, tmp_path / "fresh", *flags)
+    assert (args.backend, args.lab_task, args.gait, args.contact_course) == (
+        "isaaclab", "cat-waypoint-c-dr", "cat-smooth", "progressive")
+    assert (args.physics_wm, args.dr_profile, args.waypoint_mode) == ("timed", "deploy", "fan")
+    assert (args.risk_feedback, args.event_weight, args.limit_n) == ("on", 3.75, .5)
+    assert cli.Warmup.resolve(args, None) == cli.Warmup()
+    transfer = arguments(monkeypatch, tmp_path / "transfer", *flags, "--init-from", "C.pt")
+    assert cli.Warmup.resolve(transfer, None) == cli.Warmup(fpm_bootstrap=0)
+    ck = dict(backend="isaaclab", lab_task="cat-waypoint-risk",
+              learner=dict(physics_mode="timed", action_contract="world_ik_v1"))
+    with pytest.raises(ValueError, match="lab-task"):
+        cli.validate_resume(ck, args, "world_ik_v1")
+    cli.validate_resume(dict(ck, lab_task=args.lab_task), args, "world_ik_v1")
+
+
+@pytest.mark.parametrize("conflict", [
+    ("--event-weight", "2.5"), ("--risk-feedback", "shadow"), ("--limit-n", "2"),
+    ("--dr-profile", "pilot"), ("--waypoint-mode", "straight"), ("--physics-wm", "baseline"),
+    ("--init-from", "C.pt", "--fpm-bootstrap", "6"),
+])
+def test_c_preset_conflict(monkeypatch, tmp_path, conflict):
+    with pytest.raises(SystemExit):
+        arguments(monkeypatch, tmp_path, "--lab-task", "cat-waypoint-c-dr", *conflict)
+    assert not (tmp_path / "progress.json").exists()

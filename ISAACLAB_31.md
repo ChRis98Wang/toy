@@ -1,6 +1,6 @@
 # Toy · Waypoint Cat + ContactRisk · Isaac Lab 3.1
 
-本分支把 `experiment/isaaclab-3.1-tgi` 的无窗口采样与 `experiment/mj-waypoint-cat-risk` 的 Waypoint Cat 合在一起。学习器沿用 TGI、FPM、轮端 WM、ContactRisk 和 32 步可微想象。物理使用 Isaac Lab 3.1 的 SimulationContext、自定义 PhysicsManager 和 MuJoCo Warp 4.1。保留 T1 MJCF 的关节和碰撞体编号，无需启动 Kit 或视觉渲染。没有引入 PPO。此分支只支持一个 Lab 训练预设 `cat-waypoint-risk`。原版无教师 Trot 和 Cat 保留在原 Lab 分支。
+本分支把 `experiment/isaaclab-3.1-tgi` 的无窗口采样与 `experiment/mj-waypoint-cat-risk` 的 Waypoint Cat 合在一起。学习器沿用 TGI、FPM、轮端 WM、ContactRisk 和 32 步可微想象。物理使用 Isaac Lab 3.1 的 SimulationContext、自定义 PhysicsManager 和 MuJoCo Warp 4.1。保留 T1 MJCF 的关节和碰撞体编号，无需启动 Kit 或视觉渲染。没有引入 PPO。本文的 `cat-waypoint-risk` 为原版预设。C 组请使用 [cat-waypoint-c-dr](LAB_CAT_C_DR.md) 及对应验收命令。原版无教师 Trot 和 Cat 保留在原 Lab 分支。
 
 ## 1. 使用已装好的环境
 

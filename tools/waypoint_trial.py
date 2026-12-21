@@ -9,6 +9,41 @@ from qyro_t1.curriculum import ContactCurriculum
 
 PARENT = "07dbf27a00f9ad1ca86ea27030eafefaa1cf7cff"
 RUNNER = "cdeea275b852da4c1186197593c3164b3392ec2be3b66885b93920cee22200c0"
+LAB_C_TASK = "cat-waypoint-c-dr"
+C_EVENT_WEIGHT = 3.75
+
+
+def lab_c_settings(args):
+    """Keep C comparable. Use the original Lab task for individual ablations."""
+    if (args.physics_wm != "timed" or args.dr_profile != "deploy" or args.waypoint_mode != "fan"
+            or args.limit_n != .5 or args.risk_feedback not in (None, "on")
+            or args.event_weight not in (None, C_EVENT_WEIGHT)):
+        raise ValueError("cat-waypoint-c-dr requires timed, deploy, fan, 0.5 N, risk on and event weight 3.75")
+    args.risk_feedback = "on"
+    args.event_weight = C_EVENT_WEIGHT
+    if args.init_from:
+        # A mature C actor was trained with a learned scan centre. A cold
+        # world model still needs the full supervised warm-up.
+        if args.fpm_bootstrap not in (None, 0):
+            raise ValueError("C transfer uses the saved FPM from the first rollout")
+        args.fpm_bootstrap = 0
+
+
+def lab_c_course(ck):
+    """Migrate a mature mjlab C to a fresh Lab run without old gate votes."""
+    record, learner = ck["record"], ck["learner"]
+    if (ck.get("backend", "mjlab") != "mjlab" or learner.get("physics_mode", "baseline") != "baseline"
+            or not ck.get("continue_on_contact") or ck.get("waypoint_mode") != "fan"
+            or ck.get("toy_limit_n") != .5 or not ck.get("contact_curriculum")
+            or record.get("reward_profile") != "stable-progress" or record.get("contact_cost_scale") != 1.
+            or record.get("event_weight") != C_EVENT_WEIGHT or record.get("risk_feedback") != "on"
+            or not learner.get("fpm_active") or "contact_risk" not in learner or "critic" not in learner
+            or record.get("actor_lr") != 1e-5 or record.get("gait_cost_scale") != 1.):
+        raise ValueError("C transfer requires a mature mjlab Waypoint Cat C checkpoint with full costs and active Risk")
+    old = ContactCurriculum.restore(ck["contact_curriculum"], "progressive")
+    # A checkpoint at a layout boundary already points to the next seed.
+    layout = max(old.layout, record["seed"] - 2000 + 1)
+    return ContactCurriculum(level=old.level, layout=layout, mode=old.mode)
 
 
 def parent_source():

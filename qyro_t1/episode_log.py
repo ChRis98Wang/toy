@@ -1,10 +1,36 @@
 """Report finished episodes independently of TGI rollout boundaries."""
 
 import json
+import math
 from pathlib import Path
 from statistics import fmean
 
 import torch
+
+from t1.physics_context import N_ACT
+
+
+def _episode_dr(batch, t, env):
+    """Small, optional grouping fields from the transition before each reset."""
+    fields = {}
+    if not t.numel():
+        return fields
+    if "dr_intensity" in batch:
+        fields["intensity"] = batch["dr_intensity"][t, env].flatten()
+    if "dr_delay" in batch:
+        fields["command_delay_ms"] = 20 * batch["dr_delay"][t, env].flatten()
+    if "dr_obs_delay" in batch:
+        fields["observation_delay_ms"] = 20 * batch["dr_obs_delay"][t, env].flatten()
+    if "wheel_params" in batch:
+        rl, rr, mu, lever = batch["wheel_params"][t, env].unbind(-1)
+        fields.update(floor_mu=mu, floor_rolling_lever_mm=lever * 1000,
+                      rl_inertia_ratio=rl, rr_inertia_ratio=rr)
+    if "dr_physics" in batch:
+        # First three blocks of pack_context are motor-adjusted gains and PD bias.
+        kp, kd, offset = batch["dr_physics"][t, env, :3 * N_ACT].split(N_ACT, -1)
+        fields.update(kp_mean=kp.mean(-1), kd_mean=kd.mean(-1),
+                      pd_offset_abs_mean_rad=offset.abs().mean(-1))
+    return fields
 
 
 @torch.no_grad()
@@ -27,12 +53,13 @@ def record_episodes(out: Path, batch, info, *, iteration, seed, toys, stage, lim
         "episode_toy_contact_s", "episode_peak_toy_force_n", "episode_mean_event_peak_n",
         "episode_toy_impulse_ns",
     )
-    snapshots = torch.stack([t, env, *(info[key][t, env] for key in fields + reasons)], -1).tolist()
+    dr = _episode_dr(batch, t, env)
+    snapshots = torch.stack([t, env, *(info[key][t, env] for key in fields + reasons), *dr.values()], -1).tolist()
     masks = info["episode_toy_mask"][t, env].tolist()
     rows = []
     for snapshot, mask in zip(snapshots, masks, strict=True):
-        tick, lane, steps, dx, events, unique, seconds, peak, mean_peak, impulse, *flags = snapshot
-        reason = next(name for name, ended in zip(reasons, flags) if ended)
+        tick, lane, steps, dx, events, unique, seconds, peak, mean_peak, impulse, *tail = snapshot
+        reason = next(name for name, ended in zip(reasons, tail[:len(reasons)]) if ended)
         reached = reason == "goal"
         rows.append(dict(
             iteration=iteration, rollout_step=int(tick) + 1, env_id=int(lane),
@@ -44,6 +71,11 @@ def record_episodes(out: Path, batch, info, *, iteration, seed, toys, stage, lim
             peak_toy_force_n=peak, mean_event_peak_n=mean_peak if events else None,
             toy_impulse_ns=impulse,
         ))
+        if dr:
+            rows[-1]["dr"] = {
+                key: value if math.isfinite(value) else None
+                for key, value in zip(dr, tail[len(reasons):], strict=True)
+            }
     if rows:
         with (out / "episodes.jsonl").open("a", encoding="utf-8") as stream:
             stream.writelines(json.dumps(row, allow_nan=False) + "\n" for row in rows)

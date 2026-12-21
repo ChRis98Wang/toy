@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 import pickle
 
+from tools.waypoint_trial import C_EVENT_WEIGHT, LAB_C_TASK
+
 
 PHASES = ("model_warmup", "fixed_scan", "learned_scan")
 FAULTS = ("numeric_reset", "epa_reset", "excluded_lanes", "lab_epa_hits", "lab_badqacc_hits", "lab_nonfinite_hits")
@@ -42,15 +44,22 @@ def describe(rows):
     }
 
 
-def audit(rows, num_envs, min_iters, *, require_rebuild=False):
+def audit(rows, num_envs, min_iters, *, require_rebuild=False, lab_task=None):
     require(len(rows) >= min_iters > 0, f"Need {min_iters} complete iterations, got {len(rows)}")
     require(num_envs > 0, "Expected a positive environment count")
-    settings = dict(backend="isaaclab", lab_task="cat-waypoint-risk", gait="cat-smooth",
+    lab_task = lab_task or rows[0].get("lab_task")
+    require(lab_task in ("cat-waypoint-risk", LAB_C_TASK), "Unknown Lab task")
+    settings = dict(backend="isaaclab", lab_task=lab_task, gait="cat-smooth",
                     action_contract="world_ik_v1", reward_profile="stable-progress",
                     dr_profile="deploy", waypoint_mode="fan", contact_course="progressive",
                     risk_feedback="on", physics_wm="timed", lab_graph_requested=True, lab_contact_reduction="warp",
                     num_envs=num_envs, continue_on_contact=True, wm_only_iters=1, fpm_bootstrap=6,
                     init_iteration=None)
+    if lab_task == LAB_C_TASK:
+        settings.update(physics_dim=187, wm_input_dim=405, actor_input_dim=396, physics_version=1,
+                        event_weight=C_EVENT_WEIGHT, toy_limit_n=.5, lab_c_transfer=False)
+        if require_rebuild:
+            require(rows[0].get("toys") == 64, "C rebuild smoke must start at 64 toys")
     stable = {phase: [] for phase in PHASES[1:]}
     fpm_updates = Counter()
     solver_limits = Counter()
@@ -67,6 +76,14 @@ def audit(rows, num_envs, min_iters, *, require_rebuild=False):
         for key, value in expected.items():
             require(key in r and r[key] == value,
                     f"#{i} {key} expected {value}, got {r.get(key, 'missing')}")
+        if lab_task == LAB_C_TASK:
+            for key in ("wm_dr_encoder_grad", "wm_dr_latent_std", "wm_full_starts", "wm_weak_starts",
+                        "wm_full_dyn1_sum", "wm_weak_dyn1_sum"):
+                require(finite(r.get(key)) and r[key] >= 0, f"#{i} missing or invalid {key}")
+            require(r["wm_full_starts"] + r["wm_weak_starts"] > 0, f"#{i} no DR samples")
+            require(finite(r.get("contact_cost_scale")) and 0 < r["contact_cost_scale"] <= 1
+                    and r.get("effective_event_weight") == C_EVENT_WEIGHT * r["contact_cost_scale"],
+                    f"#{i} incorrect C event cost")
         for key in LIMITS:
             if key in r:
                 require(type(r[key]) is int and r[key] >= 0, f"#{i} invalid {key}")
@@ -146,7 +163,18 @@ def audit(rows, num_envs, min_iters, *, require_rebuild=False):
         require(fpm_updates[phase], f"No successful FPM updates in {phase}")
     require(captures >= 2, "Expected separate fixed and learned scan captures")
     require(not require_rebuild or rebuild is not None, "Missing Lab scene rebuild check")
-    return dict(iterations=len(rows), num_envs=num_envs, captures=captures, actor_replays=replays,
+    dr = {}
+    if lab_task == LAB_C_TASK:
+        for phase, samples in stable.items():
+            require(any(r["wm_dr_encoder_grad"] > 0 and r["wm_dr_latent_std"] > 0 for r in samples),
+                    f"{phase} has no active DR encoder during steady replay")
+        dr = dict(encoder_grad_max=max(r["wm_dr_encoder_grad"] for r in rows),
+                  latent_std_max=max(r["wm_dr_latent_std"] for r in rows))
+        for group in ("full", "weak"):
+            n = sum(r[f"wm_{group}_starts"] for r in rows)
+            dr[group] = dict(starts=n, dyn1=sum(r[f"wm_{group}_dyn1_sum"] for r in rows) / n if n else None)
+    return dict(iterations=len(rows), num_envs=num_envs, lab_task=lab_task, wm_dr=dr,
+                captures=captures, actor_replays=replays,
                 scene_rebuild=rebuild,
                 imagination_batch=batch, imagination_microbatch=micro, replays_per_update=batch // micro,
                 min_sampled_gpu_free_end_mib=min(free_end, default=None),
@@ -154,10 +182,10 @@ def audit(rows, num_envs, min_iters, *, require_rebuild=False):
                 fpm_updates=dict(fpm_updates), solver_limits=dict(solver_limits), sampled_gpu_peaks=peaks)
 
 
-def check_run(folder, num_envs=2048, min_iters=20, *, require_rebuild=False):
+def check_run(folder, num_envs=2048, min_iters=20, *, require_rebuild=False, lab_task=None):
     with (folder / "metrics.jsonl").open() as f:
         rows = [json.loads(line) for line in f]
-    report = audit(rows, num_envs, min_iters, require_rebuild=require_rebuild)
+    report = audit(rows, num_envs, min_iters, require_rebuild=require_rebuild, lab_task=lab_task)
     last = rows[-1]
     progress = json.loads((folder / "progress.json").read_text())
     require(progress.get("status") == "finished" and progress.get("start") == 0
@@ -171,6 +199,13 @@ def check_run(folder, num_envs=2048, min_iters=20, *, require_rebuild=False):
             and checkpoint["backend"] == last["backend"] and checkpoint["lab_task"] == last["lab_task"],
             "latest.pt does not match metrics.jsonl")
     learner = checkpoint["learner"]
+    if last["lab_task"] == LAB_C_TASK:
+        require(learner.get("physics_dim") == 187 and learner.get("physics_version") == 1
+                and checkpoint.get("domain", {}).get("profile") == "deploy", "Invalid deploy WM checkpoint")
+        for key, shape in (("drive.encoder.0.weight", (64, 163)), ("drive.encoder.2.weight", (32, 64)),
+                           ("net.0.weight", (1024, 405))):
+            weight = learner["wm"].get(key)
+            require(torch.is_tensor(weight) and tuple(weight.shape) == shape, f"Invalid WM {key}")
     require(learner["physics_mode"] == last["physics_wm"] and learner["action_contract"] == last["action_contract"]
             and learner["fpm_active"], "Incompatible final learner")
     for key in ("policy", "critic", "wm", "fpm", "contact_risk"):
@@ -185,9 +220,11 @@ def main():
     parser.add_argument("--num-envs", type=int, default=2048)
     parser.add_argument("--min-iters", type=int, default=20)
     parser.add_argument("--require-rebuild", action="store_true")
+    parser.add_argument("--lab-task", choices=("cat-waypoint-risk", LAB_C_TASK))
     args = parser.parse_args()
     try:
-        report = check_run(args.run_dir, args.num_envs, args.min_iters, require_rebuild=args.require_rebuild)
+        report = check_run(args.run_dir, args.num_envs, args.min_iters, require_rebuild=args.require_rebuild,
+                           lab_task=args.lab_task)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as error:
         parser.exit(1, f"FAIL {error}\n")
     print(json.dumps({"status": "PASS", **report}, indent=2, allow_nan=False))

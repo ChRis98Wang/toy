@@ -13,8 +13,11 @@ def test_lab_scene_migration_matches_only_the_verified_runner_pair():
 
     ck = dict(backend="isaaclab", lab_task="cat-waypoint-risk", continue_on_contact=True,
               runner="5ba2daee8e958f1be195324876abda573cc755945941b3bfe60debc72c04d690")
-    current = digest(True)
+    # The exception was for 3bfdeaa -> 87b4b88. It must not silently
+    # cover a new training recipe or a different learner.
+    current = "442f6220ae8e2686268d2457465803f28d1be423c7a61b31829fa2d56015203f"
     assert migration.lab_scene_resume(ck, current)
+    assert not migration.lab_scene_resume(ck, digest(True))
     for k, v in dict(backend="mjlab", lab_task=None, continue_on_contact=False, runner="different").items():
         assert not migration.lab_scene_resume({**ck, k: v}, current)
     assert not migration.lab_scene_resume(ck, "different")

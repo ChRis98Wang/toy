@@ -1,6 +1,6 @@
 # Toy T1 Agent 交接
 
-**当前实验为 Isaac Lab 3.1 · Waypoint Cat + ContactRisk**。请先读 [Lab 短测、训练、恢复与梯度验证](ISAACLAB_31.md)。使用独立 Lab 环境和私有模型。由操作者手动启动，下方 mjlab 安装和训练命令仅适用于旧后端。
+**本分支训练 Isaac Lab 3.1 的 C 组 Waypoint Cat + ContactRisk。** 先读 [C 组训练和迁移](LAB_CAT_C_DR.md)。使用独立 Lab 环境和私有模型，训练由操作者手动启动。原 Lab 预设见[对照与梯度验证](ISAACLAB_31.md)，下方 mjlab 命令仅适用于旧后端。
 
 ## 原有 mjlab 工作流
 

@@ -49,13 +49,15 @@ def prepare_backend(args):
     if lab:
         if args.gait not in (None, "cat-smooth") or args.contact_course not in (None, "progressive"):
             raise ValueError("Lab Waypoint Cat requires cat-smooth and a progressive contact course")
-        args.lab_task = LAB_TASK
+        args.lab_task = args.lab_task or LAB_TASK
         args.gait = "cat-smooth"
         args.continue_on_contact = True
         args.contact_course = "progressive"
     args.dr_profile = args.dr_profile or ("deploy" if lab else "off")
     args.waypoint_mode = args.waypoint_mode or ("fan" if lab else "straight")
     args.physics_wm = args.physics_wm or ("timed" if lab else "baseline")
+    if args.lab_task == waypoint_trial.LAB_C_TASK:
+        waypoint_trial.lab_c_settings(args)
     if args.physics_wm != "baseline" and args.dr_profile != "deploy":
         raise ValueError("Physical WM features require --dr-profile deploy")
     if args.extend_from and (lab or args.physics_wm != "baseline"):
@@ -66,6 +68,8 @@ def prepare_backend(args):
 def validate_resume(ck, args, contract):
     if ck.get("backend", "mjlab") != args.backend:
         raise ValueError("Cannot resume across simulation backends. Use --init-from for transfer.")
+    if args.backend == "isaaclab" and ck.get("lab_task") != getattr(args, "lab_task", None):
+        raise ValueError("Resume requires the saved --lab-task")
     if ck["learner"].get("action_contract") != contract:
         raise ValueError(f"Resume requires the {contract} action contract")
     if ck["learner"].get("physics_mode", "baseline") != args.physics_wm:
@@ -97,7 +101,7 @@ def digest(continuing=False):
     return h.hexdigest()
 
 
-def init_from(agent, legs, ck):
+def init_from(agent, legs, ck, *, transfer_c=False):
     """Reuse a matching actor and FPM. Single-contact WM weights are incompatible."""
     from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION
     from t1.world_reference import CONTRACT
@@ -117,6 +121,11 @@ def init_from(agent, legs, ck):
         raise ValueError("Unknown wheel WM version")
     same_wm = version is not None and ck["learner"].get("physics_mode", "baseline") == agent.physics_mode
     keys = ("policy", "wm", "fpm") if same_wm else ("policy", "fpm")
+    if transfer_c:
+        if same_wm or version != WHEEL_WM_VERSION or agent.physics_mode != "timed":
+            raise ValueError("C migration requires the baseline wheel WM and a new timed WM")
+        agent._add_contact_risk()
+        keys = ("policy", "fpm", "critic", "contact_risk")
     for key in keys:
         agent.models[key].load_state_dict(ck["learner"][key])
     return "wm" in keys
@@ -177,13 +186,20 @@ def train(args, pub, ck, deadline):
         )
         if extended_course is not None:
             curriculum = extended_course
+        if args.lab_task == waypoint_trial.LAB_C_TASK and args.lab_rebuild_check:
+            # Stress C's dense layout before committing to a long GPU run.
+            # This flag is restricted to a disposable 20-iteration smoke test.
+            curriculum.level = curriculum.levels.index(64)
         if args.init_from:
             initial = load(args.init_from)
             check_checkpoint(initial, args.dr_profile)
             validate_warm_start(initial, args.physics_wm, warmup)
+            if args.lab_task == waypoint_trial.LAB_C_TASK:
+                curriculum = waypoint_trial.lab_c_course(initial)
     else:
         success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
     init_iteration = initial["iteration"] if initial else (ck or {}).get("init_iteration")
+    transfer_c = args.lab_task == waypoint_trial.LAB_C_TASK and init_iteration is not None
     init_wm_transferred = (ck or {}).get("init_wm_transferred", False)
     begin = time.monotonic()
     publish_at = begin
@@ -249,7 +265,7 @@ def train(args, pub, ck, deadline):
                     if args.lab_graph:
                         agent.imagination_microbatch = lab_microbatch(agent.policy_batch)
                 if initial:
-                    init_wm_transferred = init_from(agent, legs, initial)
+                    init_wm_transferred = init_from(agent, legs, initial, transfer_c=transfer_c)
                     initial = None
                 if ck:
                     agent.load_state_dict(ck["learner"])
@@ -273,10 +289,13 @@ def train(args, pub, ck, deadline):
         prefill = phases.begin(agent, next_it, reset=reset)
         policy_elapsed = 0. if warming else max(0., elapsed - warmup_s)
         policy_budget = max(1., args.budget - warmup_s)
-        schedule = TrainingSchedule.for_update(max(1, policy_it))
+        schedule = TrainingSchedule() if transfer_c else TrainingSchedule.for_update(max(1, policy_it))
         legs.task.schedule = schedule
         if curriculum:
-            if segment:
+            if transfer_c:
+                legs.task.contact_cost_scale = 1.0
+                actor_lr = 1e-5
+            elif segment:
                 legs.task.contact_cost_scale = 1.0
                 actor_lr = segment["actor_lr"]
             else:
@@ -328,7 +347,7 @@ def train(args, pub, ck, deadline):
         metrics = statistics(legs.task, batch, info)
         if lab:
             metrics.update(env.fault_stats(), lab_contact_reduction="warp", lab_scene_reset=reset,
-                           lab_rebuild_check=rebuild_check, **scene_stats)
+                           lab_rebuild_check=rebuild_check, lab_c_transfer=transfer_c, **scene_stats)
         if curriculum:
             summary = {}
             if not warming:
@@ -387,7 +406,7 @@ def train(args, pub, ck, deadline):
             source=source,
             runner=runner,
             backend=args.backend, lab_task=args.lab_task, lab_graph_requested=args.lab_graph,
-            physics_wm=args.physics_wm, physics_dim=agent.physics_dim,
+            physics_wm=args.physics_wm, physics_dim=agent.physics_dim, wm_input_dim=agent.wm.net[0].in_features,
             physics_version=PHYSICS_VERSION if agent.physics_dim else 0,
             physics_graph_replays=getattr(env.sim, "replays", 0),
             physics_replays_this_iter=physics_replays,
@@ -479,20 +498,22 @@ def train(args, pub, ck, deadline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("mjlab", "isaaclab"))
-    parser.add_argument("--lab-task", choices=(LAB_TASK,), help="Lab Waypoint Cat + ContactRisk, deploy DR and fan goals")
+    parser.add_argument("--lab-task", choices=(LAB_TASK, waypoint_trial.LAB_C_TASK),
+                        help="Lab Waypoint Cat + ContactRisk. C fixes deploy, timed WM, Risk on and event weight 3.75")
     parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction,
                         help="Require physics and Actor CUDA graphs (default on Lab CUDA)")
     parser.add_argument("--physics-wm", choices=MODES,
                         help="WM ablation (default timed on Lab, baseline on mjlab)")
     parser.add_argument("--max-iters", type=int, help="Cap additional rollout updates for a smoke test")
     parser.add_argument("--lab-rebuild-check", action="store_true",
-                        help="Fresh Lab smoke test only: rebuild the scene before iteration 7")
+                        help="Fresh Lab smoke test only: rebuild before iteration 7 (C tests 64 toys)")
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--budget", type=float, default=86400)
     parser.add_argument("--out", type=Path, required=True)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", type=Path)
-    source.add_argument("--init-from", type=Path, help="Transfer Cat actor and FPM, plus WM if its architecture matches")
+    source.add_argument("--init-from", type=Path,
+                        help="Transfer Cat actor and FPM. The C preset also transfers Critic, Risk and difficulty from mjlab C")
     parser.add_argument("--continue-on-contact", action="store_true",
                         help="Measure contacts without terminating and promote using whole episodes")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)

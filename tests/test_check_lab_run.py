@@ -139,3 +139,25 @@ def test_reject_policy_loss_during_warmup():
     rows[0]["policy_loss"] = 5.
     with pytest.raises(ValueError, match="warm-up"):
         audit(rows, 2048, 20)
+
+
+def test_c_smoke_checks_physics_encoder_in_both_policy_phases():
+    rows = smoke()
+    task = "cat-waypoint-c-dr"
+    with pytest.raises(ValueError, match="lab_task"):
+        audit(rows, 2048, 20, lab_task=task)
+    for r in rows:
+        r.update(lab_task=task, event_weight=3.75, toy_limit_n=.5, contact_cost_scale=.5,
+                 effective_event_weight=1.875, lab_c_transfer=False, wm_input_dim=405,
+                 actor_input_dim=396, physics_dim=187, physics_version=1, wm_dr_encoder_grad=.01,
+                 wm_dr_latent_std=.04, wm_full_starts=60., wm_weak_starts=20.,
+                 wm_full_dyn1_sum=6., wm_weak_dyn1_sum=1.)
+    result = audit(rows, 2048, 20, lab_task=task)
+    assert result["wm_dr"]["full"] == dict(starts=1200., dyn1=.1)
+    assert result["wm_dr"]["weak"] == dict(starts=400., dyn1=.05)
+    with pytest.raises(ValueError, match="wm_input_dim"):
+        audit([dict(rows[0], wm_input_dim=312), *rows[1:]], 2048, 20)
+    for r in rows[6:]:
+        r["wm_dr_encoder_grad"] = 0.
+    with pytest.raises(ValueError, match="learned_scan"):
+        audit(rows, 2048, 20)

@@ -293,14 +293,24 @@ class Learner:
         valid = torch.ones_like(time, dtype=torch.bool)
         stats = []
         count = torch.zeros((), device=self.device)
+        # Gather after contact balancing. The physical context is fixed
+        # until done and subsequent losses are masked. Share one code across
+        # the window while reading command history from the individual rows.
+        context = batch["dr_physics"][time, env] if self.physics_dim else None
+        latent, diagnostics = None, {}
         for offset in range(min(self.wm_window, T)):
             step = (time + offset).clamp(max=T - 1)
             valid = valid & (time + offset < T)
             action, prev, phase = (batch[key][step, env] for key in ("action", "prev_action", "phase"))
-            dr = {k: batch[k][step, env] for k in ("wheel_params", "dr_physics", "dr_prev_target", "dr_delay")
-                  if k in batch}
+            dr = {k: batch[k][step, env] for k in ("wheel_params", "dr_prev_target", "dr_delay") if k in batch}
+            if context is not None:
+                dr["dr_physics"] = context
+                if offset == 0:
+                    latent = self._physics_latent(dr)
+                    if latent is not None:
+                        diagnostics["wm_dr_latent_std"] = latent.detach().std(dim=0, correction=0).mean()
             prediction, _ = self._transition(
-                S, action, prev, phase, dr, dr.get("dr_prev_target"), self._physics_latent(dr),
+                S, action, prev, phase, dr, dr.get("dr_prev_target"), latent,
                 inputs=None if offset else (terrain, geo),
             )
             S, logits, force, load, wheel = prediction
@@ -313,6 +323,12 @@ class Learner:
             prob = torch.cat((load[..., :2], load[..., 4:]), -1)
             target_load = (reference.norm(dim=-1) > 1.0).float()
             dyn = (wm.targets(successors, S) / scale).square().mean(-1)
+            if offset == 0 and latent is not None and "dr_intensity" in batch:
+                # Sums + counts aggregate correctly even with no weak starts.
+                full = batch["dr_intensity"][time, env].reshape(-1) > .5
+                for name, mask in (("full", full), ("weak", ~full)):
+                    diagnostics[f"wm_{name}_starts"] = mask.float().sum()
+                    diagnostics[f"wm_{name}_dyn1_sum"] = (dyn.detach() * mask).sum()
             body_force = ((predicted - reference) / wm.F0).square().sum(-1).mean(-1)
             body_load = F.binary_cross_entropy(prob.clamp(1e-5, 1.0 - 1e-5), target_load, reduction="none").mean(-1)
             toy_hit = batch["wheel_toy_hit"][step, env]
@@ -351,11 +367,15 @@ class Learner:
          torque_loss, torque_mae, speed_mae) = torch.stack(stats).sum(0) / count
         loss = dyn + force_loss + load_loss + wh + torque_loss + .5 * impulse_fit
         grad = self._step("wm", loss)
+        if latent is not None:
+            # After global clipping, before any Actor work. No host sync.
+            grads = [p.grad.norm() for p in wm.drive.encoder.parameters() if p.grad is not None]
+            diagnostics["wm_dr_encoder_grad"] = torch.stack(grads).norm() if grads else grad.new_zeros(())
         return dict(wm_loss=loss.detach(), wm_dyn=dyn.detach(), wm_force=force_loss.detach(), wm_load=load_loss.detach(),
                     wm_grad=grad, wm_wheel_impact_fit=impulse_fit.detach(), wm_wheel_torque=torque_loss.detach(), wheel_torque_mae_nm=torque_mae.detach(),
                     wheel_speed_mae_rad_s=speed_mae.detach(), wm_wheel_force=wf.detach(), wm_wheel_load=wl.detach(), wm_wheel_hit=wh.detach(),
                     wheel_force_error_n=we.detach(), wheel_hit_brier=brier.detach(),
-                    contact_accuracy=contact_acc.detach(), force_error_n=force_err.detach())
+                    contact_accuracy=contact_acc.detach(), force_error_n=force_err.detach(), **diagnostics)
 
     def _update_footholds(self, batch, steps=1):
         with torch.no_grad():

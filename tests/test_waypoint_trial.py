@@ -35,3 +35,22 @@ def test_transfer_at_32_restarts_only_layout_and_votes(monkeypatch):
     ck["learner"]["optimizers"].pop("contact_risk")
     with pytest.raises(ValueError, match="optimizers"):
         trial.transfer(ck)
+
+
+@pytest.mark.parametrize("layout", [264, 265])
+def test_c_course_preserves_saved_level_and_advances_once(layout):
+    old = ContactCurriculum(mode="progressive", level=5, layout=layout, started_s=500.,
+                            completed=4105, goals=2811, streak=1, impact_streak=1)
+    ck = dict(continue_on_contact=True, waypoint_mode="fan", toy_limit_n=.5,
+              learner=dict(contact_risk={}, critic={}, fpm_active=True),
+              contact_curriculum=asdict(old),
+              record=dict(seed=2264, reward_profile="stable-progress", contact_cost_scale=1.,
+                          gait_cost_scale=1., event_weight=3.75, risk_feedback="on", actor_lr=1e-5))
+    course = trial.lab_c_course(ck)
+    assert course.current() == ("continue-64", 64, 2265)
+    assert course == ContactCurriculum(mode="progressive", level=5, layout=265)
+    for key, wrong in (("event_weight", 2.5), ("risk_feedback", "shadow"), ("gait_cost_scale", .2)):
+        with pytest.raises(ValueError, match="mature"):
+            trial.lab_c_course(dict(ck, record=dict(ck["record"], **{key: wrong})))
+    with pytest.raises(ValueError, match="mature"):
+        trial.lab_c_course(dict(ck, backend="isaaclab"))
