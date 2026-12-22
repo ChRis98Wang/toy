@@ -211,6 +211,8 @@ def statistics(task, batch, info):
     )
     if "target_blocked" in info:
         values["target_guard_stops"] = info["target_blocked"].sum(dtype=torch.long)
+    if "hard_hit" in batch:
+        values.update(hard_hit_rate=batch["hard_hit"].mean(), hard_hit_cost=info["hard_hit_cost"].mean())
     stance = task.gait.clock(task.advance(batch["phase"]))[0]
     geometry = spans(local_feet(fp[..., :2], *batch["next_s"][:2]))
     values.update(_gait_totals(geometry, stance, batch["next_contact"] >= .5))

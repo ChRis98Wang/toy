@@ -174,7 +174,8 @@ class ActorGraph:
         schedule_inputs(task, device)
         key = (id(task), agent.fpm_active, getattr(agent, "toy_risk_mode", "off"),
                getattr(task, "contact_cost_scale", 0.) > 0, task.reward_profile,
-               getattr(task, "deadline_weight", 0.),
+               getattr(task, "deadline_weight", 0.), getattr(task, "hard_hit_weight", 0.),
+               getattr(task, "risk_feedback", True),
                tuple(agent.models), len(starts), _signature(inputs))
         if self.key != key:
             self.reset()

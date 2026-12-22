@@ -127,6 +127,12 @@ def init_from(agent, legs, ck, *, transfer_c=False):
             raise ValueError("C migration requires a compatible wheel model and a timed WM destination")
         agent._add_contact_risk()
         keys += ("critic", "contact_risk")
+        if getattr(agent.task, "hard_hit_weight", 0.) > 0:
+            # A baseline C checkpoint has no hard-hit observations. Start its
+            # auxiliary head cold without discarding the original ContactRisk.
+            agent._add_hard_risk()
+            if "hard_risk" in ck["learner"]:
+                keys += ("hard_risk",)
     for key in keys:
         agent.models[key].load_state_dict(ck["learner"][key])
     return "wm" in keys
@@ -259,6 +265,7 @@ def train(args, pub, ck, deadline):
             legs.task.reward_profile = args.reward_profile
             legs.task.event_weight = args.event_weight
             legs.task.deadline_weight = args.deadline_weight
+            legs.task.hard_hit_weight = args.hard_hit_weight
             legs.task.risk_feedback = args.risk_feedback == "on"
             if agent is None:
                 agent = Learner(legs.task, device, physics_mode=args.physics_wm)
@@ -353,6 +360,7 @@ def train(args, pub, ck, deadline):
                            lab_rebuild_check=rebuild_check, lab_c_transfer=transfer_c, **scene_stats)
         if cat_checks:
             metrics["deadline_weight"] = args.deadline_weight
+            metrics["hard_hit_weight"] = args.hard_hit_weight
         if curriculum:
             summary = {}
             if not warming:
@@ -551,6 +559,8 @@ def main():
     parser.add_argument("--event-weight", type=float, help="Penalty for a new toy-contact event before the common ramp")
     parser.add_argument("--deadline-weight", type=float,
                         help="Lab C-DR only. Weight of the signed reduction in finish-line deficit (default 0)")
+    parser.add_argument("--hard-hit-weight", type=float,
+                        help="Lab C-DR only. Penalty weight for toy impacts above 60 N per control step (default 0)")
     parser.add_argument("--snapshot-at", type=int, help="Keep a standalone checkpoint at this absolute update")
     args = parser.parse_args()
     try:

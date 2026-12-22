@@ -12,6 +12,7 @@ from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import DEFAULT_REWARD, Task
 from t1.world_reference import WIDTH, limit_action
 from .contacts import ToyContacts, ToyEpisodes
+from .curriculum import GENTLE_PEAK_N
 from t1.contact_cost import collision_cost
 from t1.contact_geometry import grouped_gaps
 from t1.contact_risk import hit_cost
@@ -260,6 +261,7 @@ class LegControl:
         self.info["target_blocked"] = self.target_blocked
         self.info["goal"] = self.info["goal"] & ~self.target_blocked
         end = done
+        hard_hit = None
         if self.episodes is not None:
             guard = self.toy_contacts
             episode = self.episodes.finish_step(after[0][:, 0] - self.before[0][:, 0])
@@ -277,6 +279,13 @@ class LegControl:
             cost = cost + stumble
             self.info["wheel_stumble_cost"] = stumble
             reward = reward - cost - risk_cost
+            if getattr(self.task, "hard_hit_weight", 0.) > 0:
+                # Highest individual robot-toy force across this step's five
+                # ticks. A sustained impact can exceed the limit in each step.
+                hard_hit = (guard.peak > GENTLE_PEAK_N).float()
+                hard_cost = self.task.hard_hit_weight * self.task.contact_cost_scale * hard_hit
+                self.info["hard_hit_cost"] = hard_cost
+                reward = reward - hard_cost
             self.info.update(
                 **episode, toy_collision_cost=cost, contact_risk_cost=risk_cost,
                 toy_termination=torch.zeros_like(done),
@@ -307,6 +316,8 @@ class LegControl:
             **wheel,
         )
         self.transition.update(held=self.held, next_held=self.info["landing_plan"])
+        if hard_hit is not None:
+            self.transition["hard_hit"] = hard_hit
         if sweep:
             self.transition.update(toy_hit=hit, toy_gaps=grouped_gaps(self.info.pop("probe_gaps")))
         self.held = self.info["landing_plan"].clone()

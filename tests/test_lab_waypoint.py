@@ -34,6 +34,7 @@ def test_lab_waypoint_rollout_keeps_pre_reset_risk_and_physics():
         legs.feedback.cmd_ticks[:] = torch.tensor([2, 5])
         env.step(torch.full((2, 12), .01))
         row = legs.transition
+        assert "hard_hit" not in row and "hard_hit_cost" not in legs.info
         assert row["done"].tolist() == [True, False]
         assert row["toy_gaps"].shape == (2, 3)
         assert torch.equal(row["toy_hit"], legs.info["first_toy_substep"] > 0)
@@ -55,6 +56,63 @@ def test_lab_waypoint_rollout_keeps_pre_reset_risk_and_physics():
         legs.task.physics_wm = False
         env.step(torch.zeros(2, 12))
         assert "dr_physics" not in legs.transition
+    finally:
+        env.close()
+
+
+@pytest.mark.skipif(not (Path(__file__).parents[1] / "assets/t1.xml").is_file(), reason="private MJCF")
+def test_hard_hit_uses_one_control_step_peak_including_last_tick(monkeypatch):
+    pytest.importorskip("isaaclab")
+    from qyro_t1.lab_env import LabEnv
+    from t1.train import stack, statistics
+
+    args = SimpleNamespace(device="cpu", num_envs=2, gait="cat-smooth", dr_profile="deploy",
+                           continue_on_contact=True, limit_n=.5, waypoint_mode="fan",
+                           lab_graph=False, physics_wm="timed")
+    env = LabEnv(args, seed=101, count=8, warming=False)
+    try:
+        env.reset()
+        legs = env.legs
+        task = legs.task
+        task.hard_hit_weight, task.contact_cost_scale = 2., .25
+        task.risk_feedback = False  # Measured cost never depends on the learned mix.
+        fast = legs.fast_contacts
+        consume = fast.consume
+        assert env.physics_dt == .004 and env.cfg.decimation == 5
+        # Inject per-tick maxima at the Warp/Torch boundary. Lane 0 impacts on
+        # both sides of a control boundary. Lane 1 times out on exactly 60 N.
+        forces = iter([[0., 60.]] * 4 + [[61., 60.], [62., 0.]] + [[0., 0.]] * 9)
+
+        def inject(tick, guard, episodes):
+            peak = torch.tensor(next(forces))
+            fast.body_peaks.zero_()[:, 6] = peak
+            fast.toy_peaks.zero_()[:, 0] = peak
+            return consume(tick, guard, episodes)
+
+        monkeypatch.setattr(fast, "consume", inject)
+        env.episode_length_buf[1] = env.max_episode_length - 1
+        rows, infos = [], []
+        for _ in range(3):
+            env.step(torch.zeros(2, 12))
+            row, info = legs.transition, legs.info
+            rows.append(row)
+            infos.append(info)
+            base, *_ = task.reward(row["s"], row["next_s"], row["action"], row["prev_action"],
+                                   row["phase"], row["contact"], row["next_contact"],
+                                   prev_residual=row["prev_residual"], remaining=row["remaining"],
+                                   route=row["route"], held=row["held"], sweep=True)
+            torch.testing.assert_close(row["reward"], base - info["toy_collision_cost"]
+                                       - info["contact_risk_cost"] - info["hard_hit_cost"])
+        batch, info = stack(rows), stack(infos)
+        assert batch["hard_hit"].dtype == torch.float32
+        assert batch["hard_hit"].tolist() == [[1., 0.], [1., 0.], [0., 0.]]
+        assert info["first_toy_substep"][:, 0].tolist() == [5, 1, 0]
+        assert info["toy_events"][:, 0].tolist() == [1, 0, 0]
+        assert info["episode_peak_toy_force_n"][:, 0].tolist() == [61., 62., 62.]
+        assert batch["done"][0].tolist() == [False, True]
+        metrics = statistics(task, batch, info)
+        assert metrics["hard_hit_rate"] == pytest.approx(2 / 6)
+        assert metrics["hard_hit_cost"] == pytest.approx(1 / 6)
     finally:
         env.close()
 

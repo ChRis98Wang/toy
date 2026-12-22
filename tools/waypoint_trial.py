@@ -96,14 +96,19 @@ def transfer(ck):
 def configure(args, ck):
     extending = bool(args.extend_from)
     saved = ck["record"] if ck else {}
-    if getattr(args, "deadline_weight", None) is None:
-        args.deadline_weight = saved.get("deadline_weight", 0.)
-    if not 0 <= args.deadline_weight < float("inf"):
-        raise ValueError("Expected a finite, nonnegative --deadline-weight")
-    if args.deadline_weight and getattr(args, "lab_task", None) != LAB_C_TASK:
-        raise ValueError("--deadline-weight requires --lab-task cat-waypoint-c-dr")
-    if ck and args.deadline_weight != saved.get("deadline_weight", 0.):
-        raise ValueError("Use the saved --deadline-weight on resume or --init-from for a new trial")
+    for key in ("deadline_weight", "hard_hit_weight"):
+        flag = "--" + key.replace("_", "-")
+        previous = saved.get(key, 0.)
+        value = getattr(args, key, None)
+        if value is None:
+            value = previous
+        if type(value) not in (float, int) or not 0 <= value < float("inf"):
+            raise ValueError(f"Expected a finite, nonnegative {flag}")
+        if value and getattr(args, "lab_task", None) != LAB_C_TASK:
+            raise ValueError(f"{flag} requires --lab-task {LAB_C_TASK}")
+        if ck and value != previous:
+            raise ValueError(f"Use the saved {flag} on resume or --init-from for a new trial")
+        setattr(args, key, value)
     if extending and not args.continue_on_contact:
         raise ValueError("--extend-from requires --continue-on-contact")
     if args.risk_feedback is None:

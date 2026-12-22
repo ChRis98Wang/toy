@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 LEVELS = (16, 32, 64, 96, 112)
+GENTLE_PEAK_N = 60.
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,7 @@ PROGRESSIVE = {
 
 def gentle_goal(goal, events, peak_n):
     """Use one episode definition in training, paired evaluation and all levels."""
-    return goal and events <= 2 and peak_n <= 60.
+    return goal and events <= 2 and peak_n <= GENTLE_PEAK_N
 
 
 @dataclass

@@ -88,6 +88,25 @@ test -s "$LAB_C_PT" && "$PY" -m tools.strict_timed --lab-task cat-waypoint-c-dr 
 
 按相同留出布局、玩具数及随机域比较超时率、出界率、航点命中、轻碰和无碰撞到达。查看 `route_deadline_lag_m`、`route_deadline_late_share`、`route_deadline_reward` 和 `imagined_deadline_reward`。若超时减少却以抄近路或增加冲击为代价，保留对照组。
 
+### 3.2 从 fresh 64 玩具存档迁移，检验重碰惩罚
+
+将 `LAB_C_PT` 指向 `c-dr-fresh-1797834174` 第 26638 轮的 `latest.pt`。两组都用第 1 节的环境设置和同一份权重，分别运行下方命令。实验组用 `weight=1`，对照组用 `weight=0`（默认值），两组均关闭超时附加项。实验组先在第 2 节短测中加入 `--hard-hit-weight 1 --deadline-weight 0`。
+
+```bash
+weight=1
+out="runs/c-dr-fresh64-hard${weight}-$(date +%s)"
+test -s "$LAB_C_PT" && "$PY" -m tools.strict_timed --lab-task cat-waypoint-c-dr \
+  --init-from "$LAB_C_PT" --hard-hit-weight "$weight" --deadline-weight 0 \
+  --device cuda:0 --lab-graph --num-envs "$envs" --rollout 40 \
+  --seconds 86400 --budget 86400 --out "$out"
+```
+
+两组都按第 3.1 节迁移五套网络。权重大于零时，若存档有 `hard_risk` 就一并迁移，否则新建条件风险头。`--resume` 继承同版本存档的权重设置。每个 20 ms 控制步在五个子步中取玩具接触峰力，超过 60 N 则额外扣一次 `权重 × 接触系数`。同一持续接触若连续三步超限会扣三次，原有新接触事件计数保持不变。
+
+条件头只用发生接触的步拟合。想象时以 `P(接触 > 0.5 N) × P(峰力 > 60 N | 接触)` 估计重碰概率，按两个头的混合系数逐步引入扣分。对照 `hard_hit_rate`、`predicted_hard_hit_rate`、`hard_risk_brier` 和 `imagined_hard_hit_cost`。若 `hard_risk_samples=0`，该轮无法评估条件概率。
+
+60 N 是单回合轻碰标准，还需到达且事件数不超过 2。64 玩具课程中的 160 N 是窗口内各回合峰力的均值上限。用同一批留出布局、相位和 deploy 随机序列比较轻碰达标率、无碰撞到达率、到达率、超时率与到达回合中峰力超限的占比，避免把减速导致的接触减少误判为避障改善。
+
 ## 4. 确认随机域已参与学习
 
 重置时额外检查左右后膝内侧圆柱。在两中心连线方向投影两条轮轴和圆柱半径、半宽，投影间隙不足 1 mm 就沿用该环境的标称出生姿态。这个保守检查可能舍弃少数实际未碰的姿态，只处理重置时的关节随机偏移，保留轮速、质量、摩擦、PD 与延迟抽样。正常行走时不限制动作，也不改变接触求解。可在 `dr_resolved.json` 的首批环境读回中检查 `initial_rear_hub_guard`。

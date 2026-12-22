@@ -61,7 +61,7 @@ def test_flipped_pairs_debounce_multicontact_and_no_alias(monkeypatch):
     monkeypatch.setattr(mjw, "contact_force", lambda *_: None)
     monkeypatch.setattr(legs.wheel_labels, "sample", lambda *_: None)
     raw = wp.to_torch(legs.raw)
-    raw[:, 0] = torch.tensor([3., 5., 4., 12., 8., 60., 70., 2., 1., 1., 999.])
+    raw[:, 0] = torch.tensor([3., 5., 4., 12., 800., 60., 70., 2., 1., 1., 999.])
     raw[:, 3:] = 100.  # Torque is not part of a threshold force.
     reference = SimpleNamespace(**vars(legs))
     reference.episodes = ref = ToyEpisodes(2, "cpu", 2, .004)
@@ -83,12 +83,14 @@ def test_flipped_pairs_debounce_multicontact_and_no_alias(monkeypatch):
         for name in ("peak", "body", "first", "first_force", "foot_hits"):
             torch.testing.assert_close(getattr(guard, name), getattr(ref_guard, name))
         assert guard.first.tolist() == [block + 1, 0]
+        # Neither the 800 N ground contact nor torque contributes to toy peaks.
+        assert guard.peak.tolist() == [12., 2.]
         output = actual.finish_step(torch.zeros(2))
         torch.testing.assert_close(output, ref.finish_step(torch.zeros(2)))
         assert output["toy_events"].tolist() == [2, 0]
     # The first replay's force survives later zeroes. Reversing a geom pair
     # reverses its force, but its peak and hit count remain positive.
-    assert first[0, 0].tolist() == [6., 0., 0., 2.]
+    assert first[0, 0].tolist() == [798., 0., 0., 2.]
     assert first[1, 0, 3] == 2
 
 

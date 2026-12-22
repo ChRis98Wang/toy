@@ -410,13 +410,19 @@ class Learner:
         return dict(fpm_loss=loss.detach(), fpm_xy_error_m=(error.detach().norm(dim=-1) * weight).sum() / weight.sum(),
                     fpm_label_share=valid.sum() / label[..., 0].numel(), fpm_updates=updates)
 
-    def _add_contact_risk(self):
+    def _add_risk(self, name):
         # Strict and old evaluation checkpoints retain their four-network state.
-        if "contact_risk" not in self.models:
+        if name not in self.models:
             head = ContactRisk().to(self.device)
-            self.models["contact_risk"] = head
-            self.optimizers["contact_risk"] = torch.optim.Adam(head.parameters(), lr=.01)
-        return self.models["contact_risk"]
+            self.models[name] = head
+            self.optimizers[name] = torch.optim.Adam(head.parameters(), lr=.01)
+        return self.models[name]
+
+    def _add_contact_risk(self):
+        return self._add_risk("contact_risk")
+
+    def _add_hard_risk(self):
+        return self._add_risk("hard_risk")
 
     def _fit_contact_risk(self, batch):
         """Fit every real interval, with its original frequency and no resampling."""
@@ -424,6 +430,8 @@ class Learner:
         gaps = batch["toy_gaps"]
         if labels.shape != batch["done"].shape or gaps.shape != (*labels.shape, 3):
             raise ValueError("Expected one hit label and three swept gaps per interval")
+        if self.task.hard_hit_weight > 0 and ("hard_hit" not in batch or batch["hard_hit"].shape != labels.shape):
+            raise ValueError("Expected one hard_hit toy peak label per interval")
         head = self._add_contact_risk()
         logits = head(gaps)
         # Pre-update probabilities avoid scoring the fit on its own update.
@@ -433,12 +441,36 @@ class Learner:
         hits = batch["toy_hit"].long().sum()
         head.positives.add_(hits)
         head.negatives.add_(labels.numel() - hits)
-        return dict(
+        stats = dict(
             risk_bce=loss.detach(), risk_brier=(predicted - labels).square().mean(),
             real_toy_rate=labels.mean(), predicted_toy_rate=predicted.mean(),
             risk_positives=head.positives.float(), risk_negatives=head.negatives.float(),
             risk_mix=head.mix(), contact_risk_cost=hit_cost(labels.mean(), self.task.contact_cost_scale),
         )
+        if self.task.hard_hit_weight > 0:
+            # P(hard) = P(contact) * P(hard | contact). A clear step is not
+            # evidence of a light impact. Score both factors before fitting.
+            hard = batch["hard_hit"].float()
+            severity = self._add_hard_risk()
+            logits = severity(gaps)
+            conditional = logits.detach().sigmoid()
+            joint = predicted * conditional
+            n = hits.clamp_min(1)
+            errors = F.binary_cross_entropy_with_logits(logits, hard, reduction="none")
+            loss = (labels * errors).sum() / n
+            if hits > 0:  # Don't move Adam momentum on a rollout with no supervision.
+                self._step("hard_risk", loss)
+            positives = (labels * hard).long().sum()
+            severity.positives.add_(positives)
+            severity.negatives.add_(hits - positives)
+            stats.update(
+                hard_risk_samples=hits.float(), hard_risk_bce=loss.detach(),
+                hard_risk_cond_brier=(labels * (conditional - hard).square()).sum() / n,
+                hard_risk_brier=(joint - hard).square().mean(), predicted_hard_hit_rate=joint.mean(),
+                hard_risk_positives=severity.positives.float(), hard_risk_negatives=severity.negatives.float(),
+                hard_risk_mix=severity.mix(),
+            )
+        return stats
 
     def _starts(self, batch):
         size = batch["done"].numel()
@@ -474,12 +506,15 @@ class Learner:
         rewards, dones, events = [], [], []
         use_cost = self.task.contact_cost_scale > 0 and self.task.toy_field is not None
         risk = self.models.get("contact_risk") if use_cost else None
+        severity = self.models.get("hard_risk") if risk is not None and self.task.hard_hit_weight > 0 else None
         if risk is not None:
             # Keep the same risk fitting and forward path in both trials.
             # Only its contribution to the differentiable return is switched.
             mix = risk.mix() * float(self.task.risk_feedback)
         schedule = getattr(self.task, "_reward_schedule", None) or self.task.schedule
         contact_scale = getattr(schedule, "contact", self.task.contact_cost_scale)
+        if severity is not None:
+            hard_scale = self.task.hard_hit_weight * contact_scale * mix * severity.mix()
         previous_occupancy = 0.0
         # A replay seed may start midway through a scrape. Read only past labels.
         previous_hit = torch.zeros((*phase.shape, 2, 4), device=phase.device, dtype=torch.bool)
@@ -488,7 +523,7 @@ class Learner:
             valid = (time > 0) & ~batch["done"][prior, env].bool()
             previous_hit = batch["wheel_toy_hit"][prior, env] & valid[..., None, None]
         wheel_events, stumbles = [], []
-        costs, risk_costs, deadline_rewards = [], [], []
+        costs, risk_costs, hard_costs, deadline_rewards = [], [], [], []
         for _ in range(self.horizon):
             measured = _observed(S, dr, previous_state)
             if measured is S:
@@ -532,10 +567,15 @@ class Learner:
                 if risk is not None:
                     # Keep the action -> swept geometry derivative. A hit has
                     # no effect on survival, event cuts or the bootstrap discount.
-                    probability = risk(grouped_gaps(info["probe_gaps"])).sigmoid()
+                    gaps = grouped_gaps(info["probe_gaps"])
+                    probability = risk(gaps).sigmoid()
                     risk_cost = hit_cost(mix * probability, contact_scale)
                     reward = reward - risk_cost
                     risk_costs.append(risk_cost.detach())
+                    if severity is not None:
+                        hard_cost = hard_scale * probability * severity(gaps).sigmoid()
+                        reward = reward - hard_cost
+                        hard_costs.append(hard_cost.detach())
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
             held, last = decision, info["residual"]
             remaining = (remaining - DT).clamp_min(0.)
@@ -567,6 +607,8 @@ class Learner:
         metrics["imagined_wheel_cut_share"] = (torch.stack(wheel_events) & alive).sum() / alive.sum()
         if deadline_rewards:
             metrics["imagined_deadline_reward"] = (torch.stack(deadline_rewards) * alive).sum() / alive.sum()
+        if hard_costs:
+            metrics["imagined_hard_hit_cost"] = (torch.stack(hard_costs) * alive).sum() / alive.sum()
         if self.task.contact_cost_scale > 0:
             metrics["imagined_wheel_stumble_cost"] = (
                 (torch.stack(stumbles) * alive).sum() / alive.sum() if stumbles else rewards.new_zeros(())
@@ -682,8 +724,7 @@ class Learner:
             real_target = lambda_returns(batch["reward"], batch["done"], values, self.gamma, self.lam)
             del X1, values
         frozen = (self.wm, critic, self.fpm)
-        if "contact_risk" in self.models:
-            frozen += (self.models["contact_risk"],)
+        frozen += tuple(self.models[k] for k in ("contact_risk", "hard_risk") if k in self.models)
         for module in frozen:
             module.requires_grad_(False)
         try:
@@ -791,11 +832,12 @@ class Learner:
             self.physics_mode = mode
             self._build(state["wm"]["net.0.weight"].shape[0], 3e-4, legacy=legacy,
                         old_command=dim == OLD_PROPRIO_DIM, coarse_scan=coarse)
-        if "contact_risk" in state:
-            self._add_contact_risk()
-        else:
-            self.models.pop("contact_risk", None)
-            self.optimizers.pop("contact_risk", None)
+        for name in ("contact_risk", "hard_risk"):
+            if name in state:
+                self._add_risk(name)
+            else:
+                self.models.pop(name, None)
+                self.optimizers.pop(name, None)
         version = state.get("wheel_wm_version")
         if version not in (None, WHEEL_WM_VERSION):
             raise ValueError("Unknown wheel WM version")

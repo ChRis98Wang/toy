@@ -107,6 +107,7 @@ class Task:
         self.risk_feedback = True
         self.event_weight = 2.5
         self.deadline_weight = 0.
+        self.hard_hit_weight = 0.
         self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.waypoint_mode = waypoint_mode
         self.half_width = course_half_width(waypoint_mode)

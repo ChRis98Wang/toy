@@ -10,7 +10,7 @@ def hit_cost(hit, scale):
 
 
 class ContactRisk(nn.Module):
-    """A single logit for any over-limit hit across the five physics substeps."""
+    """One monotone logit. Train separate instances for contact and severity given contact."""
 
     def __init__(self):
         super().__init__()
