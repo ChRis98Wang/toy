@@ -17,7 +17,7 @@ from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
 from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
-from t1.gait import GAITS, gait_key, gait_settings
+from t1.gait import GAITS, TEACHER_CLOCKS, teacher_clock_matches, gait_key
 from t1.gait_cost import TrainingSchedule
 from t1.timing import StepTimer
 from t1.actor_graph import lab_microbatch, resolve_lab_graph, schedule_inputs, timed_defaults
@@ -47,16 +47,17 @@ def prepare_backend(args):
     args.backend = args.backend or ("isaaclab" if args.lab_task else "mjlab")
     lab = args.backend == "isaaclab"
     if lab:
-        if args.gait not in (None, "cat-smooth") or args.contact_course not in (None, "progressive"):
-            raise ValueError("Lab Waypoint Cat requires cat-smooth and a progressive contact course")
+        required = waypoint_trial.PRECISION_TASKS.get(args.lab_task, "cat-smooth")
+        if args.gait not in (None, required) or args.contact_course not in (None, "progressive"):
+            raise ValueError(f"Lab task requires {required} and a progressive contact course")
         args.lab_task = args.lab_task or LAB_TASK
-        args.gait = "cat-smooth"
+        args.gait = required
         args.continue_on_contact = True
         args.contact_course = "progressive"
     args.dr_profile = args.dr_profile or ("deploy" if lab else "off")
     args.waypoint_mode = args.waypoint_mode or ("fan" if lab else "straight")
     args.physics_wm = args.physics_wm or ("timed" if lab else "baseline")
-    if args.lab_task == waypoint_trial.LAB_C_TASK:
+    if args.lab_task in waypoint_trial.PRECISION_TASKS:
         waypoint_trial.lab_c_settings(args)
     if args.physics_wm != "baseline" and args.dr_profile != "deploy":
         raise ValueError("Physical WM features require --dr-profile deploy")
@@ -102,17 +103,19 @@ def digest(continuing=False):
     return h.hexdigest()
 
 
-def init_from(agent, legs, ck, *, transfer_c=False):
+def init_from(agent, legs, ck, *, transfer_c=False, change_clock=False):
     """Reuse a matching actor and FPM. Single-contact WM weights are incompatible."""
     from t1.learner import PROPRIO_DIM, WHEEL_WM_VERSION
     from t1.world_reference import CONTRACT
     if ck["learner"].get("action_contract") != CONTRACT:
         raise ValueError("--init-from needs an existing world IK waypoint checkpoint")
     task = ck["task"]
+    approved_change = (transfer_c and change_clock and teacher_clock_matches(task)
+                       and teacher_clock_matches(legs.settings))
     if (
         ck["hidden"] != 1024 or ck["wheel_kd"] != legs.kd
-        or task.get("gait", "trot") not in ("cat", "cat-smooth")
-        or gait_key(task) != gait_key(legs.settings)
+        or task.get("gait", "trot") not in ("cat", *TEACHER_CLOCKS)
+        or (gait_key(task) != gait_key(legs.settings) and not approved_change)
         or ck["learner"]["policy"]["obs_norm.mean"].numel() != PROPRIO_DIM
         or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
@@ -149,14 +152,14 @@ def train(args, pub, ck, deadline):
         raise ValueError("Resume requires the original waypoint mode")
     if args.backend == "isaaclab":
         gait = args.gait
-        if ck and (gait_key(ck["task"]) != gait_key(gait_settings(gait)) or ck["wheel_kd"] != 0.5):
-            raise ValueError("Resume requires the original Cat gait and wheel damping")
+        if ck and (ck["task"].get("gait") != gait or not teacher_clock_matches(ck["task"]) or ck["wheel_kd"] != 0.5):
+            raise ValueError("Resume requires the original teacher gait and wheel damping")
     else:
         from qyro_t1.registry import resolve_gait
         gait = resolve_gait(args.gait, [ck] if ck else [], continuing=args.continue_on_contact, training=True)
     if ck:
         validate_resume(ck, args, CONTRACT)
-    if args.continue_on_contact and gait not in ("cat", "cat-smooth"):
+    if args.continue_on_contact and gait not in ("cat", "cat-smooth") and args.lab_task != waypoint_trial.LAB_TROT_TASK:
         raise ValueError("Continuing training on this branch requires --gait cat or cat-smooth")
     torch.set_num_threads(2)
     torch.manual_seed(7)
@@ -193,7 +196,7 @@ def train(args, pub, ck, deadline):
         )
         if extended_course is not None:
             curriculum = extended_course
-        if args.lab_task == waypoint_trial.LAB_C_TASK and args.lab_rebuild_check:
+        if args.lab_task in waypoint_trial.PRECISION_TASKS and args.lab_rebuild_check:
             # Stress C's dense layout before committing to a long GPU run.
             # This flag is restricted to a disposable 20-iteration smoke test.
             curriculum.level = curriculum.levels.index(64)
@@ -201,18 +204,34 @@ def train(args, pub, ck, deadline):
             initial = load(args.init_from)
             check_checkpoint(initial, args.dr_profile)
             validate_warm_start(initial, args.physics_wm, warmup)
-            if args.lab_task == waypoint_trial.LAB_C_TASK:
+            if args.lab_task in waypoint_trial.PRECISION_TASKS:
                 curriculum = waypoint_trial.lab_c_course(initial)
     else:
         success = StrictCourse.restore(ck, args.success_episodes, args.num_envs)
     init_iteration = initial["iteration"] if initial else (ck or {}).get("init_iteration")
-    transfer_c = args.lab_task == waypoint_trial.LAB_C_TASK and init_iteration is not None
+    transfer_c = args.lab_task in waypoint_trial.PRECISION_TASKS and init_iteration is not None
     init_wm_transferred = (ck or {}).get("init_wm_transferred", False)
     begin = time.monotonic()
     publish_at = begin
     env = agent = current = last_completed = None
     lab = args.backend == "isaaclab"
-    cat_checks = args.lab_task == waypoint_trial.LAB_C_TASK
+    precision_checks = args.lab_task in waypoint_trial.PRECISION_TASKS
+    if precision_checks:
+        if initial and not teacher_clock_matches(initial["task"]):
+            raise ValueError("Unsupported C teacher clock for transfer")
+        origin = ck["record"] if ck else {}
+        if initial and initial["task"]["gait"] != gait:
+            raise ValueError("Transfer only within one gait. Start the other gait as a fresh teacher.")
+        floor = min(TEACHER_CLOCKS[gait])
+        start_speed = origin.get("speed_start_mps", initial["task"]["speed"] if initial else floor)
+        start_layout = origin.get("speed_start_layout", curriculum.layout)
+        if initial and args.teacher_speed_cap < start_speed and not args.explicit_speed:
+            args.teacher_speed_cap = start_speed
+        def layout_speed():
+            return waypoint_trial.speed_for_layout(start_speed, args.teacher_speed_cap,
+                                                   args.speed_ramp_windows, curriculum.layout - start_layout)
+        if ck and ck["task"]["speed"] != ck["record"].get("teacher_speed", floor):
+            raise ValueError("Inconsistent saved C teacher speed")
     while time.monotonic() < deadline:
         start = time.monotonic()
         elapsed = base + start - begin
@@ -246,6 +265,8 @@ def train(args, pub, ck, deadline):
                     gc.collect()
             if args.backend == "isaaclab":
                 from qyro_t1.lab_env import LabEnv
+                if precision_checks:
+                    args.teacher_speed = layout_speed()
                 env = LabEnv(args, seed, toys, warming)
             else:
                 from mjlab.envs import ManagerBasedRlEnv
@@ -265,6 +286,7 @@ def train(args, pub, ck, deadline):
             legs.task.reward_profile = args.reward_profile
             legs.task.event_weight = args.event_weight
             legs.task.deadline_weight = args.deadline_weight
+            legs.task.precision_weight = args.precision_weight
             legs.task.hard_hit_weight = args.hard_hit_weight
             legs.task.risk_feedback = args.risk_feedback == "on"
             if agent is None:
@@ -275,7 +297,8 @@ def train(args, pub, ck, deadline):
                     if args.lab_graph:
                         agent.imagination_microbatch = lab_microbatch(agent.policy_batch)
                 if initial:
-                    init_wm_transferred = init_from(agent, legs, initial, transfer_c=transfer_c)
+                    init_wm_transferred = init_from(agent, legs, initial, transfer_c=transfer_c,
+                                                    change_clock=precision_checks and (args.explicit_speed or gait == "trot-precision"))
                     initial = None
                 if ck:
                     agent.load_state_dict(ck["learner"])
@@ -358,9 +381,15 @@ def train(args, pub, ck, deadline):
         if lab:
             metrics.update(env.fault_stats(), lab_contact_reduction="warp", lab_scene_reset=reset,
                            lab_rebuild_check=rebuild_check, lab_c_transfer=transfer_c, **scene_stats)
-        if cat_checks:
+        if precision_checks:
             metrics["deadline_weight"] = args.deadline_weight
             metrics["hard_hit_weight"] = args.hard_hit_weight
+            metrics.update(precision_weight=args.precision_weight, toy_shapes=legs.task.toy_shapes,
+                           teacher_speed=legs.task.gait.speed, adaptive_speed=legs.task.adaptive_speed,
+                           teacher_speed_cap=args.teacher_speed_cap, speed_ramp_windows=args.speed_ramp_windows,
+                           speed_start_layout=start_layout, speed_start_mps=start_speed,
+                           gait_hz=legs.task.gait.hz, stance_duty=legs.task.gait.duty,
+                           finish_lead_m=legs.task.finish_lead_m, fan_fov_deg=legs.task.fan_fov_deg)
         if curriculum:
             summary = {}
             if not warming:
@@ -369,7 +398,7 @@ def train(args, pub, ck, deadline):
                     stage=name, limit_n=args.limit_n, gait=gait,
                 )
                 curriculum.observe(episodes)
-                if cat_checks:
+                if precision_checks:
                     metrics.update(cat_diagnostics.arrival_counts(episodes))
             metrics.update(
                 **summary, continue_on_contact=True,
@@ -387,12 +416,12 @@ def train(args, pub, ck, deadline):
         del info
         # Outside capture and before fitting this rollout. Do not sample
         # a quarantined scene or a cold, unnormalised model.
-        if cat_checks and next_it > 1 and not env.rejected and (policy_it == 1 or next_it % 25 == 0):
+        if precision_checks and next_it > 1 and not env.rejected and (policy_it == 1 or next_it % 25 == 0):
             metrics.update(cat_diagnostics.dr_probe(agent, batch, next_it))
         if agent.timing:
             agent.timing.mark("metrics")
         losses = phases.update(agent, batch, rejected=env.rejected if lab else ())
-        if cat_checks and not warming:
+        if precision_checks and not warming:
             metrics.update(cat_diagnostics.risk_readout(losses))
         if args.lab_graph and not warming:
             actor_replays = agent.actor_graph.replays - actor_before
@@ -416,6 +445,10 @@ def train(args, pub, ck, deadline):
             metrics.update(curriculum.finish_rollout(
                 run_s - warmup_s, args.block_seconds, allow_demote=schedule.allow_demote,
             ))
+            if precision_checks and layout_speed() != args.teacher_speed:
+                # A promotion vote at one clock cannot count at a faster clock.
+                curriculum.streak = curriculum.impact_streak = 0
+                metrics.update(block_streak=0, block_impact_streak=0, next_teacher_speed=layout_speed())
         del batch
         record = dict(
             iteration=iteration,
@@ -519,8 +552,8 @@ def train(args, pub, ck, deadline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("mjlab", "isaaclab"))
-    parser.add_argument("--lab-task", choices=(LAB_TASK, waypoint_trial.LAB_C_TASK),
-                        help="Lab Waypoint Cat + ContactRisk. C fixes deploy, timed WM, Risk on and event weight 3.75")
+    parser.add_argument("--lab-task", choices=(LAB_TASK, *waypoint_trial.PRECISION_TASKS),
+                        help="Lab Waypoint Cat or precision Trot + ContactRisk. C fixes deploy, timed WM, Risk on and event weight 3.75")
     parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction,
                         help="Require physics and Actor CUDA graphs (default on Lab CUDA)")
     parser.add_argument("--physics-wm", choices=MODES,
@@ -553,6 +586,7 @@ def main():
     Warmup.add_options(parser)
     add_option(parser)
     waypoints.add_option(parser)
+    waypoint_trial.teacher_options(parser)
     parser.set_defaults(dr_profile=None, waypoint_mode=None)
     source.add_argument("--extend-from", type=Path, help="Add a new training budget to the original 32-toy 07dbf27 run")
     parser.add_argument("--risk-feedback", choices=("on", "shadow"), help="Include the learned risk penalty in imagination or fit only")
@@ -589,9 +623,11 @@ def main():
         parser.error("--contact-course requires --continue-on-contact")
     if args.init_from and not args.continue_on_contact:
         parser.error("--init-from requires --continue-on-contact")
+    if args.gait == "trot-precision" and args.lab_task != waypoint_trial.LAB_TROT_TASK:
+        parser.error("trot-precision requires --lab-task trot-waypoint-c-dr")
     if args.continue_on_contact:
         if args.gait == "trot" or args.reward_profile != DEFAULT_REWARD:
-            parser.error("--continue-on-contact training requires cat or cat-smooth and --reward-profile stable-progress")
+            parser.error("--continue-on-contact requires a Cat or precision Trot teacher with --reward-profile stable-progress")
     if (
         not 0 < args.seconds <= args.budget <= 86400
         or min(args.num_envs, args.rollout, args.block_seconds, args.sync_seconds) < 1
@@ -604,6 +640,8 @@ def main():
     ck = load(path) if path else None
     try:
         waypoint_trial.configure(args, ck)
+        args.explicit_speed = args.teacher_speed is not None
+        waypoint_trial.configure_teacher(args, ck)
     except ValueError as exc:
         parser.error(str(exc))
     pub = Publisher(args.out, ck["iteration"] if ck else 0)

@@ -7,14 +7,30 @@ import torch
 _PRESETS = {
     "trot": dict(frequency=1.65, duty=0.60, speed=0.20, lift=0.079),
     "cat-smooth": dict(frequency=0.86, duty=0.793, speed=0.20, lift=0.085),
+    "trot-precision": dict(frequency=3.20, duty=0.60, speed=1.00, lift=0.079),
     "cat": dict(frequency=0.80, duty=0.8075, speed=0.20, lift=0.125),
 }
 GAITS = tuple(_PRESETS)
 
+# A four-beat cat must leave at least 75% of each cycle for support.
+# With a 19 cm stance stroke, v = stroke * Hz / duty. Preserve the
+# original 0.20 m/s clock exactly, including for older checkpoints.
+CAT_CLOCKS = {0.20: (0.86, 0.793), 0.30: (1.20, 0.76),
+              0.40: (1.60, 0.76), 0.50: (2.00, 0.76)}
 
-def gait_settings(name):
+
+TROT_CLOCKS = {.60: (1.92, .60), .80: (2.56, .60), 1.: (3.20, .60)}
+TEACHER_CLOCKS = {"cat-smooth": CAT_CLOCKS, "trot-precision": TROT_CLOCKS}
+
+
+def gait_settings(name, *, teacher_speed=None):
     if name not in _PRESETS:
         raise ValueError(f"Unknown gait: {name}")
+    if teacher_speed is not None:
+        if teacher_speed not in TEACHER_CLOCKS.get(name, {}):
+            raise ValueError("Unsupported teacher speed for this gait")
+        frequency, duty = TEACHER_CLOCKS[name][teacher_speed]
+        return dict(_PRESETS[name], gait=name, speed=teacher_speed, frequency=frequency, duty=duty)
     # Preserve the task dictionary used by checkpoints predating gait selection.
     return dict(_PRESETS[name]) if name == "trot" else dict(_PRESETS[name], gait=name)
 
@@ -23,12 +39,20 @@ def gait_key(task):
     return (task.get("gait", "trot"), *(task[k] for k in ("frequency", "duty", "speed", "lift")))
 
 
+def teacher_clock_matches(task):
+    speed = task.get("speed")
+    name = task.get("gait")
+    return (speed in TEACHER_CLOCKS.get(name, {})
+            and gait_key(task) == gait_key(gait_settings(name, teacher_speed=speed)))
+
+
 class Trot:
     name = "trot"
     offsets = (0.0, 0.5, 0.5, 0.0)
     beat = 0.5
     center_at_speed = -0.055
     max_stride = 0.18
+    max_speed = .5
     extra_lift = 0.035
 
     def __init__(self, device, frequency=None, duty=None, speed=None, lift=None):
@@ -38,10 +62,10 @@ class Trot:
         speed = defaults["speed"] if speed is None else speed
         lift = defaults["lift"] if lift is None else lift
         if not (
-            0.5 <= duty < 0.85 and 0.5 <= frequency <= 4 and 0 <= speed <= 0.5 and 0 <= lift <= 0.13
+            0.5 <= duty < 0.85 and 0.5 <= frequency <= 4 and 0 <= speed <= self.max_speed and 0 <= lift <= 0.13
         ):
             raise ValueError(
-                "Expected duty [0.5,0.85), frequency [0.5,4], speed [0,0.5], lift [0,0.13]"
+                f"Expected duty [0.5,0.85), frequency [0.5,4], speed [0,{self.max_speed}], lift [0,0.13]"
             )
         self.hz, self.duty, self.speed, self.lift = frequency, duty, speed, lift
         self.shifts = torch.tensor(self.offsets, device=device)
@@ -151,10 +175,10 @@ class Cat(Trot):
         return 0.030 * torch.sin(2 * math.pi * phase[..., None])
 
 
-class SmoothCat(Cat):
-    """Four beats with a light open-ground step and extra clearance over toys."""
+class _PrecisionSwing:
+    """Velocity-matched swing and laterally offset hip IK for precision teachers."""
 
-    name = "cat-smooth"
+    sway = .020
     extra_lift = 0.045
 
     def __init__(self, device, frequency=None, duty=None, speed=None, lift=None):
@@ -181,7 +205,7 @@ class SmoothCat(Cat):
 
     def joint_targets(self, phase, wave, progress, delta=None, clearance=False):
         dx = self.x + (progress - 0.5) * self.stride
-        dy = 0.020 * torch.sin(2 * math.pi * phase[..., None])
+        dy = self.sway * torch.sin(2 * math.pi * phase[..., None])
         if delta is not None:
             dx = dx + delta[..., 0]
             dy = dy + delta[..., 1]
@@ -196,3 +220,18 @@ class SmoothCat(Cat):
         knee = -torch.acos(cos_knee.clamp(-0.999, 0.999))
         pitch = torch.atan2(-dx, dz) - torch.atan2(b * knee.sin(), a + b * knee.cos())
         return torch.stack((roll, pitch, knee - self.bias), -1).flatten(-2)
+
+
+class SmoothCat(_PrecisionSwing, Cat):
+    """Four beats with a light open-ground step and extra clearance over toys."""
+
+    name = "cat-smooth"
+
+
+class PrecisionTrot(_PrecisionSwing, Trot):
+    """Diagonal support without Cat's side-to-side weight transfer."""
+
+    name = "trot-precision"
+    max_stride = .19
+    max_speed = 1.
+    sway = 0.

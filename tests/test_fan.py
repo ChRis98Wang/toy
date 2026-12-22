@@ -27,7 +27,7 @@ def test_straight_default_and_fan_option():
 
 def test_fan_forward_distribution_and_feasible_sectors():
     n = 30000
-    fan = FanSampler(101, False, "cpu")
+    fan = FanSampler(101, False, "cpu", finish_lead_m=0., fan_fov_deg=60)
     route = fan.initial(state(n))
     angle = route[:, 2].rad2deg()
     assert angle.abs().max() <= 30.001
@@ -46,7 +46,7 @@ def test_fan_forward_distribution_and_feasible_sectors():
 
 
 def test_fan_relative_heading_recovery_and_finish_ray():
-    fan = FanSampler(203, False, "cpu")
+    fan = FanSampler(203, False, "cpu", finish_lead_m=0., fan_fov_deg=60)
     # The body is turning inward so its full relative fan is feasible.
     turn = fan.initial(state(4096, y=-.18, yaw=18.))
     relative = turn[:, 2].rad2deg() - 18.
@@ -108,3 +108,36 @@ def test_fan_reproducible_initial_keys_and_paired_resets():
     assert torch.equal(FanSampler(741, False, "cpu").initial(state(6)), first)
     assert first[:, 5].unique().numel() == 6
     assert torch.equal(first[:, 5], first[:, 5].long().float())
+
+
+def test_v25_sectors_lane_and_virtual_guide():
+    n = 30000
+    fan = FanSampler(101, False, "cpu")
+    first = fan.initial(state(n))
+    angle = first[:, 2].rad2deg()
+    assert -56.001 <= angle.min() < -55 and 55 < angle.max() <= 56.001
+    assert (angle.histc(3, -56, 56) / n - 1 / 3).abs().max() < .012
+    assert first[:, 1].abs().max() <= HALF_LANE
+    # Even near the end, an intermediate must not be created beyond the gate.
+    g = torch.Generator().manual_seed(518)
+    pos = state(n, x=torch.rand(n, generator=g) * GOAL_X,
+                y=torch.rand(n, generator=g) * 1.92 - .96,
+                yaw=torch.rand(n, generator=g) * 360. - 180.)
+    route = fan.initial(pos)
+    assert torch.isfinite(route).all() and (route[:, 0] > pos[0][:, 0]).all()
+    assert route[:, 1].abs().max() <= HALF_LANE
+    final = route[:, 0] >= GOAL_X
+    torch.testing.assert_close(route[final, 0], torch.full_like(route[final, 0], 3.27))
+    assert torch.equal(advance(route, state(n, x=3.15))[final], route[final])
+
+
+def test_finish_lead_ab_preserves_rng_and_crossing_on_unclipped_ray():
+    def compare(x):
+        return [FanSampler(707, False, "cpu", fan_fov_deg=60, finish_lead_m=lead)
+                .initial(state(512, x=x)) for lead in (0., .15)]
+    old, new = compare(.1)
+    assert torch.equal(old, new)
+    old, new = compare(3.)
+    assert torch.equal(old[:, 2:], new[:, 2:])
+    assert (new[:, 0] == 3.27).all()
+    torch.testing.assert_close(new[:, 1], old[:, 1] + .15 * old[:, 2].tan())

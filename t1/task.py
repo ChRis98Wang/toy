@@ -8,16 +8,16 @@ from . import contact_geometry, gait_cost, robot, world_reference
 from .foothold_safety import footprint_safe
 from . import wheel_dynamics
 from .wheel_geometry import WheelGeometry
-from .course import FINISH, course_half_width, fields, layout
+from .course import FINISH, course_half_width, fields, footprint_parts, layout
 from .eth.field import GeometryField
 from .eth.rotations import yaw_mat
 from .eth.terrain import TerrainFeatures
 from .foot_scan import FOOT_SCAN_AXIS, LEGACY_AXIS
-from .gait import Cat, SmoothCat, Trot
+from .gait import Cat, PrecisionTrot, SmoothCat, Trot
 from .compile_utils import compile_cuda
 from .sim import DT
 from .precision import LandingClearance
-from .waypoints import GOAL_X
+from .waypoints import GOAL_X, FAN_FOV_DEG, FINISH_LEAD_M
 
 
 DEFAULT_REWARD = "stable-progress"
@@ -52,7 +52,8 @@ def stable_progress(dx, p, R, w, speed, failed):
     survival = 0.5 * stability
     # At 0.20 m/s one control step is 4 mm. There is no extra credit for
     # lunging. Do not attenuate reverse travel with tilt (rocking exploit).
-    fraction = (dx / (speed * DT)).clamp_max(1.0) if speed > 0 else torch.zeros_like(dx)
+    fraction = ((dx / (speed * DT)).clamp_max(1.0) if torch.is_tensor(speed) or speed > 0
+                else torch.zeros_like(dx))
     progress = 1.5 * torch.where(fraction > 0, stability * fraction, fraction)
     return survival.masked_fill(failed, 0.0), progress.masked_fill(failed, 0.0)
 
@@ -76,6 +77,7 @@ class ToyFootprint:
     """Exact XY projections of the same axis-aligned collision geoms used by MJCF."""
 
     def __init__(self, toys, device):
+        toys = list(footprint_parts(toys))
         self.center = torch.tensor([(t.x, t.y) for t in toys], device=device).reshape(-1, 2)
         self.size = torch.tensor([(t.a, t.b) for t in toys], device=device).reshape(-1, 2)
         self.box = torch.tensor([t.kind == "box" for t in toys], device=device, dtype=torch.bool)
@@ -97,7 +99,8 @@ class ToyFootprint:
 class Task:
     def __init__(
         self, device="cpu", seed=7, toys=112, frequency=None, duty=None, speed=None, lift=None,
-        *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, gait="trot"
+        *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, gait="trot",
+        finish_lead_m=FINISH_LEAD_M, fan_fov_deg=FAN_FOV_DEG, toy_shapes="classic", adaptive_speed=False,
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
@@ -108,13 +111,18 @@ class Task:
         self.event_weight = 2.5
         self.deadline_weight = 0.
         self.hard_hit_weight = 0.
+        self.precision_weight = 0.
         self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.waypoint_mode = waypoint_mode
+        self.finish_lead_m = finish_lead_m
+        self.fan_fov_deg = fan_fov_deg
         self.half_width = course_half_width(waypoint_mode)
-        self.toys = layout(seed, toys, dr_profile, self.half_width)
+        self.toy_shapes = toy_shapes
+        self.toys = layout(seed, toys, dr_profile, self.half_width, toy_shapes)
+        self.adaptive_speed = adaptive_speed
         self.toy_footprint = ToyFootprint(self.toys, device)
-        gaits = {"trot": Trot, "cat": Cat, "cat-smooth": SmoothCat}
-        self.smooth = gait == "cat-smooth"
+        gaits = {"trot": Trot, "cat": Cat, "cat-smooth": SmoothCat, "trot-precision": PrecisionTrot}
+        self.smooth = gait in ("cat-smooth", "trot-precision")
         if gait not in gaits:
             raise ValueError(f"Unknown gait: {gait}")
         self.gait = gaits[gait](device, frequency, duty, speed, lift)
@@ -153,7 +161,7 @@ class Task:
             [[0.18, 0.16615], [0.18, -0.16615], [-0.18, 0.134065], [-0.18, -0.134365]], device=device
         )
         self.nominal[:, 0] += self.gait.center + 0.5 * self.gait.stride
-        if isinstance(self.gait, Cat):
+        if isinstance(self.gait, (Cat, PrecisionTrot)):
             # Each leg lands at a different point in the lateral weight shift.
             # Use that leg's FK once so guidance and reward share the same origin.
             phase = self.gait.touchdown_phases()
@@ -282,11 +290,38 @@ class Task:
         # NaN is deliberately invalid, not an arbitrary candidate or world origin.
         return selected.masked_fill(~valid[..., None], float("nan")), valid
 
-    def aim(self, p, R, phase, held=None):
+    @torch.no_grad()
+    def pace(self, p, R, alignment):
+        """Along-track setpoint from the current pose, before selecting or scoring a foot.
+
+        No route search. Estimate clearance at the four nominal touchdown
+        outlines at cruise. Never use the resulting state to lower its own
+        reward target. The phase clock remains fixed for student deployment.
+        """
+        cap = self.gait.speed
+        turn = ((alignment - .5) / .45).clamp(0., 1.)
+        heading = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
+        xy = p[..., None, :2] + self.nominal @ heading
+        travel = cap * (1. - self.gait.duty) / self.gait.hz
+        preview = xy + travel * heading[..., None, 0, :]
+        gap = self.landing_clearance.gap(preview, R).amin(-1)
+        room = ((gap - .005) / .050).clamp(0., 1.)
+        return cap * (.5 + .5 * torch.minimum(turn, room))
+
+    def commanded_speed(self, p, R, route):
+        if not self.adaptive_speed:
+            return None
+        if route is None or not self.smooth:
+            raise ValueError("Adaptive pace requires a precision gait and a fan route")
+        yaw = torch.atan2(R[..., 1, 0], R[..., 0, 0])
+        return self.pace(p, R, (route[..., 2] - yaw).cos())
+
+    def aim(self, p, R, phase, held=None, *, pace=None):
         """World XY and validity. Keep one choice through swing and the touchdown lag."""
         u, swing, fresh, keep = world_reference.timing(self, phase)
         remaining = (swing - u).clamp_min(0.)
-        lead = torch.where(fresh, swing, remaining) * (self.gait.speed / self.gait.hz)
+        speed = self.gait.speed if pace is None else pace[..., None]
+        lead = torch.where(fresh, swing, remaining) * (speed / self.gait.hz)
         target, valid = self.safe_target(p, R, lead)
         # The candidate index is discrete. Recover its local coordinates
         # without gradients, then keep the derivative of the lift-off pose.
@@ -340,7 +375,7 @@ class Task:
         maxh = self.hm.query(footprint).amax(-1)
         # When replaying an actual transition, recover the applied correction
         # from its command. In imagination reuse the exact differentiable base.
-        plan = decision if decision is not None else world_reference.prepare(self, S, phase, held)
+        plan = decision if decision is not None else world_reference.prepare(self, S, phase, held, route=route)
         if reference_action is None:
             reference_action, ik_valid = world_reference.compose(
                 self, S, phase, plan, torch.zeros_like(action)
@@ -357,7 +392,7 @@ class Task:
             p, R, v, w, S[0], residual, previous, ik_valid, phase, contact, next_contact,
             external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
             stable, approach, schedule.gait, schedule.target, schedule.approach,
-            remaining if self.deadline_weight else None,
+            remaining if self.deadline_weight else None, self.commanded_speed(S[0], S[1], route),
         )
         if return_endpoint and endpoint is not None:
             info["endpoint_gaps"] = endpoint
@@ -369,7 +404,7 @@ class Task:
     def _reward_terms(
         self, p, R, v, w, p0, residual, previous, ik_valid, phase, contact, next_contact,
         external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
-        stable, approach, gait_scale, target_scale, approach_scale, remaining,
+        stable, approach, gait_scale, target_scale, approach_scale, remaining, pace,
     ):
         """Fuse dense tensor arithmetic after FK, terrain lookup and target selection."""
         foot_xy = fp[..., :2]
@@ -419,6 +454,7 @@ class Task:
             offset = p[..., :2] - origin
             lateral = offset[..., 1] * co - offset[..., 0] * si
             alignment = R[..., 0, 0] * co + R[..., 1, 0] * si
+        target_speed = self.gait.speed if pace is None else pace
         if not stable:
             survival = torch.zeros_like(dx)
             progress = 2.0 * dx
@@ -430,7 +466,7 @@ class Task:
             failed = fall | outside
             if external_failure is not None:
                 failed = failed | external_failure
-            survival, progress = stable_progress(dx, p, R, w, self.gait.speed, failed)
+            survival, progress = stable_progress(dx, p, R, w, target_speed, failed)
             expected, landing = self.gait.contact_clock(next_phase)
             # Expected agreement for binary contacts or WM contact probabilities.
             clock_reward = 1.2 * (expected * c + (1 - expected) * (1 - c)).mean(-1)
@@ -443,7 +479,7 @@ class Task:
         touchdown = (rising * quality).sum(-1)
         risk = (c * (1.0 - support)).mean(-1)
         motion = torch.exp(
-            -((along - self.gait.speed) / 0.23).square() - (across / 0.25).square()
+            -((along - target_speed) / 0.23).square() - (across / 0.25).square()
         )
         posture = (1.0 - R[..., 2, 2]).clamp_min(0.0) + 6.0 * (p[..., 2] - 0.37).square()
         reward = (
@@ -477,11 +513,21 @@ class Task:
             placement = contact_geometry.placement_cost(tracking, target_valid, rising, settling)
             impact = (rising * velocity[..., 2].abs().clamp_max(2.)).sum(-1)
             reward = reward - foot_cost - 0.55 * placement - 0.8 * slip - 0.4 * impact
+            if self.precision_weight:
+                # Reward a loaded, clean, accurately placed foot only around its
+                # scheduled landing. No extra credit for repeated contact edges.
+                precision = contact_geometry.precision_reward(
+                    error, plan, c, landing, support, hit, ik_valid,
+                ) * self.precision_weight * target_scale
+                reward = reward + precision
+                diagnostics["precision_reward"] = precision
             reward = reward - 0.15 * (residual - previous).square().mean(-1)
-            diagnostics = dict(
+            diagnostics.update(
                 landing_toy_cost=foot_cost, stance_slip_mps=slip, landing_cost=placement,
                 landing_overlap=overlap & td,
             )
+        if pace is not None:
+            diagnostics["pace_mps"] = pace
         if stable and self.gait.speed > 0:
             window_cost = contact_geometry.target_window_cost(self.gait, next_phase, plan, error)
             reward = reward - target_scale * window_cost

@@ -3,10 +3,19 @@
 import pytest
 import torch
 
-from t1.sim import Simulator
+from t1.sim import Simulator, replay_task_config, replay_waypoint_mode
 from t1.waypoints import FanSampler
 from tools import sim_play
 from tools.probes import PlaySimulator
+
+
+def test_adaptive_teacher_replay_protocol():
+    record = dict(adaptive_speed=True, finish_lead_m=.15, fan_fov_deg=112, toy_shapes="rich")
+    ck = dict(task={"waypoint_mode": "fan"}, record=dict(record, iteration=12))
+    assert replay_task_config(ck) == dict(record, waypoint_mode="fan")
+    assert replay_waypoint_mode(ck) == "fan"
+    with pytest.raises(ValueError, match="Adaptive"):
+        replay_waypoint_mode(ck, "straight")
 
 
 def test_play_seed_selection(monkeypatch):

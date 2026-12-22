@@ -11,6 +11,8 @@ from t1.task import Task
 def test_reward_fullgraph_and_live_curriculum(monkeypatch, deadline_weight):
     task = Task(toys=1, gait="cat-smooth", waypoint_mode="fan")
     task.deadline_weight = deadline_weight
+    task.adaptive_speed = bool(deadline_weight)
+    task.precision_weight = .25 if deadline_weight else 0.
     n = 5
     p = torch.tensor([[.11, .03, .37]]).repeat(n, 1)
     R = torch.eye(3).repeat(n, 1, 1)
@@ -35,6 +37,7 @@ def test_reward_fullgraph_and_live_curriculum(monkeypatch, deadline_weight):
 
     reference = evaluate()
     if deadline_weight:
+        assert reference[0][3]["precision_reward"].max() > 0
         assert (reference[0][3]["route_deadline_reward"] < 0).all()
     graphs = []
 

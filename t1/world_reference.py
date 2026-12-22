@@ -49,13 +49,16 @@ def extra_lift(task, start_xyz, goal_xy, R):
     return task.hm.query(points).amax((-2, -1)).clamp(0., getattr(task.gait, "extra_lift", .035))
 
 
-def prepare(task, S, phase, held=None, *, placement=True, clearance=True):
+def prepare(task, S, phase, held=None, *, placement=True, clearance=True, route=None):
     """Select once on lift-off and carry both ends of the curve through touchdown."""
     p, R = S[:2]
     g = task.gait
     lock = None if held is None else held[..., :3]
     if placement:
-        choice = task.aim(p, R, phase, lock)
+        if getattr(task, "adaptive_speed", False):
+            choice = task.aim(p, R, phase, lock, pace=task.commanded_speed(p, R, route))
+        else:
+            choice = task.aim(p, R, phase, lock)
     else:
         heading = yaw_mat(R)[..., :2, :2]
         xy = p[..., None, :2] + task.nominal @ heading.transpose(-1, -2)

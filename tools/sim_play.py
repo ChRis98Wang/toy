@@ -17,7 +17,7 @@ from t1.course import START, FINISH
 from t1.gait import GAITS, gait_settings
 from t1.learner import Learner
 from t1.robot import LEGS
-from t1.sim import DT, replay_waypoint_mode
+from t1.sim import DT, replay_task_config, replay_waypoint_mode
 from t1.waypoints import FanSampler
 from tools.probes import BODIES, PlaySimulator, PlayTask, predict
 from tools.overlay import GOAL_X, Layers, draw_waypoint, scene_layers, waypoint_status
@@ -58,7 +58,8 @@ def reset_play(env, seed, *, resample, spawn_rng=None):
     # Explicitly reseed once per displayed episode, independent of physics auto-resets.
     if seed is not None and resample:
         seed = secrets.randbelow(2**31)
-        env.sampler = FanSampler(seed, paired=True, device=env.device)
+        env.sampler = FanSampler(seed, paired=True, device=env.device,
+                                 finish_lead_m=env.sampler.finish_lead_m, fan_fov_deg=env.sampler.fan_fov_deg)
     if spawn_rng is None:
         env.reset()
     else:
@@ -161,8 +162,9 @@ def configuration(args):
             and ck["learner"].get("physics_mode", "baseline") != "baseline"):
         raise SystemExit("Conditioned WM diagnostics require --dr-profile deploy. "
                          "Omit --diagnostics for policy-only playback.")
-    cfg = ck["task"].copy() if ck else {}
+    cfg = replay_task_config(ck) if ck else {}
     if args.gait and args.reference:
+        cfg.pop("adaptive_speed", None)
         cfg.pop("gait", None)
         cfg.update(gait_settings(args.gait))
     elif args.gait and args.gait != cfg.get("gait", "trot"):
@@ -476,7 +478,8 @@ def run(args):
                             )
                         scene_layers(window.user_scn, frame, layers)
                         if marks:
-                            plan = infos[-1]["landing_plan"] if infos else task.aim(state[0], state[1], env.phase)
+                            plan = infos[-1]["landing_plan"] if infos else task.aim(
+                                *state[:2], env.phase, pace=task.commanded_speed(*state[:2], env.route))
                             markers(window.user_scn, plan, last)
                     if show_hud:
                         hud(

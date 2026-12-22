@@ -111,8 +111,13 @@ def rollout(args, seed, actor_ck, commands=None, sign=0):
     from t1.learner import Learner
     from t1.robot import ACTUATED_INDICES
 
-    cfg = SimpleNamespace(device=args.device, num_envs=1, gait="cat-smooth",
-                          lab_task="cat-waypoint-risk", backend="isaaclab", lab_graph=False,
+    cfg = SimpleNamespace(device=args.device, num_envs=1, gait=actor_ck["task"]["gait"],
+                          adaptive_speed=actor_ck.get("record", {}).get("adaptive_speed", False),
+                          toy_shapes=actor_ck.get("record", {}).get("toy_shapes", "classic"),
+                          teacher_speed=actor_ck["task"]["speed"],
+                          finish_lead_m=actor_ck.get("record", {}).get("finish_lead_m", .15),
+                          fan_fov_deg=actor_ck.get("record", {}).get("fan_fov_deg", 112),
+                          lab_task=actor_ck.get("lab_task", "cat-waypoint-risk"), backend="isaaclab", lab_graph=False,
                           physics_wm="timed", dr_profile="deploy", waypoint_mode="fan",
                           continue_on_contact=True, limit_n=.5)
     torch.manual_seed(seed)
@@ -255,15 +260,15 @@ def main():
         p.error("Use a new output file")
 
     from t1.train import load
-    from t1.gait import gait_key, gait_settings
+    from t1.gait import gait_key, teacher_clock_matches
     from t1.world_reference import CONTRACT
     torch.set_num_threads(2)
     checkpoints = [load(path) for path in args.checkpoint]
     for ck in checkpoints:
-        if (gait_key(ck["task"]) != gait_key(gait_settings("cat-smooth"))
+        if (not teacher_clock_matches(ck["task"]) or gait_key(ck["task"]) != gait_key(checkpoints[0]["task"])
                 or ck["learner"].get("action_contract") != CONTRACT
                 or ck["wheel_kd"] != .5):
-            p.error("Use world IK Waypoint Cat checkpoints with wheel damping 0.5")
+            p.error("Use matching world IK precision checkpoints with wheel damping 0.5")
     rows, early = [], []
     with probe_stream(args.device):
         for seed in args.seeds:

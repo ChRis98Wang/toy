@@ -1,16 +1,71 @@
 """Waypoint Cat experiment settings and one-way transfer from the 07dbf27 course."""
 
+import argparse
 import hashlib
 from pathlib import Path
 import subprocess
 
 from qyro_t1.curriculum import ContactCurriculum
+from t1.gait import CAT_CLOCKS, TROT_CLOCKS
+from t1.waypoints import FAN_FOV_DEG, FINISH_LEAD_M
 
 
 PARENT = "07dbf27a00f9ad1ca86ea27030eafefaa1cf7cff"
 RUNNER = "cdeea275b852da4c1186197593c3164b3392ec2be3b66885b93920cee22200c0"
 LAB_C_TASK = "cat-waypoint-c-dr"
+LAB_TROT_TASK = "trot-waypoint-c-dr"
+PRECISION_TASKS = {LAB_C_TASK: "cat-smooth", LAB_TROT_TASK: "trot-precision"}
 C_EVENT_WEIGHT = 3.75
+
+
+def teacher_options(parser):
+    parser.add_argument("--teacher-speed", type=float, choices=(*CAT_CLOCKS, *TROT_CLOCKS),
+                        help="C-DR nominal along-track speed in m/s. Adjusts the gait clock, not playback.")
+    parser.add_argument("--speed-ramp-windows", type=int,
+                        help="Complete this many layouts per speed before advancing one clock setting")
+    parser.add_argument("--precision-weight", type=float,
+                        help="Load-gated accuracy reward at touchdown (Trot C-DR 0.25, Cat 0)")
+    parser.add_argument("--adaptive-speed", action=argparse.BooleanOptionalAction,
+                        help="Modulate the next foothold lead and speed objective from heading and local room")
+    parser.add_argument("--toy-shapes", choices=("classic", "rich"),
+                        help="C-DR toy silhouettes. New runs default to rich, old eval checkpoints to classic")
+    parser.add_argument("--finish-lead-m", type=float, choices=(0., FINISH_LEAD_M))
+    parser.add_argument("--fan-fov-deg", type=int, choices=(60, FAN_FOV_DEG))
+
+
+def configure_teacher(args, ck):
+    """Separate the requested ceiling from the current, checkpointed clock."""
+    saved = ck["record"] if ck else {}
+    fast = args.lab_task == LAB_TROT_TASK
+    defaults = dict(teacher_speed=1. if fast else .20, speed_ramp_windows=3 if fast else 0,
+                    adaptive_speed=fast, fan_fov_deg=FAN_FOV_DEG,
+                    finish_lead_m=FINISH_LEAD_M,
+                    toy_shapes="rich" if args.lab_task in PRECISION_TASKS and not ck else "classic")
+    for key, default in defaults.items():
+        value = getattr(args, key, None)
+        flag = "--" + key.replace("_", "-")
+        if value is not None and args.lab_task not in PRECISION_TASKS:
+            raise ValueError(f"{flag} requires --lab-task {LAB_C_TASK} or {LAB_TROT_TASK}")
+        previous = saved.get("teacher_speed_cap" if key == "teacher_speed" else key, default)
+        if ck and value is not None and value != previous:
+            raise ValueError(f"Cannot change {flag} on resume. Use --init-from.")
+        setattr(args, key, previous if value is None else value)
+    args.teacher_speed_cap = args.teacher_speed
+    clocks = TROT_CLOCKS if fast else CAT_CLOCKS
+    if args.teacher_speed_cap not in clocks:
+        raise ValueError(f"Choose --teacher-speed from {tuple(clocks)} for this task")
+    if args.speed_ramp_windows < 0:
+        raise ValueError("--speed-ramp-windows cannot be negative")
+
+
+def speed_for_layout(start, cap, windows, elapsed_layouts):
+    """Switch only at a complete layout boundary (new replay, graph and episode clocks)."""
+    clocks = tuple(TROT_CLOCKS if cap in TROT_CLOCKS else CAT_CLOCKS)
+    if not windows:
+        return cap
+    if start not in clocks or cap not in clocks or start > cap or elapsed_layouts < 0:
+        raise ValueError("Invalid teacher speed ramp")
+    return clocks[min(clocks.index(start) + elapsed_layouts // windows, clocks.index(cap))]
 
 
 def lab_c_settings(args):
@@ -18,7 +73,7 @@ def lab_c_settings(args):
     if (args.physics_wm != "timed" or args.dr_profile != "deploy" or args.waypoint_mode != "fan"
             or args.limit_n != .5 or args.risk_feedback not in (None, "on")
             or args.event_weight not in (None, C_EVENT_WEIGHT)):
-        raise ValueError("cat-waypoint-c-dr requires timed, deploy, fan, 0.5 N, risk on and event weight 3.75")
+        raise ValueError(f"{args.lab_task} requires timed, deploy, fan, 0.5 N, risk on and event weight 3.75")
     args.risk_feedback = "on"
     args.event_weight = C_EVENT_WEIGHT
     if args.init_from:
@@ -33,7 +88,7 @@ def lab_c_course(ck):
     """Transfer a mature mjlab C or Lab C-DR to a new run without old gate votes."""
     record, learner = ck["record"], ck["learner"]
     mjlab = ck.get("backend", "mjlab") == "mjlab" and learner.get("physics_mode", "baseline") == "baseline"
-    lab = (ck.get("backend") == "isaaclab" and ck.get("lab_task") == LAB_C_TASK
+    lab = (ck.get("backend") == "isaaclab" and ck.get("lab_task") in PRECISION_TASKS
            and learner.get("physics_mode") == "timed")
     if (not (mjlab or lab)
             or not ck.get("continue_on_contact") or ck.get("waypoint_mode") != "fan"
@@ -96,16 +151,16 @@ def transfer(ck):
 def configure(args, ck):
     extending = bool(args.extend_from)
     saved = ck["record"] if ck else {}
-    for key in ("deadline_weight", "hard_hit_weight"):
+    for key in ("deadline_weight", "hard_hit_weight", "precision_weight"):
         flag = "--" + key.replace("_", "-")
-        previous = saved.get(key, 0.)
+        previous = saved.get(key, .25 if not ck and key == "precision_weight" and getattr(args, "lab_task", None) == LAB_TROT_TASK else 0.)
         value = getattr(args, key, None)
         if value is None:
             value = previous
         if type(value) not in (float, int) or not 0 <= value < float("inf"):
             raise ValueError(f"Expected a finite, nonnegative {flag}")
-        if value and getattr(args, "lab_task", None) != LAB_C_TASK:
-            raise ValueError(f"{flag} requires --lab-task {LAB_C_TASK}")
+        if value and getattr(args, "lab_task", None) not in PRECISION_TASKS:
+            raise ValueError(f"{flag} requires --lab-task {LAB_C_TASK} or {LAB_TROT_TASK}")
         if ck and value != previous:
             raise ValueError(f"Use the saved {flag} on resume or --init-from for a new trial")
         setattr(args, key, value)

@@ -220,7 +220,12 @@ def statistics(task, batch, info):
     for key in costs:
         if key in info:
             values[key] = info[key].mean()
+    if "pace_mps" in info:
+        values["pace_mps"] = info["pace_mps"].mean()
+        values["pace_cruise_share"] = (info["pace_mps"] >= .98 * task.gait.speed).float().mean()
     if "landing_toy_cost" in info:
+        if "precision_reward" in info:
+            values["precision_reward"] = info["precision_reward"].mean()
         for key in ("landing_toy_cost", "stance_slip_mps", "landing_cost"):
             values[key] = info[key].mean()
         rates.update(

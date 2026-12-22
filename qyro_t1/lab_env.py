@@ -13,6 +13,7 @@ from t1.domain import PROFILES, sub_seed
 from t1.dynamics import DeployDynamics, EpisodeDynamics, DEPLOY_FIELDS, MODEL_FIELDS
 from t1.feedback import Feedback
 from t1.gait import gait_settings
+from t1.waypoints import FAN_FOV_DEG, FINISH_LEAD_M
 from t1.sim import DT, SUBSTEPS
 from .leg_control import LegControl
 from .lab_contacts import FastContacts
@@ -108,6 +109,12 @@ class LabEnv:
 
     def __init__(self, args, seed, count, warming):
         self.device, self.num_envs = device, n = args.device, args.num_envs
+        seconds = getattr(args, "episode_seconds", None)
+        if seconds is not None:
+            if seconds not in (18, 20, 22):
+                raise ValueError("Expected an 18, 20 or 22 second simulated episode")
+            self.max_episode_length = round(seconds / DT)
+        gait = gait_settings(args.gait, teacher_speed=getattr(args, "teacher_speed", None))
         self.cfg = SimpleNamespace(decimation=SUBSTEPS)
         self.fault_path = args.out / "numeric_faults.jsonl" if getattr(args, "out", None) else None
         self.begin_rollout(0)
@@ -117,7 +124,8 @@ class LabEnv:
         if args.continue_on_contact and args.limit_n is None:
             raise ValueError("Continuing through toy contacts requires a force threshold")
         self.episode_length_buf = torch.zeros(n, dtype=torch.long, device=device)
-        toys = layout(seed, count, profile, half_width=course_half_width(args.waypoint_mode))
+        toy_shapes = getattr(args, "toy_shapes", "classic")
+        toys = layout(seed, count, profile, half_width=course_half_width(args.waypoint_mode), toy_shapes=toy_shapes)
         xml = scene_xml(robot.robot_xml(0.5), toys, dr_profile=profile, seed=seed)
         fields = (
             DEPLOY_FIELDS
@@ -142,6 +150,10 @@ class LabEnv:
             legs.cfg = SimpleNamespace(
                 layout_seed=seed,
                 paired=False,
+                toy_shapes=toy_shapes,
+                adaptive_speed=getattr(args, "adaptive_speed", False),
+                finish_lead_m=getattr(args, "finish_lead_m", FINISH_LEAD_M),
+                fan_fov_deg=getattr(args, "fan_fov_deg", FAN_FOV_DEG),
                 waypoint_mode=args.waypoint_mode,
                 dr_profile=profile,
                 limit_n=args.limit_n,
@@ -152,7 +164,7 @@ class LabEnv:
             legs.setup(
                 legs.cfg,
                 self,
-                dict(seed=seed, toys=count, **gait_settings(args.gait)),
+                dict(seed=seed, toys=count, **gait),
                 0.5,
             )
             legs.task.physics_wm = getattr(args, "physics_wm", "baseline") != "baseline"

@@ -23,7 +23,17 @@ SUBSTEPS = 5
 def replay_waypoint_mode(checkpoint, override=None):
     """A missing mode denotes the original straight course."""
     ck = checkpoint or {}
-    return override or ck.get("waypoint_mode", ck.get("task", {}).get("waypoint_mode", "straight"))
+    mode = override or ck.get("waypoint_mode", ck.get("task", {}).get("waypoint_mode", "straight"))
+    if mode != "fan" and ck.get("record", {}).get("adaptive_speed"):
+        raise ValueError("Adaptive teachers require --waypoint-mode fan")
+    return mode
+
+
+def replay_task_config(ck):
+    """Recover the scene and the policy's foothold preview from the same checkpoint."""
+    keys = ("finish_lead_m", "fan_fov_deg", "toy_shapes", "adaptive_speed")
+    saved = ck.get("record", {})
+    return {**ck["task"], **{k: saved[k] for k in keys if k in saved}}
 
 
 def create_model(toys, wheel_kd=0.5, *, dr_profile=None, dynamics=False):
@@ -78,7 +88,8 @@ class Simulator:
         )
         self.sampler = self.route = None
         if replay_fan_seed is not None:
-            self.sampler = waypoints.FanSampler(seed=replay_fan_seed, paired=True, device=device)
+            self.sampler = waypoints.FanSampler(seed=replay_fan_seed, paired=True, device=device,
+                                                finish_lead_m=task.finish_lead_m, fan_fov_deg=task.fan_fov_deg)
         self.dynamics = self.feedback = None
         if replay_dynamics_seed is not None:
             if num_envs != 1:
@@ -258,7 +269,8 @@ class Simulator:
                 batch["dr_physics"] = self.dynamics.physics_context()
         if self.route is not None:
             batch["route"] = self.route
-            self.route = waypoints.advance(self.route, s1)
+            self.route = waypoints.advance(self.route, s1, finish_lead_m=self.task.finish_lead_m,
+                                           fan_fov_deg=self.task.fan_fov_deg)
             batch["next_route"] = self.route.clone()
         self.held = info["landing_plan"].clone()
         self.prev_residual = info["residual"].clone()

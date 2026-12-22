@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from t1.learner import Learner
-from t1.sim import Simulator, replay_waypoint_mode
+from t1.sim import Simulator, replay_task_config, replay_waypoint_mode
 from t1.task import Task
 from t1.train import load, stack, statistics
 
@@ -17,7 +17,7 @@ from t1.train import load, stack, statistics
 def compare(ck, seed, steps, *, waypoint_mode=None):
     torch.manual_seed(seed)
     mode = replay_waypoint_mode(ck, waypoint_mode)
-    task = Task("cpu", **dict(ck["task"], seed=seed, waypoint_mode=mode))
+    task = Task("cpu", **dict(replay_task_config(ck), seed=seed, waypoint_mode=mode))
     # One pair per initial diagonal. Only the first episode counts for each.
     env = Simulator(
         task, 4, "cpu", ck["wheel_kd"], episode_steps=steps,

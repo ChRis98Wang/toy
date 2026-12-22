@@ -191,7 +191,14 @@ class Learner:
                     phase = torch.atan2(obs[..., 49], obs[..., 50]) / (2 * torch.pi)
                 phases = phase.reshape(-1).split(2048)
                 locks = held[..., :3].reshape(-1, 4, 3).split(2048) if held is not None else [None] * len(phases)
-                plans = [self.task.aim(*args) for args in zip(positions, rotations, phases, locks)]
+                chunks = zip(positions, rotations, phases, locks)
+                if self.task.adaptive_speed:
+                    # The five waypoint channels end in sin, cos, time.
+                    cosines = obs[..., -2].reshape(-1).split(2048)
+                    plans = [self.task.aim(*a, pace=self.task.pace(a[0], a[1], co))
+                             for a, co in zip(chunks, cosines)]
+                else:
+                    plans = [self.task.aim(*a) for a in chunks]
                 plan = torch.cat(plans).reshape(*world.shape[:-1], 3)
                 target, valid = plan[..., :2], plan[..., 2] > 0
             else:
@@ -228,7 +235,7 @@ class Learner:
         obs = self.proprio(S, prev_action, phase, remaining, route=route)
         if not self.world_ik:
             return self.policy(obs, self._scan(S, obs, held))
-        plan = world_reference.prepare(self.task, S, phase, held)
+        plan = world_reference.prepare(self.task, S, phase, held, route=route)
         residual = self.policy(obs, self._scan(S, obs, decision=plan))
         if noise_std:
             residual = residual + noise_std * torch.randn_like(residual)
@@ -499,7 +506,7 @@ class Learner:
         held = batch["held"][time, env] if "held" in batch else None
         remaining = batch["remaining"][time, env] if "remaining" in batch else torch.full_like(phase, 18.)
         last = batch["prev_residual"][time, env] if "prev_residual" in batch else torch.zeros_like(prev)
-        decision = world_reference.prepare(self.task, S, phase, held)
+        decision = world_reference.prepare(self.task, S, phase, held, route=route)
         obs = self.proprio(S, prev, phase, remaining, route=route)
         scan = self._scan(S, obs, decision=decision)
         features = [self._critic_features(S, prev, phase, contact, scan, remaining=remaining, route=route)]
@@ -522,14 +529,14 @@ class Learner:
             prior = (time - 1).clamp_min(0)
             valid = (time > 0) & ~batch["done"][prior, env].bool()
             previous_hit = batch["wheel_toy_hit"][prior, env] & valid[..., None, None]
-        wheel_events, stumbles = [], []
+        wheel_events, stumbles, precision_rewards = [], [], []
         costs, risk_costs, hard_costs, deadline_rewards = [], [], [], []
         for _ in range(self.horizon):
             measured = _observed(S, dr, previous_state)
             if measured is S:
                 plan = decision
             else:
-                plan = world_reference.prepare(self.task, measured, phase, held)
+                plan = world_reference.prepare(self.task, measured, phase, held, route=route)
                 obs = self.proprio(measured, prev, phase, remaining, route=route)
                 scan = self._scan(measured, obs, decision=plan)
             residual = self.policy(obs, scan)
@@ -549,6 +556,8 @@ class Learner:
                 decision=decision, reference_action=base, ik_valid=valid, prev_residual=last, remaining=remaining, route=route,
             )
             done = done | (remaining <= DT + 1e-6)
+            if "precision_reward" in info:
+                precision_rewards.append(info["precision_reward"].detach())
             if "route_deadline_reward" in info:
                 deadline_rewards.append(info["route_deadline_reward"].detach())
             wheel_event, previous_hit = wheel_dynamics.rolling_impact(wheel["hit"], previous_hit)
@@ -580,8 +589,9 @@ class Learner:
             held, last = decision, info["residual"]
             remaining = (remaining - DT).clamp_min(0.)
             # Use the predicted pose. Recorded arrivals would leak future outcomes.
-            route = advance_route(route, S1)
-            decision = world_reference.prepare(self.task, S, phase, held)
+            route = advance_route(route, S1, finish_lead_m=self.task.finish_lead_m,
+                                  fan_fov_deg=self.task.fan_fov_deg)
+            decision = world_reference.prepare(self.task, S, phase, held, route=route)
             obs = self.proprio(S, prev, phase, remaining, route=route)
             scan = self._scan(S, obs, decision=decision)
             features.append(self._critic_features(
@@ -605,6 +615,8 @@ class Learner:
                        imagined_done_share=(dones & alive).sum() / alive.sum(),
                        imagined_event_share=(events & alive).sum() / alive.sum())
         metrics["imagined_wheel_cut_share"] = (torch.stack(wheel_events) & alive).sum() / alive.sum()
+        if precision_rewards:
+            metrics["imagined_precision_reward"] = (torch.stack(precision_rewards) * alive).sum() / alive.sum()
         if deadline_rewards:
             metrics["imagined_deadline_reward"] = (torch.stack(deadline_rewards) * alive).sum() / alive.sum()
         if hard_costs:

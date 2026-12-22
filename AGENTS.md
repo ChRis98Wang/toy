@@ -1,6 +1,6 @@
 # Toy T1 Agent 交接
 
-**本分支训练 Isaac Lab 3.1 的 C 组 Waypoint Cat + ContactRisk。** 先读 [C 组训练和迁移](LAB_CAT_C_DR.md)。使用独立 Lab 环境和私有模型，训练由操作者手动启动。原 Lab 预设见[对照与梯度验证](ISAACLAB_31.md)，下方 mjlab 命令仅适用于旧后端。
+**Isaac Lab 3.1 精准落足教师** 支持 `cat-waypoint-c-dr` 和 `trot-waypoint-c-dr`。参见[训练和迁移](LAB_CAT_C_DR.md)、[教师评估](EVAL_TEACHER.md)和 [Lab Play](LAB_PLAY.md)。使用独立 Lab 环境和私有模型，训练由操作者手动启动。原 Lab 预设见[对照与梯度验证](ISAACLAB_31.md)，下方 mjlab 命令仅适用于旧后端。
 
 ## 原有 mjlab 工作流
 

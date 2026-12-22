@@ -42,7 +42,63 @@ class Toy:
     color: str
 
 
-def layout(seed=7, count=112, dr_profile="off", half_width=HALF_WIDTH):
+# Keep exactly one collision geom and one stable event ID per toy. All half
+# extents are world aligned, including the rounded ends of each capsule.
+RICH_SHAPES = ("box", "cylinder", "sphere", "bar_x", "bar_y", "puck",
+               "capsule_x", "capsule_y", "capsule_z")
+
+
+def _variety(toys, seed):
+    """Change silhouettes without consuming any placement or dynamics RNG."""
+    rng = random.Random(sub_seed(seed, "toy-shapes-v1"))
+    deck = []
+    for t in toys:
+        if not deck:
+            deck = list(RICH_SHAPES)
+            rng.shuffle(deck)
+        kind = deck.pop()
+        uniform = rng.uniform
+        if kind == "box":
+            a, b, h = uniform(.023, .047), uniform(.019, .039), uniform(.025, .067)
+        elif kind in ("bar_x", "bar_y"):
+            a, b = uniform(.034, .039), uniform(.012, .017)
+            if kind == "bar_y":
+                a, b = b, a
+            kind, h = "box", uniform(.024, .048)
+        elif kind in ("puck", "cylinder"):
+            a = b = uniform(.034, .039) if kind == "puck" else uniform(.019, .031)
+            kind, h = "cylinder", uniform(.016, .023) if kind == "puck" else uniform(.035, .067)
+        elif kind == "sphere":
+            a = b = uniform(.018, .035)
+            h = 2 * a
+        elif kind == "capsule_z":
+            a = b = uniform(.014, .019)
+            h = uniform(.046, .067)
+        else:
+            r = uniform(.013, .019)
+            a = uniform(.033, .047) if kind == "capsule_x" else r
+            b = uniform(.030, .039) if kind == "capsule_y" else r
+            h = 2 * r
+        yield replace(t, kind=kind, a=a, b=b, h=h)
+
+
+def footprint_parts(toys):
+    """Exact planar stadium = center rectangle plus two end disks.
+
+    Used only for XY intersection queries. Physical toys keep a single ID.
+    """
+    for toy in toys:
+        if toy.kind not in ("capsule_x", "capsule_y"):
+            yield toy
+            continue
+        r = min(toy.a, toy.b)
+        x, y = toy.a - r, toy.b - r
+        yield replace(toy, kind="box", a=x or r, b=y or r)
+        for sign in (-1, 1):
+            yield replace(toy, kind="cylinder", x=toy.x + sign * x, y=toy.y + sign * y, a=r, b=r)
+
+
+def layout(seed=7, count=112, dr_profile="off", half_width=HALF_WIDTH, toy_shapes="classic"):
     """Stratified scatter. Keep the original cell size on the wider fan course."""
     rng = random.Random(seed)
     columns = 16 if half_width == FAN_HALF_WIDTH else 8
@@ -61,6 +117,10 @@ def layout(seed=7, count=112, dr_profile="off", half_width=HALF_WIDTH):
         if kind == "cylinder":
             a = b = rng.uniform(0.023, 0.039)
         toys.append(Toy(kind, x, y, a, b, h, rng.choice(COLORS)))
+    if toy_shapes == "rich":
+        toys = list(_variety(toys, seed))
+    elif toy_shapes != "classic":
+        raise ValueError("Expected classic or rich toy shapes")
     if dr_profile not in ("off", "dynamics", "deploy"):
         size_rng = random.Random(sub_seed(seed, "toy-geometry"))
         for i, t in enumerate(toys):
@@ -89,14 +149,27 @@ def scene_xml(robot, toys, *, dr_profile="off", seed=7):
         **({"condim": "6"} if dr_profile == "deploy" else {}),
     )
     for i, t in enumerate(toys):
-        size = {"box": (t.a, t.b, 0.5 * t.h), "cylinder": (t.a, 0.5 * t.h), "sphere": (t.a,)}[t.kind]
+        pose = dict(pos=f"{t.x} {t.y} {t.h / 2}")
+        kind = t.kind
+        if kind.startswith("capsule_"):
+            half = (t.a, t.b, t.h / 2)
+            r = min(half)
+            axis = "xyz".index(kind[-1])
+            end = [t.x, t.y, t.h / 2]
+            start = end.copy()
+            start[axis] -= half[axis] - r
+            end[axis] += half[axis] - r
+            pose = dict(fromto=" ".join(map(str, start + end)))
+            kind, size = "capsule", (r,)
+        else:
+            size = {"box": (t.a, t.b, 0.5 * t.h), "cylinder": (t.a, 0.5 * t.h), "sphere": (t.a,)}[kind]
         ET.SubElement(
             world,
             "geom",
             name=f"toy_{i:03d}",
-            type=t.kind,
+            type=kind,
             size=" ".join(map(str, size)),
-            pos=f"{t.x} {t.y} {t.h / 2}",
+            **pose,
             rgba=t.color,
             friction=".85 .005 .0001",
         )
@@ -113,6 +186,12 @@ def fields(toys, device, res=0.015, *, half_width=HALF_WIDTH):
         x, y = xs - t.x, ys - t.y
         if t.kind == "box":
             h[(abs(x) <= t.a) & (abs(y) <= t.b)] = t.h
+        elif t.kind.startswith("capsule_"):
+            r = min(t.a, t.b)
+            # Top of the swept sphere at the closest point on its XY segment.
+            r2 = np.maximum(abs(x) - (t.a - r), 0.)**2 + np.maximum(abs(y) - (t.b - r), 0.)**2
+            mask = r2 <= r**2
+            h[mask] = t.h - r + np.sqrt(r**2 - r2[mask])
         else:
             r2 = x * x + y * y
             mask = r2 <= t.a**2

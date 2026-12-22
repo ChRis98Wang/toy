@@ -48,6 +48,14 @@ def placement_cost(tracking, valid, rising, settling):
     return ((rising + settling) * valid * distance).sum(-1)
 
 
+def precision_reward(error, plan, load, landing, support, hit, ik_valid):
+    """Smooth close-range signal in addition to the long-range placement penalty."""
+    locked = (plan[..., 2] > 0) & (plan[..., 6] >= 0)
+    valid = locked & ik_valid & ~hit & (support >= .35)
+    # Half credit at 2 cm. Keep the gradient around the 1 cm reporting threshold.
+    return (valid * landing.square() * load * support / (1. + (error / .020).square())).sum(-1)
+
+
 def target_window_cost(gait, phase, plan, error):
     """Guide the locked goal near touchdown, even if the WM predicts no load."""
     dt = (gait._leg_phase(phase) - (1. - gait.duty)) / gait.hz

@@ -22,13 +22,16 @@ def _dot(a, b):
     return (a * b).sum(-1, keepdim=True)
 
 
-def _project_toy(offset, half, lower, box_mask, cylinder_mask):
+def _project_toy(offset, half, lower, box_mask, cylinder_mask, segment):
     """Project onto the solid. For a sphere use its centre and add radius later."""
     box = offset.clamp(lower, half)
     xy = offset[..., :2]
     cyl_xy = xy * (half[..., :1] / xy.norm(dim=-1, keepdim=True).clamp_min(1e-8)).clamp_max(1.)
     cylinder = torch.cat((cyl_xy, box[..., 2:]), -1)
-    return torch.where(box_mask, box, torch.where(cylinder_mask, cylinder, 0.))
+    # Sphere-swept primitives project onto the core segment (a point
+    # for spheres). Add the radius in the support function below.
+    core = offset.clamp(-segment, segment) if segment is not None else 0.
+    return torch.where(box_mask, box, torch.where(cylinder_mask, cylinder, core))
 
 
 def _project_wheel(q, axis):
@@ -39,7 +42,7 @@ def _project_wheel(q, axis):
 
 
 @compile_cuda
-def _separation(delta, half, kind, axis, basis):
+def _separation(delta, half, kind, axis, basis, capsules=False):
     """Largest separating-plane gap. Exact for spheres and aligned flat faces.
 
     Face axes and edge cross products also work at penetration. A few closest
@@ -48,7 +51,12 @@ def _separation(delta, half, kind, axis, basis):
     """
     # All projections share the same primitive masks and lower bounds.
     box_mask, cylinder_mask = kind == 1, kind == 2
-    bounds = half, -half, box_mask, cylinder_mask
+    radius = half[..., :1]
+    segment = None
+    if capsules:
+        radius = torch.where(kind == 4, half.amin(-1, keepdim=True), radius)
+        segment = torch.where(kind == 4, half - radius, 0.)
+    bounds = half, -half, box_mask, cylinder_mask, segment
     q = delta - _project_toy(delta, *bounds)
     for _ in range(2):
         q = delta - _project_toy(delta - _project_wheel(q, axis), *bounds)
@@ -72,8 +80,11 @@ def _separation(delta, half, kind, axis, basis):
     box = _dot(n.abs(), half.unsqueeze(-2))
     cyl = (half[..., None, :1] * n[..., :2].norm(dim=-1, keepdim=True)
            + half[..., None, 2:] * n[..., 2:].abs())
+    rounded = radius.unsqueeze(-2)
+    if capsules:
+        rounded = rounded + _dot(n.abs(), segment.unsqueeze(-2))
     toy = torch.where(box_mask.unsqueeze(-2), box,
-                      torch.where(cylinder_mask.unsqueeze(-2), cyl, half[..., None, :1]))
+                      torch.where(cylinder_mask.unsqueeze(-2), cyl, rounded))
     gap = (toward.abs() - wheel - toy).squeeze(-1)
     gap = gap.masked_fill(n.square().sum(-1) < .999, -torch.inf)
     best, index = gap.max(-1)
@@ -90,12 +101,13 @@ class WheelGeometry:
     def __init__(self, toys, device):
         self.basis = torch.eye(3, device=device)
         self.grid = None
+        self.capsules = any(t.kind.startswith("capsule_") for t in toys)
         if not toys:
             return
         reach = math.hypot(_RADIUS, _HALF_WIDTH) + _REACH
         bounds = []
         for t in toys:
-            width = t.b if t.kind == "box" else t.a
+            width = t.b if t.kind in ("box", "capsule_y") else t.a
             bounds.append((math.floor((t.x - t.a - reach) / _CELL),
                            math.floor((t.x + t.a + reach) / _CELL),
                            math.floor((t.y - width - reach) / _CELL),
@@ -106,7 +118,7 @@ class WheelGeometry:
         ny = max(b[3] for b in bounds) - self.j0 + 1
         cells = [[] for _ in range(nx * ny)]
         for t, (i0, i1, j0, j1) in zip(toys, bounds):
-            kind = {"box": 1, "cylinder": 2, "sphere": 3}[t.kind]
+            kind = 4 if t.kind.startswith("capsule_") else {"box": 1, "cylinder": 2, "sphere": 3}[t.kind]
             item = (t.x, t.y, t.h / 2, t.a, t.b, t.h / 2, kind)
             for i in range(i0, i1 + 1):
                 for j in range(j0, j1 + 1):
@@ -128,7 +140,7 @@ class WheelGeometry:
                             (j - self.j0).clamp(0, self.grid.shape[1] - 1)].to(centers)
         origin, half, kind = records.split((3, 3, 1), -1)
         gap, normal, witness, extent = _separation(
-            centers.unsqueeze(-2) - origin, half, kind, axes.unsqueeze(-2), self.basis.to(centers),
+            centers.unsqueeze(-2) - origin, half, kind, axes.unsqueeze(-2), self.basis.to(centers), self.capsules,
         )
         top = normal[..., 2] < 0.
         vertical = normal[..., 2].square() >= normal[..., :2].square().sum(-1)

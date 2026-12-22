@@ -15,18 +15,26 @@ class LandingClearance:
         self.field = None
         if not task.toys:
             return
-        # Cache exact box/disk signed distances at 1 cm nodes once per layout.
+        # Cache exact projected signed distances at 1 cm nodes once per layout.
         # Each query interpolates only four nodes, independent of toy count.
-        ox, oy, res = -0.5, -1.0, 0.01
+        # Cover feet and wheel rims outside the lateral guide inset on wide turns.
+        # Keep the legacy 60 degree evaluation grid unchanged.
+        wide = getattr(task, "waypoint_mode", None) == "fan" and getattr(task, "fan_fov_deg", 60) == 112
+        half_cells = 180 if wide else 100
+        ox, oy, res = -0.5, -half_cells * 0.01, 0.01
         x = torch.arange(451, device=device)[:, None] * res + ox
-        y = torch.arange(201, device=device)[None, :] * res + oy
-        sdf = torch.full((451, 201), 1., device=device)
+        y = torch.arange(2 * half_cells + 1, device=device)[None, :] * res + oy
+        sdf = torch.full((451, y.shape[1]), 1., device=device)
         for toy in task.toys:
             dx, dy = (x - toy.x).abs(), (y - toy.y).abs()
             if toy.kind == "box":
                 dx, dy = dx - toy.a, dy - toy.b
                 distance = (dx.relu().square() + dy.relu().square()).sqrt()
                 distance += torch.maximum(dx, dy).clamp_max(0.)
+            elif toy.kind.startswith("capsule_"):
+                r = min(toy.a, toy.b)
+                dx, dy = (dx - (toy.a - r)).relu(), (dy - (toy.b - r)).relu()
+                distance = (dx.square() + dy.square()).sqrt() - r
             else:
                 distance = (dx.square() + dy.square()).sqrt() - toy.a
             torch.minimum(sdf, distance, out=sdf)

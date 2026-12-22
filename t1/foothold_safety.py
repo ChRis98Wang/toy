@@ -5,6 +5,7 @@ import math
 import torch
 
 from .eth.rotations import yaw_mat
+from .course import footprint_parts
 
 
 # Metres. Include a small placement margin and the point test's 1 um tolerance.
@@ -27,7 +28,7 @@ def _table(toys, reach, device):
         return i, j
 
     cells = [[] for _ in range(_NX * _NY)]
-    for t in toys:
+    for t in footprint_parts(toys):
         box = t.kind == "box"
         dx, dy = t.a + reach + 1e-5, (t.b if box else t.a) + reach + 1e-5
         lo, hi = cell(t.x - dx, t.y - dy), cell(t.x + dx, t.y + dy)

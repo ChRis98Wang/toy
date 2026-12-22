@@ -1,6 +1,15 @@
-# C 组 · Isaac Lab 3.1 · Waypoint Cat + ContactRisk
+# C 组 · Isaac Lab 3.1 · Cat 和高速 Trot 精准落足教师
 
-本分支 `experiment/isaaclab-3.1-cat-c-dr` 的训练入口为 `--lab-task cat-waypoint-c-dr`。沿用 TGI、FPM、轮端多接触 WM 和世界系 IK 参考加策略补偿。Isaac Lab 的 SimulationContext 驱动 MuJoCo Warp。保持 `cat-smooth`、四足各 9×9 高程、扇形航点、`stable-progress` 和碰撞后继续的渐进课程。
+在原分支 `experiment/isaaclab-3.1-cat-c-dr` 中用 `tools.strict_timed --lab-task` 选择教师。两者都由 Isaac Lab 的 SimulationContext 驱动 MuJoCo Warp，沿用 TGI、FPM、轮端多接触 WM、四足各 9×9 高程、世界系 IK 参考加策略补偿、`stable-progress` 和碰撞后继续的渐进课程。
+
+| 任务名 | 步态 | 可选参考速度（m/s） | 新训练默认值 |
+|---|---|---|---|
+| `cat-waypoint-c-dr` | 四拍 cat-smooth | 0.20、0.30、0.40、0.50 | 固定 0.20，保留慢速对照 |
+| `trot-waypoint-c-dr` | 对角 trot-precision | 0.60、0.80、1.00 | 自适应，起始档 0.60，最高档 1.00 |
+
+每次采样的航点在水平 112° 视场内选取，同时约束前进方向和场地侧边界。若朝向导致无可行交集，使用向场内的恢复方向。采样不查询玩具位置。最后引导点在 x=3.27 m，判定仍为机身 x>3.12 m，教师时限 18 s。旧路线可用 `--fan-fov-deg 60 --finish-lead-m 0` 复测。新任务默认 `--toy-shapes rich`，采用方块、圆柱、球、两个方向的长条、扁圆盘与三种方向的胶囊体。相同种子保持玩具中心不变。旧形状用 `--toy-shapes classic`。
+
+训练后见[按难度和逐足评估](EVAL_TEACHER.md)及 [Lab Play](LAB_PLAY.md)。
 
 | 固定设置 | 作用 |
 |---|---|
@@ -9,7 +18,7 @@
 | `event_weight=3.75` | 每个新接触事件的权重。继续使用 0.5 N 接触阈值、每回合 ≤2 次且峰值 ≤60 N 的轻碰标准。 |
 | WM 8 步、BPTT 32 步 | 监督拟合与想象共享 PD 和物理编码器。Actor 更新冻结 WM 参数，同时保留经由状态、动作和接触的梯度。 |
 
-## 这一轮只训练一个策略
+## Cat 对照的来源
 
 沿用 C 的成熟策略和课程进度。A 与 C 相同的主动 Risk 路径参与策略反传。B 的 Shadow 只用来设计旁路统计，在同一段想象轨迹上加回显式风险扣分，不再单独训练 B。保留真实接触、事件、冲击、滑移及步态代价。固定事件权重和课程门槛，优先检验引入物理域后能否减少真实冲击，同时保持到达率。
 
@@ -55,6 +64,21 @@ check="runs/check-cat-c-dr-$(date +%s)"
 ```
 
 仅 C 的换场短测从 64 玩具开始。第 7 轮重建场景，同时切换到 FPM 中心。检查 `PASS`、两阶段稳定回放、`wm_dr` 及整卡空闲显存采样。该测试不能保证更大场景的显存余量。若 Actor 想象显存紧，先将微批改成 1024，总起点仍为 4096。若 Warp 在分配碰撞缓存时失败，降低并行环境数。重新用新目录做短测。正式命令采用验收通过的环境数和微批。短测权重仅用于验收。
+
+## 2.1 高速 Trot 从零训练
+
+按第 1 节设置环境变量。在第 2 节短测的两行命令中都把 `cat-waypoint-c-dr` 改成 `trot-waypoint-c-dr`，并在训练命令加 `--speed-ramp-windows 0` 检查最高档。正式训练单独开目录，不加载 Cat 权重。
+
+```bash
+out="runs/trot-precision-$(date +%s)"
+"$PY" -m tools.strict_timed --lab-task trot-waypoint-c-dr --device cuda:0 --lab-graph   --num-envs "$envs" --rollout 40 --seconds 86400 --teacher-speed 1.0   --speed-ramp-windows 3 --adaptive-speed --precision-weight .25 --toy-shapes rich --out "$out"
+```
+
+每完成 3 个布局把参考档从 0.60 提到 0.80，再到 1.00 m/s。换档由已结算的布局数驱动，与玩具课程是否升档独立。换档清空投票，重建场景、回放缓冲和图。最高档为 3.20 Hz、支撑占比 60%，单腿摆动 0.125 秒，约 6 个控制步。单档内步频固定。根据航向对齐程度和四足名义落点的最小净空调节落脚前瞻与速度奖励，目标可降至本档的一半。关闭调速用 `--no-adaptive-speed`。监测 `teacher_speed`（当前档）、`teacher_speed_cap`（最高档）、`pace_mps`（调节后的目标）和实测前速。目标值不代表实际跑速。
+
+精度项只在预定着地附近、已锁定且可达的有效目标、无玩具重叠并有承重时给分，随误差 e 按 `1/(1+(e/0.02m)²)` 衰减。检查 `precision_reward` 和 `imagined_precision_reward`。以留出场地的到达率、1 cm 与 5 cm 命中率、踩玩具率及滑移共同衡量效果。
+
+若要保留四拍猫步，在第 3.1 节的 Cat 命令中去掉 `--deadline-weight 3`，加入 `--teacher-speed .5 --speed-ramp-windows 3 --adaptive-speed --precision-weight .25`。只用步态匹配的成熟存档做 `--init-from`。同版本中断恢复用原任务名和 `--resume`，会继承换档进度与场景设置。
 
 ## 3. 从旧 mjlab C 迁移
 

@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import pickle
 
-from tools.waypoint_trial import C_EVENT_WEIGHT, LAB_C_TASK
+from tools.waypoint_trial import C_EVENT_WEIGHT, PRECISION_TASKS
 
 
 PHASES = ("model_warmup", "fixed_scan", "learned_scan")
@@ -48,14 +48,14 @@ def audit(rows, num_envs, min_iters, *, require_rebuild=False, lab_task=None):
     require(len(rows) >= min_iters > 0, f"Need {min_iters} complete iterations, got {len(rows)}")
     require(num_envs > 0, "Expected a positive environment count")
     lab_task = lab_task or rows[0].get("lab_task")
-    require(lab_task in ("cat-waypoint-risk", LAB_C_TASK), "Unknown Lab task")
-    settings = dict(backend="isaaclab", lab_task=lab_task, gait="cat-smooth",
+    require(lab_task in ("cat-waypoint-risk", *PRECISION_TASKS), "Unknown Lab task")
+    settings = dict(backend="isaaclab", lab_task=lab_task, gait=PRECISION_TASKS.get(lab_task, "cat-smooth"),
                     action_contract="world_ik_v1", reward_profile="stable-progress",
                     dr_profile="deploy", waypoint_mode="fan", contact_course="progressive",
                     risk_feedback="on", physics_wm="timed", lab_graph_requested=True, lab_contact_reduction="warp",
                     num_envs=num_envs, continue_on_contact=True, wm_only_iters=1, fpm_bootstrap=6,
                     init_iteration=None)
-    if lab_task == LAB_C_TASK:
+    if lab_task in PRECISION_TASKS:
         settings.update(physics_dim=187, wm_input_dim=405, actor_input_dim=396, physics_version=1,
                         event_weight=C_EVENT_WEIGHT, toy_limit_n=.5, lab_c_transfer=False)
         if require_rebuild:
@@ -76,7 +76,7 @@ def audit(rows, num_envs, min_iters, *, require_rebuild=False, lab_task=None):
         for key, value in expected.items():
             require(key in r and r[key] == value,
                     f"#{i} {key} expected {value}, got {r.get(key, 'missing')}")
-        if lab_task == LAB_C_TASK:
+        if lab_task in PRECISION_TASKS:
             for key in ("wm_dr_encoder_grad", "wm_dr_latent_std", "wm_full_starts", "wm_weak_starts",
                         "wm_full_dyn1_sum", "wm_weak_dyn1_sum"):
                 require(finite(r.get(key)) and r[key] >= 0, f"#{i} missing or invalid {key}")
@@ -164,7 +164,7 @@ def audit(rows, num_envs, min_iters, *, require_rebuild=False, lab_task=None):
     require(captures >= 2, "Expected separate fixed and learned scan captures")
     require(not require_rebuild or rebuild is not None, "Missing Lab scene rebuild check")
     dr = {}
-    if lab_task == LAB_C_TASK:
+    if lab_task in PRECISION_TASKS:
         for phase, samples in stable.items():
             require(any(r["wm_dr_encoder_grad"] > 0 and r["wm_dr_latent_std"] > 0 for r in samples),
                     f"{phase} has no active DR encoder during steady replay")
@@ -214,7 +214,7 @@ def check_run(folder, num_envs=2048, min_iters=20, *, require_rebuild=False, lab
             and checkpoint["backend"] == last["backend"] and checkpoint["lab_task"] == last["lab_task"],
             "latest.pt does not match metrics.jsonl")
     learner = checkpoint["learner"]
-    if last["lab_task"] == LAB_C_TASK:
+    if last["lab_task"] in PRECISION_TASKS:
         require(learner.get("physics_dim") == 187 and learner.get("physics_version") == 1
                 and checkpoint.get("domain", {}).get("profile") == "deploy", "Invalid deploy WM checkpoint")
         for key, shape in (("drive.encoder.0.weight", (64, 163)), ("drive.encoder.2.weight", (32, 64)),
@@ -235,7 +235,7 @@ def main():
     parser.add_argument("--num-envs", type=int, default=2048)
     parser.add_argument("--min-iters", type=int, default=20)
     parser.add_argument("--require-rebuild", action="store_true")
-    parser.add_argument("--lab-task", choices=("cat-waypoint-risk", LAB_C_TASK))
+    parser.add_argument("--lab-task", choices=("cat-waypoint-risk", *PRECISION_TASKS))
     args = parser.parse_args()
     try:
         report = check_run(args.run_dir, args.num_envs, args.min_iters, require_rebuild=args.require_rebuild,

@@ -27,7 +27,11 @@ class LegControl:
 
     def setup(self, cfg, env, settings, kd):
         self.settings, self.kd = settings, kd
-        self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile, waypoint_mode=cfg.waypoint_mode)
+        self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile, waypoint_mode=cfg.waypoint_mode,
+                         toy_shapes=getattr(cfg, "toy_shapes", "classic"),
+                         adaptive_speed=getattr(cfg, "adaptive_speed", False),
+                         finish_lead_m=getattr(cfg, "finish_lead_m", waypoints.FINISH_LEAD_M),
+                         fan_fov_deg=getattr(cfg, "fan_fov_deg", waypoints.FAN_FOV_DEG))
         self.task.wheel_kd = kd
         # Lab's timed runner owns one learner across scenes. mjlab also
         # exposes the standalone action manager for play and evaluation.
@@ -37,7 +41,8 @@ class LegControl:
         self.dynamics = self.feedback = self._observed = None
         if cfg.waypoint_mode not in ("straight", "fan"):
             raise ValueError(f"Unknown waypoint mode: {cfg.waypoint_mode}")
-        self.fan = (waypoints.FanSampler(cfg.layout_seed, cfg.paired, self.device)
+        self.fan = (waypoints.FanSampler(cfg.layout_seed, cfg.paired, self.device,
+                                         finish_lead_m=self.task.finish_lead_m, fan_fov_deg=self.task.fan_fov_deg)
                     if cfg.waypoint_mode == "fan" else None)
         self.route = None
         self._lab_ctrl = self.sim.data.ctrl if lab else None
@@ -324,7 +329,8 @@ class LegControl:
         self.prev_residual = self.info["residual"].clone()
         if self.route is not None:
             # Snapshot both sides of a switch before any lane auto-resets.
-            next_route = waypoints.advance(self.route, after)
+            next_route = waypoints.advance(self.route, after, finish_lead_m=self.task.finish_lead_m,
+                                           fan_fov_deg=self.task.fan_fov_deg)
             self.transition.update(route=self.route, next_route=next_route)
             self.route = next_route.clone()
         if self.feedback is not None:
