@@ -56,7 +56,7 @@ check="runs/check-cat-c-dr-$(date +%s)"
 
 仅 C 的换场短测从 64 玩具开始。第 7 轮重建场景，同时切换到 FPM 中心。检查 `PASS`、两阶段稳定回放、`wm_dr` 及整卡空闲显存采样。该测试不能保证更大场景的显存余量。若 Actor 想象显存紧，先将微批改成 1024，总起点仍为 4096。若 Warp 在分配碰撞缓存时失败，降低并行环境数。重新用新目录做短测。正式命令采用验收通过的环境数和微批。短测权重仅用于验收。
 
-## 3. 正式训练只从 C 迁移
+## 3. 从旧 mjlab C 迁移
 
 将 `C_PT` 指向旧 mjlab C 的最终存档（第 43637 轮，64 玩具）。命令在已激活的 Lab 环境中执行，使用新目录和独立的 24 小时预算。原始 32 玩具的父存档、A 和 B 的存档与这里的训练配置不同。
 
@@ -69,7 +69,24 @@ test -s "$C_PT" && "$PY" -m tools.strict_timed --lab-task cat-waypoint-c-dr \
 
 保留 Actor、FPM、Critic、ContactRisk 权重及存档下一关卡的难度。加载后使用新布局，清空旧窗口、升降记录和优化器。旧 WM 输入 312 维，新 WM 输入 405 维，重新训练 WM。日志轮次从 1 开始，`init_iteration` 标记来源。FPM 从第一轮提供扫描中心。预热期间更新 WM/FPM，前 300 轮冻结策略和价值网络。第 301 轮从 Actor 学习率 1e-5 开始，接触与步态系数保持 1。核对 `lab_c_transfer=true`、`init_wm_transferred=false` 和 `fpm_active=true`。
 
-本分支正式训练中断后，使用同版本、同预算的 `--resume "$out/latest.pt"`，去掉 `--init-from` 并另指定新输出目录。恢复模型、优化器和课程，重新建立仿真场景和图。兼容上一版 `21ff739` 的同任务训练档，需要本地 Git 保留该提交。恢复时核对新旧源码、机器人文件和训练配置，新回合使用本版重置检查。
+本分支正式训练中断后，使用同版本、同预算的 `--resume "$out/latest.pt"`，去掉 `--init-from` 并另指定新输出目录。恢复模型、优化器和课程，重新建立仿真场景和图。旧版 C-DR 存档用下方的迁移方式。
+
+### 3.1 从 Lab C-DR 迁移，检验超时问题
+
+将 `LAB_C_PT` 指向已启用 FPM、Risk 和完整代价的 Lab C-DR 权重。训练从存档的下一场景开始，保留课程难度和五套网络权重，包括兼容的 timed WM。新实验清空优化器、窗口票数和轮次，默认仍预热 300 轮。核对 `lab_c_transfer=true`、`init_wm_transferred=true` 和 `fpm_active=true`。
+
+```bash
+out="runs/c-dr-deadline-$(date +%s)"
+test -s "$LAB_C_PT" && "$PY" -m tools.strict_timed --lab-task cat-waypoint-c-dr \
+  --init-from "$LAB_C_PT" --deadline-weight 3 --device cuda:0 --lab-graph \
+  --num-envs "$envs" --rollout 40 --seconds 86400 --budget 86400 --out "$out"
+```
+
+对照组使用同一权重、新目录和 `--deadline-weight 0`。默认值为 0，`--resume` 继承存档值。实验组的 3 是待验证的起始权重。正式跑前在第 2 节的双图短测命令中也加上该选项。
+
+18 秒内通过 3.12 米，要求平均净前速超过 0.173 m/s。对扇形航点，按 0.19 m/s 的净前速估算剩余进度预算。每步算出落后距离 `L = max(3.12 − x − 0.19 × 剩余秒数, 0)`，再算 `Φ = L² / (L² + 0.20²)`。仿真与想象共用额外奖励 `权重 × (Φ步前 − Φ步后)`，步后倒计时减少 20 ms。按时行进时该项为零，逐渐落后会扣分，追回差距才可拿回分数。摔倒、出界或外部失败按步后 Φ 为 1 处理。终点、时限、步态目标速度、事件权重和升级门槛保持原值。该信号只用于训练，Actor 不增加绝对位置输入。
+
+按相同留出布局、玩具数及随机域比较超时率、出界率、航点命中、轻碰和无碰撞到达。查看 `route_deadline_lag_m`、`route_deadline_late_share`、`route_deadline_reward` 和 `imagined_deadline_reward`。若超时减少却以抄近路或增加冲击为代价，保留对照组。
 
 ## 4. 确认随机域已参与学习
 

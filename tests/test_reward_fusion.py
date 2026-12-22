@@ -1,13 +1,16 @@
 """Reward fusion must retain the complete objective and state/action gradients."""
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from t1.task import Task
 
 
-def test_reward_fullgraph_and_live_curriculum(monkeypatch):
+@pytest.mark.parametrize("deadline_weight", [0., 3.])
+def test_reward_fullgraph_and_live_curriculum(monkeypatch, deadline_weight):
     task = Task(toys=1, gait="cat-smooth", waypoint_mode="fan")
+    task.deadline_weight = deadline_weight
     n = 5
     p = torch.tensor([[.11, .03, .37]]).repeat(n, 1)
     R = torch.eye(3).repeat(n, 1, 1)
@@ -26,11 +29,13 @@ def test_reward_fullgraph_and_live_curriculum(monkeypatch):
 
     def evaluate():
         result = task.reward(before, after, a, a.detach() * 0, phase, c, c1,
-                             route=route, return_endpoint=True)
+                             remaining=torch.full((n,), 15.), route=route, return_endpoint=True)
         grads = torch.autograd.grad(result[0].sum(), (*after[:5], a, c1))
         return result, grads
 
     reference = evaluate()
+    if deadline_weight:
+        assert (reference[0][3]["route_deadline_reward"] < 0).all()
     graphs = []
 
     def backend(gm, inputs):

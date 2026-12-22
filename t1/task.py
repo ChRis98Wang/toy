@@ -17,6 +17,7 @@ from .gait import Cat, SmoothCat, Trot
 from .compile_utils import compile_cuda
 from .sim import DT
 from .precision import LandingClearance
+from .waypoints import GOAL_X
 
 
 DEFAULT_REWARD = "stable-progress"
@@ -56,6 +57,21 @@ def stable_progress(dx, p, R, w, speed, failed):
     return survival.masked_fill(failed, 0.0), progress.masked_fill(failed, 0.0)
 
 
+def deadline_delta(x0, x1, remaining, failed):
+    """Signed reduction of bounded finish-line lag across one control interval.
+
+    Budget 0.19 m/s of net X (allow some turning at the 0.20 m/s gait).
+    Potential differences telescope. A failed exit pays the worst possible
+    final deficit, so truncating a late trajectory cannot erase its debt.
+    """
+    before = (GOAL_X - x0 - .19 * remaining).relu()
+    after = (GOAL_X - x1 - .19 * (remaining - DT).clamp_min(0.)).relu()
+    a, b = before.square(), after.square()
+    potential = a / (a + .20 ** 2)
+    terminal = torch.where(failed, 1., b / (b + .20 ** 2))
+    return potential - terminal, after
+
+
 class ToyFootprint:
     """Exact XY projections of the same axis-aligned collision geoms used by MJCF."""
 
@@ -90,6 +106,7 @@ class Task:
         self.schedule = gait_cost.TrainingSchedule()
         self.risk_feedback = True
         self.event_weight = 2.5
+        self.deadline_weight = 0.
         self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.waypoint_mode = waypoint_mode
         self.half_width = course_half_width(waypoint_mode)
@@ -333,10 +350,13 @@ class Task:
         margin = self.landing_clearance.gap(fp, R) if self.smooth else None
         # Pass the changing weights as graph inputs, never specialize on update number.
         schedule = getattr(self, "_reward_schedule", None) or self.schedule
+        if self.deadline_weight and (not stable or route is None or remaining is None):
+            raise ValueError("Deadline shaping requires stable-progress, fan waypoints and a countdown")
         reward, done, bad, info = self._reward_terms(
             p, R, v, w, S[0], residual, previous, ik_valid, phase, contact, next_contact,
             external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
             stable, approach, schedule.gait, schedule.target, schedule.approach,
+            remaining if self.deadline_weight else None,
         )
         if return_endpoint and endpoint is not None:
             info["endpoint_gaps"] = endpoint
@@ -348,7 +368,7 @@ class Task:
     def _reward_terms(
         self, p, R, v, w, p0, residual, previous, ik_valid, phase, contact, next_contact,
         external_failure, route, fp, before, margin, rot, support, maxh, plan, proximity,
-        stable, approach, gait_scale, target_scale, approach_scale,
+        stable, approach, gait_scale, target_scale, approach_scale, remaining,
     ):
         """Fuse dense tensor arithmetic after FK, terrain lookup and target selection."""
         foot_xy = fp[..., :2]
@@ -480,6 +500,12 @@ class Task:
                 route_cross_track_m=lateral.abs(), route_distance_m=distance,
                 route_yaw_error_rad=torch.atan2(side, alignment).abs(),
             )
+            if remaining is not None:
+                delta, lag = deadline_delta(p0[..., 0], p[..., 0], remaining, failed)
+                extra = self.deadline_weight * delta
+                reward = reward + extra
+                diagnostics.update(route_deadline_reward=extra, route_deadline_lag_m=lag,
+                                   route_deadline_late_share=(lag > 0).float())
         goal = (p[..., 0] > FINISH + 0.22) & ~outside & ~fall
         done = fall | outside | goal
         reward = reward - 8.0 * (fall | outside).float() + 10.0 * goal.float()

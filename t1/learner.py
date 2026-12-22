@@ -488,7 +488,7 @@ class Learner:
             valid = (time > 0) & ~batch["done"][prior, env].bool()
             previous_hit = batch["wheel_toy_hit"][prior, env] & valid[..., None, None]
         wheel_events, stumbles = [], []
-        costs, risk_costs = [], []
+        costs, risk_costs, deadline_rewards = [], [], []
         for _ in range(self.horizon):
             measured = _observed(S, dr, previous_state)
             if measured is S:
@@ -514,6 +514,8 @@ class Learner:
                 decision=decision, reference_action=base, ik_valid=valid, prev_residual=last, remaining=remaining, route=route,
             )
             done = done | (remaining <= DT + 1e-6)
+            if "route_deadline_reward" in info:
+                deadline_rewards.append(info["route_deadline_reward"].detach())
             wheel_event, previous_hit = wheel_dynamics.rolling_impact(wheel["hit"], previous_hit)
             wheel_events.append(wheel_event)
             event = event | wheel_event
@@ -563,6 +565,8 @@ class Learner:
                        imagined_done_share=(dones & alive).sum() / alive.sum(),
                        imagined_event_share=(events & alive).sum() / alive.sum())
         metrics["imagined_wheel_cut_share"] = (torch.stack(wheel_events) & alive).sum() / alive.sum()
+        if deadline_rewards:
+            metrics["imagined_deadline_reward"] = (torch.stack(deadline_rewards) * alive).sum() / alive.sum()
         if self.task.contact_cost_scale > 0:
             metrics["imagined_wheel_stumble_cost"] = (
                 (torch.stack(stumbles) * alive).sum() / alive.sum() if stumbles else rewards.new_zeros(())

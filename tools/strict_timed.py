@@ -123,10 +123,10 @@ def init_from(agent, legs, ck, *, transfer_c=False):
     same_wm = version is not None and ck["learner"].get("physics_mode", "baseline") == agent.physics_mode
     keys = ("policy", "wm", "fpm") if same_wm else ("policy", "fpm")
     if transfer_c:
-        if same_wm or version != WHEEL_WM_VERSION or agent.physics_mode != "timed":
-            raise ValueError("C migration requires the baseline wheel WM and a new timed WM")
+        if version != WHEEL_WM_VERSION or agent.physics_mode != "timed":
+            raise ValueError("C migration requires a compatible wheel model and a timed WM destination")
         agent._add_contact_risk()
-        keys = ("policy", "fpm", "critic", "contact_risk")
+        keys += ("critic", "contact_risk")
     for key in keys:
         agent.models[key].load_state_dict(ck["learner"][key])
     return "wm" in keys
@@ -258,6 +258,7 @@ def train(args, pub, ck, deadline):
             legs.task.physics_wm = args.physics_wm != "baseline"
             legs.task.reward_profile = args.reward_profile
             legs.task.event_weight = args.event_weight
+            legs.task.deadline_weight = args.deadline_weight
             legs.task.risk_feedback = args.risk_feedback == "on"
             if agent is None:
                 agent = Learner(legs.task, device, physics_mode=args.physics_wm)
@@ -350,6 +351,8 @@ def train(args, pub, ck, deadline):
         if lab:
             metrics.update(env.fault_stats(), lab_contact_reduction="warp", lab_scene_reset=reset,
                            lab_rebuild_check=rebuild_check, lab_c_transfer=transfer_c, **scene_stats)
+        if cat_checks:
+            metrics["deadline_weight"] = args.deadline_weight
         if curriculum:
             summary = {}
             if not warming:
@@ -523,7 +526,7 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", type=Path)
     source.add_argument("--init-from", type=Path,
-                        help="Transfer Cat actor and FPM. The C preset also transfers Critic, Risk and difficulty from mjlab C")
+                        help="Transfer Cat actor and FPM. C also transfers Critic, Risk, difficulty and compatible WM")
     parser.add_argument("--continue-on-contact", action="store_true",
                         help="Measure contacts without terminating and promote using whole episodes")
     parser.add_argument("--limit-n", type=float, default=DEFAULT_LIMIT_N)
@@ -546,6 +549,8 @@ def main():
     source.add_argument("--extend-from", type=Path, help="Add a new training budget to the original 32-toy 07dbf27 run")
     parser.add_argument("--risk-feedback", choices=("on", "shadow"), help="Include the learned risk penalty in imagination or fit only")
     parser.add_argument("--event-weight", type=float, help="Penalty for a new toy-contact event before the common ramp")
+    parser.add_argument("--deadline-weight", type=float,
+                        help="Lab C-DR only. Weight of the signed reduction in finish-line deficit (default 0)")
     parser.add_argument("--snapshot-at", type=int, help="Keep a standalone checkpoint at this absolute update")
     args = parser.parse_args()
     try:

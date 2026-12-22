@@ -30,16 +30,19 @@ def lab_c_settings(args):
 
 
 def lab_c_course(ck):
-    """Migrate a mature mjlab C to a fresh Lab run without old gate votes."""
+    """Transfer a mature mjlab C or Lab C-DR to a new run without old gate votes."""
     record, learner = ck["record"], ck["learner"]
-    if (ck.get("backend", "mjlab") != "mjlab" or learner.get("physics_mode", "baseline") != "baseline"
+    mjlab = ck.get("backend", "mjlab") == "mjlab" and learner.get("physics_mode", "baseline") == "baseline"
+    lab = (ck.get("backend") == "isaaclab" and ck.get("lab_task") == LAB_C_TASK
+           and learner.get("physics_mode") == "timed")
+    if (not (mjlab or lab)
             or not ck.get("continue_on_contact") or ck.get("waypoint_mode") != "fan"
             or ck.get("toy_limit_n") != .5 or not ck.get("contact_curriculum")
             or record.get("reward_profile") != "stable-progress" or record.get("contact_cost_scale") != 1.
             or record.get("event_weight") != C_EVENT_WEIGHT or record.get("risk_feedback") != "on"
             or not learner.get("fpm_active") or "contact_risk" not in learner or "critic" not in learner
             or record.get("actor_lr") != 1e-5 or record.get("gait_cost_scale") != 1.):
-        raise ValueError("C transfer requires a mature mjlab Waypoint Cat C checkpoint with full costs and active Risk")
+        raise ValueError("C transfer requires a mature mjlab C or Lab C-DR checkpoint with full costs and active Risk")
     old = ContactCurriculum.restore(ck["contact_curriculum"], "progressive")
     # A checkpoint at a layout boundary already points to the next seed.
     layout = max(old.layout, record["seed"] - 2000 + 1)
@@ -93,6 +96,14 @@ def transfer(ck):
 def configure(args, ck):
     extending = bool(args.extend_from)
     saved = ck["record"] if ck else {}
+    if getattr(args, "deadline_weight", None) is None:
+        args.deadline_weight = saved.get("deadline_weight", 0.)
+    if not 0 <= args.deadline_weight < float("inf"):
+        raise ValueError("Expected a finite, nonnegative --deadline-weight")
+    if args.deadline_weight and getattr(args, "lab_task", None) != LAB_C_TASK:
+        raise ValueError("--deadline-weight requires --lab-task cat-waypoint-c-dr")
+    if ck and args.deadline_weight != saved.get("deadline_weight", 0.):
+        raise ValueError("Use the saved --deadline-weight on resume or --init-from for a new trial")
     if extending and not args.continue_on_contact:
         raise ValueError("--extend-from requires --continue-on-contact")
     if args.risk_feedback is None:
