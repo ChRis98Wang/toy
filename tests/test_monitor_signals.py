@@ -6,6 +6,18 @@ from toy_monitor.signals import signals
 
 
 class SignalTests(unittest.TestCase):
+    def test_conditioned_hit_score_excludes_steps_without_any_contact(self):
+        inactive = dict(hard_hit_weight=0, hard_risk_samples=100, hard_hit_rate=.1)
+        empty = dict(hard_hit_weight=1, hard_risk_samples=0, hard_risk_cond_brier=0, hard_hit_rate=0.)
+        active = dict(hard_hit_weight=1, hard_risk_samples=8, hard_risk_cond_brier=.22,
+                      hard_hit_rate=.002, predicted_hard_hit_rate=.004, hard_hit_cost=.002)
+        self.assertNotIn("条件Brier", "".join(signals([empty])))
+        out = "".join(signals([inactive, empty, active]))
+        self.assertIn("峰力>60N控制步 0.100%", out)
+        self.assertIn("重碰预测率 0.400%", out)
+        self.assertIn("有接触时条件Brier 0.22", out)
+        self.assertIn("接触样本 8", out)
+
     def test_landings_use_pooled_denominators_only_where_known(self):
         rows = [
             dict(field_landings=0, field_target_error_cm=0, field_precise_rate=0),

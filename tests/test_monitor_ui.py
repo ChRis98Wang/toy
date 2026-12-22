@@ -301,6 +301,9 @@ class DashboardTest(unittest.TestCase):
             ).to_have_text(count)
         self.assertIn("90% / 80%", p.inner_text("#spot"))
         self.assertIn("60% / 65%", p.inner_text("#spot"))
+        self.assertIn("学生 4 / 80 玩具", p.inner_text("#studentFocus"))
+        self.assertIn("教师存档 80 玩具", p.inner_text("#studentFocus"))
+        self.assertIn("物理全强度 75%", p.inner_text("#studentFocus"))
         self.assertIn("教师实控占比", p.inner_text("#measurements"))
         p.locator("#detail summary").click()
         self.assertIn("物理全强度占比", p.inner_text("#detail"))
@@ -333,6 +336,77 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("学生本轮到达率", p.inner_text("#deck"))
         self.assertTrue(p.is_visible('#charts [data-key="student_goal_rate"]'))
         self.assertFalse(p.is_visible('#charts [data-key="window_goal_rate"]'))
+        p.locator(".job").filter(has_text="Warm").locator(".only").click()
+        self.assertIn("暂未完成学生自主回合", p.inner_text("#studentFocus"))
+        self.assertEqual(p.locator("#studentFocus dd").first.inner_text(), "—")
+        p.locator(".job").filter(has_text="Strict").locator(".only").click()
+        self.assertFalse(p.is_visible("#studentFocus"))
+
+    def test_stopped_students_and_sparse_rollouts(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from playwright.sync_api import expect
+
+        args, _ = options(["--demo"])
+        src = Source({"name": "4004", "root": "/runs"}, args)
+        fixed = dict(
+            curriculum="fixed", teacher_toys=80, toys=4, teacher_fraction=0.2,
+            joint_mae_rad=0.04, copy_mae_rad=0.05,
+            teacher_only=dict(episodes=80, goals=80, gentle_goals=80),
+        )
+        rows = [
+            dict(**fixed, iteration=15047, student_only=dict(
+                episodes=20, goals=10, gentle_goals=8, clean_goals=3, timeouts=6,
+            )),
+            dict(**fixed, iteration=15048, student_only=dict(episodes=0)),
+        ]
+        src.ingest(dict(time=9000, gpus=[], runs=[
+            dict(path="/runs/Stopped Student", mtime=10, events=False, rows=rows),
+            dict(path="/runs/Old TGI", mtime=20, events=False,
+                 rows=[dict(iteration=1000, reward=2.)]),
+        ]))
+        states = {
+            key: view([src], args, scope=key)
+            for key in ("active", "student")
+        }
+
+        def reply(route):
+            key = parse_qs(urlsplit(route.request.url).query)["scope"][0]
+            route.fulfill(json=states[key])
+
+        p = self.page
+        p.route("**/api/state?*", reply)
+        p.reload()
+        expect(p.locator("#studentCount")).to_have_text("1")
+        self.assertEqual(p.locator(".job").count(), 0)
+        p.click("#empty button")
+        expect(p.locator("#deck .only")).to_have_count(1)
+        self.assertNotIn("Old TGI", p.inner_text("#deck"))
+        self.assertIn("学生同档到达率", p.inner_text("#deck"))
+        self.assertIn("50%", p.inner_text("#deck"))
+        self.assertIn("Stopped Student", p.inner_text("#notes"))
+        panel = p.locator("#studentFocus")
+        expect(panel).to_contain_text("20 个自主回合")
+        self.assertEqual(
+            [v.split()[0] for v in panel.locator("dd").all_inner_texts()],
+            ["50%", "40%", "15%", "30%", "20%", "0.04", "0.05", "20%"],
+        )
+        self.assertIn("同档近 100 轮", p.inner_text("#trendNote"))
+        self.assertEqual(p.get_attribute("#download", "href"), "/summary.txt?scope=student")
+        p.click('[data-trend="rolling_timeout_rate"]')
+        p.locator("#trend .trace circle").last.click()
+        self.assertIn("学生同档滚动超时率", p.input_value("#feedbackText"))
+        self.assertIn("30%", p.input_value("#feedbackText"))
+        self.assertNotIn("Old TGI", p.input_value("#feedbackText"))
+        p.keyboard.press("Escape")
+        for width in (1366, 768, 390, 320):
+            p.set_viewport_size(dict(width=width, height=890))
+            p.evaluate(
+                "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))"
+            )
+            self.assertEqual(p.evaluate("document.documentElement.scrollWidth"), width)
+        p.click('[data-scope="active"]')
+        expect(panel).to_be_hidden()
 
     def test_overview_and_copy_visible_brief(self):
         p = self.page

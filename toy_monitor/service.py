@@ -185,6 +185,18 @@ def combine(previous, rows, tail):
     return [items[i] for i in sorted(items)[-tail:]]
 
 
+_TEACHER_RISK_METRICS = (
+    "route_deadline_lag_m",
+    "route_deadline_late_share",
+    "route_deadline_reward",
+    "imagined_deadline_reward",
+    "hard_hit_rate",
+    "predicted_hard_hit_rate",
+    "hard_hit_cost",
+    "imagined_hard_hit_cost",
+)
+
+
 def snapshot_card(source, run, rows, skew, mirror_name, stale):
     path = run["path"]
     progress = run.get("progress") or {}
@@ -255,6 +267,7 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
                 "fpm_label_share",
                 "fpm_updates",
                 "route_cross_track_m",
+                *_TEACHER_RISK_METRICS,
                 "weighted_aux_cost",
                 "step_length_cm",
                 "stall_rate",
@@ -481,10 +494,19 @@ class Source:
             if run.get("reset"):
                 prior = []
             prior_decisions = () if run.get("reset") else self.decisions.get(path, ())
+            # A resumed student can append from an earlier latest.pt. Apply
+            # the same rewind as the probe to rows cached on previous polls.
+            if prior and run["rows"] and not run["events"] and distill.matches(run["rows"][0]):
+                first = run["rows"][0]["iteration"]
+                if first <= prior[-1]["iteration"]:
+                    prior = [r for r in prior if r["iteration"] < first]
+                    prior_decisions = [d for d in prior_decisions if d["iteration"] < first]
             if run.get("decisions"):
                 prior_decisions = recent_decisions(prior_decisions, run["decisions"])
             decisions[path] = recent_decisions(prior_decisions, run["rows"])
             rows = combine(prior, run["rows"], self.args.tail)
+            if rows is not prior and rows and distill.matches(rows[-1]):
+                rows = distill.with_rolling(rows)
             if "event_cursor" in run:
                 events[path] = run["event_cursor"]
             elif path in self.events and run["events"]:
@@ -562,6 +584,7 @@ _DASHBOARD_METRICS = (
     "policy_loss",
     "critic_loss",
     "entropy",
+    *_TEACHER_RISK_METRICS,
     *distill.CURVES,
 )
 _RATE_COUNTS = {
@@ -650,7 +673,7 @@ def feedback_at(sources, run_id, step):
 
 
 def view(sources, args, metric="", demo=False, scope="", include=()):
-    if scope not in ("", "active", "history", "catalog"):
+    if scope not in ("", "active", "history", "catalog", "student"):
         raise ValueError("未知任务范围")
     if isinstance(include, str):
         include = (include,)
@@ -661,7 +684,7 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
     selected = dict.fromkeys(include)
     now = time.time()
     hosts, pairs, keys = [], [], set()
-    active_count = history_count = 0
+    active_count = history_count = student_count = 0
     for source in sources:
         host, group = source.public
         host = dict(host)
@@ -681,6 +704,10 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
             else:
                 history_count += 1
             # Filter *before* constructing any time series or metric menus.
+            if card.get("distill"):
+                student_count += 1
+            elif scope == "student":
+                continue
             if scope == "active" and not card["active"]:
                 if card["id"] in selected:
                     selected[card["id"]] = (card, rows, names)
@@ -692,12 +719,17 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
             if scope != "catalog":
                 keys.update(names)
     pairs.extend(pair for pair in selected.values() if pair is not None)
+    if scope == "student":
+        pairs.sort(key=lambda pair: (pair[0]["active"], pair[0]["updated"] or 0), reverse=True)
     _shared_cards(hosts, [card for card, _, _ in pairs])
     if scope == "catalog":
         metric = None
     elif metric not in keys:
+        defaults = ("reward", "steps_per_s", "wm_loss")
+        if pairs and all(card.get("distill") for card, _, _ in pairs):
+            defaults = ("rolling_goal_rate", "joint_mae_rad", "joint_loss", "teacher_fraction", "loss", "steps_per_s")
         metric = next(
-            (k for k in ("reward", "steps_per_s", "wm_loss") if k in keys),
+            (k for k in defaults if k in keys),
             min(keys, default="reward"),
         )
     cards = []
@@ -710,7 +742,7 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
         cards.append(public)
         if scope == "catalog":
             continue
-        if scope or card["active"]:
+        if scope or card["active"] or card.get("distill"):
             public["diagnosis"] = diagnosis(card, rows)
         if scope:
             public["feedback"] = feedback_text(public, rows, public["diagnosis"])
@@ -727,6 +759,7 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
         scope=scope or "all",
         active_count=active_count,
         history_count=history_count,
+        student_count=student_count,
         metric=metric,
         metrics=sorted(keys),
         now=hosts[-1]["checked"] if demo and hosts else now,

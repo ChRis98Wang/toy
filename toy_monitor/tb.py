@@ -56,7 +56,7 @@ def _distill_scalars(row):
                 row.setdefault(field, int(number) if int(number) == number else number)
 
 
-def _tb_records(path):
+def _tb_records(path, *, prefix=None):
     """Yield complete TFRecords newest first, including during an append.
 
     A new SSH process has no retained event loader. Scan non-overlapping 64 KiB
@@ -69,7 +69,10 @@ def _tb_records(path):
     from tensorboard.compat.tensorflow_stub.pywrap_tensorflow import masked_crc32c
 
     with path.open("rb") as stream:
-        end = boundary = stream.seek(0, os.SEEK_END)
+        end = stream.seek(0, os.SEEK_END)
+        if prefix is not None:
+            end = min(end, prefix)
+        boundary = end
         stop = max(0, end - (16 << 20))
         while end > stop:
             start = max(stop, end - 65536)
@@ -132,10 +135,12 @@ def read_events(path, tail, since=None):
         return []
     steps, rows = [], {}
     files = [p for p in Path(path).glob("events.out.tfevents.*") if not p.is_symlink() and p.is_file()]
-    for file in sorted(files, key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True):
+    files.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    before = None
+    for i, file in enumerate(files):
         for event in _tb_records(file):
             step = event.step
-            if not event.HasField("summary"):
+            if not event.HasField("summary") or (before is not None and step >= before):
                 continue
             if (since is not None and step < since) or (len(steps) >= tail and step < steps[0]):
                 break
@@ -165,6 +170,17 @@ def read_events(path, tail, since=None):
                     names = _TB_STATES[suffix]
                     if 0 <= number < len(names) and number == int(number):
                         row.setdefault(suffix, names[int(number)])
+        if i + 1 < len(files):
+            # FMN's SummaryWriter(purge_step=...) emits SessionLog.START in
+            # the new file header. A short reverse scan may never reach it.
+            # Ignore superseded steps/tags only in earlier files.
+            for event in _tb_records(file, prefix=4096):
+                if event.HasField("session_log") and event.session_log.status == event.session_log.START:
+                    before = event.step if before is None else min(before, event.step)
+            if before is not None and (
+                (since is not None and since >= before) or (len(steps) >= tail and steps[0] >= before)
+            ):
+                break
     for row in rows.values():
         _distill_scalars(row)
     return [rows[s] for s in sorted(steps)]

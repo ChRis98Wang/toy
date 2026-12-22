@@ -1,6 +1,7 @@
 """FMN supervised runs. Only autonomous episodes count towards the curriculum."""
 
 import math
+from collections import deque
 from statistics import median
 
 from .probe import _DISTILL_GROUPS, _DISTILL_SCORES, recent_decisions
@@ -18,23 +19,29 @@ _DR_SNAPSHOT = {
 }
 _DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
 _DR_COUNTS = ("episodes", "goals", "gentle_goals")
+_SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
+          "dr_profile", "vision_dr", "vision_seed_mode", "curriculum")
+_OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
+_ROLLING = tuple("rolling_" + key + "_rate" for key in _OUTCOMES)
 
 CURVES = tuple("""
     window_goal_rate window_gentle_rate joint_mae_rad joint_rmse_rad teacher_fraction
     student_goal_rate student_clean_goal_rate student_gentle_goal_rate teacher_probability
     joint_loss loss odometer_loss risk_brier risk_contact_rate risk_predicted_rate terrain_mae_cm
     swing_mae_rad stance_mae_rad copy_mae_rad student_mae_rad teacher_mae_rad
-""".split())
+""".split()) + _ROLLING
 FIELDS = set(CURVES) | set("""
     teacher_only student_only steps_per_second steps_per_s elapsed_s physics_graph_replays
     physics_replays_this_iter sample_s update_s terrain_raised_mae_cm terrain_raised_cells
     terrain_loss risk_bce risk_teacher_fraction grad_norm valid_samples student_updates
     teacher_only_iters anneal_iters teacher_demo_lanes demo_fraction swing_weight
-    terrain_weight risk_weight numeric_reset excluded_lanes steps
+    terrain_weight risk_weight numeric_reset excluded_lanes steps rolling_episodes
+    vision_seed_mode course_reference_applied course_reference_rejected
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
 FIELDS.update(_DR_SNAPSHOT)
 FIELDS.update(f"dr_{domain}_{k}" for domain in _DR_DOMAINS for k in _DR_COUNTS)
 RATES = {
+    **dict.fromkeys(_ROLLING, "rolling_episodes"),
     "window_goal_rate": "window_episodes", "window_gentle_rate": "window_episodes",
     **{p + k: p + "episodes" for p in ("student_", "teacher_")
        for k in ("goal_rate", "gentle_goal_rate", "clean_goal_rate")},
@@ -88,13 +95,68 @@ def _course(r):
 def _same_level(rows):
     end = rows[-1]
     recent = []
-    scope = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys", "dr_profile", "vision_dr")
     for r in reversed(rows[-100:]):
-        if (not matches(r) or any(r.get(k) != end.get(k) for k in scope)
+        if (not matches(r) or any(r.get(k) != end.get(k) for k in _SCOPE)
                 or recent and recent[-1]["iteration"] != r["iteration"] + 1):
             break
         recent.append(r)
     return recent[::-1]
+
+
+def _count(scores, key, n):
+    value = scores.get(key + "s")
+    if not n:
+        return 0
+    if value is not None:
+        return value if number(value) and 0 <= value <= n else None
+    rate = scores.get(key + "_rate")
+    if number(rate) and 0 <= rate <= 1:
+        return n * rate
+    return None
+
+
+def with_rolling(rows):
+    """Trailing 100 iterations of autonomous completions, recomputed on tail edits."""
+    output = []
+    window = deque()
+    prev = None
+    for row in rows:
+        if not matches(row):
+            output.append(row)
+            prev = None
+            continue
+        if (prev is None or row["iteration"] != prev["iteration"] + 1
+                or any(row.get(k) != prev.get(k) for k in _SCOPE)):
+            window.clear()
+            total = 0
+            sums = [0] * len(_ROLLING)
+            missing = [0] * len(_ROLLING)
+        prev = row
+        scores = row.get("student_only")
+        n = scores.get("episodes") if isinstance(scores, dict) else None
+        if number(n) and n >= 0:
+            counts = tuple(_count(scores, key, n) for key in _OUTCOMES)
+        else:
+            # A row without a denominator contributes no evidence. Do not
+            # treat mixed or teacher-controlled outcomes as student data.
+            n, counts = 0, (0,) * len(_ROLLING)
+        window.append((n, counts))
+        total += n
+        for i, value in enumerate(counts):
+            missing[i] += value is None
+            sums[i] += value or 0
+        if len(window) > 100:
+            old_n, old_counts = window.popleft()
+            total -= old_n
+            for i, value in enumerate(old_counts):
+                missing[i] -= value is None
+                sums[i] -= value or 0
+        # Source snapshots may still be in use by concurrent HTTP readers.
+        current = dict(row, rolling_episodes=total)
+        for i, key in enumerate(_ROLLING):
+            current[key] = max(0., min(1., sums[i] / total)) if total and not missing[i] else None
+        output.append(current)
+    return output
 
 
 def _aggregate(rows, group):
@@ -111,10 +173,11 @@ def _aggregate(rows, group):
     for k in ("goals", "clean_goals", "gentle_goals", "falls", "outside", "timeouts", "faults"):
         if all(number(d.get(k)) and 0 <= d[k] <= d["episodes"] for d in active):
             result[k] = sum(d[k] for d in active)
-    for k in ("goal", "gentle_goal", "clean_goal"):
-        if k + "s" in result:
-            result[k + "_rate"] = result[k + "s"] / n
-    for k in ("goal_rate", "gentle_goal_rate", "clean_goal_rate", "events_per_episode", "mean_peak_n"):
+    for k in _OUTCOMES:
+        values = [_count(d, k, d["episodes"]) for d in active]
+        if None not in values:
+            result[k + "_rate"] = sum(values) / n
+    for k in ("events_per_episode", "mean_peak_n"):
         if k not in result and all(number(d.get(k)) for d in active):
             result[k] = sum(d["episodes"] * d[k] for d in active) / n
     return result
@@ -135,7 +198,7 @@ def _values(r, items):
 
 def _rates(r):
     return _values(r, (("goal_rate", "到达率"), ("clean_goal_rate", "无碰撞到达率"),
-                       ("gentle_goal_rate", "轻碰达标率")))
+                       ("gentle_goal_rate", "轻碰达标率"), ("timeout_rate", "超时率")))
 
 
 def _window(r):
@@ -246,11 +309,30 @@ def details(card, rows):
     teacher = _aggregate(recent, "teacher_only")
     gate, remaining, progress = _gate(r)
     signals = list(_domain_signals(recent))
+    reference = r.get("course_reference_rejected")
+    if reference in ("faults", "zero_gentle_goals"):
+        reason = "出现数值故障" if reference == "faults" else "没有轻碰达标回合"
+        signals.append(f"同场教师校准未采用，教师评估{reason}，请核对同场表现和随机域")
+    elif r.get("course_reference_applied"):
+        signals.append("本档采用同场教师评估校准的课程门槛")
+    mode = {"layout": "地图独立", "legacy": "旧版连续"}.get(r.get("vision_seed_mode"))
+    if mode:
+        signals.append(f"相机随机种子 · {mode}")
     if teacher["iterations"]:
         signals.append(_outcomes(teacher, "同档教师控制（不计升档）"))
+    paired = [s for s in recent if number(s.get("joint_mae_rad")) and number(s.get("copy_mae_rad"))
+              and s["copy_mae_rad"] > 0 and s["joint_mae_rad"] >= 0 and s.get("valid_samples") != 0]
+    if paired:
+        ratio = median(s["joint_mae_rad"] / s["copy_mae_rad"] for s in paired)
+        comparison = f"同档 {len(paired)} 轮关节 MAE / 复制上帧 MAE 的中位数 {ratio:.2%}（含示范样本）"
+        if ratio >= 1:
+            comparison += "，未优于复制上帧，先查动作标签时序和摆腿跟踪"
+        signals.append(comparison)
     if student.get("episodes"):
         if student.get("timeouts", 0) > student["episodes"] / 2:
             signals.append("超时超过学生回合的一半，优先检查起步、停滞与摆腿误差")
+        elif student.get("outside", 0) > student["episodes"] / 2:
+            signals.append("出界超过学生回合的一半，先查航点方向、转弯与里程计漂移")
         elif student.get("falls", 0) > student["episodes"] / 2:
             signals.append("跌倒超过学生回合的一半，先核对动作跟踪、延迟和重置")
         elif student.get("goals", 0) > 0 and "gentle_goals" in student and student["gentle_goals"] < student["goals"] / 2:

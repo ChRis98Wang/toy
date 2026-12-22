@@ -26,6 +26,7 @@ _SEGMENT = (
     "risk_feedback",
     "event_weight",
     "deadline_weight",
+    "hard_hit_weight",
     "start_line_probability",
     "source",
     "runner",
@@ -242,6 +243,19 @@ def signals(rows, *, detailed=False) -> list[str]:
         mid("weighted_aux_cost", "加权辅助代价"),
         mid("contact_risk_cost", "接触风险代价"),
     )
+    if any(r.get("hard_hit_weight") or "hard_hit_rate" in r for r in same):
+        hit = [r for r in same if _count(r.get("hard_risk_samples")) and r["hard_risk_samples"] > 0]
+        line(
+            mid("hard_hit_weight", "重碰权重"),
+            mid("hard_hit_rate", "峰力>60N控制步", fmt=".3%"),
+            mid("predicted_hard_hit_rate", "重碰预测率", fmt=".3%"),
+            mid("hard_hit_cost", "重碰代价"),
+            mid("imagined_hard_hit_cost", "想象重碰代价"),
+            mid("hard_risk_mix", "重碰风险混合"),
+            mid("hard_risk_brier", "重碰联合Brier"),
+            _sum(same, "hard_risk_samples", "接触样本"),
+            _scalar(hit, "hard_risk_cond_brier", "有接触时条件Brier"),
+        )
     if detailed:
         line(
             mid("step_length_cm", "步长", unit="cm"),

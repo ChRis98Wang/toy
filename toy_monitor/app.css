@@ -1426,6 +1426,10 @@ dialog#historyPicker {
   text-align: center;
   color: var(--muted);
 }
+#empty button {
+  margin: 10px auto 0;
+  color: var(--blue);
+}
 .job {
   position: relative;
   min-width: 0;
@@ -1609,6 +1613,48 @@ dialog#historyPicker {
 .footrow span {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.studentAction {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+#studentFocus {
+  margin-top: 15px;
+  overflow-wrap: anywhere;
+}
+#studentFocus b {
+  color: var(--accent);
+  font-size: 12px;
+}
+.studentStats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 8px;
+  gap: 16px;
+}
+.studentStats > div + div {
+  border-left: 1px solid var(--line);
+  padding-left: 16px;
+}
+.studentStats dl {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 6px 0 0;
+}
+#studentFocus dd small {
+  font-weight: 500;
+  white-space: nowrap;
+}
+#studentFocus .studentStats > div:first-child dd {
+  color: var(--accent);
+  font-size: 17px;
+}
+#trendTabs {
+  flex-wrap: wrap;
 }
 #overview {
   display: grid;
@@ -1862,6 +1908,18 @@ dialog#historyPicker {
   }
 }
 @media (max-width: 960px) {
+  nav {
+    gap: 10px;
+  }
+  .studentStats {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 9px;
+  }
+  .studentStats > div + div {
+    border-left: none;
+    border-top: 1px solid var(--line);
+    padding: 8px 0 0;
+  }
   #overview {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1924,6 +1982,20 @@ dialog#historyPicker {
   }
 }
 @media (max-width: 480px) {
+  nav {
+    justify-content: space-between;
+    gap: 4px;
+  }
+  nav button {
+    gap: 3px;
+    font-size: 12px;
+  }
+  nav span {
+    padding: 0 3px;
+  }
+  .studentStats dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   #trendTabs {
     width: 100%;
     justify-content: space-between;

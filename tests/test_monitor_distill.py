@@ -37,6 +37,44 @@ def old_row(step, **overrides):
 
 
 class DistillMonitorTest(unittest.TestCase):
+    def test_rolling_curves_use_student_episodes_not_teacher_or_window(self):
+        self.log(old_row(1, student_only=scores(1, 1, 1, 1)),
+                 old_row(2, seed=31518, student_only=scores(9, 4, 2, 1),
+                         teacher_only=scores(10, 10, 10), window_episodes=320, window_goal_rate=.95),
+                 old_row(3, seed=31518))
+        card = self.card()
+        for key, expected in (("goal", .5), ("gentle_goal", .3), ("clean_goal", .2), ("timeout", .5)):
+            name = f"rolling_{key}_rate"
+            self.assertEqual(card["curves"][name][-2:], [[2, expected], [3, expected]])
+            self.assertEqual(card["latest"][name], expected)
+        self.assertEqual(card["latest"]["rolling_episodes"], 10)
+        self.assertIn("超时率 50.00%", card["feedback"])
+        self.log(old_row(4, toys=6, student_only=scores(6, 2, 1)))
+        self.assertEqual(self.card()["latest"]["rolling_episodes"], 6)
+
+    def test_rolling_sparse_partial_and_stale_metrics(self):
+        from toy_monitor.distill import with_rolling
+        data = [old_row(i, student_only=scores(1, 1, 1)) for i in range(1, 102)]
+        data[0]["student_only"] = dict(episodes=5, goal_rate=.4)
+        data += [old_row(104), old_row(105, student_only=scores(5, 2, 1)),
+                 old_row(106, teacher_iteration=22317), old_row(107, teacher_iteration=22317, vision_dr="v25")]
+        rows = with_rolling(data)
+        self.assertNotIn("rolling_episodes", data[0])
+        self.assertEqual(rows[1]["rolling_goal_rate"], .5)
+        self.assertIsNone(rows[99]["rolling_timeout_rate"])
+        self.assertEqual(rows[100]["rolling_timeout_rate"], 0.)
+        self.assertEqual(rows[100]["rolling_episodes"], 100)
+        for row in (rows[101], rows[103], rows[104]):
+            self.assertEqual(row["rolling_episodes"], 0)
+            self.assertIsNone(row["rolling_goal_rate"])
+
+    def test_student_diagnostics_for_motion_and_seeds(self):
+        self.log(old_row(17, student_only=scores(7, 2, 1), joint_mae_rad=.06,
+                         copy_mae_rad=.05, vision_seed_mode="layout", course_reference_applied=True))
+        brief = self.card()["feedback"]
+        for label in ("120.00%", "未优于复制上帧", "地图独立", "教师评估校准"):
+            self.assertIn(label, brief)
+
     def setUp(self):
         data = tempfile.TemporaryDirectory()
         self.addCleanup(data.cleanup)

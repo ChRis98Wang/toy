@@ -41,6 +41,8 @@ _DISTILL_STATES = {
     "curriculum": ("fixed", "progressive"),
     "profile": ("small", "paper"),
     "vision_dr": ("off", "v25"),
+    "vision_seed_mode": ("legacy", "layout"),
+    "course_reference_rejected": ("faults", "zero_gentle_goals"),
 }
 # FMN counts completed episodes by controller, separately from mixed rollouts.
 _DISTILL_GROUPS = ("student_only", "teacher_only")
@@ -74,8 +76,8 @@ _WINDOW_FIELDS = frozenset(
     block_gate_result block_required_gentle_rate block_mean_events_limit block_mean_peak_limit_n
     block_elapsed_s block_min_seconds block_decision block_next_toys block_demote_guard
     block_demotion_reason block_streak block_impact_streak
-    task curriculum profile vision_dr teacher_iteration teacher_toys course_max_toys
-    course_window course_required_streak
+    task curriculum profile vision_dr vision_seed_mode teacher_iteration teacher_toys course_max_toys
+    course_window course_required_streak course_reference_applied course_reference_rejected
     level next_level next_toys course_decision course_goal_min course_gentle_min course_streak
     window_episodes window_goal_rate window_gentle_rate window_faults
 """.split()
@@ -150,6 +152,7 @@ def _discover(pattern, depth, limit, warnings, exclude=None):
             break
         children, repo = [], False
         metrics = progress = events = None
+        has_json = has_events = False
         try:
             with os.scandir(path) as entries:
                 for e in entries:
@@ -163,22 +166,27 @@ def _discover(pattern, depth, limit, warnings, exclude=None):
                     ) or e.name.startswith("events.out.tfevents."):
                         if not e.is_file(follow_symlinks=False):
                             continue
-                        mtime = e.stat(follow_symlinks=False).st_mtime
+                        info = e.stat(follow_symlinks=False)
+                        mtime = info.st_mtime
                         if e.name == "metrics.jsonl":
                             metrics = mtime
+                            has_json = info.st_size > 0
                         elif e.name == "progress.json":
                             progress = mtime
                         else:
                             events = max(events or 0, mtime)
+                            has_events |= info.st_size > 0
                     elif level < depth and e.is_dir(follow_symlinks=False):
                         children.append(e.name)
         except OSError as exc:
             warnings.append("无法扫描 %s (%s)" % (path.name, exc.strerror))
             continue
         if metrics is not None or progress is not None or events is not None:
-            native = metrics is None and events is not None
+            # Archived FMN runs may retain an empty JSONL placeholder alongside
+            # native TensorBoard data. Prefer JSONL again once it has content.
+            native = events is not None and (metrics is None or (has_events and not has_json))
             stamp = max(progress or 0, events if native else (metrics or 0))
-            found.append((stamp, path, metrics is not None, native))
+            found.append((stamp, path, metrics is not None and not native, native))
         # Never crawl an entire checkout when only its output trees are relevant.
         pending.extend(
             (path / d, level + 1)
@@ -338,9 +346,17 @@ def _delta(stream, previous, tail, warnings):
     rows, invalid = [], 0
     for line in lines[-tail:] if reset else lines:
         try:
-            rows.append(_row(line, warnings))
+            row = _row(line, warnings)
+            # FMN resumes by appending after the saved checkpoint. Discard the
+            # superseded tail even if the new run has not caught up yet.
+            if "student_only" in row or row.get("task") == "toys-distill":
+                while rows and rows[-1]["iteration"] >= row["iteration"]:
+                    rows.pop()
+            rows.append(row)
         except (ValueError, RecursionError):
             invalid += 1
+    if rows and ("student_only" in rows[0] or rows[0].get("task") == "toys-distill"):
+        history = [d for d in history if d["iteration"] < rows[0]["iteration"]]
     if invalid:
         warnings.append("跳过 %d 条无法解析的记录" % invalid)
     return (

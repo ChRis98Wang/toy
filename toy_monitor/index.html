@@ -28,6 +28,9 @@
         </div>
         <nav id="scopes" aria-label="实验范围">
           <button data-scope="active" aria-pressed="true">正在训练 <span id="activeCount">—</span></button>
+          <button data-scope="student" aria-pressed="false" title="查看在训和已停止的学生任务">
+            学生蒸馏 <span id="studentCount">—</span>
+          </button>
           <button data-scope="history" aria-pressed="false">历史实验 <span id="historyCount">—</span></button>
         </nav>
         <div class="actions">
@@ -130,6 +133,7 @@
           <div id="empty">等待首批数据…</div>
         </section>
         <section id="focus" aria-label="选中任务">
+          <section id="studentFocus" class="panel board" aria-label="学生自主表现" hidden></section>
           <div id="overview">
             <section class="panel board">
               <div class="bar">
@@ -138,6 +142,7 @@
                   <button data-trend="reach_rate" aria-pressed="true">到达率</button>
                   <button data-trend="block_gentle_goal_rate">轻碰</button>
                   <button data-trend="block_clean_goal_rate">无碰</button>
+                  <button data-trend="rolling_timeout_rate" hidden>超时</button>
                   <button data-trend="reward">奖励</button>
                   <button data-trend="joint_mae_rad" hidden>关节误差</button>
                   <button data-trend="toys">玩具</button>

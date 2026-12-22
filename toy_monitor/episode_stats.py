@@ -156,14 +156,19 @@ def episode_line(rows):
     goals = sum(totals[k] for k in _GOAL_BINS)
     result = [f"逐回合匹配 {n}/{available} · 到达 {goals}，轻碰达标 {totals['gentle']}"]
     if goals > totals["gentle"]:
+        over_force = totals["force_only"] + totals["both"]
+        failed_gentle = goals - totals["gentle"]
         result[0] += (
             f"，仅次数超限 {totals['events_only']}，仅峰值力超限 {totals['force_only']}"
             f"，两项均超 {totals['both']}（>2 次、>60 N）"
+            f"，到达但轻碰未达标中峰力超限 {over_force}/{failed_gentle}（{over_force/failed_gentle:.1%}）"
         )
     if n > goals:
         result.append(
             f"未到达 {n - goals} · 摔倒 {totals['fall']}，出界 {totals['outside']}，"
             f"超时 {totals['timeout']}，目标受阻 {totals['target_blocked']}"
+            f"，未到达中超时 {totals['timeout']}/{n-goals}（{totals['timeout']/(n-goals):.1%}）"
+            f"，全部匹配回合超时率 {totals['timeout']/n:.1%}"
         )
     # Highlight a clear majority of misses, without treating it as a causal diagnosis.
     checks = {

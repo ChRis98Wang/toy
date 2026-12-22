@@ -56,6 +56,9 @@ def options(argv=None):
         "--brief", action="store_true", help="采集一次，只输出在训任务的诊断简报"
     )
     p.add_argument(
+        "--student", action="store_true", help="与 --brief 或 --once 合用，查看在训和历史学生蒸馏任务"
+    )
+    p.add_argument(
         "--once", action="store_true", help="单次采集，向标准输出写 JSON，随后退出"
     )
     p.add_argument(
@@ -81,6 +84,8 @@ def options(argv=None):
         p.error("演示模式不能与真实来源或 TensorBoard 输出混用")
     if a.brief and (a.once or a.check or a.tb_dir):
         p.error("--brief 单独输出诊断，不能与 --once、--check 或 --tb-dir 同用")
+    if a.student and (a.check or not (a.brief or a.once)):
+        p.error("--student 需与 --brief 或 --once 合用，不能与 --check 同用")
     if a.check and (a.demo or a.tb_dir):
         p.error("--check 只核对实际来源，不能与 --demo 或 --tb-dir 合用")
     if a.require_plan and not a.check:
@@ -130,19 +135,22 @@ def options(argv=None):
 
 
 def report_text(state):
-    history = state.get("scope") == "history"
-    runs = [r for r in state["runs"] if history or r["active"]]
+    scope = state.get("scope")
+    label = {"history": "历史", "student": "学生蒸馏（含历史）"}.get(scope, "在训")
+    runs = [r for r in state["runs"] if scope in ("history", "student") or r["active"]]
     stamp = datetime.fromtimestamp(state["now"], timezone(timedelta(hours=8)))
     header = "Toy 多卡训练简报" + ("（演示数据）" if state["demo"] else "")
     lines = [
-        f"{header} · {stamp:%Y-%m-%d %H:%M:%S} 北京时间 · {'历史' if history else '在训'} {len(runs)} 项"
+        f"{header} · {stamp:%Y-%m-%d %H:%M:%S} 北京时间 · {label} {len(runs)} 项"
     ]
     for h in state["hosts"]:
         if not h["online"]:
             lines.append(
                 _label(h["name"]) + (" 离线" if h["online"] is False else " 首次采集中")
             )
-    if runs:
+    if runs and scope == "student":
+        lines.append("仅统计全程由学生控制的回合。教师示范和混合控制不计入学生达标率。")
+    elif runs:
         lines.append("各自训练窗，非统一评估。严格只计起点回合，轻碰达标含无碰撞到达。")
     for r in runs:
         lines.extend(("", r["diagnosis"]["brief"]))
@@ -196,6 +204,7 @@ def handler(get_view, get_feedback=None):
                     "",
                     "active",
                     "history",
+                    "student",
                     "catalog",
                 ):
                     return self.send_error(400, "Invalid scope")
@@ -278,7 +287,7 @@ def main(argv=None):
             if not a.demo:
                 with concurrent.futures.ThreadPoolExecutor() as pool:
                     list(pool.map(lambda source: source.poll(), sources))
-            snapshot = current()
+            snapshot = current(scope="student" if a.student else "")
             if a.brief:
                 print(report_text(snapshot), end="")
                 return int(any(not h["online"] for h in snapshot["hosts"]))

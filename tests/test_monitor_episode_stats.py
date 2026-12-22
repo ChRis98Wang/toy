@@ -16,6 +16,22 @@ from toy_monitor.worker import sample
 
 
 class EpisodeStatsTest(unittest.TestCase):
+    def test_distinct_denominators_for_dense_course_diagnostics(self):
+        def report(gentle, events, force, both, fall, outside, timeout):
+            counts = dict(gentle=gentle, events_only=events, force_only=force,
+                          both=both, fall=fall, outside=outside, timeout=timeout,
+                          target_blocked=0)
+            return episode_line([dict(_episodes=counts, episodes_completed=sum(counts.values()))])
+
+        fresh = report(847, 102, 406, 467, 0, 138, 227)
+        transfer = report(440, 62, 240, 472, 3, 75, 825)
+        self.assertIn("峰力超限 873/975（89.5%）", fresh)
+        self.assertIn("未到达中超时 825/903（91.4%）", transfer)
+        self.assertIn("全部匹配回合超时率 39.0%", transfer)
+        clean = report(8, 0, 0, 0, 0, 0, 0)
+        self.assertNotIn("未到达中超时", clean)
+        self.assertNotIn("峰力超限", clean)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
