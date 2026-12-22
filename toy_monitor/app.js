@@ -48,6 +48,17 @@
     sample_s: '采样耗时 / s',
     update_s: '更新耗时 / s',
   }
+  const domainSnapshot = {
+    dr_physics_full_share: '物理全强度占比',
+    dr_floor_mu_min: '地面摩擦系数最小值',
+    dr_floor_mu_max: '地面摩擦系数最大值',
+    dr_command_ms_mean: '平均指令延迟 / ms',
+    dr_feedback_ms_mean: '平均反馈延迟 / ms',
+    dr_vision_heavy_share: '视觉强档占比',
+    dr_vision_strength_mean: '视觉平均强度',
+    dr_vision_delay_ms_mean: '相机平均基础延迟 / ms',
+    dr_vision_ramp: '新重置回合视觉强度上限',
+  }
   const metrics = {
     reach_rate: '到达率',
     reward: '仿真奖励',
@@ -73,10 +84,19 @@
     student_clean_goal_rate: '学生本轮无碰到达率',
     student_episodes: '学生本轮回合数',
     teacher_iteration: '教师权重轮次',
+    teacher_toys: '教师存档玩具数',
+    course_max_toys: '学生课程上限',
     swing_weight: '摆动权重',
     terrain_weight: '地形监督权重',
     risk_weight: '风险监督权重',
     ...studentMetrics,
+    ...domainSnapshot,
+    dr_full_episodes: '物理全强度 · 学生回合数',
+    dr_full_goals: '物理全强度 · 学生到达数',
+    dr_full_gentle_goals: '物理全强度 · 学生轻碰达标数',
+    dr_weak_episodes: '物理弱随机 · 学生回合数',
+    dr_weak_goals: '物理弱随机 · 学生到达数',
+    dr_weak_gentle_goals: '物理弱随机 · 学生轻碰达标数',
     field_target_error_cm: '落点误差 / cm',
     field_precise_rate: '精准落足率',
     net_forward_mps: '净前进速度 / m/s',
@@ -152,7 +172,9 @@
   const metricTitle = (m) => (Object.hasOwn(metrics, m) ? metrics[m] : m)
   const curve = (r, k) => (Object.hasOwn(r.curves, k) ? r.curves[k] : [])
   const isRate = (k) =>
-    /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k)
+    /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k) ||
+    k === 'dr_vision_ramp' ||
+    k === 'dr_vision_strength_mean'
   function value(k, y) {
     if (!num(y)) return '—'
     if (['real_toy_rate', 'predicted_toy_rate', 'risk_predicted_rate', 'risk_contact_rate'].includes(k))
@@ -1120,6 +1142,8 @@
     const s = r.diagnosis.student || {}
     const t = r.diagnosis.teacher
     const pairs = [
+      ['学生当前玩具数', fmt(r.latest.toys)],
+      ...readings(r.latest, ['course_max_toys', 'teacher_toys']),
       ['同档轮数', fmt(s.iterations)],
       ['学生自主回合', fmt(s.episodes)],
       ['到达率', pct(s.goal_rate)],
@@ -1145,6 +1169,7 @@
         ['学生配置', r.latest.profile],
         ['视觉随机域', r.latest.vision_dr],
         ['物理随机域', r.latest.dr_profile],
+        ...readings(r.latest, Object.keys(domainSnapshot)),
         ...readings(r.latest, [
           'teacher_iteration',
           'swing_weight',

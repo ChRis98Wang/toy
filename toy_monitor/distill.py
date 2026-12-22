@@ -5,6 +5,20 @@ from statistics import median
 
 from .probe import _DISTILL_GROUPS, _DISTILL_SCORES, recent_decisions
 
+_DR_SNAPSHOT = {
+    "dr_physics_full_share": ("物理全强度占比", "%"),
+    "dr_floor_mu_min": ("地面摩擦系数最小值", ""),
+    "dr_floor_mu_max": ("地面摩擦系数最大值", ""),
+    "dr_command_ms_mean": ("平均指令延迟", " ms"),
+    "dr_feedback_ms_mean": ("平均反馈延迟", " ms"),
+    "dr_vision_heavy_share": ("视觉强档占比", "%"),
+    "dr_vision_strength_mean": ("视觉平均强度", "%"),
+    "dr_vision_delay_ms_mean": ("相机平均基础延迟（不含抖动）", " ms"),
+    "dr_vision_ramp": ("新重置回合视觉强度上限", "%"),
+}
+_DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
+_DR_COUNTS = ("episodes", "goals", "gentle_goals")
+
 CURVES = tuple("""
     window_goal_rate window_gentle_rate joint_mae_rad joint_rmse_rad teacher_fraction
     student_goal_rate student_clean_goal_rate student_gentle_goal_rate teacher_probability
@@ -18,6 +32,8 @@ FIELDS = set(CURVES) | set("""
     teacher_only_iters anneal_iters teacher_demo_lanes demo_fraction swing_weight
     terrain_weight risk_weight numeric_reset excluded_lanes steps
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
+FIELDS.update(_DR_SNAPSHOT)
+FIELDS.update(f"dr_{domain}_{k}" for domain in _DR_DOMAINS for k in _DR_COUNTS)
 RATES = {
     "window_goal_rate": "window_episodes", "window_gentle_rate": "window_episodes",
     **{p + k: p + "episodes" for p in ("student_", "teacher_")
@@ -72,8 +88,9 @@ def _course(r):
 def _same_level(rows):
     end = rows[-1]
     recent = []
+    scope = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys", "dr_profile", "vision_dr")
     for r in reversed(rows[-100:]):
-        if (not matches(r) or any(r.get(k) != end.get(k) for k in ("level", "toys", "teacher_iteration"))
+        if (not matches(r) or any(r.get(k) != end.get(k) for k in scope)
                 or recent and recent[-1]["iteration"] != r["iteration"] + 1):
             break
         recent.append(r)
@@ -191,13 +208,44 @@ def _outcomes(scores, title):
     return " · ".join(x for x in (base, _rates(scores), failed) if x)
 
 
+def _domain_signals(rows):
+    """Read the latest active lanes, then pool autonomous completions by physical DR."""
+    snapshot = []
+    for key, (label, unit) in _DR_SNAPSHOT.items():
+        value = rows[-1].get(key)
+        if number(value):
+            display = fmt(value, True) if unit == "%" else fmt(value) + unit
+            snapshot.append(f"{label} {display}")
+    if snapshot:
+        yield "随机域实测（本轮采样开始时的活跃环境） · " + "，".join(snapshot)
+
+    outcomes = []
+    for domain, label in _DR_DOMAINS.items():
+        n = goals = gentle = 0
+        for row in rows:
+            # A partial TB flush may have emitted just the denominator. Do not
+            # count the rest of that group as failures or mix in teacher lanes.
+            counts = [row.get(f"dr_{domain}_{k}") for k in _DR_COUNTS]
+            if not all(number(c) and int(c) == c for c in counts):
+                continue
+            total, reached, passed = counts
+            if 0 <= passed <= reached <= total:
+                n += int(total)
+                goals += int(reached)
+                gentle += int(passed)
+        if n:
+            outcomes.append(f"{label} {n} 回合，到达率 {goals/n:.2%}，轻碰达标率 {gentle/n:.2%}")
+    if outcomes:
+        yield f"同档近 {len(rows)} 轮学生自主回合（按物理随机域） · " + " ｜ ".join(outcomes)
+
+
 def details(card, rows):
     r = normalize(dict(rows[-1]))
     recent = _same_level(rows)
     student = _aggregate(recent, "student_only")
     teacher = _aggregate(recent, "teacher_only")
     gate, remaining, progress = _gate(r)
-    signals = []
+    signals = list(_domain_signals(recent))
     if teacher["iterations"]:
         signals.append(_outcomes(teacher, "同档教师控制（不计升档）"))
     if student.get("episodes"):
@@ -262,6 +310,10 @@ def details(card, rows):
 
 
 def lines(r, d):
-    return [f"学生蒸馏 · {_phase(r)} · {_course(r)} · 玩具 {fmt(r.get('toys'))} · 种子 {fmt(r.get('seed'))}",
+    levels = [f"学生当前玩具 {fmt(r.get('toys'))}"]
+    for key, label in (("course_max_toys", "学生课程上限"), ("teacher_toys", "教师存档玩具")):
+        if number(r.get(key)):
+            levels.append(f"{label} {fmt(r[key])}")
+    return [f"学生蒸馏 · {_phase(r)} · {_course(r)} · {' · '.join(levels)} · 种子 {fmt(r.get('seed'))}",
             d["settings"], d["window_line"], " · ".join(filter(None, (d["gate"], d["remaining"]))),
             d["trail"], d["episodes"], *d["signals"]]

@@ -194,6 +194,8 @@ class DashboardTest(unittest.TestCase):
         src = Source({"name": "4004", "root": "/runs"}, args)
         course = {
             "toys": 4,
+            "teacher_toys": 80,
+            "course_max_toys": 80,
             "course_goal_min": 0.8,
             "course_gentle_min": 0.65,
             "course_decision": "collect",
@@ -220,6 +222,8 @@ class DashboardTest(unittest.TestCase):
             iteration=2,
             teacher_fraction=0.21,
             teacher_probability=0.2,
+            dr_physics_full_share=0.75,
+            dr_vision_ramp=0.6,
             joint_mae_rad=0.04,
             window_episodes=20,
             window_goal_rate=0.9,
@@ -286,9 +290,22 @@ class DashboardTest(unittest.TestCase):
             p.locator(".job").filter(has_text="Warm").locator(".score b")
         ).to_have_text("—")
         card.locator(".only").click()
+        expect(card).to_contain_text("4 个玩具")
+        for label, count in (
+            ("学生当前玩具数", "4"),
+            ("教师存档玩具数", "80"),
+            ("学生课程上限", "80"),
+        ):
+            expect(
+                p.locator("#detail dl div").filter(has_text=label).locator("dd")
+            ).to_have_text(count)
         self.assertIn("90% / 80%", p.inner_text("#spot"))
         self.assertIn("60% / 65%", p.inner_text("#spot"))
         self.assertIn("教师实控占比", p.inner_text("#measurements"))
+        p.locator("#detail summary").click()
+        self.assertIn("物理全强度占比", p.inner_text("#detail"))
+        self.assertIn("75%", p.inner_text("#detail"))
+        self.assertIn("新重置回合视觉强度上限", p.inner_text("#detail"))
         self.assertNotIn("WM", p.inner_text("#detail"))
         self.assertNotIn("65%", p.inner_text("#trend"))
         self.assertFalse(p.is_visible('[data-trend="reward"]'))

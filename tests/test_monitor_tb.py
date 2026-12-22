@@ -147,11 +147,21 @@ class TensorBoardTest(unittest.TestCase):
         (row,) = read_events(self.root, 2, since=2)
         self.assertEqual(row["student_only"], dict(episodes=4, goals=3, goal_rate=.75))
         self.assertNotIn("goals", row)
+        # Metadata can be flushed before this iteration's first loss or episode.
+        log(3, "ToyState/task", 0)
+        log(3, "train/toys", 4)
+        log(3, "train/teacher_toys", 64)
+        log(3, "train/course_max_toys", 80)
+        writer.flush()
+        (row,) = read_events(self.root, 1)
+        self.assertEqual((row["toys"], row["teacher_toys"], row["course_max_toys"]), (4, 64, 80))
 
     def test_distill_mirror_roundtrip(self):
         writer = Mirror(self.root)
         writer.append("student", [dict(iteration=1, course_decision="pass",
                                         task="toys-distill", curriculum="progressive", profile="paper",
+                                        toys=4, teacher_toys=80, course_max_toys=80,
+                                        dr_vision_heavy_share=.625, dr_weak_episodes=10,
                                         teacher_only=dict(episodes=4, clean_goals=3),
                                         student_only=dict(episodes=12, clean_goals=6, mean_peak_n=None))])
         writer.close()
@@ -159,6 +169,8 @@ class TensorBoardTest(unittest.TestCase):
         self.assertEqual(row["student_only"], dict(episodes=12, clean_goals=6))
         self.assertEqual(row["teacher_only"], dict(episodes=4, clean_goals=3))
         self.assertEqual(row["profile"], "paper")
+        self.assertEqual((row["toys"], row["teacher_toys"], row["course_max_toys"]), (4, 80, 80))
+        self.assertEqual((row["dr_vision_heavy_share"], row["dr_weak_episodes"]), (.625, 10))
         self.assertEqual(row["course_decision"], "pass")
 
     def test_repeated_samples_and_unsafe_keys(self):

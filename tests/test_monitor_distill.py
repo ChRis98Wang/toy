@@ -76,8 +76,63 @@ class DistillMonitorTest(unittest.TestCase):
         self.assertEqual(card["diagnosis"]["student"]["episodes"], 0)
         for term in ("#15048", "保存轮次未记录", "学生窗 0/2048", "关节 MAE", "0.05"):
             self.assertIn(term, card["feedback"])
-        for term in ("到达率 0.00%", "WM损失", "本轮分项", "缺少有效训练指标"):
+        for term in ("到达率 0.00%", "WM损失", "本轮分项", "缺少有效训练指标", "教师存档玩具", "课程上限"):
             self.assertNotIn(term, card["feedback"])
+        self.assertNotIn("随机域实测", card["feedback"])
+        self.assertNotIn("按物理随机域", card["feedback"])
+
+    def test_measured_dr_and_weighted_autonomous_groups(self):
+        self.log(
+            old_row(1, student_only=scores(10, 2, 1), dr_physics_full_share=.125,
+                    dr_full_episodes=1, dr_full_goals=1, dr_full_gentle_goals=1,
+                    dr_weak_episodes=9, dr_weak_goals=1, dr_weak_gentle_goals=0),
+            old_row(2, student_only=scores(10, 3, 2), teacher_only=scores(25, 25, 25),
+                    dr_full_episodes=9, dr_full_goals=2, dr_full_gentle_goals=1,
+                    dr_weak_episodes=1, dr_weak_goals=1, dr_weak_gentle_goals=1,
+                    dr_physics_full_share=.75, dr_floor_mu_min=.25, dr_floor_mu_max=1.5,
+                    dr_command_ms_mean=12, dr_feedback_ms_mean=0, dr_vision_heavy_share=.5,
+                    dr_vision_strength_mean=.2, dr_vision_delay_ms_mean=47, dr_vision_ramp=.6),
+        )
+        card = self.card()
+        self.assertEqual(card["latest"]["dr_vision_delay_ms_mean"], 47)
+        for text in (card["feedback"], card["diagnosis"]["brief"]):
+            for part in ("物理全强度占比 75.00%", "地面摩擦系数最小值 0.25", "地面摩擦系数最大值 1.5",
+                         "平均指令延迟 12 ms", "平均反馈延迟 0 ms", "视觉强档占比 50.00%",
+                         "视觉平均强度 20.00%", "基础延迟（不含抖动） 47 ms", "新重置回合视觉强度上限 60.00%",
+                         "全强度 10 回合，到达率 30.00%，轻碰达标率 20.00%",
+                         "弱随机 10 回合，到达率 20.00%，轻碰达标率 10.00%"):
+                self.assertIn(part, text)
+        previous = feedback_at([self.src], card["id"], 1)["feedback"]
+        self.assertIn("物理全强度占比 12.50%", previous)
+        self.assertNotIn("基础延迟", previous)
+        self.assertIn("全强度 1 回合，到达率 100.00%", previous)
+        self.assertIn("弱随机 9 回合，到达率 11.11%，轻碰达标率 0.00%", previous)
+
+    def test_dr_missing_group_and_level_change(self):
+        self.log(
+            old_row(1, dr_full_episodes=20, dr_full_goals=19, dr_full_gentle_goals=4),
+            old_row(2, toys=8, dr_full_episodes=0, dr_full_goals=0, dr_full_gentle_goals=0,
+                    dr_weak_episodes=20, dr_weak_goals=12),
+        )
+        self.assertNotIn("按物理随机域", self.card()["feedback"])
+
+    def test_teacher_checkpoint_and_cap_never_replace_student_level(self):
+        self.log(
+            old_row(1, teacher_toys=64, course_max_toys=80, student_only=scores(6, 6, 6)),
+            old_row(2, teacher_toys=80, course_max_toys=80, student_only=scores(4, 2, 1)),
+        )
+        card = self.card()
+        self.assertEqual(card["curves"]["toys"], [[1, 4], [2, 4]])
+        self.assertEqual(card["diagnosis"]["student"]["episodes"], 4)
+        for name, count in (("toys", 4), ("teacher_toys", 80), ("course_max_toys", 80)):
+            self.assertEqual(card["latest"][name], count)
+        for output in (card["feedback"], card["diagnosis"]["brief"]):
+            for text in ("学生当前玩具 4", "教师存档玩具 80", "学生课程上限 80"):
+                self.assertIn(text, output)
+            self.assertNotIn("满级达标", output)
+        previous = feedback_at([self.src], card["id"], 1)["feedback"]
+        self.assertIn("教师存档玩具 64", previous)
+        self.assertIn("学生课程上限 80", previous)
 
     def test_weight_by_completed_episodes_not_rollouts_or_course_counters(self):
         common = dict(
@@ -160,7 +215,11 @@ class DistillMonitorTest(unittest.TestCase):
         writer = EventFileWriter(str(self.root))
         self.addCleanup(writer.close)
         for i, student in enumerate((scores(4, 3, 2), scores(0, 0, 0)), 1):
-            row = old_row(i, student_only=student, window_episodes=student["episodes"],
+            row = old_row(i, teacher_toys=80, course_max_toys=80,
+                          dr_physics_full_share=.75, dr_vision_delay_ms_mean=52,
+                          dr_full_episodes=student["episodes"], dr_full_goals=student["goals"],
+                          dr_full_gentle_goals=student["gentle_goals"],
+                          student_only=student, window_episodes=student["episodes"],
                           window_goal_rate=student["goal_rate"] or 0)
             for name, group in (("train", row), ("student_only", student)):
                 for field, value in group.items():
@@ -170,6 +229,10 @@ class DistillMonitorTest(unittest.TestCase):
         writer.flush()
         card = self.card()
         self.assertEqual(card["input"], "TensorBoard")
+        self.assertIn("学生当前玩具 4 · 学生课程上限 80 · 教师存档玩具 80", card["feedback"])
+        self.assertIn("物理全强度占比 75.00%", card["feedback"])
+        self.assertIn("全强度 4 回合，到达率 75.00%，轻碰达标率 50.00%", card["feedback"])
+        self.assertEqual(card["latest"]["dr_vision_delay_ms_mean"], 52)
         self.assertTrue(card["distill"])
         self.assertEqual(card["diagnosis"]["student"]["episodes"], 4)
         self.assertIsNone(card["latest"]["window_goal_rate"])

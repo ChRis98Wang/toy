@@ -47,7 +47,8 @@ def _distill_scalars(row):
             scores.setdefault(group, {})[field] = int(number) if int(number) == number else number
     row.update(scores)
     # Do not turn other tasks' generic train/loss etc. into FMN training data.
-    if scores or "train/student_updates" in row or "train/joint_mae_rad" in row:
+    if (row.get("task") == "toys-distill" or scores or "train/student_updates" in row
+            or "train/joint_mae_rad" in row):
         for tag, number in list(row.items()):
             group, _, field = tag.partition("/")
             if (group == "train" and field != "iteration" and field not in _DISTILL_GROUPS
@@ -170,7 +171,9 @@ def read_events(path, tail, since=None):
 
 
 def _tb_group(field):
-    if field.startswith(("block_", "strict_", "episode_", "toy_")) or field == "toys":
+    if field.startswith(("block_", "strict_", "episode_", "toy_")) or field in (
+        "toys", "teacher_toys", "course_max_toys"
+    ):
         return "Course"
     if field.endswith(("_ms", "_mib", "_per_s")) or field.startswith(("graph_", "elapsed_", "torch_")):
         return "Perf"

@@ -74,7 +74,8 @@ _WINDOW_FIELDS = frozenset(
     block_gate_result block_required_gentle_rate block_mean_events_limit block_mean_peak_limit_n
     block_elapsed_s block_min_seconds block_decision block_next_toys block_demote_guard
     block_demotion_reason block_streak block_impact_streak
-    task curriculum profile vision_dr teacher_iteration course_window course_required_streak
+    task curriculum profile vision_dr teacher_iteration teacher_toys course_max_toys
+    course_window course_required_streak
     level next_level next_toys course_decision course_goal_min course_gentle_min course_streak
     window_episodes window_goal_rate window_gentle_rate window_faults
 """.split()
