@@ -34,9 +34,28 @@ _TEXT = set(
     block_decision block_demotion_reason strict_decision strict_demotion_reason toy_risk risk_feedback
 """.split()
 )
+# Keep enum order stable: the TensorBoard mirror serializes their indexes.
+_DISTILL_STATES = {
+    "course_decision": ("collect", "hold", "pass", "promote", "complete"),
+    "task": ("toys-distill",),
+    "curriculum": ("fixed", "progressive"),
+    "profile": ("small", "paper"),
+    "vision_dr": ("off", "v25"),
+}
+# FMN counts completed episodes by controller, separately from mixed rollouts.
+_DISTILL_GROUPS = ("student_only", "teacher_only")
+_DISTILL_SCORES = frozenset(
+    """
+    episodes goals clean_goals gentle_goals falls outside timeouts faults
+    goal_rate clean_goal_rate gentle_goal_rate events_per_episode mean_peak_n
+""".split()
+)
 _MAX_BYTES = 32 * 1024 * 1024
 _DECISION_LIMIT = 8
-_CLOSED = re.compile(rb'"(?:strict|block)_decision"\s*:\s*"(?:hold|promote|demote)"')
+_CLOSED = re.compile(
+    rb'"(?:strict|block)_decision"\s*:\s*"(?:hold|promote|demote)"'
+    rb'|"course_decision"\s*:\s*"(?:hold|pass|promote|complete)"'
+)
 # Only a small projection leaves the sampler for decisions before the chart tail.
 # In particular, never emit source hashes, arbitrary log text or per-step tensors.
 _WINDOW_FIELDS = frozenset(
@@ -55,6 +74,9 @@ _WINDOW_FIELDS = frozenset(
     block_gate_result block_required_gentle_rate block_mean_events_limit block_mean_peak_limit_n
     block_elapsed_s block_min_seconds block_decision block_next_toys block_demote_guard
     block_demotion_reason block_streak block_impact_streak
+    task curriculum profile vision_dr teacher_iteration course_window course_required_streak
+    level next_level next_toys course_decision course_goal_min course_gentle_min course_streak
+    window_episodes window_goal_rate window_gentle_rate window_faults
 """.split()
 )
 
@@ -69,7 +91,7 @@ def recent_decisions(previous, rows):
         if any(
             row.get(key) in ("hold", "promote", "demote")
             for key in ("strict_decision", "block_decision")
-        ):
+        ) or row.get("course_decision") in _DISTILL_STATES["course_decision"][1:]:
             kept[i] = {
                 k: v
                 for k, v in row.items()
@@ -228,15 +250,31 @@ def _row(line, warnings):
     ):
         raise ValueError("缺少迭代号")
     # Include scalar and per-foot metrics, never arbitrary text or objects.
-    return {
+    row = {
         k: v
         for k, v in value.items()
-        if len(k) <= 96
+        if k not in _DISTILL_GROUPS
+        and len(k) <= 96
         and (
             _metric(v, warnings)
             or (k in _TEXT and isinstance(v, str) and len(v) <= 128)
+            or (k in _DISTILL_STATES and v in _DISTILL_STATES[k])
         )
     }
+    for group in _DISTILL_GROUPS:
+        summary = value.get(group)
+        if not isinstance(summary, dict):
+            continue
+        scores = {
+            k: v
+            for k, v in summary.items()
+            if k in _DISTILL_SCORES
+            and (v is None or type(v) in (int, float))
+            and _metric(v, warnings)
+        }
+        if scores:
+            row[group] = scores
+    return row
 
 
 def _fingerprint(stream, pos):
@@ -335,17 +373,31 @@ def _out_dir(pid):
     if proc.stat().st_uid != os.getuid():
         return None
     args = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    distill = (b"-m", b"forget_me_not.t1.distill") in zip(args, args[1:])
+    if distill and any(
+        a.partition(b"=")[0] in (b"--eval-student", b"--eval-teacher", b"--select-teacher", b"--smoke")
+        for a in args
+    ):
+        return None
     paths = set()
     for i, arg in enumerate(args):
         if arg == b"--":
             break
         flag, sep, value = arg.partition(b"=")
-        if flag in (b"--out", b"--log-dir"):
+        if flag in (b"--out", b"--log-dir") or (distill and flag == b"--resume"):
             if not sep and i + 1 < len(args):
                 value = args[i + 1]
             if not value:
                 return None
-            paths.add(str((proc / "cwd" / os.fsdecode(value)).resolve(strict=True)))
+            path = (proc / "cwd" / os.fsdecode(value)).resolve(strict=True)
+            if flag == b"--resume":
+                # FMN resumes into the same directory. Never load the checkpoint.
+                if path.name != "latest.pt":
+                    return None
+                path = path.parent
+            paths.add(str(path))
+    if distill and not paths:
+        paths.add(str((proc / "cwd" / "runs/t1_lab31_toys_distill").resolve(strict=True)))
     # Competing flags can have different precedence across training programs.
     return paths.pop() if len(paths) == 1 else None
 

@@ -3,6 +3,7 @@
 import re
 from statistics import median
 
+from . import distill
 from .episode_stats import episode_line
 from .gates import gates
 from .insights import _course, _graph, _number, _phase, _sps
@@ -392,7 +393,6 @@ def _details(card, rows):
 
 def diagnosis(card, rows):
     """The board, summary and point-in-time inspector use the same evidence."""
-    d = _details(card, rows)
     row = rows[-1] if rows else {}
     header = f"{_label(card.get('name'))} · {_label(card.get('host'))} · {_STATES.get(card['state'], '待确认')}"
     if card.get("active"):
@@ -414,6 +414,12 @@ def diagnosis(card, rows):
         nums.append("已保存 #" + _fmt(card["saved"]))
     if "actor_graph" in row:
         nums.append("CUDA 图" + card["graph"])
+    if distill.matches(row):
+        d = distill.details(card, rows)
+        step = nums[0] + (" · 已保存 #" + _fmt(card["saved"]) if _number(card.get("saved")) else "")
+        d["brief"] = "\n".join(filter(None, [header, step, *distill.lines(row, d)]))
+        return d
+    d = _details(card, rows)
     if _phase(row) != "—":
         nums.append(_phase(row))
     window = _snapshot(row, d["strict"]) if _course(row) != "—" else ""
@@ -475,6 +481,11 @@ def feedback_text(card, rows, details=None) -> str:
         progress = f"日志 #{_fmt(r.get('iteration'))}"
     if not rows:
         return f"{title}\n{progress}\n暂无训练记录"
+    if distill.matches(r):
+        d = details or distill.details(card, rows)
+        if not _number(card.get("saved")):
+            progress = f"日志 #{_fmt(r.get('iteration'))}" + (" · 保存轮次未记录" if card.get("state") != "history" else "")
+        return "\n".join(filter(None, [title, progress, *distill.lines(r, d)]))
     if _number(r.get("policy_iteration")):
         progress += f" · 策略 #{_fmt(r['policy_iteration'])}"
     if _number(r.get("run_s")):

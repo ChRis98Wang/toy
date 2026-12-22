@@ -1,0 +1,267 @@
+"""FMN supervised runs. Only autonomous episodes count towards the curriculum."""
+
+import math
+from statistics import median
+
+from .probe import _DISTILL_GROUPS, _DISTILL_SCORES, recent_decisions
+
+CURVES = tuple("""
+    window_goal_rate window_gentle_rate joint_mae_rad joint_rmse_rad teacher_fraction
+    student_goal_rate student_clean_goal_rate student_gentle_goal_rate teacher_probability
+    joint_loss loss odometer_loss risk_brier risk_contact_rate risk_predicted_rate terrain_mae_cm
+    swing_mae_rad stance_mae_rad copy_mae_rad student_mae_rad teacher_mae_rad
+""".split())
+FIELDS = set(CURVES) | set("""
+    teacher_only student_only steps_per_second steps_per_s elapsed_s physics_graph_replays
+    physics_replays_this_iter sample_s update_s terrain_raised_mae_cm terrain_raised_cells
+    terrain_loss risk_bce risk_teacher_fraction grad_norm valid_samples student_updates
+    teacher_only_iters anneal_iters teacher_demo_lanes demo_fraction swing_weight
+    terrain_weight risk_weight numeric_reset excluded_lanes steps
+""".split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
+RATES = {
+    "window_goal_rate": "window_episodes", "window_gentle_rate": "window_episodes",
+    **{p + k: p + "episodes" for p in ("student_", "teacher_")
+       for k in ("goal_rate", "gentle_goal_rate", "clean_goal_rate")},
+}
+DECISIONS = {"hold": "维持", "pass": "通过一窗", "promote": "升级", "complete": "满级达标"}
+
+
+def matches(r):
+    return (r.get("task") == "toys-distill" or isinstance(r.get("student_only"), dict)
+            or ("teacher_fraction" in r or "teacher_probability" in r)
+            and any(k in r for k in ("joint_mae_rad", "joint_loss", "window_episodes", "student_updates")))
+
+
+def number(x):
+    return (type(x) is int and x.bit_length() < 1024) or (type(x) is float and math.isfinite(x))
+
+
+def normalize(r):
+    for group in _DISTILL_GROUPS:
+        scores = r.get(group)
+        if isinstance(scores, dict):
+            for key in _DISTILL_SCORES & scores.keys():
+                r[group.split("_")[0] + "_" + key] = scores[key]
+    # FMN logs cumulative steps, unlike a Toy rollout. Never divide by one iteration.
+    if number(r.get("steps_per_second")):
+        r["steps_per_s"] = r["steps_per_second"]
+    if not number(r.get("elapsed_s")) and all(number(r.get(k)) for k in ("sample_s", "update_s")):
+        r["elapsed_s"] = r["sample_s"] + r["update_s"]
+    if "course_goal_min" in r and "window_episodes" in r:
+        # v1 emitted the rates and streak but omitted these two constants.
+        r.setdefault("course_window", 2048)
+        r.setdefault("course_required_streak", 2)
+    return r
+
+
+def _phase(r):
+    actual = r.get("teacher_fraction")
+    if actual == 1:
+        return "教师示范"
+    if actual == 0:
+        return "学生自主"
+    return "混合采样" if number(actual) and 0 < actual < 1 else "学生蒸馏"
+
+
+def _course(r):
+    if "window_episodes" in r or "course_goal_min" in r or r.get("curriculum") == "progressive":
+        return "学生课程"
+    return "固定难度" if r.get("curriculum") == "fixed" else "蒸馏"
+
+
+def _same_level(rows):
+    end = rows[-1]
+    recent = []
+    for r in reversed(rows[-100:]):
+        if (not matches(r) or any(r.get(k) != end.get(k) for k in ("level", "toys", "teacher_iteration"))
+                or recent and recent[-1]["iteration"] != r["iteration"] + 1):
+            break
+        recent.append(r)
+    return recent[::-1]
+
+
+def _aggregate(rows, group):
+    """Sum per-rollout counts, never cumulative windows or unweighted percentages."""
+    data = [r[group] for r in rows if isinstance(r.get(group), dict)
+            and number(r[group].get("episodes")) and r[group]["episodes"] >= 0]
+    result = dict(iterations=len(data))
+    if not data:
+        return result
+    n = result["episodes"] = sum(d["episodes"] for d in data)
+    if not n:
+        return result
+    active = [d for d in data if d["episodes"]]
+    for k in ("goals", "clean_goals", "gentle_goals", "falls", "outside", "timeouts", "faults"):
+        if all(number(d.get(k)) and 0 <= d[k] <= d["episodes"] for d in active):
+            result[k] = sum(d[k] for d in active)
+    for k in ("goal", "gentle_goal", "clean_goal"):
+        if k + "s" in result:
+            result[k + "_rate"] = result[k + "s"] / n
+    for k in ("goal_rate", "gentle_goal_rate", "clean_goal_rate", "events_per_episode", "mean_peak_n"):
+        if k not in result and all(number(d.get(k)) for d in active):
+            result[k] = sum(d["episodes"] * d[k] for d in active) / n
+    return result
+
+
+def fmt(x, percent=False):
+    if not number(x):
+        return "—"
+    if percent:
+        return f"{x:.2%}" if 0 <= x <= 1 else "—"
+    return str(int(x)) if int(x) == x else f"{x:.4g}"
+
+
+def _values(r, items):
+    return "，".join(label + " " + fmt(r[k], label.endswith("率") or k == "teacher_fraction")
+                     for k, label in items if number(r.get(k)))
+
+
+def _rates(r):
+    return _values(r, (("goal_rate", "到达率"), ("clean_goal_rate", "无碰撞到达率"),
+                       ("gentle_goal_rate", "轻碰达标率")))
+
+
+def _window(r):
+    n = r.get("window_episodes")
+    if not number(n):
+        return ""
+    msg = f"学生窗 {n:g}/{fmt(r.get('course_window'))} 回合"
+    if n:
+        msg += (f" · 到达 {fmt(r.get('window_goal_rate'), True)}"
+                f" · 轻碰达标 {fmt(r.get('window_gentle_rate'), True)}")
+    return msg
+
+
+def _median(rows, k):
+    values = [r[k] for r in rows if number(r.get(k))]
+    return median(values) if values else None
+
+
+def summarize(rows):
+    last = normalize(dict(rows[-1]))
+    recent = _same_level(rows)[-25:]
+    n = _aggregate(recent, "student_only")
+    text = _window(last) or _rates(n) or "暂无完整的纯学生回合"
+    if number(last.get("joint_mae_rad")):
+        text += " · 关节 MAE " + fmt(last["joint_mae_rad"]) + " rad"
+    replays = last.get("physics_replays_this_iter")
+    return dict(distill=True, phase=_phase(last), course=_course(last),
+                sps=_median(recent, "steps_per_s"), seconds=_median(recent, "elapsed_s"),
+                graph="物理图回放" if number(replays) and replays > 0 else "未见物理图回放",
+                summary=text, alerts=["学生窗有数值故障"] if last.get("window_faults") else [],
+                window={k: v for k, v in last.items() if k.startswith(("window_", "course_"))},
+                timings={k: last[k] for k in ("sample_s", "update_s") if k in last})
+
+
+def _gate(r):
+    if _course(r) == "固定难度":
+        return "固定难度，未启用升档。新训练省略 --toys 可启用学生课程", "", None
+    n, size = r.get("window_episodes"), r.get("course_window")
+    if not number(n):
+        return "未记录学生课程窗，请核对是否指定了 --toys", "", None
+    gaps = []
+    for key, label in (("goal", "到达"), ("gentle", "轻碰")):
+        rate, limit = r.get("window_" + key + "_rate"), r.get("course_" + key + "_min")
+        if n and number(rate) and number(limit) and rate < limit:
+            gaps.append(f"{label}差 {(limit-rate)*100:.2f} 个百分点")
+    if r.get("window_faults"):
+        gaps.append(f"数值故障 {fmt(r['window_faults'])} 次")
+    action = r.get("course_decision")
+    status = DECISIONS.get(action, "收集中" if action == "collect" or (size and n < size) else "未记录结算结果")
+    if action == "promote":
+        status += f"到 {fmt(r.get('next_toys'))} 玩具"
+    if not n:
+        gaps.append("尚无学生自主完成的回合")
+    remain, progress = "", None
+    if number(size) and size > 0:
+        progress = min(1., n / size)
+        remain = f"还差 {size-n:g} 个纯学生回合" if n < size else "已收齐"
+    return "，".join([status, *gaps]), remain, progress
+
+
+def _outcomes(scores, title):
+    if not scores["iterations"]:
+        return title + "未记录逐轮回合统计"
+    base = f"{title}近 {scores['iterations']} 轮 · {fmt(scores['episodes'])} 回合"
+    if not scores["episodes"]:
+        return base + "，暂不计算成功率"
+    failed = _values(scores, (("falls", "跌倒"), ("outside", "出界"), ("timeouts", "超时"),
+                              ("faults", "数值故障"), ("events_per_episode", "事件/回合"),
+                              ("mean_peak_n", "平均峰力 N")))
+    return " · ".join(x for x in (base, _rates(scores), failed) if x)
+
+
+def details(card, rows):
+    r = normalize(dict(rows[-1]))
+    recent = _same_level(rows)
+    student = _aggregate(recent, "student_only")
+    teacher = _aggregate(recent, "teacher_only")
+    gate, remaining, progress = _gate(r)
+    signals = []
+    if teacher["iterations"]:
+        signals.append(_outcomes(teacher, "同档教师控制（不计升档）"))
+    if student.get("episodes"):
+        if student.get("timeouts", 0) > student["episodes"] / 2:
+            signals.append("超时超过学生回合的一半，优先检查起步、停滞与摆腿误差")
+        elif student.get("falls", 0) > student["episodes"] / 2:
+            signals.append("跌倒超过学生回合的一半，先核对动作跟踪、延迟和重置")
+        elif student.get("goals", 0) > 0 and "gentle_goals" in student and student["gentle_goals"] < student["goals"] / 2:
+            signals.append("过半到达回合未达轻碰标准，检查接触次数与冲击")
+    for title, fields in (
+        ("动作", (("joint_mae_rad", "关节 MAE rad"), ("joint_rmse_rad", "RMSE rad"),
+                 ("swing_mae_rad", "摆动 MAE rad"), ("stance_mae_rad", "支撑 MAE rad"),
+                 ("copy_mae_rad", "复制上帧 MAE rad"), ("student_mae_rad", "学生控制 MAE rad"),
+                 ("teacher_mae_rad", "教师控制 MAE rad"))),
+        ("学习", (("valid_samples", "有效样本"), ("loss", "总损失"), ("joint_loss", "关节损失"),
+                 ("odometer_loss", "里程计损失"), ("grad_norm", "梯度范数"))),
+        ("辅助监督", (("terrain_mae_cm", "地形 MAE cm"), ("terrain_raised_mae_cm", "凸起 MAE cm"),
+                     ("risk_bce", "风险 BCE"), ("risk_contact_rate", "实际接触率"),
+                     ("risk_predicted_rate", "预测接触率"), ("risk_brier", "Brier"))),
+        ("吞吐", (("steps_per_s", "步/s"), ("sample_s", "采样 s"), ("update_s", "更新 s"),
+                 ("physics_replays_this_iter", "物理图回放"))),
+    ):
+        line = _values(r, fields)
+        if line:
+            signals.append(title + " · " + line)
+    if len(recent) >= 50:
+        pairs = []
+        for k, label in (("joint_mae_rad", "关节 MAE rad"), ("swing_mae_rad", "摆动 MAE rad"),
+                         ("odometer_loss", "里程计损失"), ("risk_brier", "Brier"),
+                         ("teacher_fraction", "教师实控占比")):
+            a, b = (_median(chunk, k) for chunk in (recent[-50:-25], recent[-25:]))
+            if a is not None and b is not None:
+                pairs.append(f"{label} {fmt(a)}→{fmt(b)}")
+        if pairs:
+            signals.append("同档前25轮→近25轮中位数 · " + "，".join(pairs))
+    closed = recent_decisions(card.get("_decisions", []), recent)
+    history = [
+        f"#{int(x['iteration'])} {fmt(x.get('toys'))}玩具 {fmt(x.get('window_episodes'))}回合"
+        f" 到达{fmt(x.get('window_goal_rate'), True)} 轻碰{fmt(x.get('window_gentle_rate'), True)}"
+        f" {DECISIONS[x['course_decision']]}"
+        for x in closed if x.get("course_decision") in DECISIONS and x["iteration"] <= r["iteration"]
+    ]
+    trail = "最近结算 · " + " ｜ ".join(history[-3:]) if history else ""
+    settings = (f"教师接管概率 {fmt(r.get('teacher_probability'), True)}"
+                f" · 教师实控 {fmt(r.get('teacher_fraction'), True)}")
+    config = _values(r, (("teacher_iteration", "教师轮次"), ("num_envs", "环境"), ("rollout", "步长"),
+                         ("teacher_demo_lanes", "示范环境"), ("swing_weight", "摆动权重"),
+                         ("risk_weight", "风险权重"), ("terrain_weight", "地形权重")))
+    if config:
+        settings += " · " + config
+    window = _window(r)
+    if window:
+        streak = r.get("course_streak")
+        if r.get("course_decision") in ("promote", "complete"):
+            streak = r.get("course_required_streak")
+        window += (f" · 门槛 到达≥{fmt(r.get('course_goal_min'), True)} 轻碰≥{fmt(r.get('course_gentle_min'), True)}"
+                   f" · 连过 {fmt(streak)}/{fmt(r.get('course_required_streak'))} 窗"
+                   f" · 故障 {fmt(r.get('window_faults'))}")
+    return dict(strict=False, gate=gate, remaining=remaining, progress=progress,
+                window_line=window, settings=settings, trail=trail, signals=signals,
+                student=student, teacher=teacher, episodes=_outcomes(student, "同档纯学生"))
+
+
+def lines(r, d):
+    return [f"学生蒸馏 · {_phase(r)} · {_course(r)} · 玩具 {fmt(r.get('toys'))} · 种子 {fmt(r.get('seed'))}",
+            d["settings"], d["window_line"], " · ".join(filter(None, (d["gate"], d["remaining"]))),
+            d["trail"], d["episodes"], *d["signals"]]

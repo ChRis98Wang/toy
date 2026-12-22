@@ -9,6 +9,9 @@ import threading
 import time
 from pathlib import Path
 
+if __package__:
+    from .probe import _DISTILL_GROUPS, _DISTILL_SCORES, _DISTILL_STATES
+
 _TB_NAMES = {
     "train/mean_reward": "reward",
     "train/reward": "reward",
@@ -21,6 +24,7 @@ _TB_NAMES = {
     "perf/iteration_time": "elapsed_s",
 }
 _TB_STATES = {
+    **_DISTILL_STATES,
     "training_phase": ("model_warmup", "fixed_scan", "learned_scan"),
     "actor_graph": ("off", "idle", "warming", "replay", "split_eager", "capture_failed"),
     "risk_feedback": ("on", "shadow"),
@@ -32,6 +36,23 @@ _TB_STATES = {
     "block_gate_result": ("pass", "goal_rate", "mean_events", "gentle_rate", "mean_peak", "no_episodes"),
     "gait": ("trot", "cat-smooth", "cat"),
 }
+
+
+def _distill_scalars(row):
+    """Normalize FMN scalar groups after all tags of this step have arrived."""
+    scores = {}
+    for tag, number in row.items():
+        group, _, field = tag.partition("/")
+        if group in _DISTILL_GROUPS and field in _DISTILL_SCORES:
+            scores.setdefault(group, {})[field] = int(number) if int(number) == number else number
+    row.update(scores)
+    # Do not turn other tasks' generic train/loss etc. into FMN training data.
+    if scores or "train/student_updates" in row or "train/joint_mae_rad" in row:
+        for tag, number in list(row.items()):
+            group, _, field = tag.partition("/")
+            if (group == "train" and field != "iteration" and field not in _DISTILL_GROUPS
+                    and re.fullmatch(r"[a-z][a-z0-9_]{0,95}", field)):
+                row.setdefault(field, int(number) if int(number) == number else number)
 
 
 def _tb_records(path):
@@ -143,6 +164,8 @@ def read_events(path, tail, since=None):
                     names = _TB_STATES[suffix]
                     if 0 <= number < len(names) and number == int(number):
                         row.setdefault(suffix, names[int(number)])
+    for row in rows.values():
+        _distill_scalars(row)
     return [rows[s] for s in sorted(steps)]
 
 
@@ -183,6 +206,11 @@ def _tb_values(row):
             continue
         if key in _TB_STATES and value in _TB_STATES[key]:
             yield "ToyState/" + key, _TB_STATES[key].index(value)
+            continue
+        if key in _DISTILL_GROUPS and isinstance(value, dict):
+            for field, scalar in value.items():
+                if field in _DISTILL_SCORES and type(scalar) in (int, float) and abs(scalar) <= 3.4028234e38:
+                    yield key + "/" + field, float(scalar)
             continue
         for field, scalar in _tb_components(key, value):
             if isinstance(scalar, (int, float)) and abs(scalar) <= 3.4028234e38:

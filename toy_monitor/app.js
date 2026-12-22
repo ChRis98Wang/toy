@@ -18,6 +18,36 @@
     offline: '离线',
     finished: '完成',
   }
+  const studentMetrics = {
+    teacher_probability: '教师接管概率',
+    teacher_fraction: '教师实控占比',
+    demo_fraction: '固定示范比例',
+    teacher_demo_lanes: '固定示范环境数',
+    joint_mae_rad: '关节角 MAE / rad',
+    joint_rmse_rad: '关节角 RMSE / rad',
+    swing_mae_rad: '摆动 MAE / rad',
+    stance_mae_rad: '支撑 MAE / rad',
+    copy_mae_rad: '复制上帧 MAE / rad',
+    student_mae_rad: '学生控制 MAE / rad',
+    teacher_mae_rad: '教师控制 MAE / rad',
+    joint_loss: '关节模仿损失',
+    odometer_loss: '里程计损失',
+    terrain_mae_cm: '地形预测 MAE / cm',
+    terrain_raised_mae_cm: '凸起区域 MAE / cm',
+    terrain_loss: '地形辅助损失',
+    risk_bce: '风险交叉熵',
+    risk_brier: '风险 Brier 分数',
+    risk_predicted_rate: '学生接触预测率',
+    risk_contact_rate: '接触实测率',
+    risk_teacher_fraction: '风险软标签权重',
+    loss: '总损失',
+    grad_norm: '梯度范数',
+    valid_samples: '有效样本数',
+    student_updates: '学生更新次数',
+    physics_replays_this_iter: '本轮物理图回放',
+    sample_s: '采样耗时 / s',
+    update_s: '更新耗时 / s',
+  }
   const metrics = {
     reach_rate: '到达率',
     reward: '仿真奖励',
@@ -34,6 +64,19 @@
     block_mean_peak_force_n: '平均峰值力 / N',
     block_mean_toy_events: '平均碰撞事件',
     block_events_per_net_m: '每米碰撞事件',
+    window_goal_rate: '学生本窗到达率',
+    window_gentle_rate: '学生本窗轻碰达标率',
+    window_episodes: '学生本窗回合数',
+    window_faults: '学生本窗故障数',
+    student_goal_rate: '学生本轮到达率',
+    student_gentle_goal_rate: '学生本轮轻碰达标率',
+    student_clean_goal_rate: '学生本轮无碰到达率',
+    student_episodes: '学生本轮回合数',
+    teacher_iteration: '教师权重轮次',
+    swing_weight: '摆动权重',
+    terrain_weight: '地形监督权重',
+    risk_weight: '风险监督权重',
+    ...studentMetrics,
     field_target_error_cm: '落点误差 / cm',
     field_precise_rate: '精准落足率',
     net_forward_mps: '净前进速度 / m/s',
@@ -45,7 +88,6 @@
     fpm_xy_error_m: '落脚预测误差 / m',
     wheel_force_error_n: '轮端力误差 / N',
     wheel_speed_mae_rad_s: '轮速误差 / rad·s⁻¹',
-    risk_brier: '风险 Brier 分数',
     actor_ms: 'Actor 耗时 / ms',
     collect_ms: '采样耗时 / ms',
     wm_ms: 'WM 耗时 / ms',
@@ -109,10 +151,12 @@
   }
   const metricTitle = (m) => (Object.hasOwn(metrics, m) ? metrics[m] : m)
   const curve = (r, k) => (Object.hasOwn(r.curves, k) ? r.curves[k] : [])
-  const isRate = (k) => /_rate$|_share$|gait_agreement$/.test(k)
+  const isRate = (k) =>
+    /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k)
   function value(k, y) {
     if (!num(y)) return '—'
-    if (['real_toy_rate', 'predicted_toy_rate'].includes(k)) return fmt(y * 100, 3) + '%'
+    if (['real_toy_rate', 'predicted_toy_rate', 'risk_predicted_rate', 'risk_contact_rate'].includes(k))
+      return fmt(y * 100, 3) + '%'
     if (isRate(k)) return pct(y)
     if (Math.abs(y) < 0.001 && y !== 0) return y.toExponential(2)
     return fmt(y, k === 'steps_per_s' || k === 'toys' ? 0 : Math.abs(y) > 10 ? 2 : 3)
@@ -129,7 +173,24 @@
     return ''
   }
   // The card, comparison delta and inspector share one metric and denominator.
+  function studentScore(x) {
+    // Never substitute per-rollout outcomes for an empty student course window.
+    const windowed = x.curriculum === 'progressive' || 'window_episodes' in x || 'course_goal_min' in x
+    const k = windowed ? 'window_goal_rate' : 'student_goal_rate'
+    const gentleKey = windowed ? 'window_gentle_rate' : 'student_gentle_goal_rate'
+    const n = windowed ? x.window_episodes : x.student_episodes
+    return {
+      k,
+      n,
+      gentleKey,
+      windowed,
+      label: metricTitle(k),
+      v: n > 0 ? x[k] : null,
+      gentle: n > 0 ? x[gentleKey] : null,
+    }
+  }
   function score(r) {
+    if (r.distill) return studentScore(r.latest)
     const x = r.latest,
       strict = r.course === '严格',
       contact = !strict && r.course !== '—'
@@ -186,20 +247,24 @@
     const checked = selected.includes(r),
       x = r.latest,
       d = r.diagnosis
-    const { k, v, n, label, delta } = score(r)
+    const { k, v, n, label, delta, gentle } = score(r)
     const flag = caution(r)
-    const change = num(delta)
-      ? `<b class="${delta >= 0 ? 'good' : 'warn'}" title="较同档上次结算，百分点">${delta >= 0 ? '↑' : '↓'} ${fmt(Math.abs(delta), 2)} pp</b>`
-      : ''
+    const change = r.distill
+      ? n > 0
+        ? '轻碰 ' + pct(gentle)
+        : esc(r.phase)
+      : num(delta)
+        ? `<b class="${delta >= 0 ? 'good' : 'warn'}" title="较同档上次结算，百分点">${delta >= 0 ? '↑' : '↓'} ${fmt(Math.abs(delta), 2)} pp</b>`
+        : ''
     return `<article class="job ${checked ? 'current' : ''} ${r.id === chosen ? 'focused' : ''}" style="--accent:${col(r)}" data-id="${r.id}">
       <button class="only" data-solo="${r.id}" title="只看 ${esc(title(r))} · ${esc(r.path)}" aria-label="只看 ${esc(title(r))}" aria-pressed="${checked && selected.length === 1}">
         <span class="gpurow"><b class="gpuTag">${deviceIcon}${gpu(r)}</b><span class="fresh"><i class="light ${r.state}"></i>${r.state === 'live' ? '有更新' : liveLabel(r)} <time>${updated(r)}</time></span></span>
         <span class="idrow"><strong>${esc(r.name)}</strong><small>${esc(r.host)}</small></span>
-        <span class="score"><span><small>${isRate(k) ? '本窗' : ''}${label}</small>
-          <b>${value(k, v)}</b><span class="deltarow">${change}${num(n) ? fmt(n) + ' 回合' : esc(r.phase)}</span></span>
+        <span class="score"><span><small>${!r.distill && isRate(k) ? '本窗' : ''}${label}</small>
+          <b>${value(k, v)}</b><span class="deltarow">${change}<span>${num(n) ? fmt(n) + ' 回合' : r.distill ? '' : esc(r.phase)}</span></span></span>
           ${miniChart(r, k)}</span>
         <span class="windowReadout"><span><b>${fmt(x.iteration)}</b> 轮</span><strong>${num(d.progress) ? '窗口 ' + pct(d.progress) : esc(r.phase)}</strong></span>
-        ${progressBar(d.progress)}
+        ${r.distill && !num(d.progress) ? '' : progressBar(d.progress)}
         <span class="footrow"><b>${num(x.toys) ? fmt(x.toys) + ' 个玩具' : esc(r.input)}</b><span>${unit(r.sps, ' 步/s', 0)}</span><span class="${flag ? 'warn' : ''}">${esc(flag || d.remaining || r.graph)}</span></span>
       </button>
       <button class="oneReport" data-report="${r.id}" aria-label="导出 ${esc(title(r))}" title="查看进度与导出"><svg viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5"/></svg></button>
@@ -225,21 +290,39 @@
   }
   let trendMetric = 'reach_rate',
     onlyPicks = false
+  function trendKey(r, metric) {
+    if (r.distill) {
+      const { k, gentleKey } = studentScore(r.latest)
+      if (metric === 'reach_rate') return k
+      if (metric === 'block_gentle_goal_rate') return gentleKey
+      // There is no window-level clean-goal counter in the FMN log.
+      if (metric === 'block_clean_goal_rate' || metric === 'reward') return null
+    }
+    if (metric !== 'reach_rate') return metric
+    if (r.course === '严格') return 'strict_success_rate'
+    return r.course === '—' ? 'success_rate' : 'block_goal_rate'
+  }
   function trend() {
     const root = $('trend')
     const group = onlyPicks || scope === 'history' || visible.length > 6 ? selected : visible
     const list = []
+    const hasStudents = group.some((r) => r.distill)
+    const studentsOnly = hasStudents && group.every((r) => r.distill)
+    for (const tab of $('trendTabs').children) {
+      const key = tab.dataset.trend
+      tab.hidden =
+        key === 'joint_mae_rad'
+          ? !hasStudents
+          : studentsOnly && (key === 'reward' || key === 'block_clean_goal_rate')
+      if (tab.hidden && key === trendMetric) trendMetric = 'reach_rate'
+    }
+    for (const tab of $('trendTabs').children)
+      tab.setAttribute('aria-pressed', String(tab.dataset.trend === trendMetric))
     const metric = trendMetric
     const relative = group.length > 1
     for (const r of group) {
-      const k =
-        metric === 'reach_rate'
-          ? r.course === '严格'
-            ? 'strict_success_rate'
-            : r.course === '—'
-              ? 'success_rate'
-              : 'block_goal_rate'
-          : metric
+      const k = trendKey(r, metric)
+      if (!k) continue
       const last = r.latest.iteration
       if (!num(last)) continue
       const points = curve(r, k)
@@ -248,12 +331,11 @@
         .map(([s, v]) => [relative ? s - last : s, v])
       if (points.some((p) => num(p[1]))) list.push({ r, points, last, relative, k })
     }
-    const caption =
-      metric === 'reach_rate' && list.some((s) => s.k === 'strict_success_rate')
-        ? ' · 虚线为严格到达'
-        : metric.startsWith('block_')
-          ? ' · 仅碰后继续'
-          : ''
+    let caption = ''
+    if (list.some((s) => s.k === 'strict_success_rate')) caption += ' · 虚线为严格到达'
+    if (isRate(metric) && hasStudents && metric !== 'block_clean_goal_rate')
+      caption += ' · 蒸馏只计学生自主回合'
+    else if (metric.startsWith('block_')) caption += ' · 仅碰后继续'
     $('trendNote').textContent =
       (relative ? '末轮对齐' : '实际轮次') + ' · 近 150 轮' + caption + ' · 点曲线看该轮'
     $('trendScope').hidden = scope === 'history' || visible.length > 6
@@ -261,13 +343,17 @@
     $('trendLegend').innerHTML = list
       .map(
         ({ r, k }) =>
-          `<button data-solo="${r.id}" title="${esc(title(r))} · ${esc(metricTitle(k))}">${key(r)}${esc(r.name)}</button>`,
+          `<button data-solo="${r.id}" title="${esc(title(r))} · ${esc(metricTitle(k))}">${key(r)}${esc(r.name)}${r.distill && isRate(k) ? (k.startsWith('window_') ? ' · 学生窗' : ' · 学生单轮') : ''}</button>`,
       )
       .join('')
     root.replaceChildren()
     root.onpointermove = root.onpointerleave = root.onclick = null
     if (!list.length) {
-      root.innerHTML = '<div class="empty">当前任务没有此指标的有效样本</div>'
+      const note =
+        studentsOnly && isRate(metric)
+          ? '等待学生自主完成回合，可先查看关节误差'
+          : '当前任务没有此指标的有效样本'
+      root.innerHTML = `<div class="empty">${note}</div>`
       return
     }
     const scale = limits(list, metric)
@@ -276,53 +362,80 @@
   }
 
   function results(r) {
-    const { n } = score(r),
+    const { n, v, gentle, windowed } = score(r),
       x = r.latest,
       strict = r.course === '严格'
-    const goal = strict ? x.strict_success_rate : x.block_goal_rate
+    const goal = r.distill ? v : strict ? x.strict_success_rate : x.block_goal_rate
     const clean = x.block_clean_goal_rate
-    if (!num(n) || n <= 0 || !num(goal) || goal < 0 || goal > 1) return '<small>等待有效回合统计</small>'
+    const period = r.distill ? (windowed ? '学生本窗' : '学生本轮') : '本窗'
+    if (!num(n) || n <= 0 || !num(goal) || goal < 0 || goal > 1)
+      return r.distill ? '<small>等待学生自主回合统计</small>' : '<small>等待有效回合统计</small>'
     const slices = []
-    if (!strict && num(clean) && clean >= 0 && clean <= goal)
+    if (r.distill && num(gentle) && gentle >= 0 && gentle <= goal)
+      slices.push(['轻碰达标', gentle, '#06a286'], ['到达未达标', goal - gentle, '#e2ac41'])
+    else if (!strict && num(clean) && clean >= 0 && clean <= goal)
       slices.push(['无碰到达', clean, '#06a286'], ['碰后到达', goal - clean, '#e2ac41'])
     else slices.push([strict ? '严格到达' : '到达', goal, '#06a286'])
     slices.push(['未到达', 1 - goal, '#db6977'])
-    return `<div class="bar"><b>回合结果</b><small>本窗 · ${fmt(n)} 回合</small></div>
+    return `<div class="bar"><b>回合结果</b><small>${period} · ${fmt(n)} 回合</small></div>
       <div class="stack">${slices.map(([, v, c]) => `<i style="background:${c};width:${v * 100}%"></i>`).join('')}</div>
       <div class="breakdown">${slices.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} <b>${pct(v)}</b></span>`).join('')}</div>`
+  }
+  const readings = (x, keys) => keys.filter((k) => num(x[k])).map((k) => [metricTitle(k), value(k, x[k])])
+  function courseReadings(r) {
+    const x = r.latest,
+      d = r.diagnosis
+    const { v, k, gentle, windowed } = score(r)
+    if (r.distill)
+      return windowed
+        ? [
+            ['到达 / 门槛', pct(v) + ' / ' + pct(x.course_goal_min)],
+            ['轻碰 / 门槛', pct(gentle) + ' / ' + pct(x.course_gentle_min)],
+            ['连续达标', fmt(x.course_streak) + ' / ' + fmt(x.course_required_streak)],
+          ]
+        : [
+            ['本轮到达', pct(v)],
+            ['轻碰达标', pct(gentle)],
+            ['教师实控', pct(x.teacher_fraction)],
+          ]
+    return r.course === '—'
+      ? [
+          ['当前轮次', fmt(x.iteration)],
+          ['保存轮次', fmt(r.saved)],
+          ['策略轮次', fmt(x.policy_iteration)],
+        ]
+      : [
+          ['同档上次结算', pct(d.previous)],
+          ['本窗口', value(k, v)],
+          ['单项门槛', pct(d.threshold)],
+        ]
   }
   function spotlight(r) {
     $('spot').style.setProperty('--accent', col(r))
     const d = r.diagnosis,
       x = r.latest,
       g = device(r)
-    const { label, v, k, n } = score(r)
+    const { label, n } = score(r)
     const strict = r.course === '严格'
-    const numerator = strict
-      ? fmt(n) + ' / ' + fmt(x.strict_window) + ' 回合'
-      : fmt(x.block_elapsed_s) + ' / ' + fmt(x.block_min_seconds) + ' 秒'
+    const numerator = r.distill
+      ? fmt(n) + ' / ' + fmt(x.course_window) + ' 学生回合'
+      : strict
+        ? fmt(n) + ' / ' + fmt(x.strict_window) + ' 回合'
+        : fmt(x.block_elapsed_s) + ' / ' + fmt(x.block_min_seconds) + ' 秒'
+    const titleText = r.distill
+      ? '学生蒸馏 · ' + esc(r.phase)
+      : r.course === '—'
+        ? '训练进度'
+        : '课程窗口 · ' + label
     $('spot').innerHTML =
       `<div class="bar"><h2><span>${gpu(r)}</span> · ${esc(r.name)}</h2><small>${esc(r.input)}</small></div>
       <p class="verdict">${esc(d.gate || r.summary)}</p>
       ${results(r)}
-      <div class="courseBox"><div class="bar"><b>${r.course === '—' ? '训练进度' : '课程窗口 · ' + label}</b>
+      <div class="courseBox"><div class="bar"><b>${titleText}</b>
       <small>${esc(r.course)} · ${num(x.toys) ? fmt(x.toys) + ' 个玩具' : esc(r.phase)}</small></div>
-      ${stats(
-        r.course === '—'
-          ? [
-              ['当前轮次', fmt(x.iteration)],
-              ['保存轮次', fmt(r.saved)],
-              ['策略轮次', fmt(x.policy_iteration)],
-            ]
-          : [
-              ['同档上次结算', pct(d.previous)],
-              ['本窗口', value(k, v)],
-              ['单项门槛', pct(d.threshold)],
-            ],
-      )}
+      ${stats(courseReadings(r))}
       ${num(d.progress) ? progressBar(d.progress) + '<div class="bar windowFoot"><small>' + numerator + '</small><small>' + esc(d.remaining) + '</small></div>' : ''}</div>`
-    const preciseRate = (v) => (num(v) ? fmt(v * 100, 3) + '%' : '—')
-    const pairs = [
+    const common = [
       ['当前轮次', fmt(x.iteration)],
       ['已保存', fmt(r.saved)],
       ['单轮耗时', unit(r.seconds, ' s', 2)],
@@ -330,6 +443,15 @@
       ['GPU 利用率', unit(g?.util, '%')],
       ['整卡显存', num(g?.memory_used) ? unit(g.memory_used / 1024, ' GiB', 2) : '—'],
       ['CUDA 图', r.graph],
+    ]
+    const values = r.distill ? readings(x, Object.keys(studentMetrics)) : trainingReadings(x, strict)
+    const pairs = [...common, ...values].filter(([, v]) => v !== '—' && v != null)
+    $('measurements').innerHTML =
+      `<div class="bar"><h2>${r.distill ? '蒸馏指标' : '运行指标'}</h2><small>${esc(title(r))} · ${r.distill ? '最新记录' : '最新日志与课程窗'}</small></div>${stats(pairs)}`
+  }
+  function trainingReadings(x, strict) {
+    const preciseRate = (v) => (num(v) ? fmt(v * 100, 3) + '%' : '—')
+    return [
       ['平均峰值力', unit(x.block_mean_peak_force_n, ' N')],
       ['场均碰撞', unit(x.block_mean_toy_events, ' 次', 2)],
       ['到达率', pct(x.block_goal_rate)],
@@ -355,9 +477,7 @@
       ['轮力误差', unit(x.wheel_force_error_n, ' N', 2)],
       ['策略梯度', fmt(x.policy_grad, 2)],
       ['Critic 损失', fmt(x.critic_loss, 2)],
-    ].filter(([, v]) => v !== '—' && v != null)
-    $('measurements').innerHTML =
-      `<div class="bar"><h2>运行指标</h2><small>${esc(title(r))} · 最新日志与课程窗</small></div>${stats(pairs)}`
+    ]
   }
   function summaries() {
     const rows = visible.filter((r) => scope === 'history' || r.active)
@@ -367,12 +487,16 @@
     $('notes').innerHTML = rows
       .map((r) => {
         const d = r.diagnosis,
-          { label, k, v } = score(r)
+          { label, k, v, gentle } = score(r)
         const check = d.episodes.split(' · 优先')[1]
         const prefix = [
           num(r.latest.toys) ? fmt(r.latest.toys) + ' 个玩具' : '',
           num(r.latest.block_goal_rate) ? '到达 ' + pct(r.latest.block_goal_rate) : '',
           label + ' ' + value(k, v),
+          num(gentle) ? '轻碰 ' + pct(gentle) : '',
+          r.distill && num(r.latest.joint_mae_rad)
+            ? '关节 MAE ' + unit(r.latest.joint_mae_rad, ' rad', 4)
+            : '',
         ]
           .filter(Boolean)
           .join(' · ')
@@ -390,7 +514,9 @@
         'Toy 多卡训练简报' + (data.demo ? '（模拟数据）' : '') + ' · ' + stamp + ' 北京时间',
         '当前筛选 · ' +
           rows.length +
-          ' 项 · 各自训练窗，非统一评估。严格只计起点回合，轻碰达标含无碰撞到达。',
+          ' 项 · 各自训练窗，非统一评估。轻碰达标含无碰撞到达。' +
+          (rows.some((r) => r.distill) ? '蒸馏仅计学生自主回合。' : '') +
+          (rows.some((r) => r.course === '严格') ? '严格只计起点回合。' : ''),
         ...data.hosts.filter((h) => h.online === false).map((h) => h.name + ' 离线'),
         ...rows.map((r) => r.diagnosis.brief),
       ].join('\n\n')
@@ -533,9 +659,9 @@
     $('runs').innerHTML = visible
       .map((r) => {
         const x = r.latest,
-          strict = r.course === '严格',
-          n = strict ? x.strict_episodes : x.block_episodes
-        const rate = strict ? x.strict_success_rate : x.block_goal_rate
+          strict = r.course === '严格'
+        const { n, v, gentle } = score(r)
+        const rate = r.distill ? v : strict ? x.strict_success_rate : x.block_goal_rate
         const g = device(r)
         let load = '—'
         if (g)
@@ -548,7 +674,7 @@
             (num(g.memory_used) ? unit(g.memory_used / 1024, ' GiB') : '—') +
             '</small>'
         if (r.allocation.observed.length > 1 && r.state === 'live') load = '多卡<small>见下方设备</small>'
-        const completion = n === 0 ? '待回合' : pct(rate)
+        const completion = n === 0 ? '待回合' : pct(rate) + (num(gentle) ? ' · 轻碰 ' + pct(gentle) : '')
         return (
           '<tr data-run="' +
           r.id +
@@ -655,13 +781,14 @@
     )
   }
   function spark(r) {
-    const a = curve(r, 'reward').slice(-64),
+    const k = r.distill ? score(r).k : 'reward'
+    const a = curve(r, k).slice(-64),
       v = a.map((p) => p[1]).filter(num)
     if (!v.length) return '—'
     const min = Math.min(...v),
       max = Math.max(...v)
     return (
-      '<svg class="spark" viewBox="0 0 90 33" aria-label="奖励走势">' +
+      `<svg class="spark" viewBox="0 0 90 33" aria-label="${metricTitle(k)}走势"><title>${metricTitle(k)}走势</title>` +
       line(
         a,
         (x) => 3 + (84 * (x - a[0][0])) / (a.at(-1)[0] - a[0][0] || 1),
@@ -673,6 +800,19 @@
     )
   }
   const priorityMetrics = [
+    'window_goal_rate',
+    'window_gentle_rate',
+    'student_goal_rate',
+    'student_gentle_goal_rate',
+    'joint_mae_rad',
+    'teacher_fraction',
+    'swing_mae_rad',
+    'stance_mae_rad',
+    'copy_mae_rad',
+    'joint_loss',
+    'odometer_loss',
+    'terrain_mae_cm',
+    'risk_brier',
     'strict_success_rate',
     'block_goal_rate',
     'block_clean_goal_rate',
@@ -794,7 +934,10 @@
       xticks,
       (x) => `<text x="${X(x)}" y="${h - 6}" text-anchor="middle">${x}</text>`,
     )
-    if (k === 'reach_rate' && items.every((s) => s.k !== 'success_rate' && s.r.diagnosis.threshold != null)) {
+    if (
+      k === 'reach_rate' &&
+      items.every((s) => !s.r.distill && s.k !== 'success_rate' && s.r.diagnosis.threshold != null)
+    ) {
       vertical.push(
         `<path d="M${l} ${Y(0.65)}H${right}" stroke="#a6b2bf" stroke-dasharray="2 5"/><text x="${l - 7}" y="${Y(0.65) + 3.5}" text-anchor="end">65%</text>`,
       )
@@ -933,10 +1076,16 @@
   }
   function draw() {
     if (visible.length) trend()
-    const keys = priorityMetrics.filter((k) => selected.some((r) => curve(r, k).some((p) => num(p[1]))))
+    // Keep volatile single-rollout rates opt-in when the student already has a course window.
+    const keys = priorityMetrics.filter((k) =>
+      selected.some((r) => {
+        if (k.startsWith('student_') && studentScore(r.latest).windowed) return false
+        return curve(r, k).some((p) => num(p[1]))
+      }),
+    )
     if (!keys.length && selected.some((r) => curve(r, data.metric).some((p) => num(p[1]))))
       keys.push(data.metric)
-    if (custom) {
+    if (custom && selected.some((r) => curve(r, custom).some((p) => num(p[1])))) {
       if (keys.includes(custom)) keys.splice(keys.indexOf(custom), 1)
       keys.unshift(custom)
     }
@@ -967,20 +1116,54 @@
       '</dl>'
     )
   }
-  function insight() {
-    const r = selected.find((r) => r.id === chosen)
-    const open = $('detail').querySelector('details[open]') && $('detail').dataset.id === chosen
-    $('detail').dataset.id = chosen
-    if (!r) {
-      $('detail').innerHTML = '<p>暂无可选任务。</p>'
-      return
+  function studentInsight(r) {
+    const s = r.diagnosis.student || {}
+    const t = r.diagnosis.teacher
+    const pairs = [
+      ['同档轮数', fmt(s.iterations)],
+      ['学生自主回合', fmt(s.episodes)],
+      ['到达率', pct(s.goal_rate)],
+      ['无碰到达率', pct(s.clean_goal_rate)],
+      ['轻碰达标率', pct(s.gentle_goal_rate)],
+      ['每回合事件', fmt(s.events_per_episode, 2)],
+      ['平均峰值力', unit(s.mean_peak_n, ' N')],
+      ['摔倒', fmt(s.falls)],
+      ['超时', fmt(s.timeouts)],
+      ['出界', fmt(s.outside)],
+      ['故障', fmt(s.faults)],
+    ]
+    if (t?.episodes > 0)
+      pairs.push(
+        ['教师控制回合', fmt(t.episodes)],
+        ['教师到达率', pct(t.goal_rate)],
+        ['教师轻碰达标', pct(t.gentle_goal_rate)],
+      )
+    return {
+      pairs: pairs.filter(([, v]) => v !== '—'),
+      history: r.diagnosis.trail ? '<p>' + esc(r.diagnosis.trail) + '</p>' : '',
+      times: [
+        ['学生配置', r.latest.profile],
+        ['视觉随机域', r.latest.vision_dr],
+        ['物理随机域', r.latest.dr_profile],
+        ...readings(r.latest, [
+          'teacher_iteration',
+          'swing_weight',
+          'terrain_weight',
+          'risk_weight',
+          'sample_s',
+          'update_s',
+          'physics_replays_this_iter',
+          'student_updates',
+        ]),
+      ].filter(([, v]) => v != null),
     }
+  }
+  function trainingInsight(r) {
     const x = r.latest,
       w = r.window,
       t = r.timings,
       strict = r.course === '严格'
-    const a = x.block_episodes || x.strict_episodes,
-      stale = r.state !== 'live' && r.state !== 'finished'
+    const a = x.block_episodes || x.strict_episodes
     let pairs = [
       ['当前轮次 / 保存轮次', fmt(x.iteration) + ' / ' + fmt(r.saved)],
       ['策略更新 / 图回放', fmt(x.policy_iteration) + ' / ' + fmt(x.graph_replays)],
@@ -1025,6 +1208,18 @@
           (strict ? '严格到达 ' + pct(w.strict_success_rate) : '到达 ' + pct(w.block_goal_rate)) +
           '。</p>'
         : ''
+    return { pairs, times, history }
+  }
+  function insight() {
+    const r = selected.find((r) => r.id === chosen)
+    const open = $('detail').querySelector('details[open]') && $('detail').dataset.id === chosen
+    $('detail').dataset.id = chosen
+    if (!r) {
+      $('detail').innerHTML = '<p>暂无可选任务。</p>'
+      return
+    }
+    const stale = r.state !== 'live' && r.state !== 'finished'
+    const { pairs, times, history } = r.distill ? studentInsight(r) : trainingInsight(r)
     $('detail').innerHTML =
       '<p>' +
       key(r) +
@@ -1043,7 +1238,9 @@
       stats(pairs) +
       '<details ' +
       (open ? 'open' : '') +
-      '><summary>分段耗时、步态与数据来源</summary>' +
+      '><summary>' +
+      (r.distill ? '课程记录、蒸馏耗时与数据来源' : '分段耗时、步态与数据来源') +
+      '</summary>' +
       history +
       stats(times) +
       '<p>' +
@@ -1343,11 +1540,18 @@
       'Toy 训练进度和效果' + (data.demo ? '（模拟数据，未连接训练机）' : ''),
       '生成时间 ' + reportStamp + ' 北京时间 · ' + records.length + ' 个任务',
     ]
-    if (records.length > 1)
+    const hasStudents = records.some(({ r }) => r.distill)
+    const hasTraining = records.some(({ r }) => !r.distill)
+    if (records.length > 1 && hasTraining)
       parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
-    parts.push(
-      '请根据以下记录分析训练瓶颈和奖励分项，区分步态、课程和模型误差，给出下一轮奖励调整及验证建议。',
-    )
+    if (hasStudents)
+      parts.push(
+        '蒸馏升档只统计学生自主完成的回合。请结合教师接管比例、关节模仿误差和课程门槛，分析学生瓶颈并建议下一轮验证。',
+      )
+    if (hasTraining)
+      parts.push(
+        '请根据强化学习记录分析训练瓶颈和奖励分项，区分步态、课程和模型误差，给出下一轮奖励调整及验证建议。',
+      )
     $('scoreboard').innerHTML = records
       .map(({ r, feedback, latest: x }) => {
         const rateKey = num(x.strict_success_rate)
@@ -1355,14 +1559,19 @@
           : num(x.block_goal_rate)
             ? 'block_goal_rate'
             : 'success_rate'
+        const main = ['iteration', 'toys']
+        if (r.distill) {
+          const { k, gentleKey, n } = studentScore(x)
+          if (n > 0) main.push(k, gentleKey)
+          main.push('joint_mae_rad')
+        } else main.push(rateKey, 'reward', 'wm_loss')
         const extra =
-          reportMetric &&
-          num(x[reportMetric]) &&
-          !['toys', rateKey, 'reward', 'wm_loss'].includes(reportMetric)
+          num(x[reportMetric]) && !main.includes(reportMetric)
             ? reportMetric
-            : 'net_forward_mps'
-        const metricsHere = [...new Set(['iteration', 'toys', rateKey, 'reward', 'wm_loss', extra])]
-        const raw = [...metricsHere.filter((k) => num(x[k]))]
+            : r.distill
+              ? 'teacher_fraction'
+              : 'net_forward_mps'
+        const raw = [...main, extra].filter((k) => num(x[k]))
         const friendly = (k) => (k === 'iteration' ? '轮次' : heading(k))
         const perRun = [feedback]
         if (reportMetric && num(x[reportMetric]))
@@ -1504,8 +1713,6 @@
     const key = e.target.dataset.trend
     if (!key) return
     trendMetric = key
-    for (const el of $('trendTabs').children)
-      el.setAttribute('aria-pressed', String(el.dataset.trend === key))
     trend()
   }
   $('trendScope').onclick = () => {

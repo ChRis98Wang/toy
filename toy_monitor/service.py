@@ -13,6 +13,7 @@ from bisect import bisect_left
 from importlib import resources
 from pathlib import Path
 
+from . import distill
 from .feedback import diagnosis, feedback_text, valid_sample
 from .insights import summarize
 from .probe import _WINDOW_FIELDS, recent_decisions
@@ -168,7 +169,9 @@ def combine(previous, rows, tail):
     for r in rows:
         if isinstance(r, dict) and finite(r.get("iteration")):
             row = dict(r)
-            if (
+            if distill.matches(row):
+                distill.normalize(row)
+            elif (
                 not finite(row.get("steps_per_s"))
                 and finite(row.get("steps"))
                 and finite(row.get("elapsed_s"))
@@ -229,7 +232,7 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
         "latest": {
             k: v
             for k, v in last.items()
-            if k in _WINDOW_FIELDS
+            if k in _WINDOW_FIELDS or (info.get("distill") and k in distill.FIELDS)
             or k
             in (
                 "policy_iteration",
@@ -559,8 +562,10 @@ _DASHBOARD_METRICS = (
     "policy_loss",
     "critic_loss",
     "entropy",
+    *distill.CURVES,
 )
 _RATE_COUNTS = {
+    **distill.RATES,
     "strict_success_rate": "strict_episodes",
     "block_goal_rate": "block_episodes",
     "block_clean_goal_rate": "block_episodes",

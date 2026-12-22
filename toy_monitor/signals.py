@@ -25,6 +25,7 @@ _SEGMENT = (
     "toy_risk",
     "risk_feedback",
     "event_weight",
+    "deadline_weight",
     "start_line_probability",
     "source",
     "runner",
@@ -179,6 +180,8 @@ def signals(rows, *, detailed=False) -> list[str]:
         mid("net_forward_mps", "净速", unit="m/s")
         or mid("forward_mps", "前速", unit="m/s"),
         mid("route_along_mps", "沿航向", unit="m/s"),
+        mid("route_deadline_lag_m", "进度落后", unit="cm", scale=100),
+        mid("route_deadline_late_share", "落后比例", fmt=".1%"),
         mid("route_cross_track_m", "横向偏差", unit="cm", scale=100),
         _waypoints(same),
         mid("stall_rate", "停滞", fmt=".1%"),
@@ -226,6 +229,9 @@ def signals(rows, *, detailed=False) -> list[str]:
     line(
         mid("reward", "总奖励"),
         mid("progress_reward", "前进奖励"),
+        mid("deadline_weight", "时限权重"),
+        mid("route_deadline_reward", "时限奖励"),
+        mid("imagined_deadline_reward", "想象时限奖励"),
         mid("stall_reward", "停滞奖励"),
         mid("toy_collision_cost", "碰撞代价"),
         mid("imagined_toy_cost", "想象碰撞代价"),

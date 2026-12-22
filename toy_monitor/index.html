@@ -119,7 +119,7 @@
                     <th>课程 / 到达率</th>
                     <th>吞吐 / 轮耗时</th>
                     <th>整卡负载 / 显存</th>
-                    <th>奖励走势</th>
+                    <th>指标走势</th>
                   </tr>
                 </thead>
                 <tbody id="runs"></tbody>
@@ -139,6 +139,7 @@
                   <button data-trend="block_gentle_goal_rate">轻碰</button>
                   <button data-trend="block_clean_goal_rate">无碰</button>
                   <button data-trend="reward">奖励</button>
+                  <button data-trend="joint_mae_rad" hidden>关节误差</button>
                   <button data-trend="toys">玩具</button>
                   <button data-trend="steps_per_s">吞吐</button>
                 </div>
@@ -255,7 +256,7 @@
         </div>
         <p id="feedbackHint"></p>
         <div id="scoreboard"></div>
-        <div class="bar transcript"><strong>反馈文本</strong><small>复制后可用于分析奖励</small></div>
+        <div class="bar transcript"><strong>反馈文本</strong><small>复制后可用于分析训练</small></div>
         <textarea id="feedbackText" readonly spellcheck="false" aria-label="训练反馈文本"></textarea>
       </div>
       <div class="bar dialogActions">

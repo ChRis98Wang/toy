@@ -3,6 +3,8 @@
 import math
 from statistics import median
 
+from . import distill
+
 _PHASES = {"model_warmup": "模型预热", "fixed_scan": "固定中心", "learned_scan": "预测中心"}
 _TIMERS = ("collect_ms", "metrics_ms", "wm_ms", "fpm_risk_ms", "features_ms", "actor_ms", "critic_ms")
 _MEMORY = ("torch_allocated_mib", "torch_reserved_mib", "torch_peak_allocated_mib", "torch_peak_reserved_mib")
@@ -171,6 +173,8 @@ def _describe(r, phase, course, recent):
 def summarize(rows: list[dict]) -> dict:
     """Summarize ordered records without interpolating across a phase or layout."""
     r = rows[-1] if rows else {}
+    if distill.matches(r):
+        return distill.summarize(rows)
     alerts = []
     phase, course = _phase(r), _course(r)
     recent = []

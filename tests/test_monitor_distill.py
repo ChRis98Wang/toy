@@ -1,0 +1,179 @@
+"""Exercise FMN distillation from the on-disk logs to the exported diagnostics."""
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+
+from toy_monitor.__main__ import main, options
+from toy_monitor.service import Source, feedback_at, view
+
+
+def scores(n, goals, gentle, clean=0, events=0, peak=0):
+    return dict(
+        episodes=n, goals=goals, gentle_goals=gentle, clean_goals=clean,
+        falls=0, timeouts=n-goals, outside=0, faults=0,
+        goal_rate=goals/n if n else None, gentle_goal_rate=gentle/n if n else None,
+        clean_goal_rate=clean/n if n else None, events_per_episode=events if n else None,
+        mean_peak_n=peak if n else None,
+    )
+
+
+def old_row(step, **overrides):
+    # The first FMN logs lack task labels, progress.json and window size.
+    row = dict(
+        iteration=step, seed=31517, toys=4, next_toys=4, level=0, next_level=0,
+        teacher_probability=0., teacher_fraction=0., student_updates=8,
+        student_only=scores(0, 0, 0), course_goal_min=.8, course_gentle_min=.65,
+        course_streak=0, course_decision="collect", window_episodes=0, window_faults=0,
+        window_goal_rate=None, window_gentle_rate=None, physics_replays_this_iter=160,
+        sample_s=1., update_s=.5, steps=step * 8192, steps_per_second=5461,
+        valid_samples=8192, joint_mae_rad=.05, joint_loss=.07, odometer_loss=.002,
+    )
+    return dict(row, **overrides)
+
+
+class DistillMonitorTest(unittest.TestCase):
+    def setUp(self):
+        data = tempfile.TemporaryDirectory()
+        self.addCleanup(data.cleanup)
+        self.root = Path(data.name)
+        self.source = dict(root=str(self.root), name="4004", gpu=False)
+        self.args, _ = options(["--tail", "3"])
+        self.src = Source(self.source, self.args)
+
+    def log(self, *rows, progress=None):
+        with (self.root / "metrics.jsonl").open("a") as file:
+            for row in rows:
+                print(json.dumps(row), file=file)
+        if progress:
+            (self.root / "progress.json").write_text(json.dumps(progress))
+
+    def card(self, scope="active"):
+        self.src.poll()
+        state = view([self.src], self.args, scope=scope)
+        self.assertTrue(state["hosts"][0]["online"], state["hosts"][0]["warnings"])
+        json.dumps(state, allow_nan=False)
+        (card,) = state["runs"]
+        return card
+
+    def test_legacy_15048_with_no_autonomous_episodes_or_known_checkpoint(self):
+        self.log(old_row(15048, teacher_fraction=1., teacher_probability=1.))
+        card = self.card()
+        self.assertTrue(card["distill"])
+        self.assertEqual(card["phase"], "教师示范")
+        self.assertEqual(card["course"], "学生课程")
+        self.assertEqual(card["sps"], 5461)  # steps is cumulative, not per iteration
+        self.assertEqual(card["seconds"], 1.5)
+        self.assertIn("物理图", card["graph"])
+        self.assertNotIn("actor_graph", card["latest"])
+        self.assertEqual(card["latest"]["course_window"], 2048)
+        self.assertIsNone(card["latest"]["student_goal_rate"])
+        self.assertIsNone(card["saved"])
+        self.assertEqual(card["diagnosis"]["student"]["episodes"], 0)
+        for term in ("#15048", "保存轮次未记录", "学生窗 0/2048", "关节 MAE", "0.05"):
+            self.assertIn(term, card["feedback"])
+        for term in ("到达率 0.00%", "WM损失", "本轮分项", "缺少有效训练指标"):
+            self.assertNotIn(term, card["feedback"])
+
+    def test_weight_by_completed_episodes_not_rollouts_or_course_counters(self):
+        common = dict(
+            task="toys-distill", curriculum="progressive", teacher_fraction=.25,
+            teacher_iteration=26638, teacher_demo_lanes=8, num_envs=256, rollout=32,
+            course_window=512, course_required_streak=3, swing_mae_rad=.09, copy_mae_rad=.11,
+            risk_brier=.012, terrain_mae_cm=1.75, teacher_only=scores(12, 12, 12, 12),
+        )
+        self.log(
+            old_row(41, **common, window_episodes=400, window_goal_rate=.8, window_gentle_rate=.6,
+                    student_only=scores(1, 1, 1, 1, 1, 20)),
+            old_row(42, **common, seed=31518, window_episodes=409, window_goal_rate=.79,
+                    window_gentle_rate=.59, student_only=scores(9, 2, 1, 0, 3, 100)),
+            progress=dict(status="running", through=40),
+        )
+        card = self.card()
+        self.assertEqual(card["saved"], 40)
+        self.assertEqual(card["phase"], "混合采样")
+        data = card["diagnosis"]
+        self.assertEqual(data["teacher"]["episodes"], 24)
+        self.assertEqual(data["teacher"]["goal_rate"], 1)
+        student = data["student"]
+        for key, value in dict(episodes=10, goal_rate=.3, clean_goal_rate=.1, gentle_goal_rate=.2,
+                               events_per_episode=2.8, mean_peak_n=92, timeouts=7).items():
+            self.assertAlmostEqual(student[key], value, msg=key)
+        self.assertEqual(card["latest"]["student_goals"], 2)
+        self.assertEqual(card["latest"]["teacher_goals"], 12)
+        self.assertAlmostEqual(data["progress"], 409 / 512)
+        self.assertEqual(card["curves"]["window_goal_rate"], [[41, .8], [42, .79]])
+        for term in ("保存 #40", "409/512", "到达率 30.00%", "超时", "摆动 MAE", "Brier", "地形 MAE"):
+            self.assertIn(term, card["feedback"])
+        # Same row set from the incremental cursor must not count twice.
+        self.assertEqual(self.card()["diagnosis"]["student"], student)
+
+    def test_scoped_history_selected_step_excludes_future_and_keeps_earlier_decisions(self):
+        self.log(
+            old_row(1, course_decision="pass", course_streak=1, window_episodes=2050,
+                    window_goal_rate=.82, window_gentle_rate=.67),
+            old_row(2, student_only=scores(3, 2, 2), window_episodes=3,
+                    window_goal_rate=2/3, window_gentle_rate=2/3),
+            old_row(3, course_decision="promote", next_toys=6, next_level=1,
+                    window_episodes=2048, window_goal_rate=.9, window_gentle_rate=.75),
+            old_row(4, toys=6, level=1, student_only=scores(8, 5, 3), window_episodes=8,
+                    window_goal_rate=.625, window_gentle_rate=.375),
+            progress=dict(status="finished", through=4),
+        )
+        card = self.card(scope="history")
+        self.assertEqual(card["diagnosis"]["student"]["episodes"], 8)
+        self.assertIn("#3", card["diagnosis"]["trail"])
+        self.assertIsNone(feedback_at([self.src], card["id"], 1))  # outside the chart tail
+        record = feedback_at([self.src], card["id"], 2)
+        self.assertEqual(record["latest"]["student_episodes"], 3)
+        self.assertIn("#1", record["feedback"])
+        self.assertIn("指定轮次", record["feedback"])
+        for term in ("#3", "升级", "玩具 6", "保存 #4"):
+            self.assertNotIn(term, record["feedback"])
+
+    def test_fixed_difficulty_without_window_and_cli_brief(self):
+        self.log(dict(iteration=14605, task="toys-distill", curriculum="fixed", toys=4,
+                      teacher_fraction=0., joint_mae_rad=.031, student_only=scores(10, 7, 6)))
+        card = self.card()
+        self.assertEqual(card["course"], "固定难度")
+        self.assertEqual(card["phase"], "学生自主")
+        self.assertIsNone(card["diagnosis"]["progress"])
+        config = self.root / "sources.json"
+        config.write_text(json.dumps({"sources": [self.source]}))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--config", str(config), "--brief"]), 0)
+        brief = output.getvalue()
+        for term in ("#14605", "固定难度", "学生蒸馏", "70.00%", "60.00%", "关节 MAE"):
+            self.assertIn(term, brief)
+        self.assertNotIn("WM损失", brief)
+
+    @unittest.skipUnless(find_spec("tensorboard"), "optional TensorBoard dependency")
+    def test_native_tensorboard_separates_rollouts_and_masks_empty_rates(self):
+        from tensorboard.compat.proto.event_pb2 import Event
+        from tensorboard.compat.proto.summary_pb2 import Summary
+        from tensorboard.summary.writer.event_file_writer import EventFileWriter
+
+        writer = EventFileWriter(str(self.root))
+        self.addCleanup(writer.close)
+        for i, student in enumerate((scores(4, 3, 2), scores(0, 0, 0)), 1):
+            row = old_row(i, student_only=student, window_episodes=student["episodes"],
+                          window_goal_rate=student["goal_rate"] or 0)
+            for name, group in (("train", row), ("student_only", student)):
+                for field, value in group.items():
+                    if isinstance(value, (int, float)):
+                        summary = Summary(value=[Summary.Value(tag=f"{name}/{field}", simple_value=value)])
+                        writer.add_event(Event(step=i, summary=summary))
+        writer.flush()
+        card = self.card()
+        self.assertEqual(card["input"], "TensorBoard")
+        self.assertTrue(card["distill"])
+        self.assertEqual(card["diagnosis"]["student"]["episodes"], 4)
+        self.assertIsNone(card["latest"]["window_goal_rate"])
+        for name in ("student_goal_rate", "window_goal_rate"):
+            self.assertEqual(card["curves"][name], [[1, .75], [2, None]])
+        # FMN's original scalar writer omitted string fields.
+        self.assertNotIn("course_decision", card["latest"])

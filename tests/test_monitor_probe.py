@@ -123,6 +123,60 @@ class ProbeTests(unittest.TestCase):
             ],
         )
 
+    def test_distill_remote_scores_are_bounded_and_windows_survive_tail(self):
+        from toy_monitor.service import ssh_program
+
+        rows = [
+            dict(iteration=i, toys=4, level=0, next_toys=8 if decision == "promote" else 4,
+                 task="toys-distill", curriculum="progressive", profile="paper",
+                 course_window=2048, course_required_streak=2, teacher_iteration=26638,
+                 teacher_only=dict(episodes=12, goals=10, clean_goals=9, faults=0),
+                 course_decision=decision, window_episodes=2048, window_goal_rate=.85,
+                 window_gentle_rate=.68, teacher_probability=0, joint_mae_rad=.02,
+                 student_only=dict(episodes=5, goals=4, gentle_goals=3, goal_rate=.8,
+                                   faults=0, mean_peak_n=None, outside=float("nan"), token="private",
+                                   hidden=123, falls=[1, 2], timeouts={"secret": True}))
+            for i, decision in enumerate(("hold", "pass", "promote", "complete", "collect"), 1)
+        ]
+        self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        (self.run_dir / "latest.pt").write_text("not a checkpoint")
+        script = ssh_program(dict(self.config, tail=1))
+        raw = subprocess.check_output([sys.executable, "-"], input=script, text=True)
+        (run,) = json.loads(raw)["runs"]
+        self.assertIsNone(run["progress"]["through"])
+        self.assertIn("非有限数值", run["warning"])
+        self.assertNotIn("private", raw)
+        (row,) = run["rows"]
+        self.assertEqual(row["task"], "toys-distill")
+        self.assertEqual(row["curriculum"], "progressive")
+        self.assertEqual(row["profile"], "paper")
+        self.assertEqual(row["teacher_only"]["goals"], 10)
+        self.assertEqual(row["course_decision"], "collect")
+        self.assertEqual(row["student_only"], dict(episodes=5, goals=4, gentle_goals=3,
+                                                    faults=0, goal_rate=.8, mean_peak_n=None))
+        self.assertNotIn("goals", row)
+        self.assertEqual([r["course_decision"] for r in run["decisions"]],
+                         ["hold", "pass", "promote", "complete"])
+        self.assertEqual(run["decisions"][2]["next_toys"], 8)
+        self.assertEqual(run["decisions"][2]["window_gentle_rate"], .68)
+        self.assertEqual(run["decisions"][2]["course_required_streak"], 2)
+        self.assertNotIn("student_only", run["decisions"][2])
+        self.assertNotIn("teacher_only", run["decisions"][2])
+
+    def test_distill_resume_matches_only_training_module(self):
+        saved = self.run_dir / "latest.pt"
+        saved.touch()
+        modules = b"python\0-m\0forget_me_not.t1.distill\0"
+        resume = b"--resume=" + os.fsencode(saved)
+        with patch.object(Path, "read_bytes", return_value=modules + resume):
+            self.assertEqual(probe._out_dir(os.getpid()), str(self.run_dir))
+        for argv in (b"python\0-m\0other\0" + resume,
+                     modules + resume + b"\0--out=" + os.fsencode(self.root),
+                     modules + b"--select-teacher\0--out=" + os.fsencode(self.run_dir),
+                     modules + b"--eval-teacher\0--out=" + os.fsencode(self.run_dir)):
+            with patch.object(Path, "read_bytes", return_value=argv):
+                self.assertIsNone(probe._out_dir(os.getpid()))
+
     def test_device_matching_uses_process_cwd_and_physical_gpu(self):
         self.log.touch()
         code = "import time; print('ready',flush=True); time.sleep(30)"

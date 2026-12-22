@@ -106,6 +106,61 @@ class TensorBoardTest(unittest.TestCase):
         file.write_bytes(data)
         self.assertEqual([r["iteration"] for r in read_events(run, 1000)], list(range(1000)))
 
+    def test_distill_native_tags_do_not_mix_student_and_teacher_records(self):
+        from tensorboard.compat.proto.event_pb2 import Event
+        from tensorboard.compat.proto.summary_pb2 import Summary
+        from tensorboard.summary.writer.event_file_writer import EventFileWriter
+
+        writer = EventFileWriter(str(self.root))
+        self.addCleanup(writer.close)
+
+        def log(step, tag, value):
+            summary = Summary(value=[Summary.Value(tag=tag, simple_value=value)])
+            writer.add_event(Event(step=step, summary=summary))
+
+        log(1, "train/loss", 42)
+        log(2, "train/iteration", 100)
+        log(2, "train/toys", 4)
+        log(2, "train/window_episodes", 200)
+        log(2, "train/teacher_fraction", .25)
+        log(2, "teacher_only/episodes", 5)
+        log(2, "teacher_only/goals", 3)
+        log(2, "train/joint_mae_rad", .125)
+        log(2, "train/steps_per_second", 3000)
+        log(2, "student_only/episodes", 0)
+        writer.flush()
+        other, row = read_events(self.root, 2)
+        self.assertNotIn("loss", other)
+        self.assertEqual(row["iteration"], 2)
+        self.assertEqual(row["teacher_fraction"], .25)
+        self.assertEqual(row["window_episodes"], 200)
+        self.assertEqual(row["steps_per_second"], 3000)
+        self.assertEqual(row["joint_mae_rad"], row["train/joint_mae_rad"])
+        self.assertEqual(row["student_only"], dict(episodes=0))
+        self.assertEqual(row["teacher_only"], dict(episodes=5, goals=3))
+        self.assertNotIn("course_decision", row)
+        self.assertNotIn("block_episodes", row)
+        log(2, "student_only/episodes", 4)
+        log(2, "student_only/goals", 3)
+        log(2, "student_only/goal_rate", .75)
+        writer.flush()
+        (row,) = read_events(self.root, 2, since=2)
+        self.assertEqual(row["student_only"], dict(episodes=4, goals=3, goal_rate=.75))
+        self.assertNotIn("goals", row)
+
+    def test_distill_mirror_roundtrip(self):
+        writer = Mirror(self.root)
+        writer.append("student", [dict(iteration=1, course_decision="pass",
+                                        task="toys-distill", curriculum="progressive", profile="paper",
+                                        teacher_only=dict(episodes=4, clean_goals=3),
+                                        student_only=dict(episodes=12, clean_goals=6, mean_peak_n=None))])
+        writer.close()
+        (row,) = read_events(self.root / "student", 1)
+        self.assertEqual(row["student_only"], dict(episodes=12, clean_goals=6))
+        self.assertEqual(row["teacher_only"], dict(episodes=4, clean_goals=3))
+        self.assertEqual(row["profile"], "paper")
+        self.assertEqual(row["course_decision"], "pass")
+
     def test_repeated_samples_and_unsafe_keys(self):
         writer = Mirror(self.root)
         self.addCleanup(writer.close)

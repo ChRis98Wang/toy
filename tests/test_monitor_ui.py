@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 
 from toy_monitor.__main__ import handler, options
 from toy_monitor.demo import examples
-from toy_monitor.service import feedback_at, view
+from toy_monitor.service import Source, feedback_at, view
 
 
 @unittest.skipUnless(
@@ -186,6 +186,136 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("Trot · Risk", p.input_value("#feedbackText"))
         p.keyboard.press("Escape")
         self.assertTrue(p.locator("#zoom").is_visible())
+
+    def test_student_only_rates_and_mixed_export(self):
+        from playwright.sync_api import expect
+
+        args, _ = options(["--demo"])
+        src = Source({"name": "4004", "root": "/runs"}, args)
+        course = {
+            "toys": 4,
+            "course_goal_min": 0.8,
+            "course_gentle_min": 0.65,
+            "course_decision": "collect",
+            "course_window": 2048,
+            "course_required_streak": 2,
+            "course_streak": 0,
+            "window_faults": 0,
+            "joint_loss": 0.02,
+            "student_updates": 1,
+        }
+        warm = dict(
+            **course,
+            iteration=1,
+            teacher_fraction=1,
+            teacher_probability=1,
+            joint_mae_rad=0.16,
+            window_episodes=0,
+            window_goal_rate=None,
+            window_gentle_rate=None,
+            student_only={"episodes": 0, "goals": 0, "gentle_goals": 0},
+        )
+        learn = dict(
+            **course,
+            iteration=2,
+            teacher_fraction=0.21,
+            teacher_probability=0.2,
+            joint_mae_rad=0.04,
+            window_episodes=20,
+            window_goal_rate=0.9,
+            window_gentle_rate=0.6,
+            student_only={
+                "episodes": 20,
+                "goals": 18,
+                "gentle_goals": 12,
+                "clean_goals": 8,
+                "goal_rate": 0.9,
+                "gentle_goal_rate": 0.6,
+                "clean_goal_rate": 0.4,
+                "falls": 0,
+                "outside": 1,
+                "faults": 0,
+                "timeouts": 1,
+            },
+        )
+        fixed = {
+            "curriculum": "fixed",
+            "iteration": 2,
+            "toys": 4,
+            "teacher_fraction": 0,
+            "student_only": learn["student_only"],
+            "joint_mae_rad": 0.052,
+        }
+        src.ingest(
+            {
+                "time": 100,
+                "gpus": [],
+                "runs": [
+                    {
+                        "path": "/runs/Student",
+                        "mtime": 99,
+                        "events": False,
+                        "rows": [warm, learn],
+                    },
+                    {
+                        "path": "/runs/Warm",
+                        "mtime": 99,
+                        "events": False,
+                        "rows": [warm],
+                    },
+                    {
+                        "path": "/runs/Fixed",
+                        "mtime": 99,
+                        "events": False,
+                        "rows": [fixed],
+                    },
+                ],
+            }
+        )
+        state = view([src, examples(args)[1]], args, scope="active")
+        job = next(r for r in state["runs"] if r["name"] == "Student")
+        previous = feedback_at([src], job["id"], 1)
+        p = self.page
+        p.route("**/api/state?*", lambda route: route.fulfill(json=state))
+        p.route("**/api/feedback?*", lambda route: route.fulfill(json=previous))
+        p.reload()
+        card = p.locator(".job").filter(has_text="Student")
+        expect(card).to_contain_text("90%")
+        expect(card).to_contain_text("轻碰 60%")
+        expect(
+            p.locator(".job").filter(has_text="Warm").locator(".score b")
+        ).to_have_text("—")
+        card.locator(".only").click()
+        self.assertIn("90% / 80%", p.inner_text("#spot"))
+        self.assertIn("60% / 65%", p.inner_text("#spot"))
+        self.assertIn("教师实控占比", p.inner_text("#measurements"))
+        self.assertNotIn("WM", p.inner_text("#detail"))
+        self.assertNotIn("65%", p.inner_text("#trend"))
+        self.assertFalse(p.is_visible('[data-trend="reward"]'))
+        self.assertTrue(p.is_visible('#charts [data-key="joint_mae_rad"]'))
+        p.click('[data-trend="block_gentle_goal_rate"]')
+        p.locator("#trend .trace circle").last.click()
+        self.assertIn(job["feedback"], p.input_value("#feedbackText"))
+        self.assertNotIn("奖励", p.input_value("#feedbackText"))
+        self.assertIn("学生本窗轻碰达标率", p.inner_text("#scoreboard"))
+        p.click("#prevStep")
+        expect(p.locator("#feedbackText")).to_have_value(
+            re.compile(re.escape(previous["feedback"]))
+        )
+        self.assertNotIn("学生本窗到达率", p.inner_text("#scoreboard"))
+        p.keyboard.press("Escape")
+        p.locator(".job").filter(has_text="Strict").locator("input").check()
+        p.click('[data-trend="reach_rate"]')
+        self.assertEqual(p.locator("#trend .trace").count(), 2)
+        p.click("#exportFeedback")
+        self.assertIn("Strict", p.input_value("#feedbackText"))
+        self.assertIn(job["feedback"], p.input_value("#feedbackText"))
+        p.keyboard.press("Escape")
+        p.locator(".job").filter(has_text="Fixed").locator(".only").click()
+        self.assertIn("固定难度", p.inner_text("#spot"))
+        self.assertIn("学生本轮到达率", p.inner_text("#deck"))
+        self.assertTrue(p.is_visible('#charts [data-key="student_goal_rate"]'))
+        self.assertFalse(p.is_visible('#charts [data-key="window_goal_rate"]'))
 
     def test_overview_and_copy_visible_brief(self):
         p = self.page
