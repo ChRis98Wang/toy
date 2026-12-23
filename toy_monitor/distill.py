@@ -20,7 +20,8 @@ _DR_SNAPSHOT = {
 _DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
 _DR_COUNTS = ("episodes", "goals", "gentle_goals")
 _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
-          "dr_profile", "vision_dr", "vision_seed_mode", "curriculum")
+          "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
+          "gait", "gait_hz", "teacher_speed", "adaptive_speed")
 _OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
 _ROLLING = tuple("rolling_" + key + "_rate" for key in _OUTCOMES)
 
@@ -29,6 +30,8 @@ CURVES = tuple("""
     student_goal_rate student_clean_goal_rate student_gentle_goal_rate teacher_probability
     joint_loss loss odometer_loss risk_brier risk_contact_rate risk_predicted_rate terrain_mae_cm
     swing_mae_rad stance_mae_rad copy_mae_rad student_mae_rad teacher_mae_rad
+    student_forward_mps teacher_forward_mps delta_mae_rad delta_loss
+    foothold_plan_error_cm foothold_loss foothold_labels
 """.split()) + _ROLLING
 FIELDS = set(CURVES) | set("""
     teacher_only student_only steps_per_second steps_per_s elapsed_s physics_graph_replays
@@ -37,6 +40,7 @@ FIELDS = set(CURVES) | set("""
     teacher_only_iters anneal_iters teacher_demo_lanes demo_fraction swing_weight
     terrain_weight risk_weight numeric_reset excluded_lanes steps rolling_episodes
     vision_seed_mode course_reference_applied course_reference_rejected
+    teacher_speed gait gait_hz adaptive_speed stance_duty delta_weight delta_pairs foothold_weight
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
 FIELDS.update(_DR_SNAPSHOT)
 FIELDS.update(f"dr_{domain}_{k}" for domain in _DR_DOMAINS for k in _DR_COUNTS)
@@ -74,6 +78,11 @@ def normalize(r):
         # v1 emitted the rates and streak but omitted these two constants.
         r.setdefault("course_window", 2048)
         r.setdefault("course_required_streak", 2)
+    # A missing target cannot count as a zero-error imitation.
+    if r.get("foothold_labels") == 0:
+        r.pop("foothold_plan_error_cm", None)
+    if r.get("delta_pairs") == 0:
+        r.pop("delta_mae_rad", None)
     return r
 
 
@@ -217,6 +226,22 @@ def _median(rows, k):
     return median(values) if values else None
 
 
+def _teacher_clock(r):
+    """The frozen teacher keeps its trained clock while student difficulty changes."""
+    parts = []
+    if r.get("gait") in ("cat-smooth", "trot-precision"):
+        parts.append(r["gait"])
+    if number(r.get("teacher_speed")):
+        parts.append(f"档位 {r['teacher_speed']:.2f} m/s")
+    if number(r.get("gait_hz")):
+        parts.append(f"步频 {r['gait_hz']:.2f} Hz")
+    if number(r.get("stance_duty")):
+        parts.append("支撑相 " + fmt(r["stance_duty"], True))
+    if r.get("adaptive_speed") in (0, 1):
+        parts.append("自适应指令" if r["adaptive_speed"] else "固定指令")
+    return "冻结教师 · " + " · ".join(parts) if parts else ""
+
+
 def summarize(rows):
     last = normalize(dict(rows[-1]))
     recent = _same_level(rows)[-25:]
@@ -308,7 +333,11 @@ def details(card, rows):
     student = _aggregate(recent, "student_only")
     teacher = _aggregate(recent, "teacher_only")
     gate, remaining, progress = _gate(r)
-    signals = list(_domain_signals(recent))
+    signals = []
+    speed = _values(r, (("student_forward_mps", "纯学生"), ("teacher_forward_mps", "教师实控")))
+    if speed:
+        signals.append("本轮有效步世界 X 平均速度 m/s · " + speed)
+    signals.extend(_domain_signals(recent))
     reference = r.get("course_reference_rejected")
     if reference in ("faults", "zero_gentle_goals"):
         reason = "出现数值故障" if reference == "faults" else "没有轻碰达标回合"
@@ -341,7 +370,10 @@ def details(card, rows):
         ("动作", (("joint_mae_rad", "关节 MAE rad"), ("joint_rmse_rad", "RMSE rad"),
                  ("swing_mae_rad", "摆动 MAE rad"), ("stance_mae_rad", "支撑 MAE rad"),
                  ("copy_mae_rad", "复制上帧 MAE rad"), ("student_mae_rad", "学生控制 MAE rad"),
-                 ("teacher_mae_rad", "教师控制 MAE rad"))),
+                 ("teacher_mae_rad", "教师控制 MAE rad"), ("delta_mae_rad", "动作增量 MAE rad"),
+                 ("delta_pairs", "增量样本对"), ("delta_loss", "增量损失"))),
+        ("摆动足计划辅助头", (("foothold_plan_error_cm", "计划偏移误差 cm"),
+                             ("foothold_labels", "有效标签"), ("foothold_loss", "计划损失"))),
         ("学习", (("valid_samples", "有效样本"), ("loss", "总损失"), ("joint_loss", "关节损失"),
                  ("odometer_loss", "里程计损失"), ("grad_norm", "梯度范数"))),
         ("辅助监督", (("terrain_mae_cm", "地形 MAE cm"), ("terrain_raised_mae_cm", "凸起 MAE cm"),
@@ -355,7 +387,10 @@ def details(card, rows):
             signals.append(title + " · " + line)
     if len(recent) >= 50:
         pairs = []
-        for k, label in (("joint_mae_rad", "关节 MAE rad"), ("swing_mae_rad", "摆动 MAE rad"),
+        for k, label in (("student_forward_mps", "学生 X 前速 m/s"),
+                         ("teacher_forward_mps", "教师实控 X 前速 m/s"),
+                         ("joint_mae_rad", "关节 MAE rad"), ("swing_mae_rad", "摆动 MAE rad"),
+                         ("delta_mae_rad", "动作增量 MAE rad"), ("foothold_plan_error_cm", "计划偏移误差 cm"),
                          ("odometer_loss", "里程计损失"), ("risk_brier", "Brier"),
                          ("teacher_fraction", "教师实控占比")):
             a, b = (_median(chunk, k) for chunk in (recent[-50:-25], recent[-25:]))
@@ -375,9 +410,13 @@ def details(card, rows):
                 f" · 教师实控 {fmt(r.get('teacher_fraction'), True)}")
     config = _values(r, (("teacher_iteration", "教师轮次"), ("num_envs", "环境"), ("rollout", "步长"),
                          ("teacher_demo_lanes", "示范环境"), ("swing_weight", "摆动权重"),
+                         ("delta_weight", "增量权重"), ("foothold_weight", "落足计划权重"),
                          ("risk_weight", "风险权重"), ("terrain_weight", "地形权重")))
     if config:
         settings += " · " + config
+    clock = _teacher_clock(r)
+    if clock:
+        settings = clock + " · " + settings
     window = _window(r)
     if window:
         streak = r.get("course_streak")

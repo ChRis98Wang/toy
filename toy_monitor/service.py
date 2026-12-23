@@ -16,6 +16,7 @@ from pathlib import Path
 from . import distill
 from .feedback import diagnosis, feedback_text, valid_sample
 from .insights import summarize
+from .pace import pace
 from .probe import _WINDOW_FIELDS, recent_decisions
 from .tb import _tb_components
 from .worker import sample
@@ -196,6 +197,20 @@ _TEACHER_RISK_METRICS = (
     "imagined_hard_hit_cost",
 )
 
+# Keep the gait clock, target and measured velocities as separate series.
+# A missing pace_mps (fixed speed, older logs) must never become a measurement.
+_TEACHER_SPEED_METRICS = (
+    "teacher_speed",
+    "teacher_speed_cap",
+    "pace_mps",
+    "pace_cruise_share",
+    "forward_mps",
+    "route_along_mps",
+    "route_progress_mps",
+    "precision_reward",
+    "imagined_precision_reward",
+)
+
 
 def snapshot_card(source, run, rows, skew, mirror_name, stale):
     path = run["path"]
@@ -241,6 +256,7 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
         "status": status,
         "updated": (run["mtime"] + skew) if run.get("mtime") else None,
         "threshold": max(stale, 5 * (info.get("seconds") or 0)),
+        "pace": pace(last),
         "latest": {
             k: v
             for k, v in last.items()
@@ -268,6 +284,7 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
                 "fpm_updates",
                 "route_cross_track_m",
                 *_TEACHER_RISK_METRICS,
+                *_TEACHER_SPEED_METRICS,
                 "weighted_aux_cost",
                 "step_length_cm",
                 "stall_rate",
@@ -585,6 +602,7 @@ _DASHBOARD_METRICS = (
     "critic_loss",
     "entropy",
     *_TEACHER_RISK_METRICS,
+    *_TEACHER_SPEED_METRICS,
     *distill.CURVES,
 )
 _RATE_COUNTS = {
@@ -660,6 +678,7 @@ def feedback_at(sources, run_id, step):
                 state="history",
                 active=False,
                 selected_iteration=step,
+                pace=pace(latest),
                 _decisions=[
                     r for r in card.get("_decisions", ()) if r["iteration"] <= step
                 ],
@@ -668,6 +687,7 @@ def feedback_at(sources, run_id, step):
                 feedback=feedback_text(identity, rows[: index + 1]),
                 iteration=step,
                 latest=latest,
+                pace=identity["pace"],
             )
     return None
 

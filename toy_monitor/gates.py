@@ -72,6 +72,7 @@ def _trail_entry(r, strict, prefix):
         return f"{v:.1%}" if v is not None else "—"
 
     score = percent(_score(r, strict))
+    speed = f"{r['teacher_speed']:.2f}m/s档 " if _number(r.get("teacher_speed")) else ""
     rate = (
         "严格" + score
         if strict
@@ -79,7 +80,7 @@ def _trail_entry(r, strict, prefix):
     )
     return (
         f"#{r['iteration']} 种子{count('seed')} {count('toys')}玩具 "
-        f"{count(prefix + 'episodes')}回合 {rate} {_decision(r, prefix)}"
+        f"{speed}{count(prefix + 'episodes')}回合 {rate} {_decision(r, prefix)}"
     )
 
 
@@ -102,7 +103,8 @@ def _history(card, rows, strict, prefix):
     closed = [merged[i] for i in sorted(merged)]
     previous = None
     for r in reversed(closed):
-        if r["iteration"] < stop and toys is not None and _count(r.get("toys")) == toys:
+        if (r["iteration"] < stop and toys is not None and _count(r.get("toys")) == toys
+                and all(r.get(k) == now.get(k) for k in ("teacher_speed", "adaptive_speed"))):
             previous = _score(r, strict)
             break
     trail = " ｜ ".join(_trail_entry(r, strict, prefix) for r in closed[-3:])

@@ -2083,3 +2083,38 @@ dialog#historyPicker {
     flex-basis: 47%;
   }
 }
+
+/* The speed ramp and the toy gate advance independently. */
+.paceRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 6px;
+  margin: 1px 0 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.paceRow b,
+.paceBox b { color: var(--accent); }
+.paceBox { margin-bottom: 10px; }
+.paceBox small { color: var(--muted); font-size: 11.5px; }
+.paceBox .bar { margin-bottom: 5px; }
+.paceLevels {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 3px;
+  margin: 6px 0;
+}
+.paceLevels span {
+  color: var(--muted);
+  background: #f1f4fa;
+  border-radius: 5px;
+  text-align: center;
+  font: 600 11.5px/22px system-ui, sans-serif;
+}
+.paceLevels .passed { background: color-mix(in srgb, var(--accent) 10%, white); color: var(--accent); }
+.paceLevels .now { background: var(--accent); color: white; }
+#trendTabs { flex-wrap: wrap; }

@@ -29,7 +29,7 @@ _SKIP = {
 }
 _TEXT = set(
     """
-    stage gait source runner action_contract dr_profile reward_profile waypoint_mode
+    stage gait source runner action_contract dr_profile reward_profile waypoint_mode lab_task toy_shapes
     actor_graph net_precision training_phase contact_course block_gate_result
     block_decision block_demotion_reason strict_decision strict_demotion_reason toy_risk risk_feedback
 """.split()
@@ -63,6 +63,9 @@ _CLOSED = re.compile(
 _WINDOW_FIELDS = frozenset(
     """
     iteration seed stage toys training_phase contact_course continue_on_contact gait
+    lab_task toy_shapes fan_fov_deg finish_lead_m precision_weight gait_hz stance_duty
+    teacher_speed teacher_speed_cap next_teacher_speed adaptive_speed
+    speed_start_layout speed_start_mps speed_ramp_windows
     reward_profile dr_profile waypoint_mode action_contract wheel_wm_version toy_limit_n
     risk_feedback toy_risk event_weight effective_event_weight start_line_probability
     applied_start_line_probability num_envs rollout actor_lr contact_cost_scale extend_iteration

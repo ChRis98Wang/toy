@@ -17,6 +17,7 @@ def pack(target: Path):
             "app.js",
             "demo.py",
             "feedback.py",
+            "pace.py",
             "distill.py",
             "gates.py",
             "episode_stats.py",

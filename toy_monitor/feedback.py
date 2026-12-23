@@ -3,7 +3,7 @@
 import re
 from statistics import median
 
-from . import distill
+from . import distill, pace
 from .episode_stats import episode_line
 from .gates import gates
 from .insights import _course, _graph, _number, _phase, _sps
@@ -34,6 +34,7 @@ _GATES = dict(
     **{"pass": "通过"},
 )
 _SETUP = [
+    *pace.SETTINGS,
     "risk_feedback",
     "toy_risk",
     "event_weight",
@@ -77,6 +78,7 @@ _METRICS = {
         "stall_reward 停滞",
         "clock_reward 时钟",
         "touchdown_reward 落地",
+        "precision_reward 精准落足",
         "swing_forward_reward 摆动",
         "push_reward 蹬地",
     ),
@@ -92,6 +94,9 @@ _METRICS = {
     ),
     "运动": (
         "net_forward_mps 净速m/s",
+        "forward_mps X前速m/s",
+        "route_along_mps 沿航向m/s",
+        "pace_mps 平均指令m/s",
         "stall_rate 停滞",
         "reverse_rate 倒退",
         "gait_agreement 步态一致",
@@ -277,7 +282,8 @@ def _current(row):
     parts = []
     for key, label in (
         ("reward", "奖励"),
-        ("net_forward_mps", "净速m/s"),
+        ("forward_mps", "X前速m/s") if not _number(row.get("net_forward_mps")) and _number(row.get("forward_mps"))
+        else ("net_forward_mps", "净速m/s"),
         ("field_target_error_cm", "落点偏差cm"),
         ("wm_loss", "WM损失"),
     ):
@@ -375,6 +381,9 @@ def _details(card, rows):
         ("effective_event_weight", "生效权重"),
         ("deadline_weight", "时限权重"),
         ("hard_hit_weight", "重碰权重"),
+        ("precision_weight", "精准落足权重"),
+        ("fan_fov_deg", "扇形角度°"),
+        ("finish_lead_m", "末点前移m"),
         ("init_iteration", "迁移源轮次"),
         ("contact_cost_scale", "接触系数"),
         ("risk_mix", "风险混合"),
@@ -455,7 +464,7 @@ def diagnosis(card, rows):
         and d["remaining"] not in ("已收齐", "已结算")
     ):
         gate += " · " + d["remaining"]
-    evidence = [gate, d["trail"], d["settings"], d["episodes"]]
+    evidence = [*pace.lines(row), gate, d["trail"], d["settings"], d["episodes"]]
     if (
         not d["episodes"]
         and _course(row) in ("接触", "渐进")
@@ -507,6 +516,7 @@ def feedback_text(card, rows, details=None) -> str:
         ("reward_profile", "奖励"),
         ("dr_profile", "DR"),
         ("waypoint_mode", "目标"),
+        ("toy_shapes", "玩具形状"),
         ("wheel_wm_version", "轮WM版本"),
         ("gait_reward_version", "步态奖励版本"),
         ("actor_lr", "学习率"),
@@ -523,7 +533,7 @@ def feedback_text(card, rows, details=None) -> str:
         x = r.get(key)
         value = (
             _label(x)
-            if key in ("gait", "reward_profile", "dr_profile", "waypoint_mode")
+            if key in ("gait", "reward_profile", "dr_profile", "waypoint_mode", "toy_shapes")
             else _fmt(x)
         )
         if value != "—":
@@ -534,6 +544,7 @@ def feedback_text(card, rows, details=None) -> str:
     lines = [
         title,
         progress,
+        *pace.lines(r),
         _current(r),
         "，".join(config),
         d["settings"],

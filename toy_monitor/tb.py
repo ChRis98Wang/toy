@@ -34,8 +34,14 @@ _TB_STATES = {
     "strict_decision": ("collect", "hold", "promote", "demote", "warmup"),
     "block_decision": ("collect", "hold", "promote", "demote", "warmup"),
     "block_gate_result": ("pass", "goal_rate", "mean_events", "gentle_rate", "mean_peak", "no_episodes"),
-    "gait": ("trot", "cat-smooth", "cat"),
+    # Existing mirrors use these integer indices. Append new clock types only.
+    "gait": ("trot", "cat-smooth", "cat", "trot-precision"),
+    "lab_task": ("cat-waypoint-risk", "cat-waypoint-c-dr", "trot-waypoint-c-dr"),
+    "toy_shapes": ("classic", "rich"),
 }
+# FMN's native SummaryWriter uses train/* tags and a separate gait enum.
+# A Toy mirror of the same student uses Toy/* and the original enum above.
+_FMN_GAITS = ("cat-smooth", "trot-precision")
 
 
 def _distill_scalars(row):
@@ -47,8 +53,16 @@ def _distill_scalars(row):
             scores.setdefault(group, {})[field] = int(number) if int(number) == number else number
     row.update(scores)
     # Do not turn other tasks' generic train/loss etc. into FMN training data.
-    if (row.get("task") == "toys-distill" or scores or "train/student_updates" in row
-            or "train/joint_mae_rad" in row):
+    student = (row.get("task") == "toys-distill" or scores or "train/student_updates" in row
+               or "train/joint_mae_rad" in row)
+    # Decode only after the full step. In reverse scans a gait tag can arrive
+    # before task, scores or the scalar namespace identifying the writer.
+    if "ToyState/gait" in row:
+        names = _FMN_GAITS if student and any(k.startswith("train/") for k in row) else _TB_STATES["gait"]
+        code = row["ToyState/gait"]
+        if 0 <= code < len(names) and code == int(code):
+            row["gait"] = names[int(code)]
+    if student:
         for tag, number in list(row.items()):
             group, _, field = tag.partition("/")
             if (group == "train" and field != "iteration" and field not in _DISTILL_GROUPS
@@ -166,7 +180,7 @@ def read_events(path, tail, since=None):
                     alias = suffix.rsplit("/", 1)[-1]
                 if alias and not alias.startswith("_") and alias != "iteration":
                     row.setdefault(alias, number)
-                if group == "ToyState" and suffix in _TB_STATES:
+                if group == "ToyState" and suffix in _TB_STATES and suffix != "gait":
                     names = _TB_STATES[suffix]
                     if 0 <= number < len(names) and number == int(number):
                         row.setdefault(suffix, names[int(number)])

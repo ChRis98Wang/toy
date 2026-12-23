@@ -260,6 +260,20 @@ def _trace(i, final, tail):
         row[prefix + "next_toys"] = toys
         row[prefix + "streak"] = streak
         row[prefix + "demote_guard"] = False
+        if i == 2 and final == _TASKS[i][1]:
+            # Synthetic Cat speed progression for dashboard and export checks.
+            clock = min(closed - int(end), 3)
+            target = (.2, .3, .4, .5)[clock]
+            row.pop("net_forward_mps", None)
+            row.update(teacher_speed=target, teacher_speed_cap=.5, adaptive_speed=True,
+                       speed_start_layout=102, speed_start_mps=.2, speed_ramp_windows=1,
+                       gait_hz=(.86, 1.2, 1.6, 2.)[clock], stance_duty=.76 if clock else .793,
+                       pace_mps=round(target * (.87 + .03 * skill), 3),
+                       pace_cruise_share=round(.3 + .12 * skill, 4),
+                       route_along_mps=round(target * (.78 + .12 * skill), 3),
+                       forward_mps=round(target * (.74 + .12 * skill), 3))
+            if end and clock < 3:
+                row["next_teacher_speed"] = round(target + .1, 1)
         rows.append(row)
     return rows[-tail:]
 

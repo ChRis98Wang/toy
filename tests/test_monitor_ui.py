@@ -52,6 +52,21 @@ class DashboardTest(unittest.TestCase):
     def tearDown(self):
         self.assertFalse(self.errors)
 
+    def test_pace_levels_and_export(self):
+        p = self.page
+        card = p.locator("#deck .job").filter(has_text="Waypoint Cat")
+        card.locator(".only").click()
+        self.assertIn("0.50 / 0.50", card.inner_text())
+        self.assertIn("沿航向实速", p.inner_text("#spot .paceBox"))
+        self.assertEqual(p.locator("#spot .paceLevels .now").count(), 1)
+        for key in ("teacher_speed", "pace_mps", "route_along_mps"):
+            self.assertTrue(p.locator(f'#charts [data-key="{key}"] .trace').count())
+        p.locator('[data-trend="route_along_mps"]').click()
+        card.locator(".oneReport").click()
+        report = p.input_value("#feedbackText")
+        self.assertIn("速度课程", report)
+        self.assertIn("平均指令", report)
+
     def test_selection_scope_and_comparison(self):
         p = self.page
         self.assertEqual(p.locator("#deck .only").count(), 5)

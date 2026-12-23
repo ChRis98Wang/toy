@@ -30,6 +30,15 @@
     copy_mae_rad: '复制上帧 MAE / rad',
     student_mae_rad: '学生控制 MAE / rad',
     teacher_mae_rad: '教师控制 MAE / rad',
+    student_forward_mps: '学生实控 X 前速 / m/s',
+    teacher_forward_mps: '教师实控 X 前速 / m/s',
+    delta_mae_rad: '动作增量 MAE / rad',
+    delta_loss: '动作增量损失',
+    delta_weight: '动作增量权重',
+    foothold_plan_error_cm: '摆腿计划偏移误差 / cm',
+    foothold_labels: '摆腿计划标签数',
+    foothold_loss: '摆腿计划损失',
+    foothold_weight: '摆腿计划权重',
     joint_loss: '关节模仿损失',
     odometer_loss: '里程计损失',
     terrain_mae_cm: '地形预测 MAE / cm',
@@ -105,6 +114,18 @@
     field_target_error_cm: '落点误差 / cm',
     field_precise_rate: '精准落足率',
     net_forward_mps: '净前进速度 / m/s',
+    teacher_speed: '速度课程 · 当前档 / m/s',
+    teacher_speed_cap: '速度课程 · 上限 / m/s',
+    next_teacher_speed: '下窗切换速度 / m/s',
+    pace_mps: '平均速度指令 / m/s',
+    pace_cruise_share: '巡航指令占比',
+    forward_mps: '实测 X 前速 / m/s',
+    route_along_mps: '沿航向实速 / m/s',
+    route_progress_mps: '航点接近速度 / m/s',
+    gait_hz: '步频 / Hz',
+    stance_duty: '支撑相占比',
+    precision_reward: '精准落足奖励',
+    imagined_precision_reward: '想象精准落足奖励',
     route_deadline_lag_m: '落后距离 / m',
     route_deadline_late_share: '进度落后比例',
     route_deadline_reward: '时限奖励',
@@ -186,6 +207,7 @@
   const curve = (r, k) => (Object.hasOwn(r.curves, k) ? r.curves[k] : [])
   const isRate = (k) =>
     /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k) ||
+    k === 'stance_duty' ||
     k === 'dr_vision_ramp' ||
     k === 'dr_vision_strength_mean'
   function value(k, y) {
@@ -300,6 +322,36 @@
     `<span class="barTrack"><i style="width:${num(p) ? 100 * Math.min(1, Math.max(0, p)) : 0}%"></i></span>`
   const deviceIcon =
     '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg>'
+  const mps = (v) => (num(v) ? v.toFixed(2) : '—')
+  const paceTitle = (p) => mps(p.current) + ' / ' + mps(p.cap) + ' m/s'
+  function paceCard(r) {
+    if (r.distill && num(r.latest.teacher_speed)) {
+      const v = r.latest.student_forward_mps
+      return '<span class="paceRow"><b>冻结教师档 ' + mps(r.latest.teacher_speed) + ' m/s</b>' +
+        (num(v) ? '<span>学生 X ' + fmt(v, 3) + ' m/s</span>' : '') + '</span>'
+    }
+    if (!r.pace?.note || r.distill) return ''
+    const p = r.pace, x = r.latest
+    const measured = num(x.route_along_mps) ? '沿航 ' + fmt(x.route_along_mps, 3) :
+      num(x.forward_mps) ? 'X 前速 ' + fmt(x.forward_mps, 3) : ''
+    return '<span class="paceRow" title="' + esc([p.mode, p.note, '当前档 / 上限'].filter(Boolean).join(' · ')) +
+      '"><b>速度 ' + paceTitle(p) + '</b><span>' + measured + '</span></span>'
+  }
+  function paceBox(r) {
+    if (!r.pace?.note || r.distill) return ''
+    const p = r.pace, x = r.latest
+    const levels = p.stages.length > 1
+      ? '<div class="paceLevels">' + p.stages.map((v) =>
+        '<span class="' + (v === p.current ? 'now' : v < p.current ? 'passed' : '') + '">' +
+        fmt(v, 2) + '</span>').join('') + '</div>' : ''
+    const readings = [['平均指令', unit(x.pace_mps, ' m/s', 3)],
+                      ['沿航向实速', unit(x.route_along_mps, ' m/s', 3)],
+                      ['X 前速', unit(x.forward_mps, ' m/s', 3)]].filter(([,v]) => v !== '—')
+    return '<div class="courseBox paceBox"><div class="bar"><b>速度课程 · ' + paceTitle(p) +
+      '</b><small>' + esc(p.mode) + '</small></div>' + levels +
+      '<small>当前档 / 上限 · ' + esc(p.note) + '</small>' +
+      (readings.length ? stats(readings) : '') + '</div>'
+  }
   function card(r) {
     const checked = selected.includes(r),
       x = r.latest,
@@ -321,6 +373,7 @@
           <b>${value(k, v)}</b><span class="deltarow">${change}<span>${num(n) ? fmt(n) + ' 回合' : r.distill ? '' : esc(r.phase)}</span></span></span>
           ${miniChart(r, k)}</span>
         ${r.distill ? `<span class="studentAction"><span>教师实控 ${pct(x.teacher_fraction)}</span><span>关节 MAE ${unit(x.joint_mae_rad, ' rad', 3)}</span></span>` : ''}
+        ${paceCard(r)}
         <span class="windowReadout"><span><b>${fmt(x.iteration)}</b> 轮</span><strong>${num(d.progress) ? '窗口 ' + pct(d.progress) : esc(r.phase)}</strong></span>
         ${r.distill && !num(d.progress) ? '' : progressBar(d.progress)}
         <span class="footrow"><b>${num(x.toys) ? fmt(x.toys) + ' 个玩具' : esc(r.input)}</b><span>${unit(r.sps, ' 步/s', 0)}</span><span class="${flag ? 'warn' : ''}">${esc(flag || d.remaining || r.graph)}</span></span>
@@ -373,7 +426,9 @@
       tab.hidden =
         key === 'joint_mae_rad' || key === 'rolling_timeout_rate'
           ? !hasStudents
-          : studentsOnly && key === 'reward'
+          : ['teacher_speed', 'pace_mps', 'route_along_mps'].includes(key)
+            ? !group.some((r) => !r.distill && curve(r, key).some(([, v]) => num(v)))
+            : studentsOnly && key === 'reward'
       if (tab.hidden && key === trendMetric) trendMetric = 'reach_rate'
     }
     for (const tab of $('trendTabs').children)
@@ -392,6 +447,7 @@
       if (points.some((p) => num(p[1]))) list.push({ r, points, last, relative, k })
     }
     let caption = ''
+    if (['teacher_speed', 'pace_mps', 'route_along_mps'].includes(metric)) caption += ' · ' + metricTitle(metric)
     if (list.some((s) => s.k === 'strict_success_rate')) caption += ' · 虚线为严格到达'
     if (isRate(metric) && hasStudents)
       caption += list.some((s) => s.k.startsWith('rolling_'))
@@ -491,6 +547,8 @@
       num(x.toys)
         ? '学生 ' + fmt(x.toys) + (num(x.course_max_toys) ? ' / ' + fmt(x.course_max_toys) : '') + ' 玩具'
         : '',
+      num(x.teacher_speed) ? '冻结教师档 ' + mps(x.teacher_speed) + ' m/s' : '',
+      num(x.gait_hz) ? unit(x.gait_hz, ' Hz', 2) : '',
       num(x.teacher_toys) ? '教师存档 ' + fmt(x.teacher_toys) + ' 玩具' : '',
     ].filter(Boolean)
     const period =
@@ -544,6 +602,7 @@
       `<div class="bar"><h2><span>${gpu(r)}</span> · ${esc(r.name)}</h2><small>${esc(r.input)}</small></div>
       <p class="verdict">${esc(d.gate || r.summary)}</p>
       ${results(r)}
+      ${paceBox(r)}
       <div class="courseBox"><div class="bar"><b>${titleText}</b>
       <small>${esc(r.course)} · ${num(x.toys) ? fmt(x.toys) + ' 个玩具' : esc(r.phase)}</small></div>
       ${stats(courseReadings(r))}
@@ -574,6 +633,16 @@
       ['无碰到达', pct(x.block_clean_goal_rate)],
       ['严格到达', pct(x.strict_success_rate)],
       ['净前进速度', unit(x.net_forward_mps, ' m/s', 3)],
+      ['速度档位', unit(x.teacher_speed, ' m/s', 2)],
+      ['速度上限', unit(x.teacher_speed_cap, ' m/s', 2)],
+      ['平均指令', unit(x.pace_mps, ' m/s', 3)],
+      ['巡航指令占比', pct(x.pace_cruise_share)],
+      ['沿航向实速', unit(x.route_along_mps, ' m/s', 3)],
+      ['X 前速', unit(x.forward_mps, ' m/s', 3)],
+      ['航点接近速度', unit(x.route_progress_mps, ' m/s', 3)],
+      ['步频', unit(x.gait_hz, ' Hz', 2)],
+      ['支撑相占比', pct(x.stance_duty)],
+      ['精准落足奖励', fmt(x.precision_reward, 4)],
       ['步长', unit(x.step_length_cm, ' cm')],
       ['横向偏差', num(x.route_cross_track_m) ? unit(x.route_cross_track_m * 100, ' cm', 2) : '—'],
       ['停滞率', pct(x.stall_rate)],
@@ -606,6 +675,7 @@
         const check = d.episodes.split(' · 优先')[1]
         const prefix = [
           num(r.latest.toys) ? fmt(r.latest.toys) + ' 个玩具' : '',
+          !r.distill && r.pace?.note ? '速度档 ' + paceTitle(r.pace) : '',
           num(r.latest.block_goal_rate) ? '到达 ' + pct(r.latest.block_goal_rate) : '',
           label + ' ' + value(k, v),
           num(gentle) ? '轻碰 ' + pct(gentle) : '',
@@ -840,6 +910,7 @@
           fmt(x.toys) +
           '</b> ' +
           esc(r.course) +
+          (!r.distill && r.pace?.note ? '<small>速度档 ' + paceTitle(r.pace) + '</small>' : '') +
           '<small>' +
           completion +
           (!strict && n > 0 && num(x.block_clean_goal_rate)
@@ -926,6 +997,11 @@
     'student_clean_goal_rate',
     'joint_mae_rad',
     'student_mae_rad',
+    'student_forward_mps',
+    'teacher_forward_mps',
+    'foothold_plan_error_cm',
+    'delta_mae_rad',
+    'terrain_raised_mae_cm',
     'teacher_fraction',
     'swing_mae_rad',
     'stance_mae_rad',
@@ -938,6 +1014,10 @@
     'block_goal_rate',
     'block_clean_goal_rate',
     'toys',
+    'teacher_speed',
+    'pace_mps',
+    'route_along_mps',
+    'forward_mps',
     'reward',
     'steps_per_s',
     'wm_loss',
@@ -1715,8 +1795,9 @@
           const { k, gentleKey, n } = studentScore(x)
           if (n > 0) main.push(k, gentleKey)
           else if (x.rolling_episodes > 0) main.push('rolling_goal_rate', 'rolling_gentle_goal_rate')
-          main.push('joint_mae_rad')
-        } else main.push(rateKey, 'reward', 'wm_loss')
+          main.push('joint_mae_rad', 'student_forward_mps', 'teacher_forward_mps', 'foothold_plan_error_cm')
+        } else main.push(rateKey, 'reward', 'wm_loss', 'teacher_speed', 'teacher_speed_cap',
+                         'pace_mps', 'route_along_mps', 'forward_mps')
         const extra =
           num(x[reportMetric]) && !main.includes(reportMetric)
             ? reportMetric

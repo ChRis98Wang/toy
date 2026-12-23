@@ -2,9 +2,10 @@
 
 from statistics import fmean, median
 
+from .pace import SETTINGS
 from .insights import _course, _number, _phase
 
-_SEGMENT = (
+_SEGMENT = (*SETTINGS,
     "stage",
     "toys",
     "seed",
@@ -180,6 +181,8 @@ def signals(rows, *, detailed=False) -> list[str]:
     line(
         mid("net_forward_mps", "净速", unit="m/s")
         or mid("forward_mps", "前速", unit="m/s"),
+        mid("pace_mps", "平均指令", unit="m/s"),
+        mid("pace_cruise_share", "巡航指令占比", fmt=".1%"),
         mid("route_along_mps", "沿航向", unit="m/s"),
         mid("route_deadline_lag_m", "进度落后", unit="cm", scale=100),
         mid("route_deadline_late_share", "落后比例", fmt=".1%"),
