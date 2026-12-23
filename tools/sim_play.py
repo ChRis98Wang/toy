@@ -4,6 +4,7 @@ import argparse
 from collections import deque
 from contextlib import contextmanager, nullcontext
 import json
+from math import isqrt
 import secrets
 from pathlib import Path
 import time
@@ -29,7 +30,7 @@ CAMERAS = ("full", "follow", "top")
 VIEWS = {"full": (2.9, 68.0, -37.0), "follow": (1.52, 115.0, -23.0), "top": (2.9, 90.0, -89.9)}
 HELP = (
     "Space run/pause   Right step   R replay   N new fan   V camera   W waypoint   M feet   I HUD\n"
-    "1 FPM   2 scan   3 bodies   4 forces   5 solo   [ ] select   O obs   P panel   G feet mesh/collision"
+    "F foot scans   1 centres   2 grid   3 bodies   4 forces   5 solo   [ ] select   O obs   P panel   G feet"
 )
 
 
@@ -108,6 +109,8 @@ def options(argv=None):
         "--solo", action="store_true", help="Focus on one contact body and associated foot"
     )
     p.add_argument("--clean", action="store_true", help="Start with the diagnostic layers hidden")
+    p.add_argument("--fpm", action=argparse.BooleanOptionalAction, default=None,
+                   help="Show the policy's foot scans and centres (F). On by default except with --clean")
     p.add_argument("--force-scale", type=float, default=0.002, help="Arrow length in meters per N")
     p.add_argument(
         "--diagnostics",
@@ -356,7 +359,8 @@ def run(args):
         learner = Learner(task, "cpu", ck["hidden"])
         learner.load_state_dict(ck["learner"])
         tag = f"TGI iter {ck['iteration']}"
-        tag += "   FPM" if learner.fpm_active else "   fixed scans"
+        side = isqrt(len(learner.scan_patch))
+        tag += f"   {'FPM' if learner.fpm_active else 'Fixed'} {side}x{side}"
         if not learner.wm_available:
             tag += "   legacy WM disabled"
         elif learner.physics_dim and env.feedback is None:

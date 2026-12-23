@@ -1,5 +1,6 @@
 """Play must use the saved clock, distinguish the finish and render the pre-reset state."""
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,6 +24,7 @@ def test_options_and_scene():
     opts = options()
     args, seed, toys, steps = play.configuration(opts, checkpoint())
     assert opts.paused and not opts.headless
+    assert opts.fpm and not options("--no-fpm").fpm
     assert (args.backend, args.teacher_speed, args.dr_profile) == ("isaaclab", .50, "deploy")
     assert args.contact_cone == "elliptic"
     saved_cone = options("--contact-cone", "checkpoint")
@@ -164,3 +166,75 @@ def test_mirror_and_keys_without_glfw(monkeypatch):
     row = play.play(env, lambda: None, options("--once"), 2, "test")
     assert row["reason"] == "truncated" and len(ticks) == 3 and len(resets) == 2
     assert seen == [0., .02, 0., .02, .04]
+
+
+@pytest.mark.skipif(not (Path(__file__).parents[1] / "assets/t1.xml").is_file(), reason="needs T1 fixture")
+@pytest.mark.parametrize("active,side", [(True, 9), (False, 9), (True, 5)])
+@torch.no_grad()
+def test_paused_foot_scans_match_the_action_and_do_not_resample(monkeypatch, active, side):
+    mj = pytest.importorskip("mujoco")
+    pytest.importorskip("PIL")
+    pytest.importorskip("mujoco_warp")
+    from t1 import robot
+    from t1.gait import gait_settings
+    from t1.learner import Learner
+    from t1.task import Task
+    from tools import sim_play
+
+    task = Task(seed=88, toys=64, **gait_settings("trot-precision", teacher_speed=1.))
+    agent = Learner(task, "cpu", 8)
+    if side == 5:
+        agent._build(8, 3e-4, legacy=False, coarse_scan=True)
+    agent.fpm_active = active
+    agent.fpm.net[-1].bias[:] = torch.tensor([.02, -.03] * 4)
+    # Rotate the actor frame and offset its observed position from the physical
+    # display pose. The scan must use the former even if Lab resets the latter.
+    yaw = torch.tensor([[[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]])
+    state = (torch.tensor([[1., 0., .38]]), yaw, torch.zeros(1, 3), torch.zeros(1, 3),
+             task.home[None], torch.zeros(1, 14))
+    sensed = (state[0] + torch.tensor([[.05, .03, .01]]), *state[1:])
+    phase, prev = torch.zeros(1), torch.zeros(1, 12)
+    baseline = agent.act(sensed, prev, phase)
+    net_inputs = []
+    agent.policy.register_forward_pre_hook(lambda m, args: net_inputs.append(args[1]))
+    legs = SimpleNamespace(agent=agent, task=task, phase=phase, state=lambda: state, route=None,
+                           _env=SimpleNamespace(step_dt=.02))
+    seen, images = [], []
+
+    def open_window(model, data, callback):
+        scene = mj.MjvScene(model, maxgeom=512)
+
+        def sync():
+            seen.append([g.pos.copy() for g in scene.geoms[:scene.ngeom]
+                         if g.type == mj.mjtGeom.mjGEOM_SPHERE and np.isclose(g.size[0], .005)])
+            if len(seen) <= 3:
+                callback([ord("F"), ord("F"), 262][len(seen) - 1])
+
+        return nullcontext(SimpleNamespace(
+            sync=sync, is_running=lambda: len(seen) < 5, lock=nullcontext, user_scn=scene,
+            cam=mj.MjvCamera(), viewport=mj.MjrRect(0, 0, 1280, 720), set_texts=lambda _: None,
+            set_images=lambda pair: images.append(pair[1]), clear_images=lambda: images.append(None)))
+
+    def step(action):
+        torch.testing.assert_close(action, baseline)
+        legs.transition = dict(next_s=state, done=torch.tensor([True]))
+        legs.info = dict(landing_plan=torch.zeros(1, 4, 3), goal=torch.tensor([True]))
+
+    monkeypatch.setattr(sim_play, "open_viewer", open_window)
+    env = SimpleNamespace(legs=legs, sim=SimpleNamespace(mj_model=mj.MjModel.from_xml_string(robot.robot_xml()),
+                                                        replays=0), step_dt=.02, step=step,
+                          reset=lambda: None, begin_rollout=lambda _: None)
+    play.play(env, lambda: agent.act(sensed, prev, phase), options("--once"), 1, "test")
+    assert agent.task is task and len(net_inputs) == 1
+    n = side ** 2
+    assert list(map(len, seen)) == [4*n, 0, 4*n, 4*n]
+    assert images[0].shape[2] == 3 and images[1] is None
+    np.testing.assert_array_equal(seen[0], seen[-1])
+    xyz = np.reshape(seen[0], (4, n, 3))
+    expected = (task.feet(sensed)[0, :, :2] + torch.tensor([.03, .02]) if active else
+                sensed[0][0, :2] + task.envelope.center @ yaw[0, :2, :2].T)
+    xy = expected[:, None] + agent.scan_patch @ yaw[0, :2, :2].T
+    np.testing.assert_allclose(xyz[:, :, :2], xy.numpy(), atol=1e-6)
+    # Spheres sit 5 mm above each world sample. Actor values are relative to the base.
+    observed = sensed[0][0, 2].item() - .4 - (xyz[:, :, 2] - .005)
+    np.testing.assert_allclose(observed.ravel(), net_inputs[0][0, :4*n].numpy(), atol=1e-6)

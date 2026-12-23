@@ -28,6 +28,13 @@ BODIES = (
 class PlayTask(Task):
     """Tap the actual policy scan call, without running another FPM or choosing a reward target."""
 
+    @classmethod
+    def from_task(cls, task):
+        """Share the loaded actor's terrain and gait without resampling the Lab scene."""
+        view = cls.__new__(cls)
+        vars(view).update(vars(task))
+        return view
+
     def proprio(self, state, prev, phase, remaining=None, *, legacy=False, route=None):
         self.observed = super().proprio(state, prev, phase, remaining=remaining, legacy=legacy, route=route)
         return self.observed
@@ -37,11 +44,24 @@ class PlayTask(Task):
         values = super().scan(state, offsets, patch=patch)
         self.scan_values = values
         # Offsets have already been rotated from yaw-local to world XY by Learner._scan.
-        xy = self.feet(state)[..., :2] + offsets
+        self.scan_feet = self.feet(state)
+        xy = self.scan_feet[..., :2] + offsets
         rotation = yaw_mat(state[1])[..., :2, :2].transpose(-1, -2)
         points = xy.unsqueeze(-2) + (patch @ rotation).unsqueeze(-3)
         self.scan_xyz = torch.cat((points, self.hm.query(points)[..., None]), -1)
         return values
+
+    def scan_frame(self, fpm_active):
+        centers = array(self.scan_feet)
+        centers[:, 2] += np.asarray(robot.RADII)
+        return FootScan(array(self.scan_xyz), centers, fpm_active)
+
+
+@dataclass
+class FootScan:
+    xyz: np.ndarray
+    centers: np.ndarray
+    fpm_active: bool
 
 
 class PlaySimulator(Simulator):

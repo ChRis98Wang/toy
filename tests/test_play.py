@@ -100,6 +100,19 @@ def test_waypoint_matches_task_gate_and_strict_collision_priority():
     json.dumps(status, allow_nan=False)
 
 
+def test_foot_scan_toggle_keeps_contact_layers_independent():
+    layers = Layers(options([]))
+    assert layers.grid and layers.fpm
+    layers.key(ord("F"))
+    assert not layers.grid and not layers.fpm and layers.bodies and layers.forces
+    layers.key(ord("F"))
+    assert layers.grid and layers.fpm
+    hidden = Layers(options(["--no-fpm"]))
+    assert not hidden.grid and not hidden.fpm
+    visible = Layers(options(["--clean", "--fpm"]))
+    assert visible.grid and visible.fpm and not visible.bodies
+
+
 def test_waypoint_overlay_toggle_and_capacity():
     from tools.overlay import GOAL_HALF_WIDTH, GOAL_X, draw_waypoint
 

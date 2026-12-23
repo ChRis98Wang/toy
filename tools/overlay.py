@@ -2,6 +2,7 @@
 
 from collections import deque
 from functools import lru_cache
+from math import isqrt
 from pathlib import Path
 import time
 
@@ -108,35 +109,41 @@ def draw_waypoint(scene, pos, reached=False, *, target=None, yaw=0., half_width=
             link(scene, G.mjGEOM_ARROW, start, end, 0.014, GOLD if target is not None else MINT)
 
 
+def draw_scan(scene, xyz, centers, *, grid=True, fpm=True, selected=None):
+    """The sampled world heights and the centre of each yaw-aligned policy patch."""
+    for foot, points in enumerate(xyz):
+        if selected is not None and foot != selected:
+            continue
+        if grid:
+            for point in points:
+                shape(
+                    scene,
+                    G.mjGEOM_SPHERE,
+                    (0.005,) * 3,
+                    point + [0, 0, 0.005],
+                    HIGH if point[2] > 0.006 else GROUND,
+                )
+        if fpm:
+            center = points[len(points) // 2]
+            # FPM estimates horizontal displacement. Only the ground height is queried.
+            p = center + [0, 0, 0.009]
+            shape(scene, G.mjGEOM_CYLINDER, (0.019, 0.003, 0), p, MAGENTA)
+            shape(
+                scene,
+                G.mjGEOM_CYLINDER,
+                (0.007, 0.003, 0),
+                p + [0, 0, 0.003],
+                (1.0, 1.0, 1.0, 1.0),
+            )
+            link(scene, G.mjGEOM_LINE, centers[foot], p, 2.0, MAGENTA)
+            link(scene, G.mjGEOM_LINE, p, p + [0, 0, 0.042], 2.0, MAGENTA)
+
+
 def scene_layers(scene, frame, layers):
     selected = layers.body
     if frame.xyz is not None:
-        for foot, points in enumerate(frame.xyz):
-            if layers.solo and selected != 12 and foot != selected % 4:
-                continue
-            if layers.grid:
-                for point in points:
-                    shape(
-                        scene,
-                        G.mjGEOM_SPHERE,
-                        (0.005,) * 3,
-                        point + [0, 0, 0.005],
-                        HIGH if point[2] > 0.006 else GROUND,
-                    )
-            if layers.fpm:
-                center = frame.fpm[foot]
-                # FPM estimates horizontal displacement. Only the ground height is queried.
-                p = center + [0, 0, 0.009]
-                shape(scene, G.mjGEOM_CYLINDER, (0.019, 0.003, 0), p, MAGENTA)
-                shape(
-                    scene,
-                    G.mjGEOM_CYLINDER,
-                    (0.007, 0.003, 0),
-                    p + [0, 0, 0.003],
-                    (1.0, 1.0, 1.0, 1.0),
-                )
-                link(scene, G.mjGEOM_LINE, frame.centers[foot], p, 2.0, MAGENTA)
-                link(scene, G.mjGEOM_LINE, p, p + [0, 0, 0.042], 2.0, MAGENTA)
+        foot = selected % 4 if layers.solo and selected != 12 else None
+        draw_scan(scene, frame.xyz, frame.centers, grid=layers.grid, fpm=layers.fpm, selected=foot)
     for j, center in enumerate(frame.centers):
         focus = j == selected
         if layers.solo and not focus:
@@ -188,7 +195,8 @@ class Layers:
         self.waypoint = args.waypoint
         self.solo = args.solo
         self.scale = args.force_scale
-        self.fpm = self.grid = self.bodies = self.forces = not args.clean
+        self.bodies = self.forces = not args.clean
+        self.fpm = self.grid = not args.clean if args.fpm is None else args.fpm
         self.obs = False
         self.show = not args.clean
         self.history = deque(maxlen=100)
@@ -201,6 +209,8 @@ class Layers:
                 setattr(self, attr, not getattr(self, attr))
         if key in (ord("["), ord("]")):
             self.body = (self.body + (1 if key == ord("]") else -1)) % len(BODIES)
+        if key == ord("F"):
+            self.fpm = self.grid = not (self.fpm or self.grid)
         if key == ord("W"):
             self.waypoint = not self.waypoint
         if key == ord("O"):
@@ -219,16 +229,19 @@ class Layers:
         if not self.show or time.monotonic() < self.next_refresh:
             return
         self.next_refresh = time.monotonic() + 0.08
-        view = window.viewport
-        if not view or view.width < 360 or view.height < 210:
-            return
-        canvas = proprio_panel(frame) if self.obs else physics_panel(frame, self)
-        scale = min(1.2, 0.37 * view.width / canvas.width, (view.height - 30) / canvas.height)
-        width, height = int(canvas.width * scale) // 4 * 4, int(canvas.height * scale)
-        if (width, height) != canvas.size:
-            canvas = canvas.resize((width, height), Image.Resampling.BILINEAR)
-        rect = mujoco.MjrRect(view.width - width - 12, view.height - height - 12, width, height)
-        window.set_images((rect, np.array(canvas)))
+        show_panel(window, proprio_panel(frame) if self.obs else physics_panel(frame, self))
+
+
+def show_panel(window, canvas):
+    view = window.viewport
+    if not view or view.width < 360 or view.height < 210:
+        return
+    scale = min(1.2, 0.37 * view.width / canvas.width, (view.height - 30) / canvas.height)
+    width, height = int(canvas.width * scale) // 4 * 4, int(canvas.height * scale)
+    if (width, height) != canvas.size:
+        canvas = canvas.resize((width, height), Image.Resampling.BILINEAR)
+    rect = mujoco.MjrRect(view.width - width - 12, view.height - height - 12, width, height)
+    window.set_images((rect, np.array(canvas)))
 
 
 INK, MUTED, TRACK, SURFACE = "#f2f7ff", "#a3b6ce", "#30435b", "#112035"
@@ -301,35 +314,40 @@ def physics_panel(f, layers):
         dp, dv, dw = f.errors
         label(d, (14, 306), f"{dp * 1000:.2f}mm   {dv:.3f}m/s   {dw:.3f}rad/s")
     d.line((14, 337, W - 14, 337), fill=TRACK)
-    if f.xyz is not None:
-        side = f.scan.shape[-1]
-        cell = min(12, 65 // side)
-        pitch = np.linalg.norm(f.xyz[0, 1, :2] - f.xyz[0, 0, :2]) * 100
-        centre = "FPM" if f.fpm_active else "Fixed"
-        label(d, (14, 346), f"{centre}  /  {side}x{side}  /  {pitch:.3g} cm pitch", PINK, 15, True)
-        for leg, pts in enumerate(f.xyz):
-            x = 18 + 82 * leg
-            label(d, (x + 17, 369), LEGS[leg], INK, 13, True)
-            for n, z in enumerate(pts[:, 2]):
-                ix, iy = divmod(n, side)
-                # Robot forward is up, robot left is left.
-                left, top = x + (side - 1 - iy) * cell, 390 + (side - 1 - ix) * cell
-                fill = tuple(
-                    int(v)
-                    for v in (
-                        np.array([46, 87, 129])
-                        + np.clip(float(z) / 0.070, 0.0, 1.0) * np.array([209, 140, -42])
-                    )
-                )
-                d.rectangle(
-                    (left, top, left + cell - 2, top + cell - 2),
-                    fill=fill,
-                    outline=PINK if n == len(pts) // 2 else None,
-                    width=2,
-                )
-        label(d, (14, 460), "Height  0 - 7 cm     Forward up", MUTED)
-    else:
+    if f.xyz is None:
         label(d, (14, 393), "Reference gait. FPM / WM disabled.", MUTED)
+    elif layers.grid or layers.fpm:
+        img.paste(scan_panel(f.xyz, f.fpm_active), (0, 338))
+    else:
+        label(d, (14, 393), "F  Show foot scans", MUTED)
+    return img
+
+
+def scan_panel(xyz, fpm_active):
+    """Read all four grids even when the robot obscures a patch in the 3D view."""
+    img = Image.new("RGB", (W, 152), SURFACE)
+    d = ImageDraw.Draw(img)
+    side = isqrt(xyz.shape[1])
+    cell = min(12, 65 // side)
+    pitch = np.linalg.norm(xyz[0, 1, :2] - xyz[0, 0, :2]) * 100
+    centre = "FPM" if fpm_active else "Fixed"
+    label(d, (14, 8), f"{centre}  /  {side}x{side}  /  {pitch:.3g} cm pitch", PINK, 15, True)
+    height = np.clip(xyz[:, :, 2:3] / .07, 0., 1.)
+    colors = ([46, 87, 129] + height * [209, 140, -42]).astype(np.uint8).tolist()
+    for leg, points in enumerate(colors):
+        x = 18 + 82 * leg
+        label(d, (x + 19, 31), LEGS[leg], INK, 13, True)
+        for n, color in enumerate(points):
+            ix, iy = divmod(n, side)
+            # Robot forward is up, robot left is left.
+            left, top = x + (side - 1 - iy) * cell, 52 + (side - 1 - ix) * cell
+            d.rectangle(
+                (left, top, left + cell - 2, top + cell - 2),
+                fill=tuple(color),
+                outline=PINK if n == len(points) // 2 else None,
+                width=2,
+            )
+    label(d, (14, 122), "Height  0 - 7 cm     Forward up", MUTED)
     return img
 
 

@@ -15,7 +15,7 @@ from . import teacher_rollout as teacher
 from .eval_teacher import FEET, step_budget
 
 
-HELP = "Space run/pause    Right step    R reset    V camera    W waypoint    M foot targets"
+HELP = "Space run/pause    Right step    R reset    V camera    W waypoint    M foot targets    F foot scans"
 
 
 def options(argv=None):
@@ -35,6 +35,8 @@ def options(argv=None):
     p.add_argument("--headless", action="store_true", help="One episode, no display or pacing")
     p.add_argument("--steps", type=int, help="Stop early without changing the controller countdown")
     p.add_argument("--camera", choices=("follow", "full", "top"), default="follow")
+    p.add_argument("--fpm", action=argparse.BooleanOptionalAction, default=True,
+                   help="Show the policy's foot scans and centres (F). On by default")
     p.add_argument("--paused", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--once", action="store_true", help="Close the window after one episode")
     p.add_argument("--speed", type=float, default=1., help="Display rate only, independent of gait speed")
@@ -91,9 +93,9 @@ def _clearance(model, data, state, step, dt):
     return ground_clearance_mm(model, data)
 
 
-def show(window, model, data, legs, frame, camera, changed, paused, waypoint, marks, title):
+def show(window, model, data, legs, frame, camera, changed, paused, waypoint, marks, title, scan=None):
     import mujoco
-    from .overlay import draw_waypoint, waypoint_status
+    from .overlay import draw_scan, draw_waypoint, scan_panel, show_panel, waypoint_status
     from .sim_play import markers, set_camera
 
     state, route, plan, step, reason = frame
@@ -104,7 +106,7 @@ def show(window, model, data, legs, frame, camera, changed, paused, waypoint, ma
         gap = _clearance(model, data, state, step, legs._env.step_dt)
         pos = data.qpos[:3]
         if changed:
-            set_camera(window.cam, camera, pos, viewport=size, half_width=width)
+            set_camera(window.cam, camera, pos, panel=scan is not None, viewport=size, half_width=width)
         elif camera == "follow":
             window.cam.lookat[:] = pos + [.2, 0., -.13]
         scene = window.user_scn
@@ -115,6 +117,8 @@ def show(window, model, data, legs, frame, camera, changed, paused, waypoint, ma
                           target=status.get("target_xy_m"), yaw=status.get("target_yaw_rad", 0.))
         if marks:
             markers(scene, plan, {})
+        if scan is not None:
+            draw_scan(scene, scan.xyz, scan.centers)
         live = reason or ("PAUSED" if paused else "RUN")
         text = (f"{title}\n{live}   {data.time:.2f} s   X {pos[0]:.3f} m   "
                 f"to gate {status['remaining_x_m']:.3f} m   vx {data.qvel[0]:.3f} m/s")
@@ -123,6 +127,10 @@ def show(window, model, data, legs, frame, camera, changed, paused, waypoint, ma
         if "target_xy_m" in status:
             tx, ty = status["target_xy_m"]
             text += f"\nWP ({tx:.2f}, {ty:+.2f}) m    white = valid landing targets"
+        if scan is not None:
+            text += "\nPink = scan centre    navy / yellow = ground / raised"
+    if scan is not None:
+        show_panel(window, scan_panel(scan.xyz, scan.fpm_active))
     grid, font = mujoco.mjtGridPos, int(mujoco.mjtFont.mjFONT_SHADOW)
     window.set_texts([(font, int(grid.mjGRID_TOPLEFT), text, ""),
                       (font, int(grid.mjGRID_BOTTOMLEFT), HELP, "")])
@@ -135,6 +143,7 @@ def play(env, act, opts, steps, title):
     keys = deque()
     paused, camera = opts.paused, opts.camera
     waypoint = marks = changed = True
+    scans, probe, scan = opts.fpm, None, None
     with ExitStack() as stack:
         window = model = None
         if not opts.headless or getattr(env.sim, "mj_model", None) is not None:
@@ -142,9 +151,17 @@ def play(env, act, opts, steps, title):
             model = copy.copy(env.sim.mj_model)
             data = mujoco.MjData(model)
         if not opts.headless:
+            from .probes import PlayTask
             from .sim_play import CAMERAS, open_viewer
 
             window = stack.enter_context(open_viewer(model, data, keys.append))
+            agent = getattr(legs, "agent", None)
+            if agent is not None:
+                # Keep the original simulation task untouched. Older policies may
+                # have their own scan geometry, distinct from the scene's grid.
+                probe = PlayTask.from_task(agent.task)
+                stack.callback(setattr, agent, "task", agent.task)
+                agent.task = probe
             print(HELP, flush=True)
         reset = True
         while window is None or window.is_running():
@@ -165,6 +182,11 @@ def play(env, act, opts, steps, title):
                     waypoint = not waypoint
                 elif key == ord("M"):
                     marks = not marks
+                elif key == ord("F"):
+                    scans = not scans
+                    changed = True
+                    if not scans:
+                        window.clear_images()
             if reset:
                 env.reset()
                 env.begin_rollout(1)
@@ -174,10 +196,21 @@ def play(env, act, opts, steps, title):
                     state = legs.state()
                     pace = legs.task.commanded_speed(*state[:2], legs.route)
                     frame = (state, legs.route, legs.task.aim(*state[:2], legs.phase, pace=pace), 0, None)
+                    if probe is not None:
+                        # Show the first decision while paused. Reuse it at t=0,
+                        # including its original noise sample and FPM centres.
+                        first_action = act()
+                        scan = probe.scan_frame(agent.fpm_active)
             reason = gap = None
             advanced = single or not paused
             if advanced:
-                env.step(act())
+                if probe is not None and step == 0:
+                    action = first_action
+                else:
+                    action = act()
+                    if probe is not None:
+                        scan = probe.scan_frame(agent.fpm_active)
+                env.step(action)
                 step += 1
                 row, info = legs.transition, legs.info
                 if bool(row["done"][0]) or step >= steps:
@@ -188,7 +221,8 @@ def play(env, act, opts, steps, title):
                 elif model is not None:
                     gap = _clearance(model, data, row["next_s"], step, env.step_dt)
             if window is not None:
-                gap = show(window, model, data, legs, frame, camera, changed, paused, waypoint, marks, title)
+                gap = show(window, model, data, legs, frame, camera, changed, paused, waypoint, marks, title,
+                           scan=scan if scans else None)
                 changed = False
                 time.sleep(max(0., (.04 if paused else env.step_dt / opts.speed) - (time.monotonic() - tic)))
             if advanced and gap is not None:
