@@ -15,8 +15,9 @@ def _value(tokens, name):
     return tokens[tokens.index(name) + 1]
 
 
-def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int | None = None) -> dict[str, list[str]]:
-    """Validate both students before handing any commands back to the launcher."""
+def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int | None = None,
+                     *, num_envs: int | None = None) -> dict[str, list[str]]:
+    """Validate the selected students. An explicit lane reduction applies only on resume."""
     import torch
     from .distill_policy import FORMAT
 
@@ -32,6 +33,11 @@ def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int
         batch_envs = min(original, 64)
     if type(batch_envs) is not int or batch_envs < 1:
         raise ValueError("Expected positive batch size")
+    initial = chosen["num_envs"]
+    if type(initial) is not int or initial < 1:
+        raise ValueError("Invalid original environment count")
+    if num_envs is not None and (type(num_envs) is not int or num_envs < 1):
+        raise ValueError("Expected a positive --num-envs")
     commands = {}
     identity = None
     for variant in variants:
@@ -41,12 +47,20 @@ def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int
             raise ValueError(f"{variant}: missing or redirected latest.pt, refusing to start from scratch")
         ck = torch.load(snapshot, map_location="meta", weights_only=True)
         cfg = ck["config"]
+        # sizing.json describes the original pair. A may already have been
+        # resized independently of B. Never restore its old, larger lane count.
+        current = cfg.get("num_envs")
+        origin = ck.get("mixed_initial_envs", current)
+        if (type(current) is not int or not 1 <= current <= initial
+                or type(origin) is not int or origin != initial
+                or ("mixed_initial_envs" in ck and (current == initial or "steps_collected" not in ck))):
+            raise ValueError(f"{variant}: checkpoint environment count disagrees with sizing.json")
         if (ck.get("format") != FORMAT or not ck.get("precision_distill")
                 or not all(ck.get(k) for k in ("student", "auxiliary", "optimizer"))
                 or cfg.get("preset") != SYNC_PRESET or cfg.get("task") != TASK
                 or cfg.get("curriculum") != VERSION or cfg.get("mixed_variant") != variant
                 or bool(cfg.get("plan_action")) != (variant == "B")
-                or cfg.get("num_envs") != chosen["num_envs"] or "ppo" in cfg or "course" in ck):
+                or "ppo" in cfg or "course" in ck):
             raise ValueError(f"{variant}: invalid mixed student or optimizer in {snapshot}")
         if (cfg["teacher_sha256"] != record["teacher_sha256"]
                 or digest(frozen) != cfg["teacher_sha256"]
@@ -58,8 +72,9 @@ def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int
         if (type(iteration) is not int or not 1 <= iteration <= until or spec.get("end") != until
                 or spec.get("start") != 0 or spec.get("warmup") != cfg["teacher_only_iters"]
                 or spec.get("anneal") != cfg["anneal_iters"]
-                or any(int(_value(tokens, flag)) != cfg[key] for flag, key in (
-                    ("--num-envs", "num_envs"), ("--steps", "steps"), ("--seed", "seed")))):
+                or int(_value(tokens, "--num-envs")) != initial
+                or int(_value(tokens, "--steps")) != cfg["steps"]
+                or int(_value(tokens, "--seed")) != cfg["seed"]):
             raise ValueError(f"{variant}: checkpoint and sizing report disagree about training schedule")
         schedule(spec, cfg["seed"], cfg["layout_iters"], iteration)
         pair = (spec, cfg["seed"], cfg["steps"], cfg["layout_iters"], cfg["teacher_iteration"],
@@ -69,11 +84,17 @@ def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int
         identity = pair
         if iteration == until:
             continue
+        target = current if num_envs is None else num_envs
+        if target > current:
+            raise ValueError(f"{variant}: --num-envs cannot increase the saved count of {current}")
         # Whitelist data, never pass through interpreter, shell or arbitrary flags.
         cmd = ["bash", str(root / "distill.sh"), "resume", "--resume", str(snapshot),
                "--preset", SYNC_PRESET, "--fast-distill", "--batch-envs", str(batch_envs),
                "--until", str(until), "--teacher-sha256", cfg["teacher_sha256"], "--profile-every", "25"]
-        for key in ("teacher_iteration", "teacher_toys", "num_envs", "steps", "seed",
+        cmd.extend(("--num-envs", str(target)))
+        if target < current:
+            cmd.extend(("--resize-mixed-from", str(current)))
+        for key in ("teacher_iteration", "teacher_toys", "steps", "seed",
                     "layout_iters", "teacher_only_iters", "anneal_iters"):
             cmd.extend(("--" + key.replace("_", "-"), str(cfg[key])))
         if "robot_mesh_sha256" in cfg["vision_geometry"]:

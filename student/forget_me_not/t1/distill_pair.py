@@ -34,6 +34,7 @@ def options(argv=None):
     p.add_argument("--batch-envs", type=int, help="Backward chunk size (default 64, capped at the original size on recovery)")
     if recover:
         p.add_argument("--only", choices=("A", "B"), help="Resume just the chosen member of the pair")
+        p.add_argument("--num-envs", type=int, help="Lower parallel environments or keep each saved count by default")
     else:
         p.add_argument("--autotune", action="store_true", help="Run short sizing processes before training")
         p.add_argument("--num-envs", type=int, help="Fixed environment count (default 2048)")
@@ -53,11 +54,13 @@ def options(argv=None):
             or not math.isfinite(args.target_gib) or args.target_gib < 1
             or (args.batch_envs is not None and args.batch_envs < 1)):
         p.error("Choose distinct GPU indices and a positive budget and batch size")
+    if args.num_envs is not None and args.num_envs < 1:
+        p.error("Choose a positive environment count")
     if args.recover:
         args.out = args.out.resolve(strict=True)
         return args
-    if args.seed < 0 or args.until < 2 or (args.num_envs is not None and args.num_envs < 1):
-        p.error("Choose a nonnegative seed, at least two iterations and a positive environment count")
+    if args.seed < 0 or args.until < 2:
+        p.error("Choose a nonnegative seed and at least two iterations")
     if args.autotune and (args.num_envs is not None or args.batch_envs is not None):
         p.error("Choose either fixed sizes or --autotune")
     if args.out.exists() or args.out.is_symlink():
@@ -161,7 +164,7 @@ def run_probe(args, variant, gpu, trial, lanes, batch):
 
 def tune(budget, probe):
     """Use a common sample budget. Choose the fastest slower card, with a
-    preference for the larger useful footprint within a 3% throughput tie."""
+    preference for more free memory within a 3% throughput tie."""
     trials, good = [], []
 
     def measure(lanes, batch):
@@ -202,7 +205,7 @@ def tune(budget, probe):
     measure(leader["num_envs"], 2 * leader["batch_envs"])
     speed = max(r["steps_per_second"] for r in good)
     near = (r for r in good if r["steps_per_second"] >= .97 * speed)
-    return max(near, key=lambda r: (r["peak_mib"], r["steps_per_second"])), trials
+    return min(near, key=lambda r: (r["peak_mib"], -r["steps_per_second"])), trials
 
 
 def _prepare(args, devices, budget):
@@ -302,7 +305,7 @@ def main(argv=None):
     if args.recover:
         from .distill_recover import recover_commands
         variants = [args.only] if args.only else ["A", "B"]
-        commands = recover_commands(args.toy_root, args.out, variants, args.batch_envs)
+        commands = recover_commands(args.toy_root, args.out, variants, args.batch_envs, num_envs=args.num_envs)
         if not commands:
             print("All selected students have reached their original iteration budget.")
             return
