@@ -45,10 +45,15 @@ class DepthFrames:
         self._counts = None
         if not self._pixels:
             return self._empty.new_zeros((frames, *self._shape))
-        pixels = torch.cat(self._pixels)
-        self._pixels.clear()
-        slots = torch.from_numpy(np.concatenate(self._slots)).to(pixels.device, non_blocking=True)
+        # Copy each arrival directly to its final slot. Concatenating all
+        # arrivals first can require a second, variable-sized ~800 MiB buffer.
+        slots = torch.from_numpy(np.concatenate(self._slots)).to(self._empty.device, non_blocking=True)
         self._slots.clear()
-        result = pixels.new_zeros((frames, *self._shape))
-        result.flatten(0, 1).index_copy_(0, slots, pixels)
+        result = self._empty.new_zeros((frames, *self._shape))
+        flat = result.flatten(0, 1)
+        offset = 0
+        for part in self._pixels:
+            flat.index_copy_(0, slots.narrow(0, offset, len(part)), part)
+            offset += len(part)
+        self._pixels.clear()
         return result

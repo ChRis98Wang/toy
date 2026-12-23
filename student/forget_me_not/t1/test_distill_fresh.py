@@ -200,7 +200,7 @@ class PairTest(unittest.TestCase):
             cards.reset_mock()
             with patch.object(distill_recover, "recover_commands", return_value={"B": ["bash", str(script), "resume"]}) as get:
                 distill_pair.main(["--recover", "--only", "B", *argv])
-                get.assert_called_once_with(root, out, ["B"], None)
+                get.assert_called_once_with(root, out, ["B"], None, num_envs=None)
             cards.assert_called_once_with(5)
             log, = out.glob("B.resume-*.log")
             self.assertEqual(log.read_text().splitlines(), ["resume-" + gpu(5)["uuid"], "done"])

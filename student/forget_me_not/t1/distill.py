@@ -153,6 +153,8 @@ def options(argv=None):
                         help="T1-V2 link STLs for exposure-aligned self-occlusion in the sync student camera")
     parser.add_argument("--layout-iters", type=int, help="Training updates per map")
     parser.add_argument("--num-envs", type=int)
+    parser.add_argument("--resize-mixed-from", type=int,
+                        help="Confirm the previous lane count when shrinking a mixed student on resume")
     parser.add_argument("--until", type=int, help="Total student iterations")
     parser.add_argument("--stop-after", type=int, help="Stop a fresh mixed run at this iteration without shortening its schedule")
     parser.add_argument("--steps", type=int, help="Rollout length (32 normally, 128 for the Trot preset)")
@@ -167,6 +169,9 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.resize_mixed_from is not None and (
+            not args.resume or args.num_envs is None or not 0 < args.num_envs < args.resize_mixed_from):
+        parser.error("Resize only a resumed mixed student with an explicit smaller --num-envs")
     if args.fresh_mix:
         from .distill_variant import VARIANT
         if (args.resume or args.init_student or args.ppo_from or args.eval_student or args.eval_teacher
@@ -924,6 +929,29 @@ def _mixed_resume(args, saved, ck, model):
     return spec
 
 
+def _resume_size(ck, config, resize_from):
+    """Only rollout width may change. Count past samples at their actual width."""
+    from .distill_mix import VERSION
+
+    saved = ck["config"]
+    previous = saved["num_envs"]
+    initial = ck.get("mixed_initial_envs")
+    if initial is not None and (saved.get("curriculum") != VERSION or type(initial) is not int
+                                or initial <= previous or "steps_collected" not in ck):
+        raise ValueError("Invalid lane history in mixed student")
+    expected = saved
+    if resize_from is not None:
+        if (saved.get("curriculum") != VERSION or previous != resize_from
+                or not 0 < config["num_envs"] < previous):
+            raise ValueError("Can only shrink a mixed student from its actual saved lane count")
+        initial = initial or previous
+        expected = dict(saved, num_envs=config["num_envs"])
+    if config != expected:
+        raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
+    steps = ck.get("steps_collected", ck["iteration"] * previous * saved["steps"])
+    return initial, steps
+
+
 def _objectives(args, saved):
     """Do not silently change an old optimizer or mix off-policy control into PPO."""
     from .distill_ppo import PPOConfig
@@ -992,6 +1020,10 @@ def train(args, root):
     args.contact_cone = _student_cone(sync_read)
     saved = ck.get("config", {}) if args.resume else {}
     mix = _mixed_resume(args, saved, ck, model)
+    memory = None
+    if mix and args.device.startswith("cuda"):
+        from .distill_memory import MixedMemory
+        memory = MixedMemory(torch.cuda, args.device)
     objective, ppo = _objectives(args, saved)
     if args.precision_distill is None:
         args.precision_distill = bool(args.resume and ck.get("precision_distill", False))
@@ -1038,6 +1070,7 @@ def train(args, root):
     optimizer = heads = writer = env = stream = None
     start = 0
     previously_collected = 0
+    mixed_initial_envs = None
     scale_origin = None
     if not args.resume or "teacher_toys" in saved:
         config["teacher_toys"] = teacher.toys
@@ -1072,10 +1105,11 @@ def train(args, root):
         if config["curriculum"] == "student_v2":
             config["course_max_toys"] = course.levels[-1]
     if args.resume:
-        if config != saved:
-            raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
+        mixed_initial_envs, previously_collected = _resume_size(ck, config, args.resize_mixed_from)
         start = ck["iteration"]
-        previously_collected = ck.get("steps_collected", start * args.num_envs * args.steps)
+        if args.resize_mixed_from:
+            print(f"Mixed resume #{start}: {args.resize_mixed_from} -> {args.num_envs} lanes, "
+                  f"keeping {previously_collected} collected steps", flush=True)
         scale_origin = ck.get("scale_origin")
         if course:
             if course.layout_steps >= args.layout_iters or course.promoted_at > start:
@@ -1106,6 +1140,7 @@ def train(args, root):
     through = start or None
     live = start
     iteration = layout = toys = None
+    stage = "starting"
 
     def progress(phase, status="running", error=None):
         _progress(args.out, start, through, status, error, live_iteration=live,
@@ -1115,6 +1150,7 @@ def train(args, root):
         progress("starting", "starting")
         last = args.stop_after or args.until
         for iteration in range(start + 1, last + 1):
+            stage = "schedule"
             wall_start = time.perf_counter()
             layout_build_s = 0.
             if mix:
@@ -1130,6 +1166,7 @@ def train(args, root):
                 new_map = course.layout_steps == 0 if course else (iteration - 1) % args.layout_iters == 0
             seed = args.seed + layout
             if stream is None or new_map:
+                stage = "layout"
                 progress("layout")
                 print(f"Layout {layout} | pid={os.getpid()} | iteration={iteration} | "
                       f"toys={toys} | seed={seed} | saved={through}", flush=True)
@@ -1159,6 +1196,7 @@ def train(args, root):
                                     fused_tof=args.fused_tof, precision_distill=args.precision_distill)
                 layout_build_s = time.perf_counter() - build_start
 
+            stage = "collect"
             progress("train")
             env.begin_rollout(iteration)
             beta = active.beta if mix else (probability(args, iteration) if ppo is None else 0.)
@@ -1185,6 +1223,7 @@ def train(args, root):
             if args.device.startswith("cuda"):
                 free_after_sample, total_bytes = torch.cuda.mem_get_info()
             t1 = time.perf_counter()
+            stage = "update"
             model.train()
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      heads=heads, swing_weight=args.swing_weight,
@@ -1197,6 +1236,7 @@ def train(args, root):
             if args.device.startswith("cuda"):
                 torch.cuda.current_stream().synchronize()
             t2 = time.perf_counter()
+            stage = "metrics"
             speed = stream.clock.seconds() if profile else {}
             if args.teacher_graph:
                 for key, count in stream.graph_replays().items():
@@ -1208,6 +1248,8 @@ def train(args, root):
                              device_update_used_mib=round((total_bytes-free_after_update) / 2**20, 1),
                              torch_peak_mib=round(torch.cuda.max_memory_allocated() / 2**20, 1),
                              torch_reserved_peak_mib=round(torch.cuda.max_memory_reserved() / 2**20, 1))
+                if memory is not None:
+                    speed.update(memory.after_update(free_after_update, following.layout != layout))
             collected = previously_collected + (iteration - start) * args.num_envs * args.steps
             fraction = scores.pop("teacher_fraction")
             demos = scores.pop("teacher_only")
@@ -1219,6 +1261,8 @@ def train(args, root):
                               mixed_progress=active.progress, mixed_layout=layout,
                               mixed_layout_step=active.layout_steps, next_toys=following.toys,
                               mixed_until=mix["end"], mixed_start=mix["start"])
+                if mixed_initial_envs is not None:
+                    window["mixed_initial_envs"] = mixed_initial_envs
             if assist is not None:
                 window.update(plateau_assist=True, base_teacher_probability=base_beta,
                               **assist.advance(window, demos, args.steps, base_beta))
@@ -1281,12 +1325,16 @@ def train(args, root):
                         elif group == "train" and name in TB_STATES:
                             writer.add_scalar(f"ToyState/{name}", TB_STATES[name].index(value), iteration)
             decided = following.layout != layout if mix else (course and window["course_decision"] != "collect")
-            if decided or iteration == last or iteration % args.save_every == 0 or iteration == 1:
+            resized = args.resize_mixed_from is not None and iteration == start + 1
+            if resized or decided or iteration == last or iteration % args.save_every == 0 or iteration == 1:
+                stage = "save"
                 progress("save")
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
                                config=config, student=model.state_dict())
                 resume = dict(**payload, optimizer=optimizer.state_dict())
                 resume["steps_collected"] = collected
+                if mixed_initial_envs is not None:
+                    resume["mixed_initial_envs"] = mixed_initial_envs
                 if scale_origin is not None:
                     resume["scale_origin"] = scale_origin
                 if heads is not None:
@@ -1307,7 +1355,7 @@ def train(args, root):
             print(f"PASS T1 Lab toys-distill | {args.device} | {args.out}", flush=True)
         progress("finished", "finished")
     except (Exception, KeyboardInterrupt) as error:
-        progress("error", "error", error)
+        progress(stage, "error", error)
         raise
     finally:
         if writer:
