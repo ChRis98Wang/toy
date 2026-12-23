@@ -23,6 +23,56 @@ class StudentLabEnv(LabEnv):
     """Toy has a process-wide deploy mix. Lab allows one active scene per process."""
     full_probability = .75
 
+    @torch.no_grad()
+    def install_mix(self, seed, count, seconds, *, initial):
+        """Keep the Lab context, solver, contact decoder and graph-owned arrays alive."""
+        from qyro_t1.lab_layout import install_layout
+        from t1.dynamics import DeployDynamics
+        from t1.feedback import Feedback
+        from t1.course import fields, layout
+        from t1.foothold_safety import refresh_index
+        from t1.precision import LandingClearance
+        from t1.task import ToyFootprint
+        from t1.wheel_geometry import WheelGeometry
+
+        if not self.resident_mix or seconds not in (18, 20, 22):
+            raise ValueError("Expected a resident mixed student and a valid episode budget")
+        wired = self.legs if initial else self.legs._wired
+        cfg = wired.cfg
+        self.max_episode_length = round(seconds / self.step_dt)
+        if not initial:
+            cfg.layout_seed = seed
+            wired.settings = dict(wired.settings, seed=seed, toys=count)
+            # Update the frozen actor's 9x9 scans, landing tests and risk
+            # labels at their existing addresses. No old terrain may survive.
+            task = wired.task
+            task.toys = layout(seed, count, cfg.dr_profile, task.half_width, cfg.toy_shapes)
+            hm, _ = fields(task.toys, self.device, half_width=task.half_width)
+            task.hm.h.copy_(hm.h)
+            task.hm.support.copy_(hm.support)
+            task.toy_field.h.copy_(hm.h.masked_fill(hm.h == 0, -1.))
+            task.landing_clearance.field.h.copy_(LandingClearance(task).field.h)
+            task.toy_footprint = ToyFootprint(task.toys, self.device)
+            task.wheel_geometry = WheelGeometry(task.toys, self.device)
+            self.reuse_planner = refresh_index(task, self.device)
+            wired.fan = waypoints.FanSampler(seed, False, self.device, finish_lead_m=cfg.finish_lead_m,
+                                            fan_fov_deg=cfg.fan_fov_deg)
+        ids = install_layout(self.sim, wired.task.toys, cfg.toy_shapes)
+        if len(ids) != count or len(set(ids)) != count or count > wired.episodes.num_toys:
+            raise ValueError("Invalid mixed contact map")
+        wired.toy_indices.fill_(-1)
+        wired.toy_indices[torch.tensor(ids, device=self.device, dtype=torch.long)] = torch.arange(
+            count, device=self.device)
+        if not initial:
+            # The pose guard caches geom centres and radii. Re-read the updated
+            # model before drawing a reset, on the same seed as a cold layout.
+            wired.dynamics = DeployDynamics(self.sim, seed=seed, paired=False,
+                                            episode_ticks=self.max_episode_length * SUBSTEPS)
+            wired.feedback = Feedback(wired.initial[7:].index_select(0, wired.actuated),
+                                      self.num_envs, self.device, seed, False)
+            self.legs._observed = None
+            self.legs.external_block.zero_()
+
     def reset(self, mask=None, *, ids=None):
         # DeployDynamics samples on the host side of the reset graph. Scope
         # the override to that call, including partial and fault resets.
@@ -161,7 +211,7 @@ class JointControl(LegControl):
         return done
 
 
-def scene(args, seed, toys, teacher):
+def scene(args, seed, toys, teacher, *, resident=None):
     # Toy's standalone teacher evaluator can override the shared deadline for
     # paired runs. Construct Lab with the budget before drawing any DR pulses.
     schedule = getattr(args, "progressive_timeout", False)
@@ -198,8 +248,13 @@ def scene(args, seed, toys, teacher):
         if not args.eval or teacher is not None or full != 1. or args.vision_dr != "v25":
             raise ValueError("Full DR requires autonomous student evaluation with full physics and V25")
         heavy = 1.
-    env = StudentLabEnv(cfg, seed, toys, warming=False)
+    cfg.resident_mix = mixed is not None
+    if resident is not None and not cfg.resident_mix:
+        raise ValueError("Only mixed students may reuse a Lab scene")
+    env = StudentLabEnv(cfg, seed, toys, warming=False) if resident is None else resident
     try:
+        if cfg.resident_mix:
+            env.install_mix(seed, toys, seconds, initial=resident is None)
         if getattr(env, "contact_cone", "pyramidal") != cfg.contact_cone:
             raise ValueError(f"Update the Toy C-DR checkout for the requested {cfg.contact_cone} contact cone")
         if (env.max_episode_length != round(seconds / env.step_dt)
@@ -218,12 +273,13 @@ def scene(args, seed, toys, teacher):
             if getattr(args, "_robot_mesh", None) is None:
                 args._robot_mesh = RobotMesh(env.sim.mj_model, args.robot_mesh_dir, args.device)
             env.robot_mesh = args._robot_mesh
-        env.legs = JointControl(env.legs, teacher is not None,
-                                terrain=not args.eval and args.terrain_weight > 0,
-                                contact=not args.eval and args.risk_weight > 0,
-                                foothold=not args.eval and getattr(args, "foothold_weight", 0.) > 0)
-        if teacher is not None:
-            teacher.bind(env.legs)
+        if resident is None:
+            env.legs = JointControl(env.legs, teacher is not None,
+                                    terrain=not args.eval and args.terrain_weight > 0,
+                                    contact=not args.eval and args.risk_weight > 0,
+                                    foothold=not args.eval and getattr(args, "foothold_weight", 0.) > 0)
+            if teacher is not None:
+                teacher.bind(env.legs)
         env.reset()
         if args.out:
             from t1.domain import manifest

@@ -41,6 +41,31 @@ def _table(toys, reach, device):
     return torch.tensor(padded, device=device, dtype=torch.float32)
 
 
+def refresh_index(task, device):
+    """Refresh a resident teacher's tables. False means re-capture its planner.
+
+    A zero kind is ignored by both hit tests. Keep the largest capacity seen
+    for each foot type so a sparse layout never shrinks a captured tensor.
+    """
+    toys = tuple(task.toys)
+    tables = (_table(toys, _FOOT, device), _table(toys, math.hypot(_HALF_LENGTH, _HALF_WIDTH), device))
+    previous = getattr(task, "_footprint_index", None)
+    if previous is None:
+        task._footprint_index = (toys, *tables)
+        return False
+    result = []
+    keep = True
+    for old, new in zip(previous[1:], tables, strict=True):
+        if new.shape[1] > old.shape[1]:
+            result.append(new)
+            keep = False
+        else:
+            old.zero_()[:, :new.shape[1]].copy_(new)
+            result.append(old)
+    task._footprint_index = (toys, *result)
+    return keep
+
+
 def _nearby(xy, table):
     x, y = xy.unbind(-1)
     i = ((x + 0.5) / _CELL).long().clamp_(0, _NX - 1)

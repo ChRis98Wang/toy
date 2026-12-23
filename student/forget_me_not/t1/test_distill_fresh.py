@@ -145,7 +145,7 @@ class PairTest(unittest.TestCase):
             out = root / "new pair"
             with patch.object(distill_pair, "gpu_info", gpu), patch.object(distill_pair, "run_probe", probe), \
                     contextlib.redirect_stdout(io.StringIO()):
-                distill_pair.main(["--gpus", "3", "5", "--toy-root", name, "--teacher", str(teacher),
+                distill_pair.main(["--autotune", "--gpus", "3", "5", "--toy-root", name, "--teacher", str(teacher),
                                    "--teacher-iteration", "22408", "--out", str(out)])
             manifest = json.loads((out / "sizing.json").read_text())
             self.assertEqual(manifest["chosen"]["num_envs"], 2048)
@@ -166,3 +166,55 @@ class PairTest(unittest.TestCase):
                             "anneal_iters", "preset", "until", "out"):
                     self.assertEqual(getattr(options, key), getattr(restart, key))
                 self.assertEqual(restart.teacher, [options.out / "frozen_teacher.pt"])
+
+    def test_fixed_size_single_launch_surviving_peer_and_single_recovery(self):
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from . import distill_recover
+
+        def gpu(i):
+            return dict(index=i, uuid=f"GPU-{os.getpid()}-{i}", total_mib=24564, free_mib=24000)
+
+        with tempfile.TemporaryDirectory() as name, patch.object(distill_pair, "gpu_info", side_effect=gpu) as cards, \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
+            root = Path(name)
+            script = root / "distill.sh"
+            script.write_text('echo "$1-$CUDA_VISIBLE_DEVICES"\nif [[ $3 == A ]]; then exit 7; fi\nsleep 0.1\necho done\n')
+            out = root / "out"
+            argv = ["--start", "--toy-root", name, "--out", str(out), "--gpus", "3", "5"]
+            fresh = argv + ["--teacher", str(script), "--teacher-iteration", "22408"]
+            with self.assertRaisesRegex(RuntimeError, "exit=7"):
+                distill_pair.main(fresh)
+            manifest = json.loads((out / "sizing.json").read_text())
+            self.assertEqual(manifest["chosen"], dict(num_envs=2048, batch_envs=64))
+            self.assertEqual(manifest["trials"], [])
+            self.assertEqual((out / "A.log").read_text().splitlines(), ["fresh-" + gpu(3)["uuid"]])
+            self.assertEqual((out / "B.log").read_text().splitlines(), ["fresh-" + gpu(5)["uuid"], "done"])
+            self.assertIn("A GPU 3 PID", stdout.getvalue())
+            self.assertIn("B GPU 5 PID", stdout.getvalue())
+            with self.assertRaises(SystemExit):
+                distill_pair.main(fresh)
+            cards.reset_mock()
+            with patch.object(distill_recover, "recover_commands", return_value={"B": ["bash", str(script), "resume"]}) as get:
+                distill_pair.main(["--recover", "--only", "B", *argv])
+                get.assert_called_once_with(root, out, ["B"], None)
+            cards.assert_called_once_with(5)
+            log, = out.glob("B.resume-*.log")
+            self.assertEqual(log.read_text().splitlines(), ["resume-" + gpu(5)["uuid"], "done"])
+            self.assertEqual((out / "B.log").read_text().splitlines(), ["fresh-" + gpu(5)["uuid"], "done"])
+
+    def test_busy_card_and_stale_progress(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        with patch.object(distill_pair.subprocess, "check_output", side_effect=["GPU-test, 24564, 21234\n", "284\n"]):
+            with self.assertRaisesRegex(RuntimeError, "284"):
+                distill_pair.gpu_info(3)
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            (folder / "progress.json").write_text('{"pid": 31, "live_iteration": 19}')
+            self.assertIsNone(distill_pair._progress(folder, 29))
+            self.assertIn("completed=19", distill_pair._progress(folder, 31))

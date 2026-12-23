@@ -1,7 +1,8 @@
-"""Size fresh A/B students with real, isolated 80-toy rollouts on two GPUs."""
+"""Start mixed students once per GPU. Run isolated sizing trials only with --autotune."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+import fcntl
 import importlib.util
 import json
 import math
@@ -26,22 +27,39 @@ OOM = ("out of memory", "cuda_error_out_of_memory", "failed to allocate",
 
 
 def options(argv=None):
-    p = argparse.ArgumentParser(prog="bash distill.sh pair", description=__doc__)
+    recover = "--recover" in (sys.argv[1:] if argv is None else argv)
+    name = "recover" if recover else "pair"
+    p = argparse.ArgumentParser(prog="bash distill.sh " + name, description=__doc__, allow_abbrev=False)
+    p.add_argument("--recover", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--batch-envs", type=int, help="Backward chunk size (default 64, capped at the original size on recovery)")
+    if recover:
+        p.add_argument("--only", choices=("A", "B"), help="Resume just the chosen member of the pair")
+    else:
+        p.add_argument("--autotune", action="store_true", help="Run short sizing processes before training")
+        p.add_argument("--num-envs", type=int, help="Fixed environment count (default 2048)")
+        p.add_argument("--teacher", required=True, type=Path)
+        p.add_argument("--teacher-iteration", type=int, required=True)
+        p.add_argument("--teacher-toys", type=int, default=80)
+        p.add_argument("--robot-mesh-dir", type=Path)
+        p.add_argument("--seed", type=int, default=31517)
+        p.add_argument("--until", type=int, default=10000)
     p.add_argument("--toy-root", required=True, type=Path)
-    p.add_argument("--teacher", required=True, type=Path)
-    p.add_argument("--teacher-iteration", type=int, required=True)
-    p.add_argument("--teacher-toys", type=int, default=80)
     p.add_argument("--gpus", nargs=2, type=int, required=True, metavar=("GPU_A", "GPU_B"))
     p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--robot-mesh-dir", type=Path)
-    p.add_argument("--seed", type=int, default=31517)
-    p.add_argument("--until", type=int, default=10000)
-    p.add_argument("--target-gib", type=float, default=20.)
-    p.add_argument("--start", action="store_true", help="Start both fresh students after sizing, otherwise print commands")
+    p.add_argument("--target-gib", type=float, default=20., help="Free memory preflight and optional sizing budget")
+    p.add_argument("--start", action="store_true", help="Run the selected commands, otherwise print them")
     args = p.parse_args(argv)
-    if (len(set(args.gpus)) != 2 or min(args.gpus) < 0 or args.seed < 0 or args.until < 2
-            or not math.isfinite(args.target_gib) or args.target_gib < 1):
-        p.error("Choose two different GPU indices, a positive budget and at least two iterations")
+    if (len(set(args.gpus)) != 2 or min(args.gpus) < 0
+            or not math.isfinite(args.target_gib) or args.target_gib < 1
+            or (args.batch_envs is not None and args.batch_envs < 1)):
+        p.error("Choose distinct GPU indices and a positive budget and batch size")
+    if args.recover:
+        args.out = args.out.resolve(strict=True)
+        return args
+    if args.seed < 0 or args.until < 2 or (args.num_envs is not None and args.num_envs < 1):
+        p.error("Choose a nonnegative seed, at least two iterations and a positive environment count")
+    if args.autotune and (args.num_envs is not None or args.batch_envs is not None):
+        p.error("Choose either fixed sizes or --autotune")
     if args.out.exists() or args.out.is_symlink():
         p.error("Use a new --out. No previous run will be modified")
     args.out = args.out.absolute()
@@ -55,6 +73,10 @@ def gpu_info(gpu):
     result = subprocess.check_output(["nvidia-smi", "-i", str(gpu),
         "--query-gpu=uuid,memory.total,memory.free", "--format=csv,noheader,nounits"], text=True)
     uuid, total, free = result.strip().split(",")
+    pids = subprocess.check_output(["nvidia-smi", "-i", uuid.strip(),
+        "--query-compute-apps=pid", "--format=csv,noheader,nounits"], text=True)
+    if pids.strip():
+        raise RuntimeError(f"GPU {gpu} already has compute processes {pids.split()}. No jobs were started")
     return dict(index=gpu, uuid=uuid.strip(), total_mib=int(total), free_mib=int(free))
 
 
@@ -183,16 +205,9 @@ def tune(budget, probe):
     return max(near, key=lambda r: (r["peak_mib"], r["steps_per_second"])), trials
 
 
-def main(argv=None):
-    args = options(argv)
-    devices = [gpu_info(gpu) for gpu in args.gpus]
-    if len({gpu["uuid"] for gpu in devices}) != 2:
-        raise RuntimeError("Two distinct physical GPUs are required")
-    budget = min(args.target_gib * 1024, *(g["total_mib"] - 1536 for g in devices))
-    if budget < 1024 or any(g["free_mib"] < budget for g in devices):
-        raise RuntimeError(f"Insufficient free GPU memory for paired probes: {devices}")
+def _prepare(args, devices, budget):
     args.out.mkdir(parents=True, exist_ok=False)
-    print(f"Sizing A/B on {args.gpus}, device budget {budget/1024:.2f} GiB. Logs: {args.out}", flush=True)
+    print(f"A/B on {args.gpus}, memory preflight {budget/1024:.2f} GiB. Logs: {args.out}", flush=True)
     if not args.tensorboard:
         print("TensorBoard not installed. Keeping metrics.jsonl and checkpoints.", flush=True)
 
@@ -205,7 +220,11 @@ def main(argv=None):
                     for v, g in zip("AB", devices)]
             return [job.result() for job in jobs]
 
-    chosen, trials = tune(budget, probe)
+    if args.autotune:
+        chosen, trials = tune(budget, probe)
+    else:
+        chosen = dict(num_envs=args.num_envs or 2048, batch_envs=args.batch_envs or 64)
+        trials = []
     commands = {v: training(args, v, args.out / v, chosen["num_envs"], chosen["batch_envs"], probe=False)
                 for v in "AB"}
     lines, resumes = {}, {}
@@ -220,26 +239,104 @@ def main(argv=None):
     record = dict(devices=devices, budget_mib=budget, teacher_sha256=args.sha, chosen=chosen,
                   trials=trials, commands=lines, resume=resumes)
     (args.out / "sizing.json").write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
-    print(f"Selected {chosen['num_envs']} x 128, backward batch {chosen['batch_envs']}. "
-          f"Slower GPU {chosen['steps_per_second']:,.0f} steps/s, larger sampled peak "
-          f"{chosen['peak_mib']/1024:.2f} GiB.", flush=True)
-    for v in "AB":
-        print(f"{v}  {lines[v]}", flush=True)
-    if args.start:
-        with ExitStack() as stack:
-            jobs = [stack.enter_context(child(commands[v], args.out / f"{v}.log",
-                       env=dict(os.environ, CUDA_VISIBLE_DEVICES=g["uuid"], PY=sys.executable)))
-                    for v, g in zip("AB", devices)]
-            print(f"Training A and B. Logs: {args.out}/{{A,B}}.log", flush=True)
-            reported = set()
-            while any(job.poll() is None for job in jobs):
-                for v, job in zip("AB", jobs):
-                    if job.poll() and v not in reported:
-                        print(f"Training {v} failed. See {args.out}/{v}.log", file=sys.stderr, flush=True)
-                        reported.add(v)
+    if args.autotune:
+        print(f"Slower GPU {chosen['steps_per_second']:,.0f} steps/s, larger sampled peak "
+              f"{chosen['peak_mib']/1024:.2f} GiB.", flush=True)
+    else:
+        print("Fixed sizes, skipping sizing trials.", flush=True)
+    print(f"Selected {chosen['num_envs']} x 128, backward batch {chosen['batch_envs']}.", flush=True)
+    return commands
+
+
+def _progress(folder, pid):
+    try:
+        row = json.loads((folder / "progress.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if row.get("pid") != pid:  # stale report left by the previous owner
+        return None
+    return (f"phase={row.get('phase')} completed={row.get('live_iteration')} "
+            f"active={row.get('active_iteration')} saved={row.get('through')} "
+            f"layout={row.get('layout')} toys={row.get('toys')}")
+
+
+def _launch(args, commands, cards, leases):
+    jobs, seen, failures = {}, {}, []
+    with ExitStack() as stack:
+        for v, cmd in commands.items():
+            gpu = cards[v]
+            name = f"{v}.resume-{time.time_ns()}.log" if args.recover else f"{v}.log"
+            log = args.out / name
+            try:
+                job = stack.enter_context(child(cmd, log, env=dict(
+                    os.environ, CUDA_VISIBLE_DEVICES=gpu["uuid"], PY=sys.executable)))
+            except OSError as exc:
+                leases[v].close()
+                failures.append(f"{v} launch error: {exc}")
+                print(failures[-1], file=sys.stderr, flush=True)
+                continue
+            jobs[v] = (job, log)
+            print(f"{v} GPU {gpu['index']} PID {job.pid} log={log}", flush=True)
+        while jobs:
+            for v, (job, log) in list(jobs.items()):
+                status = job.poll()
+                state = _progress(args.out / v, job.pid)
+                if state and state != seen.get(v):
+                    print(f"{v} PID {job.pid} {state}", flush=True)
+                    seen[v] = state
+                if status is not None:
+                    message = f"{v} PID {job.pid} exit={status} log={log}"
+                    if status:
+                        failures.append(message)
+                    print(message, file=sys.stderr if status else sys.stdout, flush=True)
+                    del jobs[v]
+                    leases[v].close()
+            if jobs:
                 time.sleep(2)
-            if any(job.returncode for job in jobs):
-                raise RuntimeError(f"A or B failed. See {args.out}/{{A,B}}.log")
+    if failures:
+        raise RuntimeError("No automatic restarts. " + " | ".join(failures))
+
+
+def main(argv=None):
+    args = options(argv)
+    if args.recover:
+        from .distill_recover import recover_commands
+        variants = [args.only] if args.only else ["A", "B"]
+        commands = recover_commands(args.toy_root, args.out, variants, args.batch_envs)
+        if not commands:
+            print("All selected students have reached their original iteration budget.")
+            return
+        variants = list(commands)
+    else:
+        variants = ["A", "B"]
+    cards = {v: gpu_info(index) for v, index in zip("AB", args.gpus) if v in variants}
+    devices = list(cards.values())
+    if len({g["uuid"] for g in devices}) != len(devices):
+        raise RuntimeError("Distinct physical GPUs are required")
+    budget = min(args.target_gib * 1024, *(g["total_mib"] - 1536 for g in devices))
+    if budget < 1024 or any(g["free_mib"] < budget for g in devices):
+        raise RuntimeError(f"Insufficient free GPU memory: {devices}")
+    with ExitStack() as stack:
+        leases = {}
+        if args.start or (not args.recover and args.autotune):
+            # Serialize local pair launches until the last CUDA process exits.
+            # Never unlink these files while another opener may hold the inode.
+            for v, gpu in cards.items():
+                path = Path(tempfile.gettempdir()) / f"toy-fmn-pair-{gpu['uuid']}.lock"
+                try:
+                    fd = os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o644)
+                    lease = stack.enter_context(os.fdopen(fd, "rb"))
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    raise RuntimeError(f"Cannot reserve GPU {gpu['index']}: {exc}") from exc
+                leases[v] = lease
+        if not args.recover:
+            commands = _prepare(args, devices, budget)
+        for v, cmd in commands.items():
+            prefix = ["env", "PY=" + sys.executable, "CUDA_VISIBLE_DEVICES=" + cards[v]["uuid"]]
+            print(f"{v}  {shlex.join(prefix + cmd)}", flush=True)
+        if args.start:
+            _launch(args, commands, cards, leases)
 
 
 if __name__ == "__main__":
