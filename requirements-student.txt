@@ -1,0 +1,4 @@
+-r requirements-lab31.txt
+PyYAML
+tensorboard
+Pillow
