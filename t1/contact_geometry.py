@@ -10,18 +10,38 @@ def sweep(task, state, successor):
     return sweep_with_endpoint(task, state, successor)[:3]
 
 
-def sweep_with_endpoint(task, state, successor):
-    """Return the raw successor gaps separately from the swept minima."""
+def sweep_with_endpoint(task, state, successor, *, closing_dt=None):
+    """Return successor gaps separately, optionally adding 25 closing speeds (m/s)."""
     _, a, _ = robot.toy_probes(state[0], state[1], state[4], whole_body=True)
     feet, b, radii = robot.toy_probes(successor[0], successor[1], successor[4], whole_body=True)
-    gap = task.toy_field.query(torch.stack(((a + b) * .5, b), -3)) - radii
+    samples = ((a + b) * .5, b)
+    if closing_dt is not None:
+        # Pack the initial sample into the same query. It is only a velocity
+        # reference, never a new member of the existing clearance minima.
+        samples = (a, *samples)
+    gaps = task.toy_field.query(torch.stack(samples, -3)) - radii
+    gap = gaps[..., -2:, :]
     # Maintain the old two-sample, 18-probe statistic for stable-progress.
     coarse = gap[..., :18].amin((-2, -1))
     # Subdivide the swept distal links, including the rear hubs and wheel arcs.
-    a, b = a[..., :20, :], b[..., :20, :]
-    mid = torch.stack((torch.lerp(a, b, .25), torch.lerp(a, b, .75)), -3)
-    fine = torch.minimum(gap[..., :20], task.toy_field.query(mid) - radii[:20])
-    return feet, coarse, torch.cat((fine.amin(-2), gap[..., 20:].amin(-2)), -1), gap[..., 1, :]
+    src, dst = a[..., :20, :], b[..., :20, :]
+    mid = torch.stack((torch.lerp(src, dst, .25), torch.lerp(src, dst, .75)), -3)
+    quarter = task.toy_field.query(mid) - radii[:20]
+    fine = torch.minimum(gap[..., :20], quarter)
+    result = feet, coarse, torch.cat((fine.amin(-2), gap[..., 20:].amin(-2)), -1), gap[..., 1, :]
+    if closing_dt is None:
+        return result
+
+    # Peak positive gap reduction over each adjacent pair, including a
+    # transient approach followed by withdrawal within this control interval.
+    distal = torch.stack((gaps[..., 0, :20], quarter[..., 0, :], gap[..., 0, :20],
+                          quarter[..., 1, :], gap[..., 1, :20]), -2)
+    fast = -distal.diff(dim=-2).amin(-2) * (4. / closing_dt)
+    other = -gaps[..., 20:].diff(dim=-2).amin(-2) * (2. / closing_dt)
+    closing = torch.cat((fast, other), -1).relu()
+    # Linear probe path and static toys: a grid-cell jump cannot physically
+    # close a gap faster than the probe travels. Preserve action gradients.
+    return (*result, torch.minimum(closing, (b - a).norm(dim=-1) / closing_dt))
 
 
 def grouped_gaps(probes):

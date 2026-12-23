@@ -16,6 +16,7 @@ LAB_C_TASK = "cat-waypoint-c-dr"
 LAB_TROT_TASK = "trot-waypoint-c-dr"
 PRECISION_TASKS = {LAB_C_TASK: "cat-smooth", LAB_TROT_TASK: "trot-precision"}
 C_EVENT_WEIGHT = 3.75
+HARD_HIT_MODELS = ("gap", "closing")
 
 
 def teacher_options(parser):
@@ -171,6 +172,18 @@ def configure(args, ck):
         raise ValueError("--extend-from requires --continue-on-contact")
     if args.risk_feedback is None:
         args.risk_feedback = saved.get("risk_feedback", "on")
+    previous = saved.get("hard_hit_model", "gap")
+    model = getattr(args, "hard_hit_model", None)
+    if ck and model is not None and model != previous:
+        raise ValueError("Use the saved --hard-hit-model on resume or --init-from for a new trial")
+    args.hard_hit_model = previous if model is None else model
+    if args.hard_hit_model not in HARD_HIT_MODELS:
+        raise ValueError(f"Unknown --hard-hit-model: {args.hard_hit_model}")
+    if args.hard_hit_model == "closing" and (
+        getattr(args, "lab_task", None) not in PRECISION_TASKS or args.risk_feedback != "on"
+        or args.hard_hit_weight <= 0
+    ):
+        raise ValueError("--hard-hit-model closing requires C-DR, --risk-feedback on and a positive --hard-hit-weight")
     if args.event_weight is None:
         args.event_weight = 3.75 if extending else saved.get("event_weight", 2.5)
     if not 0 <= args.event_weight < float("inf"):

@@ -61,12 +61,14 @@ def test_lab_waypoint_rollout_keeps_pre_reset_risk_and_physics():
 
 
 @pytest.mark.skipif(not (Path(__file__).parents[1] / "assets/t1.xml").is_file(), reason="private MJCF")
-def test_hard_hit_uses_one_control_step_peak_including_last_tick(monkeypatch):
+@pytest.mark.parametrize("model", ["gap", "closing"])
+def test_hard_hit_uses_one_control_step_peak_including_last_tick(monkeypatch, model):
     pytest.importorskip("isaaclab")
     from qyro_t1.lab_env import LabEnv
     from t1.train import stack, statistics
 
-    args = SimpleNamespace(device="cpu", num_envs=2, gait="cat-smooth", dr_profile="deploy",
+    gait = "trot-precision" if model == "closing" else "cat-smooth"
+    args = SimpleNamespace(device="cpu", num_envs=2, gait=gait, dr_profile="deploy",
                            continue_on_contact=True, limit_n=.5, waypoint_mode="fan",
                            lab_graph=False, physics_wm="timed")
     env = LabEnv(args, seed=101, count=8, warming=False)
@@ -75,6 +77,7 @@ def test_hard_hit_uses_one_control_step_peak_including_last_tick(monkeypatch):
         legs = env.legs
         task = legs.task
         task.hard_hit_weight, task.contact_cost_scale = 2., .25
+        task.hard_hit_model = model
         task.risk_feedback = False  # Measured cost never depends on the learned mix.
         fast = legs.fast_contacts
         consume = fast.consume
@@ -113,6 +116,13 @@ def test_hard_hit_uses_one_control_step_peak_including_last_tick(monkeypatch):
         metrics = statistics(task, batch, info)
         assert metrics["hard_hit_rate"] == pytest.approx(2 / 6)
         assert metrics["hard_hit_cost"] == pytest.approx(1 / 6)
+        if model == "closing":
+            from t1.learner import Learner
+            agent = Learner(task, "cpu", hidden=16, physics_mode="timed")
+            fitted = agent._fit_contact_risk(batch)
+            assert fitted["hard_risk_samples"] == 3
+            assert fitted["hard_risk_positives"] == 2 and fitted["hard_risk_negatives"] == 1
+            assert torch.isfinite(fitted["hard_risk_bce"])
     finally:
         env.close()
 

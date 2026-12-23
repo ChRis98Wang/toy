@@ -111,6 +111,7 @@ class Task:
         self.event_weight = 2.5
         self.deadline_weight = 0.
         self.hard_hit_weight = 0.
+        self.hard_hit_model = "gap"
         self.precision_weight = 0.
         self.contact_cost_scale = 0.0  # Opt in via the continuing contact curriculum.
         self.waypoint_mode = waypoint_mode
@@ -359,7 +360,9 @@ class Task:
         approach = torch.zeros_like(p[..., 0])
         endpoint = None
         if stable and self.toy_field is not None:
-            fp, gap, probes, endpoint = contact_geometry.sweep_with_endpoint(self, S, S1)
+            closing = sweep and self.hard_hit_weight > 0 and self.hard_hit_model == "closing"
+            swept = contact_geometry.sweep_with_endpoint(self, S, S1, closing_dt=DT if closing else None)
+            fp, gap, probes, endpoint = swept[:4]
             approach = contact_geometry.approach_cost(probes)
             # One grid cell of warning before a likely contact, including swing.
             # Bound the slope at 5 reward units/m so a single close probe
@@ -398,6 +401,8 @@ class Task:
             info["endpoint_gaps"] = endpoint
         if sweep:
             info["probe_gaps"] = probes
+            if closing:
+                info["probe_closing"] = swept[4]
         return reward, done, bad, info
 
     @compile_cuda

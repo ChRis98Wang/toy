@@ -324,7 +324,10 @@ class LegControl:
         if hard_hit is not None:
             self.transition["hard_hit"] = hard_hit
         if sweep:
-            self.transition.update(toy_hit=hit, toy_gaps=grouped_gaps(self.info.pop("probe_gaps")))
+            probes = self.info.pop("probe_gaps")
+            self.transition.update(toy_hit=hit, toy_gaps=grouped_gaps(probes))
+            if "probe_closing" in self.info:
+                self.transition.update(hard_gaps=probes, hard_closing=self.info.pop("probe_closing"))
         self.held = self.info["landing_plan"].clone()
         self.prev_residual = self.info["residual"].clone()
         if self.route is not None:

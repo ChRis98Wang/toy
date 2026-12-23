@@ -1,0 +1,103 @@
+import os
+import shlex
+import sys
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from t1.domain import pack_checkpoint
+from t1.gait import gait_settings
+from t1.physics_context import PHYSICS_DIM
+from tools import strict_timed, trot_hardhit as trial
+
+
+@pytest.fixture
+def teacher():
+    return dict(
+        **pack_checkpoint("deploy"), format="qyro_t1_tgi_v1", iteration=23350, hidden=1024,
+        backend="isaaclab", lab_task="trot-waypoint-c-dr", wheel_kd=.5,
+        task=dict(toys=80, **gait_settings("trot-precision")), toy_limit_n=.5,
+        continue_on_contact=True, waypoint_mode="fan",
+        contact_curriculum=dict(mode="progressive", level=6, layout=141),
+        learner=dict(physics_mode="timed", physics_dim=PHYSICS_DIM, physics_version=1,
+                     action_contract="world_ik_v1", fpm_active=True, wheel_wm_version=1,
+                     policy={"obs_norm.mean": torch.zeros(56), "extra_norm.mean": torch.zeros(340)},
+                     wm={}, fpm={}, contact_risk={}, critic={}),
+        record=dict(seed=2141, toys=80, actor_lr=1e-5, reward_profile="stable-progress",
+                    risk_feedback="on", contact_cost_scale=1., gait_cost_scale=1., event_weight=3.75,
+                    precision_weight=.25, deadline_weight=0., hard_hit_weight=0., adaptive_speed=True,
+                    teacher_speed=1., teacher_speed_cap=1., speed_ramp_windows=3,
+                    fan_fov_deg=112, finish_lead_m=.15, toy_shapes="rich"),
+    )
+
+
+def test_default_check_only(tmp_path, teacher, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    trial.CHECKPOINT.parent.mkdir(parents=True)
+    torch.save(teacher, trial.CHECKPOINT)
+    monkeypatch.setattr(os, "execve", Mock(side_effect=AssertionError))
+    trial.main(["--check-only", "--out", "new experiment"])
+    lines = capsys.readouterr().out.splitlines()
+    assert "seed 2142" in lines[0] and not (tmp_path / "new experiment").exists()
+    cmd = shlex.split(lines[-1])
+    assert cmd[-1] == "new experiment" and cmd[cmd.index("--contact-cone") + 1] == "pyramidal"
+    assert cmd[cmd.index("--hard-hit-model") + 1] == "closing"
+
+
+@pytest.mark.parametrize("mode,model,weight", [("closing", "closing", 1), ("gap", "gap", 1), ("control", "gap", 0)])
+def test_trial_command_reaches_real_parser(tmp_path, teacher, mode, model, weight, monkeypatch):
+    teacher["record"]["contact_cone"] = "elliptic"
+    path, out = tmp_path / "teacher.pt", tmp_path / "new"
+    torch.save(teacher, path)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4")
+    launch = Mock()
+    monkeypatch.setattr(os, "execve", launch)
+    argv = ["--checkpoint", str(path), "--out", str(out), "--mode", mode]
+    trial.main(argv)
+    python, cmd, env = launch.call_args.args
+    assert python == sys.executable and cmd[:3] == [python, "-m", "tools.strict_timed"]
+    assert env["CUDA_VISIBLE_DEVICES"] == "4" and env["IMAGINATION_MICROBATCH"] == "2048"
+    assert out.is_dir()
+    with pytest.raises(SystemExit):
+        trial.main(argv)
+    launch.assert_called_once()
+
+    # Stop at the end of argument validation, before loading the robot or starting CUDA.
+    configure = strict_timed.waypoint_trial.configure_teacher
+
+    def verify(args, ck):
+        configure(args, ck)
+        assert ck is None and args.init_from == path and args.backend == "isaaclab"
+        assert args.contact_cone == "elliptic" and args.lab_graph and args.fpm_bootstrap == 0
+        assert (args.hard_hit_model, args.hard_hit_weight) == (model, weight)
+        assert args.teacher_speed == 1. and args.gait == "trot-precision" and args.snapshot_at == 3000
+        raise StopIteration
+
+    monkeypatch.setattr(sys, "argv", cmd[2:])
+    monkeypatch.setattr(strict_timed.waypoint_trial, "configure_teacher", verify)
+    for key in trial.ENV:
+        monkeypatch.setenv(key, env[key])
+    with pytest.raises(StopIteration):
+        strict_timed.main()
+
+
+@pytest.mark.parametrize("key,change", [
+    ("record", dict(adaptive_speed=False)), ("record", dict(precision_weight=0.)),
+    ("domain", dict(profile="pilot")), ("contact_curriculum", dict(level=5)),
+    ("learner", dict(physics_mode="baseline")), ("task", dict(gait="cat-smooth")),
+])
+def test_incompatible_source(tmp_path, teacher, key, change):
+    path = tmp_path / "teacher.pt"
+    teacher[key].update(change)
+    torch.save(teacher, path)
+    with pytest.raises(ValueError):
+        trial.preflight(path, 23350)
+
+
+def test_iteration_guard(tmp_path, teacher):
+    path = tmp_path / "teacher.pt"
+    torch.save(dict(teacher, iteration=22408), path)
+    with pytest.raises(ValueError, match="23350"):
+        trial.preflight(path, 23350)
+    assert trial.preflight(path, 22408) == ("pyramidal", 2142)

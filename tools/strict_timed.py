@@ -137,10 +137,10 @@ def init_from(agent, legs, ck, *, transfer_c=False, change_clock=False):
         agent._add_contact_risk()
         keys += ("critic", "contact_risk")
         if getattr(agent.task, "hard_hit_weight", 0.) > 0:
-            # A baseline C checkpoint has no hard-hit observations. Start its
-            # auxiliary head cold without discarding the original ContactRisk.
+            # Legacy heads only see gaps. Keep the other models on a head change.
             agent._add_hard_risk()
-            if "hard_risk" in ck["learner"]:
+            source_model = ck.get("record", {}).get("hard_hit_model", "gap")
+            if "hard_risk" in ck["learner"] and source_model == getattr(agent.task, "hard_hit_model", "gap"):
                 keys += ("hard_risk",)
     for key in keys:
         agent.models[key].load_state_dict(ck["learner"][key])
@@ -298,6 +298,7 @@ def train(args, pub, ck, deadline):
             legs.task.deadline_weight = args.deadline_weight
             legs.task.precision_weight = args.precision_weight
             legs.task.hard_hit_weight = args.hard_hit_weight
+            legs.task.hard_hit_model = args.hard_hit_model
             legs.task.risk_feedback = args.risk_feedback == "on"
             if agent is None:
                 agent = Learner(legs.task, device, physics_mode=args.physics_wm)
@@ -394,6 +395,7 @@ def train(args, pub, ck, deadline):
         if precision_checks:
             metrics["deadline_weight"] = args.deadline_weight
             metrics["hard_hit_weight"] = args.hard_hit_weight
+            metrics["hard_hit_model"] = args.hard_hit_model
             metrics.update(precision_weight=args.precision_weight, toy_shapes=legs.task.toy_shapes,
                            teacher_speed=legs.task.gait.speed, adaptive_speed=legs.task.adaptive_speed,
                            teacher_speed_cap=args.teacher_speed_cap, speed_ramp_windows=args.speed_ramp_windows,
@@ -608,6 +610,8 @@ def main():
                         help="Lab C-DR only. Weight of the signed reduction in finish-line deficit (default 0)")
     parser.add_argument("--hard-hit-weight", type=float,
                         help="Lab C-DR only. Penalty weight for toy impacts above 60 N per control step (default 0)")
+    parser.add_argument("--hard-hit-model", choices=waypoint_trial.HARD_HIT_MODELS,
+                        help="Hard-hit features (default gap). Closing speed requires C-DR and positive --hard-hit-weight")
     parser.add_argument("--snapshot-at", type=int, help="Keep a standalone checkpoint at this absolute update")
     args = parser.parse_args()
     try:

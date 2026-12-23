@@ -15,7 +15,7 @@ from .precision_mode import configure as configure_precision
 from . import robot, wheel_dynamics, world_reference
 from .contact_cost import body_gaps, imagined_cost
 from .contact_geometry import grouped_gaps
-from .contact_risk import ContactRisk, hit_cost
+from .contact_risk import ClosingRisk, ContactRisk, hit_cost
 from .feedback import delay_state, noisy_state
 from .sim import DT
 from .waypoints import advance as advance_route
@@ -419,8 +419,13 @@ class Learner:
 
     def _add_risk(self, name):
         # Strict and old evaluation checkpoints retain their four-network state.
+        closing = name == "hard_risk" and self.task.hard_hit_model == "closing"
+        kind = ClosingRisk if closing else ContactRisk
+        if name in self.models and not isinstance(self.models[name], kind):
+            self.actor_graph.reset()
+            del self.models[name], self.optimizers[name]
         if name not in self.models:
-            head = ContactRisk().to(self.device)
+            head = kind().to(self.device)
             self.models[name] = head
             self.optimizers[name] = torch.optim.Adam(head.parameters(), lr=.01)
         return self.models[name]
@@ -439,6 +444,10 @@ class Learner:
             raise ValueError("Expected one hit label and three swept gaps per interval")
         if self.task.hard_hit_weight > 0 and ("hard_hit" not in batch or batch["hard_hit"].shape != labels.shape):
             raise ValueError("Expected one hard_hit toy peak label per interval")
+        closing = self.task.hard_hit_weight > 0 and self.task.hard_hit_model == "closing"
+        if closing and any(k not in batch or batch[k].shape != (*labels.shape, width)
+                           for k, width in (("hard_gaps", 25), ("hard_closing", 25), ("dr_physics", PHYSICS_DIM))):
+            raise ValueError("Expected paired hard_gaps, hard_closing and dr_physics for each interval")
         head = self._add_contact_risk()
         logits = head(gaps)
         # Pre-update probabilities avoid scoring the fit on its own update.
@@ -459,7 +468,10 @@ class Learner:
             # evidence of a light impact. Score both factors before fitting.
             hard = batch["hard_hit"].float()
             severity = self._add_hard_risk()
-            logits = severity(gaps)
+            if closing:
+                logits = severity(batch["hard_gaps"], batch["hard_closing"], severity.condition(batch["dr_physics"]))
+            else:
+                logits = severity(gaps)
             conditional = logits.detach().sigmoid()
             joint = predicted * conditional
             n = hits.clamp_min(1)
@@ -468,10 +480,12 @@ class Learner:
             if hits > 0:  # Don't move Adam momentum on a rollout with no supervision.
                 self._step("hard_risk", loss)
             positives = (labels * hard).long().sum()
+            fraction = positives.float() / n
             severity.positives.add_(positives)
             severity.negatives.add_(hits - positives)
             stats.update(
                 hard_risk_samples=hits.float(), hard_risk_bce=loss.detach(),
+                hard_risk_cond_base_brier=fraction * (1. - fraction),
                 hard_risk_cond_brier=(labels * (conditional - hard).square()).sum() / n,
                 hard_risk_brier=(joint - hard).square().mean(), predicted_hard_hit_rate=joint.mean(),
                 hard_risk_positives=severity.positives.float(), hard_risk_negatives=severity.negatives.float(),
@@ -522,6 +536,7 @@ class Learner:
         contact_scale = getattr(schedule, "contact", self.task.contact_cost_scale)
         if severity is not None:
             hard_scale = self.task.hard_hit_weight * contact_scale * mix * severity.mix()
+            condition = severity.condition(dr["dr_physics"]) if isinstance(severity, ClosingRisk) else None
         previous_occupancy = 0.0
         # A replay seed may start midway through a scrape. Read only past labels.
         previous_hit = torch.zeros((*phase.shape, 2, 4), device=phase.device, dtype=torch.bool)
@@ -582,7 +597,9 @@ class Learner:
                     reward = reward - risk_cost
                     risk_costs.append(risk_cost.detach())
                     if severity is not None:
-                        hard_cost = hard_scale * probability * severity(gaps).sigmoid()
+                        logit = (severity(info["probe_gaps"], info["probe_closing"], condition)
+                                 if condition is not None else severity(gaps))
+                        hard_cost = hard_scale * probability * logit.sigmoid()
                         reward = reward - hard_cost
                         hard_costs.append(hard_cost.detach())
             S, prev, phase, contact = S1, action, self.task.advance(phase), next_contact
@@ -844,6 +861,9 @@ class Learner:
             self.physics_mode = mode
             self._build(state["wm"]["net.0.weight"].shape[0], 3e-4, legacy=legacy,
                         old_command=dim == OLD_PROPRIO_DIM, coarse_scan=coarse)
+        if "hard_risk" in state:
+            # Eval and student loaders construct a default Task before reading weights.
+            self.task.hard_hit_model = "closing" if "raw_speed" in state["hard_risk"] else "gap"
         for name in ("contact_risk", "hard_risk"):
             if name in state:
                 self._add_risk(name)
