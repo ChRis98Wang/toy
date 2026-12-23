@@ -98,6 +98,14 @@ def phase_cost(expected, contact, z):
     return .60 * error.mean(-1) + .25 * error.amax(-1) + .40 * (height / (.020 + height)).mean(-1)
 
 
+def speed_error(gait, along, target):
+    """Leave fast Cat room to shorten a step. Signed progress still rewards advance."""
+    error = along - target
+    if getattr(gait, "diagonal_overlap", False):
+        return error.relu() - (.80 * target - along).relu()
+    return error
+
+
 def coordination_cost(gait, expected, contact):
     """Score load sharing from solver contacts or continuous WM probabilities."""
     if _is_cat(gait):
@@ -106,7 +114,10 @@ def coordination_cost(gait, expected, contact):
         # cannot substitute for a missing support or earn a push toward ground.
         missing = (expected - contact).relu()
         supported = (expected - missing).sum(-1)
-        deficit = (3. - supported).relu()
+        # An intentionally airborne diagonal cannot carry a third support.
+        # Require all scheduled load in that phase without pinning a swing leg.
+        required = expected.sum(-1).clamp_max(3.) if getattr(gait, "diagonal_overlap", False) else 3.
+        deficit = (required - supported).relu()
         return .90 * deficit / (1. + deficit) + .20 * missing.amax(-1).square()
 
     # Each diagonal follows its own soft clock, including the overlap between

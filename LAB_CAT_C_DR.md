@@ -4,7 +4,7 @@
 
 | 任务名 | 步态 | 可选参考速度（m/s） | 新训练默认值 |
 |---|---|---|---|
-| `cat-waypoint-c-dr` | 四拍 cat-smooth | 0.20、0.30、0.40、0.50 | 固定 0.20，保留慢速对照 |
+| `cat-waypoint-c-dr` | 四拍 cat-smooth | 0.20 至 1.00，每档 0.10 | 无指定时固定 0.20，指定高于 0.50 时默认自适应爬坡 |
 | `trot-waypoint-c-dr` | 对角 trot-precision | 0.60、0.80、1.00 | 自适应，起始档 0.60，最高档 1.00 |
 
 每次采样的航点在水平 112° 视场内选取，同时约束前进方向和场地侧边界。若朝向导致无可行交集，使用向场内的恢复方向。采样不查询玩具位置。最后引导点在 x=3.27 m，判定仍为机身 x>3.12 m，教师时限 18 s。旧路线可用 `--fan-fov-deg 60 --finish-lead-m 0` 复测。新任务默认 `--toy-shapes rich`，采用方块、圆柱、球、两个方向的长条、扁圆盘与三种方向的胶囊体。相同种子保持玩具中心不变。旧形状用 `--toy-shapes classic`。
@@ -78,7 +78,24 @@ out="runs/trot-precision-$(date +%s)"
 
 精度项只在预定着地附近、已锁定且可达的有效目标、无玩具重叠并有承重时给分，随误差 e 按 `1/(1+(e/0.02m)²)` 衰减。检查 `precision_reward` 和 `imagined_precision_reward`。以留出场地的到达率、1 cm 与 5 cm 命中率、踩玩具率及滑移共同衡量效果。
 
-若要保留四拍猫步，在第 3.1 节的 Cat 命令中去掉 `--deadline-weight 3`，加入 `--teacher-speed .5 --speed-ramp-windows 3 --adaptive-speed --precision-weight .25`。只用步态匹配的成熟存档做 `--init-from`。同版本中断恢复用原任务名和 `--resume`，会继承换档进度与场景设置。
+## 2.2 Cat 从现有 C-DR 教师逐步提速
+
+按第 1 节设置环境变量，分别将 `LAB_C_PT` 指向已完整保存的 Cat 存档。延续超时实验时设 `weights=(--deadline-weight 3)`，延续重碰实验时采用下面的设置。只改变速度时，请按旧存档选择玩具形状、扇形角度和末航点偏移。示例沿用旧版场地。新场地改用 `--toy-shapes rich --fan-fov-deg 112 --finish-lead-m .15`。
+
+```bash
+weights=(--hard-hit-weight 1)
+mkdir -p runs
+out=$(mktemp -d runs/c-dr-fast-XXXXXX)
+test -s "$LAB_C_PT" && "$PY" -m tools.strict_timed --lab-task cat-waypoint-c-dr \
+  --init-from "$LAB_C_PT" "${weights[@]}" --device cuda:0 --lab-graph \
+  --teacher-speed 1.0 --speed-ramp-windows 3 --adaptive-speed \
+  --toy-shapes classic --fan-fov-deg 60 --finish-lead-m 0 \
+  --num-envs "$envs" --rollout 40 --seconds 86400 --budget 86400 --out "$out"
+```
+
+`--init-from` 迁移规则见第 3.1 节。只从同一步态的存档迁移。实验参数需显式重传。同一代码和参数中断恢复用 `--resume`。从 0.20 m/s 迁移时每结算 3 个布局加 0.10，24 个布局后到 1.00。换档时重建环境、回放和图，清空升降票数。玩具难度仍按原门槛独立判定。单独验收最高档时可在第 2 节的短测命令中加 `--teacher-speed 1.0 --speed-ramp-windows 0 --adaptive-speed`。正式爬坡须改回 3。
+
+0.50 档及以下保留旧时钟和三足支撑。高速档保持 RL、FL、RR、FR 四拍循环，允许对角两腿在部分摆动时间重叠。前腿信号与旧时钟对齐，后腿每次调档提前 0.03 至 0.04 周期。高速从 0.25 或 0.75 周期的四足着地时刻起步。最高档 3.20 Hz、支撑占比 60%，名义支撑行程 18.75 cm，摆动时间 125 ms。为了保留精确落脚的空间，速度项在自适应目标的 80% 至 100% 之间等分，仍有向前推进奖励。1.0 m/s 是参考指令上限，实际速度取决于策略与场地。按档检查实测前速、滑移、跌倒、落点误差、接触峰力与轻碰达标率。
 
 ## 3. 从旧 mjlab C 迁移
 

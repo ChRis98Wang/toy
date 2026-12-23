@@ -229,7 +229,8 @@ def train(args, pub, ck, deadline):
             args.teacher_speed_cap = start_speed
         def layout_speed():
             return waypoint_trial.speed_for_layout(start_speed, args.teacher_speed_cap,
-                                                   args.speed_ramp_windows, curriculum.layout - start_layout)
+                                                   args.speed_ramp_windows, curriculum.layout - start_layout,
+                                                   gait=gait)
         if ck and ck["task"]["speed"] != ck["record"].get("teacher_speed", floor):
             raise ValueError("Inconsistent saved C teacher speed")
     while time.monotonic() < deadline:

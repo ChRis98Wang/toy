@@ -170,7 +170,7 @@ class Simulator:
             starts = self.spawns[torch.randint(len(self.spawns), (n,), device=self.device)]
             inside = torch.rand(n, 1, device=self.device) < 0.65
             self.qpos[idx, :2] = torch.where(inside, starts, 0.0)
-        self.phase[idx] = torch.randint(0, 2, (n,), device=self.device).float() * 0.5
+        self.phase[idx] = self.task.gait.start_phase + torch.randint(0, 2, (n,), device=self.device).float() * 0.5
         self.ctrl[idx] = self.task.gait.reference(self.phase[idx])
         if self.feedback is not None:
             self.dynamics.initialise(lanes)

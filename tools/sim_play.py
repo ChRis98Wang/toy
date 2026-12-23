@@ -88,7 +88,7 @@ def options(argv=None):
     p.add_argument("--toys", type=int, help="Override toy count, 0..128 (default 112)")
     p.add_argument("--seed", type=int, help="Override layout seed (default 7)")
     p.add_argument(
-        "--phase", type=float, choices=[0.0, 0.5], help="Initial gait phase, in cycles"
+        "--phase", type=float, choices=[0., .25, .5, .75], help="Start phase (.25/.75 for fast Cat, 0/.5 otherwise)"
     )
     p.add_argument(
         "--mixed-start", action="store_true", help="Allow collision-free starts inside the field"
@@ -302,6 +302,9 @@ def run(args):
     if limit_n is None and ck:
         limit_n = ck.get("toy_limit_n")
         keep_walking = ck.get("continue_on_contact", False)
+    starts = (task.gait.start_phase, task.gait.start_phase + .5)
+    if args.phase is not None and args.phase not in starts:
+        raise SystemExit(f"Use --phase {starts[0]} or {starts[1]} for this gait clock")
     dynamics_seed = cfg["seed"] if args.dr_profile != "off" else None
     spawn_rng = torch.get_rng_state() if args.mixed_start and mode == "fan" else None
     env = PlaySimulator(

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 from qyro_t1.curriculum import ContactCurriculum
-from t1.gait import CAT_CLOCKS, TROT_CLOCKS
+from t1.gait import CAT_CLOCKS, TROT_CLOCKS, TEACHER_CLOCKS
 from t1.waypoints import FAN_FOV_DEG, FINISH_LEAD_M
 
 
@@ -19,7 +19,7 @@ C_EVENT_WEIGHT = 3.75
 
 
 def teacher_options(parser):
-    parser.add_argument("--teacher-speed", type=float, choices=(*CAT_CLOCKS, *TROT_CLOCKS),
+    parser.add_argument("--teacher-speed", type=float, choices=sorted(CAT_CLOCKS.keys() | TROT_CLOCKS.keys()),
                         help="C-DR nominal along-track speed in m/s. Adjusts the gait clock, not playback.")
     parser.add_argument("--speed-ramp-windows", type=int,
                         help="Complete this many layouts per speed before advancing one clock setting")
@@ -36,8 +36,9 @@ def teacher_options(parser):
 def configure_teacher(args, ck):
     """Separate the requested ceiling from the current, checkpointed clock."""
     saved = ck["record"] if ck else {}
-    fast = args.lab_task == LAB_TROT_TASK
-    defaults = dict(teacher_speed=1. if fast else .20, speed_ramp_windows=3 if fast else 0,
+    trot = args.lab_task == LAB_TROT_TASK
+    fast = trot or (args.lab_task == LAB_C_TASK and (getattr(args, "teacher_speed", None) or 0.) > .5)
+    defaults = dict(teacher_speed=1. if trot else .20, speed_ramp_windows=3 if fast else 0,
                     adaptive_speed=fast, fan_fov_deg=FAN_FOV_DEG,
                     finish_lead_m=FINISH_LEAD_M,
                     toy_shapes="rich" if args.lab_task in PRECISION_TASKS and not ck else "classic")
@@ -51,19 +52,21 @@ def configure_teacher(args, ck):
             raise ValueError(f"Cannot change {flag} on resume. Use --init-from.")
         setattr(args, key, previous if value is None else value)
     args.teacher_speed_cap = args.teacher_speed
-    clocks = TROT_CLOCKS if fast else CAT_CLOCKS
+    clocks = TROT_CLOCKS if trot else CAT_CLOCKS
     if args.teacher_speed_cap not in clocks:
         raise ValueError(f"Choose --teacher-speed from {tuple(clocks)} for this task")
     if args.speed_ramp_windows < 0:
         raise ValueError("--speed-ramp-windows cannot be negative")
 
 
-def speed_for_layout(start, cap, windows, elapsed_layouts):
+def speed_for_layout(start, cap, windows, elapsed_layouts, *, gait):
     """Switch only at a complete layout boundary (new replay, graph and episode clocks)."""
-    clocks = tuple(TROT_CLOCKS if cap in TROT_CLOCKS else CAT_CLOCKS)
+    clocks = tuple(TEACHER_CLOCKS[gait])
+    if cap not in clocks or windows < 0 or elapsed_layouts < 0:
+        raise ValueError("Invalid teacher speed ramp")
     if not windows:
         return cap
-    if start not in clocks or cap not in clocks or start > cap or elapsed_layouts < 0:
+    if start not in clocks or start > cap:
         raise ValueError("Invalid teacher speed ramp")
     return clocks[min(clocks.index(start) + elapsed_layouts // windows, clocks.index(cap))]
 

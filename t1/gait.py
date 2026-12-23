@@ -12,11 +12,13 @@ _PRESETS = {
 }
 GAITS = tuple(_PRESETS)
 
-# A four-beat cat must leave at least 75% of each cycle for support.
-# With a 19 cm stance stroke, v = stroke * Hz / duty. Preserve the
-# original 0.20 m/s clock exactly, including for older checkpoints.
+# Keep all existing clocks. Above .50 m/s the Cat switches from exclusive
+# swings to staggered diagonal overlap (see SmoothCat). Reserve >=120 ms of
+# swing at 50 Hz while keeping v * duty / Hz <= 19 cm of support travel.
 CAT_CLOCKS = {0.20: (0.86, 0.793), 0.30: (1.20, 0.76),
-              0.40: (1.60, 0.76), 0.50: (2.00, 0.76)}
+              0.40: (1.60, 0.76), 0.50: (2.00, 0.76),
+              0.60: (2.28, 0.72), 0.70: (2.56, 0.69),
+              0.80: (2.80, 0.66), 0.90: (3.00, 0.63), 1.00: (3.20, 0.60)}
 
 
 TROT_CLOCKS = {.60: (1.92, .60), .80: (2.56, .60), 1.: (3.20, .60)}
@@ -50,6 +52,7 @@ class Trot:
     name = "trot"
     offsets = (0.0, 0.5, 0.5, 0.0)
     beat = 0.5
+    start_phase = 0.
     center_at_speed = -0.055
     max_stride = 0.18
     max_speed = .5
@@ -152,10 +155,11 @@ class Cat(Trot):
     center_at_speed = -0.085
     max_stride = 0.19
     extra_lift = 0.005
+    diagonal_overlap = False
 
     def __init__(self, device, frequency=None, duty=None, speed=None, lift=None):
         super().__init__(device, frequency, duty, speed, lift)
-        if self.duty < 0.75:
+        if self.duty < 0.75 and not self.diagonal_overlap:
             raise ValueError("Cat duty must be at least 0.75 to avoid overlapping swings")
 
         # A loaded foreleg trails its target at touchdown. Finish reaching
@@ -226,6 +230,27 @@ class SmoothCat(_PrecisionSwing, Cat):
     """Four beats with a light open-ground step and extra clearance over toys."""
 
     name = "cat-smooth"
+    max_speed = 1.
+
+    def __init__(self, device, frequency=None, duty=None, speed=None, lift=None):
+        if speed is not None and speed > .50:
+            if CAT_CLOCKS.get(speed) != (frequency, duty):
+                raise ValueError("Fast Cat requires a registered speed, frequency and duty")
+            # Keep RL -> FL -> RR -> FR. A uniform quarter-cycle spacing
+            # would lift BOTH feet on the same side once duty falls below
+            # .75. Delay each forefoot until its ipsilateral rear is down,
+            # retaining one percent of a cycle for that handoff.
+            self.diagonal_overlap = True
+            self.beat = 1. - duty + .01
+            # Keep FL and FR at the exact old phases for Actor, FPM and WM.
+            # Advance only the rears by .04 cycles on the first speed change,
+            # then .03 per level. Start on the four-foot handoffs, not mid-air.
+            shift = self.beat - .25
+            self.offsets = (.75, .25, shift, .5 + shift)
+            self.start_phase = .25
+            # Do not increase the nominal lateral acceleration with cadence.
+            self.sway = .020 * (2. / frequency) ** 2
+        super().__init__(device, frequency, duty, speed, lift)
 
 
 class PrecisionTrot(_PrecisionSwing, Trot):

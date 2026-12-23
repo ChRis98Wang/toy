@@ -131,7 +131,7 @@ class LegControl:
             starts = self.spawns[torch.randint(len(self.spawns), (n,), device=self.device)]
             inside = torch.rand(n, 1, device=self.device) < 0.65
             self.qpos[ids, :2] = torch.where(inside, starts, 0.0)
-        self.phase[ids] = torch.randint(0, 2, (n,), device=self.device).float() * 0.5
+        self.phase[ids] = self.task.gait.start_phase + torch.randint(0, 2, (n,), device=self.device).float() * 0.5
         if self.feedback is not None:
             # mjlab reset events run before the nominal pose is installed.
             self.dynamics.initialise(ids)

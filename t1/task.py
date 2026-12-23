@@ -479,7 +479,7 @@ class Task:
         touchdown = (rising * quality).sum(-1)
         risk = (c * (1.0 - support)).mean(-1)
         motion = torch.exp(
-            -((along - target_speed) / 0.23).square() - (across / 0.25).square()
+            -(gait_cost.speed_error(self.gait, along, target_speed) / 0.23).square() - (across / 0.25).square()
         )
         posture = (1.0 - R[..., 2, 2]).clamp_min(0.0) + 6.0 * (p[..., 2] - 0.37).square()
         reward = (

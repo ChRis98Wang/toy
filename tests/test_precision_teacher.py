@@ -25,11 +25,11 @@ def test_registration_and_clock_resume(monkeypatch, tmp_path):
     assert args.event_weight == 3.75 and args.precision_weight == .25
     assert args.dr_profile == "deploy" and args.physics_wm == "timed"
     assert args.fan_fov_deg == 112 and args.finish_lead_m == .15 and args.toy_shapes == "rich"
-    assert [trial.speed_for_layout(.6, 1., 3, i) for i in (0, 2, 3, 6, 12)] == [.6, .6, .8, 1., 1.]
-    assert [trial.speed_for_layout(.2, .5, 2, i) for i in (0, 2, 4, 6)] == [.2, .3, .4, .5]
+    assert [trial.speed_for_layout(.6, 1., 3, i, gait="trot-precision") for i in (0, 2, 3, 6, 12)] == [.6, .6, .8, 1., 1.]
+    assert [trial.speed_for_layout(.2, .5, 2, i, gait="cat-smooth") for i in (0, 2, 4, 6)] == [.2, .3, .4, .5]
     args = command("cat-waypoint-c-dr", "--teacher-speed", ".5", "--adaptive-speed", "--precision-weight", ".25")
     assert args.gait == "cat-smooth" and args.teacher_speed_cap == .5 and args.adaptive_speed
-    for name, speed in (("cat-waypoint-c-dr", "1"), ("trot-waypoint-c-dr", ".5")):
+    for name, speed in (("cat-waypoint-c-dr", "1.1"), ("trot-waypoint-c-dr", ".5")):
         with pytest.raises(SystemExit):
             command(name, "--teacher-speed", speed)
     record = dict(teacher_speed=.8, teacher_speed_cap=1., speed_ramp_windows=5,
@@ -81,15 +81,16 @@ def test_precision_is_local_and_requires_legal_clean_loaded_placement():
     assert (grad[:3] < 0).all() and grad[3:].eq(0).all()
 
 
-def test_pace_modulates_lead_and_reward_without_moving_goal():
-    task = Task(toys=0, **gait_settings("trot-precision"), waypoint_mode="fan", adaptive_speed=True)
+@pytest.mark.parametrize("name", ["trot-precision", "cat-smooth"])
+def test_pace_modulates_lead_and_reward_without_moving_goal(name):
+    task = Task(toys=0, **gait_settings(name, teacher_speed=1.), waypoint_mode="fan", adaptive_speed=True)
     p = torch.tensor([[3.11, 0., .38]]).repeat(3, 1)
     r = torch.eye(3).expand(3, -1, -1)
     route = FanSampler(101, True, "cpu").initial((p, r))
     route[:, 2] = torch.tensor([0., .7, 1.1])
     rate = task.commanded_speed(p, r, route)
     assert rate[0] == 1. and rate[2] == .5 and rate[0] > rate[1] > rate[2]
-    phase = torch.tensor([.04] * 3)
+    phase = task.gait.start_phase + torch.tensor([.04] * 3)
     chosen = task.aim(p, r, phase, pace=rate)
     assert chosen[0, 0, 0] > chosen[2, 0, 0]
     z, q, a = torch.zeros_like(p), task.home.expand(3, -1), torch.zeros(3, 12)

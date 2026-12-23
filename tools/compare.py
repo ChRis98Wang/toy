@@ -23,7 +23,8 @@ def compare(ck, seed, steps, *, waypoint_mode=None):
         task, 4, "cpu", ck["wheel_kd"], episode_steps=steps,
         replay_fan_seed=seed if mode == "fan" else None,
     )
-    env.phase[:] = torch.tensor([0.0, 0.0, 0.5, 0.5])
+    env.phase[:] = task.gait.start_phase + torch.tensor([0.0, 0.0, 0.5, 0.5])
+    env.ctrl[:] = task.gait.reference(env.phase)
     learner = Learner(task, "cpu", ck["hidden"])
     learner.load_state_dict(ck["learner"])
     rows, infos = [], []
@@ -51,7 +52,7 @@ def compare(ck, seed, steps, *, waypoint_mode=None):
         metrics = statistics(task, b, {k: select(v) for k, v in info.items()})
         yield dict(
             seed=seed, waypoint_mode=mode,
-            phase=0 if i < 2 else 0.5,
+            phase=task.gait.start_phase + (0 if i < 2 else 0.5),
             controller="policy" if i % 2 else "reference",
             iteration=ck["iteration"],
             steps=end,
