@@ -36,8 +36,9 @@ def schedule(spec, seed, layout_iters, iteration):
     teacher withdrawal, continue at the ordinary cadence even past the original
     end iteration. No mutable RNG or scene history is needed for resume.
     """
-    if not isinstance(spec, dict) or spec.keys() != {"start", "end", "layout0"}:
-        raise ValueError("Expected start, end and layout0 in the mixed schedule")
+    base = {"start", "end", "layout0"}
+    if not isinstance(spec, dict) or spec.keys() not in (base, base | {"warmup", "anneal"}):
+        raise ValueError("Expected start, end and layout0, optionally with warmup and anneal")
     if any(type(x) is not int or x < 0 for x in (*spec.values(), seed, layout_iters, iteration)):
         raise ValueError("Mixed schedule arguments must be nonnegative integers")
     start, end = spec["start"], spec["end"]
@@ -47,6 +48,18 @@ def schedule(spec, seed, layout_iters, iteration):
     tick = iteration - start - 1
     span = max(1, end - start - 1)
     cuts = [0] + [(span * pct + 99) // 100 for pct in (10, 30, 60, 85)]
+    stages = _STAGES
+    if "warmup" in spec:
+        # A random actor first observes complete teacher episodes on mixed
+        # layouts. Decay once per map to 25%, retaining the original 10/30/60/85%
+        # hand-off points. Cap the prefix for short tests. Never change the
+        # map sequence or beta of an existing student fork.
+        if start or spec["anneal"] < 1:
+            raise ValueError("Teacher warm-up applies only to a new mixed student")
+        warm = min(spec["warmup"], cuts[1])
+        fade_end = min(warm + spec["anneal"], cuts[1])
+        cuts[1:1] = [warm, fade_end]
+        stages = ((1., "early"), (1., "early")) + stages
     stage = bisect_right(cuts, tick) - 1
     # Equal cuts can occur in a short smoke run. Empty stages consume no seeds.
     counts = [(hi - lo + layout_iters - 1) // layout_iters for lo, hi in zip(cuts, cuts[1:])]
@@ -59,7 +72,9 @@ def schedule(spec, seed, layout_iters, iteration):
         index, steps = divmod(offset, layout_iters)
     layout = spec["layout0"] + sum(counts[:stage]) + index
 
-    beta, phase = _STAGES[stage]
+    beta, phase = stages[stage]
+    if "warmup" in spec and stage == 1:
+        beta = 1. - .75 * (index + 1) / (count + 1)
     full, heavy, weights = _MIX[phase]
     # A dedicated generator leaves teacher decisions, map geometry and DR
     # untouched. Each count in a sampled difficulty band is equally likely.

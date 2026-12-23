@@ -209,16 +209,14 @@ class T1Policy(nn.Module):
                 replay_choice = replay_choice.index_select(0, ids)
             _, new, selected = a._backbone_step(
                 token, active[None], sequence_grad=True, return_choice=True,
-                replay_choice=replay_choice, entry_pose=entry_pose,
+                replay_choice=replay_choice, entry_pose=entry_pose, inplace_fresh=inplace,
             )
         if inplace:
             updated = complete
             updated[:, n:].copy_(torch.cat((next_odo[0], vision, *tail), -1))
         if full:
             # The backbone already advanced every pose and produced every row.
-            if inplace:
-                memory.copy_(new[0])
-            else:
+            if not inplace:
                 updated = torch.cat((new[0], next_odo[0], vision, *tail), -1)
             choice = selected
         else:

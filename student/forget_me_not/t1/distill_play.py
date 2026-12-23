@@ -18,7 +18,7 @@ def options(argv=None):
     p.add_argument("--robot-mesh-dir", type=Path, help="Original T1 STL directory if used by this student")
     p.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--toys", type=int, help="Default to the saved course level or config.toys")
+    p.add_argument("--toys", type=int, help="Default to the saved mixed layout, course level or config.toys")
     p.add_argument("--seed", type=int)
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
     p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True, help="Show ToF panel (T)")
@@ -51,6 +51,14 @@ def configuration(opts, ck):
 
     cfg = ck["config"]
     a = argparse.Namespace(**vars(opts), num_envs=1, out=None, eval=True, eval_teacher=False)
+    mixed = None
+    if a.toys is None and "mixed_schedule" in cfg:
+        from .distill_mix import schedule
+        spec = cfg["mixed_schedule"]
+        mixed = schedule(spec, cfg["seed"], cfg["layout_iters"], max(spec["start"]+1, ck["iteration"]))
+        a.toys = mixed.toys
+        if a.seed is None:
+            a.seed = cfg["seed"] + mixed.layout
     if a.toys is None:
         a.toys = Course(**ck["course"]).toys if ck.get("course") else cfg.get("toys", 4)
     if a.seed is None:
@@ -67,6 +75,8 @@ def configuration(opts, ck):
         setattr(a, key, cfg.get(key, default))
     _vision_geometry(a, cfg)
     _, a.heavy_probability = domain_mix(a.toys, a.progressive_dr)
+    if mixed is not None:
+        a.full_share, a.heavy_probability = mixed.full, mixed.heavy
     return a
 
 

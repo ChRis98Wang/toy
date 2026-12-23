@@ -360,9 +360,11 @@ class ForgetMeNotMemory(TransformerXLModule):
         return readout, torch.stack(layer_inputs, dim=1), attention_score
 
     def _backbone_step(self, x, hidden, *, sequence_grad=False, replay_choice=None, return_choice=False,
-                       entry_pose=None):
+                       entry_pose=None, inplace_fresh=False):
         # T1 torch PPO: opt-in gradients within the current rollout, and replay
         # its discrete slot decisions across PPO epochs. Original defaults stay unchanged.
+        if inplace_fresh and (torch.is_grad_enabled() or hidden.requires_grad or replay_choice is not None):
+            raise ValueError("In-place camera updates need exclusive, detached rollout rows without replay")
         own, n, tau, attention_score = self._split_selection(hidden[0])
         cache, flags, held, counter = self._unpack(own[None])
         if not sequence_grad:
@@ -404,19 +406,35 @@ class ForgetMeNotMemory(TransformerXLModule):
         if replay_choice is not None:
             chosen = replay_choice
 
-        next_long_term = torch.where(chosen[:, None, :, None], departing[:, :, None, :], long_term)
+        if inplace_fresh:
+            # Only one long slot per lane can change. Read the departing token
+            # before shifting the FIFO. Fixed-size gather/scatter also handles
+            # non-admissions without a CUDA sync to count the selected rows.
+            slot = replaced_entry[:, None, None, None].expand(-1, self.num_layers, 1, self.d_model)
+            replacement = torch.where(enters[:, None, None, None], departing[:, :, None, :],
+                                      long_term.gather(2, slot))
+            long_term.scatter_(2, slot, replacement)
+        else:
+            next_long_term = torch.where(chosen[:, None, :, None], departing[:, :, None, :], long_term)
         long_term_flags = flags[:, :long_term_length]
         next_long_term_flags = torch.where(chosen, torch.ones_like(long_term_flags), long_term_flags)
         next_long_term_tau = torch.where(chosen, tau_index[:, long_term_length : long_term_length + 1], tau[:, :long_term_length])
         recent_flags, recent_tau = flags[:, long_term_length:], tau[:, long_term_length:]
-        next_recent = torch.where(is_camera_frame[:, None, None, None], torch.cat((recent[:, :, 1:], frame[:, :, None]), dim=2), recent)
+        shifted = torch.cat((recent[:, :, 1:], frame[:, :, None]), dim=2)
+        if inplace_fresh:
+            # The caller selects only fresh frames, with the counter forced
+            # to frame_stride. The temporary avoids overlap during the shift.
+            recent.copy_(shifted)
+        else:
+            next_recent = torch.where(is_camera_frame[:, None, None, None], shifted, recent)
+        del shifted
         next_recent_flags = torch.where(is_camera_frame[:, None], torch.cat((recent_flags[:, 1:], recent_flags.new_ones((batch, 1))), dim=1), recent_flags)
         next_recent_tau = torch.where(is_camera_frame[:, None], torch.cat((recent_tau[:, 1:], n_query[:, None]), dim=1), recent_tau)
         readout = torch.where(is_camera_frame[:, None], readout, held)
         next_counter = torch.where(is_camera_frame, torch.ones_like(counter), counter + 1)
         next_n = torch.where(is_camera_frame, n_query, n)
         next_rho = self.departure_phase(next_n)
-        parts = [torch.cat((next_long_term, next_recent), dim=2).flatten(1), torch.cat((next_long_term_flags, next_recent_flags), dim=1),
+        parts = [torch.cat((next_long_term_flags, next_recent_flags), dim=1),
                  readout, next_counter[:, None], next_rho[:, None], next_n[:, None], torch.cat((next_long_term_tau, next_recent_tau), dim=1)]
         if attention_score is not None:
             next_long_term_attention_score = torch.where(chosen, attention_score[:, long_term_length : long_term_length + 1], attention_score[:, :long_term_length])
@@ -431,7 +449,14 @@ class ForgetMeNotMemory(TransformerXLModule):
             next_recent_pose = torch.where(is_camera_frame[:, None, None], torch.cat((recent_pose[:, :, 1:], tag), dim=2), recent_pose)
             next_valid = (torch.cat((next_long_term_flags, next_recent_flags), dim=1) > 0.5).to(pose.dtype)
             parts.append((torch.cat((next_long_term_pose, next_recent_pose), dim=2) * next_valid[:, None, :]).flatten(1))
-        result = readout, torch.cat(parts, dim=-1)[None]
+        if inplace_fresh:
+            # Pack just flags, readout, counters, scores and pose tags. The
+            # flat cache prefix already contains the updated layer inputs.
+            hidden[0, :, self.cache_state_dim - self.memory_length:].copy_(torch.cat(parts, dim=-1))
+            result = readout, hidden
+        else:
+            parts.insert(0, torch.cat((next_long_term, next_recent), dim=2).flatten(1))
+            result = readout, torch.cat(parts, dim=-1)[None]
         return (*result, chosen) if return_choice else result
 
     def departure_phase(self, n):

@@ -73,6 +73,10 @@ def _schedule(parser, args):
 
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
+    parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed A/B student directly from a frozen teacher")
+    parser.add_argument("--variant", choices=("A", "B"), help="New mixed student only. Default from this checkout")
+    parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
+    parser.add_argument("--teacher-sha256", help="Pin the same frozen snapshot across jobs")
     parser.add_argument("--toy-root", required=True, type=Path, help="Toy C-DR Lab checkout with assets/t1.xml")
     parser.add_argument("--preset", choices=("trot-precision", SYNC_PRESET),
                         help="Trot students with adaptive gates and staged DR, 4 to 80 toys. "
@@ -148,6 +152,7 @@ def options(argv=None):
     parser.add_argument("--layout-iters", type=int, help="Training updates per map")
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--until", type=int, help="Total student iterations")
+    parser.add_argument("--stop-after", type=int, help="Stop a fresh mixed run at this iteration without shortening its schedule")
     parser.add_argument("--steps", type=int, help="Rollout length (32 normally, 128 for the Trot preset)")
     parser.add_argument("--batch-envs", type=int, help="Replay lanes per chunk (32 normally, 8 at Trot 128, 64 with --fast-distill)")
     parser.add_argument("--lr", type=float, default=None)
@@ -160,10 +165,26 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.fresh_mix:
+        from .distill_variant import VARIANT
+        if (args.resume or args.init_student or args.ppo_from or args.eval_student or args.eval_teacher
+                or args.select_teacher or args.teacher_reference or args.plateau_assist or args.demo_fraction
+                or args.calibrate_course or args.adaptive_course or args.precision_distill is False
+                or args.vision_dr != "v25" or args.foothold_weight == 0 or args.toys is not None):
+            parser.error("Fresh Mix requires a new Trot student, V25, precision loss, foot plans and no gates or demo lanes")
+        args.variant = args.variant or VARIANT
+        args.preset = args.preset or SYNC_PRESET
+        args.precision_distill, args.demo_fraction = True, 0.
+        if args.until is None:
+            args.until = 10000
+    elif args.variant:
+        parser.error("--variant applies only to fresh mixed distillation. Resume inherits the saved variant")
     args.default_foothold = args.foothold_weight is None
     if args.ablate_plan and not args.eval_student:
         parser.error("--ablate-plan is only for --eval-student")
     _schedule(parser, args)
+    if args.fresh_mix:
+        args.adaptive_course = False
     args.contact_cone = _student_cone(args.preset == SYNC_PRESET)
     if args.lr is None:
         args.lr = 1e-5 if args.ppo_from else 1e-4
@@ -278,6 +299,8 @@ def options(argv=None):
         args.out = Path(tempfile.mkdtemp(prefix="t1-toys-distill-"))
     if args.device == "cpu":
         args.lab_graph = False
+    if args.stop_after is not None and (not args.fresh_mix or not 1 <= args.stop_after <= args.until):
+        parser.error("--stop-after needs a fresh mix and an iteration between 1 and --until")
     if (not 1 <= args.toys <= 128 or args.seed < 0 or args.teacher_only_iters < 0 or
             min(args.num_envs, args.steps, args.batch_envs, args.until, args.save_every,
                 args.anneal_iters, args.layout_iters, args.layouts) < 1 or not math.isfinite(args.lr)
@@ -336,6 +359,10 @@ def _vision_geometry(args, parent=None):
 
 
 def _check_teacher(args, teacher):
+    if getattr(args, "teacher_iteration", None) is not None and teacher.iteration != args.teacher_iteration:
+        raise ValueError(f"Expected teacher iteration {args.teacher_iteration}, got {teacher.iteration}")
+    if getattr(args, "teacher_sha256", None) is not None and teacher.sha256 != args.teacher_sha256:
+        raise ValueError("Frozen teacher SHA256 does not match the paired run")
     if args.expected_sha is not None and teacher.sha256 != args.expected_sha:
         raise ValueError("Selected teacher file changed after evaluation")
     if args.teacher_toys is not None and args.teacher_toys != teacher.toys:
@@ -747,6 +774,14 @@ def _training_modules(model, args, teacher, checkpoint=None):
     return optimizer, heads
 
 
+def _add_plan_action(model, frequency, heads, optimizer):
+    # Build both base students and all auxiliary weights identically. The only
+    # new optimizer parameters for B are the zero-output swing correction.
+    model.enable_plan_action(frequency)
+    model.plan_action.predictor = heads.foothold
+    optimizer.add_param_group(dict(params=model.plan_action.mapper.parameters()))
+
+
 def upgrade_plan_checkpoint(ck):
     """Fork one trained Trot snapshot with unchanged outputs and Adam moments."""
     from types import SimpleNamespace
@@ -766,9 +801,7 @@ def upgrade_plan_checkpoint(ck):
         model = JointStudent.from_payload(ck)
         args = SimpleNamespace(device="cpu", lr=cfg["lr"], **{k: cfg[k] for k in DEFAULT_AUX})
         opt, heads = _training_modules(model, args, SimpleNamespace(risk_mix=1.), dict(ck))
-        model.enable_plan_action(ck["frequency"])
-        model.plan_action.predictor = heads.foothold
-        opt.add_param_group(dict(params=model.plan_action.mapper.parameters()))
+        _add_plan_action(model, ck["frequency"], heads, opt)
     return dict(ck, config=dict(cfg, plan_action=True), student=model.state_dict(),
                 auxiliary=heads.state_dict(), optimizer=opt.state_dict())
 
@@ -803,11 +836,15 @@ def mixed_checkpoint(ck, variant, until):
 
 def _mixed_resume(args, saved, ck, model):
     from .distill_mix import VERSION, schedule
+    if args.fresh_mix:
+        spec = dict(start=0, end=args.until, layout0=0, warmup=args.teacher_only_iters, anneal=args.anneal_iters)
+        schedule(spec, args.seed, args.layout_iters, 1)
+        return spec
     if saved.get("curriculum") != VERSION:
         return None
     spec = saved["mixed_schedule"]
     schedule(spec, args.seed, args.layout_iters, ck["iteration"] + 1)
-    if (args.plateau_assist or args.demo_fraction or args.teacher_reference or args.precision_distill is False
+    if (not args.curriculum or args.plateau_assist or args.demo_fraction or args.teacher_reference or args.precision_distill is False
             or not ck.get("precision_distill") or "course" in ck or "plateau_assist" in ck or "ppo" in saved
             or saved.get("mixed_variant") != ("B" if model.plan_action is not None else "A")):
         raise ValueError("Mixed resume requires the original variant, precision loss and no extra teacher controls")
@@ -941,8 +978,13 @@ def train(args, root):
     if not args.resume or "adaptive_speed" in saved:
         config["adaptive_speed"] = teacher.adaptive_speed
     if mix:
-        config.update(curriculum=saved["curriculum"], mixed_schedule=mix,
-                      mixed_variant=saved["mixed_variant"], course_max_toys=args.course_max_toys)
+        from .distill_mix import VERSION, schedule
+        variant = args.variant if args.fresh_mix else saved["mixed_variant"]
+        first_toys = schedule(mix, args.seed, args.layout_iters, 1).toys if args.fresh_mix else saved["toys"]
+        config.update(curriculum=VERSION, mixed_schedule=mix, toys=first_toys,
+                      mixed_variant=variant, course_max_toys=args.course_max_toys)
+        if variant == "B":
+            config["plan_action"] = True
     calibrate = saved.get("calibration_layouts", 0) if args.resume else (args.layouts if args.calibrate_course else 0)
     if args.calibrate_course and not calibrate:
         raise ValueError("Cannot enable course calibration partway through an existing run")
@@ -992,9 +1034,8 @@ def train(args, root):
     through = start or None
     try:
         _progress(args.out, start, through, "starting")
-        if mix:
-            from .distill_mix import schedule
-        for iteration in range(start + 1, args.until + 1):
+        last = args.stop_after or args.until
+        for iteration in range(start + 1, last + 1):
             if mix:
                 active = schedule(mix, args.seed, args.layout_iters, iteration)
                 following = schedule(mix, args.seed, args.layout_iters, iteration + 1)
@@ -1019,6 +1060,8 @@ def train(args, root):
                 if model is None:
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read).to(args.device)
                     optimizer, heads = _training_modules(model, args, teacher)
+                    if args.fresh_mix and args.variant == "B":
+                        _add_plan_action(model, teacher.frequency, heads, optimizer)
                 _model_limits(model, env.legs)
                 stream = Stream(env, teacher, model, seed, args.vision_dr,
                                 demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode,
@@ -1109,7 +1152,8 @@ def train(args, root):
                           precision_distill=args.precision_distill, plan_action=model.plan_action is not None,
                           progressive_dr=args.progressive_dr, dr_physics_full_target=full,
                           dr_vision_heavy_target=heavy if args.vision_dr == "v25" else 0.,
-                          teacher_iteration=teacher.iteration, teacher_only_iters=args.teacher_only_iters,
+                          teacher_iteration=teacher.iteration, teacher_sha256=teacher.sha256,
+                          teacher_only_iters=args.teacher_only_iters,
                           anneal_iters=args.anneal_iters, teacher_demo_lanes=stream.demo_count,
                           demo_fraction=args.demo_fraction, swing_weight=args.swing_weight, teacher_only=demos,
                           profile=args.profile, vision_dr=args.vision_dr, vision_seed_mode=vision_seed_mode,
@@ -1140,7 +1184,7 @@ def train(args, root):
                         elif group == "train" and name in TB_STATES:
                             writer.add_scalar(f"ToyState/{name}", TB_STATES[name].index(value), iteration)
             decided = following.layout != layout if mix else (course and window["course_decision"] != "collect")
-            if decided or iteration == args.until or iteration % args.save_every == 0 or iteration == 1:
+            if decided or iteration == last or iteration % args.save_every == 0 or iteration == 1:
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
                                config=config, student=model.state_dict())
                 resume = dict(**payload, optimizer=optimizer.state_dict())
