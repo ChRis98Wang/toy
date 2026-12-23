@@ -25,7 +25,7 @@ def _copy(dst, src):
 class StaticGraph:
     """One deterministic, frozen teacher operation on the Lab Torch/Warp stream.
 
-    Construct a new instance for every map. Keep camera randomness, the physics
+    Reuse only with address-stable map buffers. Keep camera randomness, the physics
     step, resets, control-authority draws and all optimizer work outside capture.
     Inputs must include every mutable tensor used by the operation.
     """
@@ -33,6 +33,7 @@ class StaticGraph:
     def __init__(self):
         self.warm = self.replays = 0
         self.graph = None
+        self.validate_next = False
 
     @torch.no_grad()
     def run(self, fn, *inputs):
@@ -58,12 +59,13 @@ class StaticGraph:
                 raise RuntimeError("Teacher capture failed. Restart with --no-teacher-graph") from exc
         else:
             _copy(self.inputs, inputs)
-            if self.replays == 1:
+            if self.replays == 1 or self.validate_next:
                 reference = fn(*inputs)
         self.graph.replay()
         self.replays += 1
-        if self.replays <= 2:
+        if self.replays <= 2 or self.validate_next:
             torch.testing.assert_close(self.outputs, reference, rtol=1.e-5, atol=1.e-6)
+            self.validate_next = False
         # Rollout rows and the current foot lock outlive the next replay.
         return _clone(self.outputs)
 

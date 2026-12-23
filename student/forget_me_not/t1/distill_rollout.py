@@ -135,28 +135,55 @@ class Stream:
         self.reset = torch.ones(n, device=env.device, dtype=torch.bool)
         self.no_reset = np.zeros(n, dtype=bool)
         self.takeover = torch.zeros_like(self.reset)
-        self.rng = torch.Generator(device=env.device).manual_seed(seed + 301)
-        # A fixed subset per layout keeps whole demonstration trajectories in
-        # the data even after the hand-off. Never replace a student mid-episode.
+        self.rng = torch.Generator(device=env.device)
         self.demo_count = min(n - 1, round(n * demo_fraction))
         self.demo = torch.zeros_like(self.reset)
+        self.vision_dr, self.vision_seed_mode, self.fused_tof = vision_dr, vision_seed_mode, fused_tof
+        if model is not None:
+            self.state = model.initial(n)
+        self.start_layout(seed, heavy_probability, initial=True)
+
+    @torch.no_grad()
+    def start_layout(self, seed, heavy_probability, *, initial=False):
+        """Begin new episodes in the same sampler. Keep the FMN storage, clear its history."""
+        env, model = self.env, self.model
+        n = env.num_envs
+        if not initial:
+            if not env.resident_mix:
+                raise ValueError("Only mixed training can reset a resident sampler")
+            if self.teacher_graph is not None:
+                if not env.reuse_planner:
+                    # Only this graph depends on the maximum number of toy
+                    # footprints in a single cell. Solver and labels stay live.
+                    self.teacher_graph = StaticGraph()
+                else:
+                    self.teacher_graph.validate_next = True
+                env.legs.label_graph.validate_next = True
+            self.reset.fill_(True)
+            self.takeover.zero_()
+            self.demo.zero_()
+            if model is not None:
+                self.state.zero_()
+        self.rng.manual_seed(seed + 301)
+        # A fixed subset per layout keeps whole demonstration trajectories in
+        # the data even after the hand-off. Never replace a student mid-episode.
         if self.demo_count:
             self.demo[torch.randperm(n, device=env.device, generator=self.rng)[:self.demo_count]] = True
         self.previous_pose = None
         self.navigation = None
         if model is not None:
-            self.state = model.initial(n)
             self.previous_q = model.home.expand(n, 12)
             # Episodes adds the lane index to its seed. Reserve 32 low bits
             # for lanes, so consecutive layouts cannot reuse a shifted batch.
             # Leave the map, physical DR and takeover generators unchanged.
+            vision_seed_mode = self.vision_seed_mode
             if vision_seed_mode not in ("layout", "legacy"):
                 raise ValueError("Unknown ToF seed mode")
             camera_seed = (int(seed) << 32) if vision_seed_mode == "layout" else seed
             self.robot_mesh = getattr(env, "robot_mesh", None)
-            self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=vision_dr,
+            self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=self.vision_dr,
                                     mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh,
-                                    fused_tof=fused_tof)
+                                    fused_tof=self.fused_tof)
             if getattr(model, "sync_read", False):
                 self.navigation = NavigationBias(seed, env.legs.dynamics.intensity)
             if heavy_probability is not None and self.camera.visual is not None:

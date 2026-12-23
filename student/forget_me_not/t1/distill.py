@@ -1,12 +1,14 @@
 # Toy Trot mixed distillation, adapted from ChRis98Wang/forget-me-not eac8f39.
 """Register the single-traverse Toy teacher/student experiment on the T1 Lab CLI."""
 import argparse
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 import gc
 import hashlib
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -550,15 +552,15 @@ def _close(env):
         _release_cuda_pools(env.device)
 
 
-def _verify_graph(env, enabled, *, smoke_steps=None):
+def _verify_graph(env, enabled, *, smoke_steps=None, ticks_before=0):
     if not enabled:
         return
     sim = env.sim
     if sim.replays != max(0, sim.ticks - sim.graph_warmup_ticks):
         raise RuntimeError("Unexpected Toy physics CUDA graph replay count")
-    # Each smoke iteration starts a fresh layout, including a new camera.
+    # A resident solver keeps its tick count when the camera changes.
     # A zero-length or uncaptured run must not produce a misleading PASS.
-    if smoke_steps is not None and (sim.ticks != smoke_steps * env.cfg.decimation or not sim.replays):
+    if smoke_steps is not None and (sim.ticks - ticks_before != smoke_steps * env.cfg.decimation or not sim.replays):
         raise RuntimeError(f"Toy smoke did not exercise the full physics graph: {sim.ticks} ticks, {sim.replays} replays")
 
 
@@ -721,10 +723,78 @@ def _imitation_config(args, saved):
             if getattr(args, k) != old}
 
 
-def _progress(out, start, through, status, error=None):
-    data = dict(status=status, start=start, through=through)
+@contextmanager
+def _training_lock(out):
+    """Own this run through scene initialization, saves and teardown."""
+    import errno
+    import fcntl
+
+    fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    fallback = None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"Another student process already owns {out}") from error
+        except OSError as error:
+            # Some network filesystems reject exclusive locks on directories.
+            # An atomic sibling directory keeps the empty-output check intact.
+            if error.errno not in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL, errno.EBADF,
+                                   errno.EISDIR, errno.ENOLCK):
+                raise
+            marker = out.resolve().with_name(f".{out.resolve().name}.student-lock")
+            try:
+                marker.mkdir()
+            except FileExistsError as conflict:
+                raise RuntimeError(f"Student lock exists: {marker}. Check for a live writer before removal.") from conflict
+            fallback = marker
+        yield
+    finally:
+        os.close(fd)
+        if fallback is not None:
+            fallback.rmdir()
+
+
+def _resume_tail(path):
+    """Keep all complete records. Archive a torn final write before appending."""
+    if not path.exists():
+        return
+    with path.open("r+b") as stream:
+        end = stream.seek(0, os.SEEK_END)
+        if not end:
+            return
+        stream.seek(end - 1)
+        if stream.read(1) == b"\n":
+            return
+        pos = end
+        while pos:
+            start = max(0, pos - 65536)
+            stream.seek(start)
+            boundary = stream.read(pos - start).rfind(b"\n")
+            if boundary != -1:
+                pos = start + boundary + 1
+                break
+            pos = start
+        stream.seek(pos)
+        tail = stream.read()
+        try:
+            json.loads(tail)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            with path.with_name(f"{path.name}.partial-{time.time_ns()}").open("xb") as backup:
+                backup.write(tail)
+            stream.truncate(pos)
+        else:
+            stream.write(b"\n")
+
+
+def _progress(out, start, through, status, error=None, *, live_iteration=None,
+              phase=None, active_iteration=None, layout=None, toys=None):
+    data = dict(status=status, start=start, through=through, pid=os.getpid(),
+                updated_at=time.time(), phase=phase or status, active_iteration=active_iteration,
+                layout=layout, toys=toys, live_iteration=start if live_iteration is None else live_iteration)
     if error:
         data["error"] = type(error).__name__
+        data["error_message"] = str(error)[:512]
     path = out / "progress.json"
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, allow_nan=False) + "\n")
@@ -1027,15 +1097,26 @@ def train(args, root):
         raise ValueError("Teacher references require a curriculum checkpoint")
     for path in args.teacher_reference:
         course.add_reference(path, teacher.sha256)
+    if args.resume:
+        _resume_tail(args.out / "metrics.jsonl")
     if args.tensorboard:
         from torch.utils.tensorboard import SummaryWriter
         writer = SummaryWriter(str(args.out), purge_step=start + 1 if start else None)
     print(json.dumps(dict(out=str(args.out), **config, course=asdict(course) if course else None)), flush=True)
     through = start or None
+    live = start
+    iteration = layout = toys = None
+
+    def progress(phase, status="running", error=None):
+        _progress(args.out, start, through, status, error, live_iteration=live,
+                  phase=phase, active_iteration=iteration, layout=layout, toys=toys)
+
     try:
-        _progress(args.out, start, through, "starting")
+        progress("starting", "starting")
         last = args.stop_after or args.until
         for iteration in range(start + 1, last + 1):
+            wall_start = time.perf_counter()
+            layout_build_s = 0.
             if mix:
                 active = schedule(mix, args.seed, args.layout_iters, iteration)
                 following = schedule(mix, args.seed, args.layout_iters, iteration + 1)
@@ -1049,26 +1130,36 @@ def train(args, root):
                 new_map = course.layout_steps == 0 if course else (iteration - 1) % args.layout_iters == 0
             seed = args.seed + layout
             if stream is None or new_map:
-                if env is not None:
+                progress("layout")
+                print(f"Layout {layout} | pid={os.getpid()} | iteration={iteration} | "
+                      f"toys={toys} | seed={seed} | saved={through}", flush=True)
+                build_start = time.perf_counter()
+                # Mixed rollouts reuse one simulation and one sampler.
+                if env is not None and not mix:
                     stream = None
                     _close(env)
                     env = None
                 if course:
                     _calibrate(args, course, teacher, calibrate)
                 torch.manual_seed(seed)
-                env = scene(args, seed, toys, teacher)
+                env = scene(args, seed, toys, teacher, resident=env)
                 if model is None:
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read).to(args.device)
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant == "B":
                         _add_plan_action(model, teacher.frequency, heads, optimizer)
                 _model_limits(model, env.legs)
-                stream = Stream(env, teacher, model, seed, args.vision_dr,
-                                demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode,
-                                heavy_probability=heavy if args.progressive_dr else None, ppo=ppo,
-                                fast_distill=args.fast_distill, teacher_graph=args.teacher_graph,
-                                fused_tof=args.fused_tof, precision_distill=args.precision_distill)
+                if stream is not None:
+                    stream.start_layout(seed, heavy)
+                else:
+                    stream = Stream(env, teacher, model, seed, args.vision_dr,
+                                    demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode,
+                                    heavy_probability=heavy if args.progressive_dr else None, ppo=ppo,
+                                    fast_distill=args.fast_distill, teacher_graph=args.teacher_graph,
+                                    fused_tof=args.fused_tof, precision_distill=args.precision_distill)
+                layout_build_s = time.perf_counter() - build_start
 
+            progress("train")
             env.begin_rollout(iteration)
             beta = active.beta if mix else (probability(args, iteration) if ppo is None else 0.)
             if course and ppo is None:
@@ -1078,6 +1169,7 @@ def train(args, root):
                 beta = max(base_beta, assist.probability)
             model.eval()
             before = env.sim.replays
+            ticks_before = env.sim.ticks
             prior_graphs = stream.graph_replays() if args.teacher_graph else {}
             profile = args.profile_every > 0 and (iteration == start + 1 or iteration % args.profile_every == 0)
             if args.device.startswith("cuda"):
@@ -1088,7 +1180,8 @@ def train(args, root):
                 from .vision_dr import V25_RAMP_STEPS
                 control_steps += V25_RAMP_STEPS
             initial, batch, scores = stream.collect(args.steps, control_steps, beta, profile)
-            _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None)
+            _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None,
+                          ticks_before=ticks_before)
             if args.device.startswith("cuda"):
                 free_after_sample, total_bytes = torch.cuda.mem_get_info()
             t1 = time.perf_counter()
@@ -1121,7 +1214,8 @@ def train(args, root):
             domains = scores.pop("domain")
             window = course.advance(scores, iteration, args.layout_iters) if course else {}
             if mix:
-                window.update(mixed_variant=config["mixed_variant"], mixed_phase=active.phase,
+                window.update(resident_mix=env.resident_mix, physics_ticks=env.sim.ticks,
+                              mixed_variant=config["mixed_variant"], mixed_phase=active.phase,
                               mixed_progress=active.progress, mixed_layout=layout,
                               mixed_layout_step=active.layout_steps, next_toys=following.toys,
                               mixed_until=mix["end"], mixed_start=mix["start"])
@@ -1138,6 +1232,8 @@ def train(args, root):
                     window.update(reference_episodes=n, reference_goal_rate=g/n, reference_gentle_rate=q/n)
             next_toys = window.get("next_toys", toys)
             record = dict(iteration=iteration, seed=seed, toys=toys, teacher_probability=beta,
+                          pid=os.getpid(), layout_build_s=round(layout_build_s, 5),
+                          wall_elapsed_s=round(t2 - wall_start, 5),
                           teacher_toys=teacher.toys, **domains,
                           teacher_speed=teacher.settings["speed"], gait=teacher.settings["gait"], gait_hz=teacher.frequency,
                           adaptive_speed=teacher.adaptive_speed, stance_duty=teacher.settings["duty"],
@@ -1175,6 +1271,7 @@ def train(args, root):
             line = json.dumps(record, allow_nan=False)
             with (args.out / "metrics.jsonl").open("a") as f:
                 print(line, file=f)
+            live = iteration
             print(line, flush=True)
             if writer:
                 for group, entries in (("train", record), ("student_only", scores), ("teacher_only", demos)):
@@ -1185,6 +1282,7 @@ def train(args, root):
                             writer.add_scalar(f"ToyState/{name}", TB_STATES[name].index(value), iteration)
             decided = following.layout != layout if mix else (course and window["course_decision"] != "collect")
             if decided or iteration == last or iteration % args.save_every == 0 or iteration == 1:
+                progress("save")
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
                                config=config, student=model.state_dict())
                 resume = dict(**payload, optimizer=optimizer.state_dict())
@@ -1202,14 +1300,14 @@ def train(args, root):
                 save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
                 through = iteration
-                _progress(args.out, start, through, "running")
+            progress("train")
         if args.smoke:
             from .distill_policy import JointController
             JointController.from_checkpoint(args.out / "student.pt")
             print(f"PASS T1 Lab toys-distill | {args.device} | {args.out}", flush=True)
-        _progress(args.out, start, through, "finished")
-    except Exception as error:
-        _progress(args.out, start, through, "error", error)
+        progress("finished", "finished")
+    except (Exception, KeyboardInterrupt) as error:
+        progress("error", "error", error)
         raise
     finally:
         if writer:
@@ -1222,12 +1320,17 @@ def train(args, root):
 def main(argv=None):
     args = options(argv)
     root = resolve_toy(args.toy_root)
+    args.out.mkdir(parents=True, exist_ok=True)
+    with nullcontext() if args.eval else _training_lock(args.out):
+        _launch(args, root)
+
+
+def _launch(args, root):
     import torch
     import warp as wp
 
     if args.device.startswith("cuda") and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
         raise RuntimeError("Expose one assigned CUDA GPU before running the Lab task")
-    args.out.mkdir(parents=True, exist_ok=True)
     if not args.resume and any(args.out.iterdir()):
         raise FileExistsError("Choose an empty output directory, or --resume its latest.pt")
     print(f"{TASK} | {args.out}", flush=True)
