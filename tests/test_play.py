@@ -124,3 +124,14 @@ def test_waypoint_overlay_toggle_and_capacity():
     tiny = mujoco.MjvScene(model, maxgeom=1)
     draw_waypoint(tiny, pos)
     assert tiny.ngeom == 1
+
+
+def test_headless_uses_legacy_contact_override_and_terminal_pose(capsys):
+    from tools.sim_play import run
+    run(options(["--headless", "--reference", "--toys", "0", "--steps", "2",
+                 "--gait", "trot-precision", "--firm-floor"]))
+    stats = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert stats["contact_cone"] == "elliptic" and stats["firm_floor"] and stats["steps"] == 2
+    assert stats["floor_mu"] == 1.0
+    assert set(stats["max_floor_penetration_mm"]) == {"FL", "FR", "RL", "RR"}
+    assert max(stats["max_floor_penetration_mm"].values()) > 0.

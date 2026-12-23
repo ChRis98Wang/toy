@@ -27,7 +27,10 @@ class ToyPhysics(PhysicsManager):
         m.opt.timestep = sim_context.cfg.dt
         m.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
         m.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
-        m.opt.cone = mujoco.mjtCone.mjCONE_PYRAMIDAL
+        # Cone type also determines MJWarp constraint layouts. Set it before
+        # put_model/make_data and never switch it on a captured graph.
+        m.opt.cone = {"pyramidal": mujoco.mjtCone.mjCONE_PYRAMIDAL,
+                      "elliptic": mujoco.mjtCone.mjCONE_ELLIPTIC}[self._cfg.contact_cone]
         m.opt.jacobian = mujoco.mjtJacobian.mjJAC_AUTO
         m.opt.gravity[:] = sim_context.cfg.gravity
         m.opt.iterations, m.opt.ls_iterations, m.opt.ccd_iterations = 12, 8, 32
@@ -133,10 +136,13 @@ class ToyPhysicsCfg(PhysicsCfg):
     xml: str = ""
     fields: tuple = ()
     graph: bool = False
+    contact_cone: str = "pyramidal"
 
 
-def context(xml, worlds, device, dt, fields=(), graph=False):
+def context(xml, worlds, device, dt, fields=(), graph=False, *, contact_cone="pyramidal"):
+    if contact_cone not in ("pyramidal", "elliptic"):
+        raise ValueError("Unknown Toy contact cone")
     if SimulationContext.instance() is not None:
         raise RuntimeError("Toy needs one isolated Isaac Lab simulation per process")
-    config = ToyPhysicsCfg(xml=xml, worlds=worlds, fields=fields, graph=graph)
+    config = ToyPhysicsCfg(xml=xml, worlds=worlds, fields=fields, graph=graph, contact_cone=contact_cone)
     return SimulationContext(SimulationCfg(device=device, dt=dt, physics=config, visualizer_cfgs=[]))

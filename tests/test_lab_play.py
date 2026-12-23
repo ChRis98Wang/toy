@@ -24,6 +24,12 @@ def test_options_and_scene():
     args, seed, toys, steps = play.configuration(opts, checkpoint())
     assert opts.paused and not opts.headless
     assert (args.backend, args.teacher_speed, args.dr_profile) == ("isaaclab", .50, "deploy")
+    assert args.contact_cone == "elliptic"
+    saved_cone = options("--contact-cone", "checkpoint")
+    assert play.configuration(saved_cone, checkpoint())[0].contact_cone == "pyramidal"
+    assert play.configuration(saved_cone, checkpoint(contact_cone="elliptic"))[0].contact_cone == "elliptic"
+    override = options("--contact-cone", "pyramidal")
+    assert play.configuration(override, checkpoint(contact_cone="elliptic"))[0].contact_cone == "pyramidal"
     assert not args.lab_graph and args.num_envs == 1
     assert (seed, toys, args.toy_shapes, args.finish_lead_m, args.fan_fov_deg, steps) == (87, 80, "classic", .15, 112, 900)
     saved = checkpoint(toy_shapes="rich", finish_lead_m=0., fan_fov_deg=60, episode_seconds=20)
@@ -54,6 +60,63 @@ def test_headless_keeps_last_tick_goal_even_after_lab_reset():
     row = play.play(env, lambda: None, options("--headless"), 1, "test")
     assert row["reason"] == "goal" and row["x_m"] == pytest.approx(3.14)
     assert row["steps"] == 1 and row["toy_events"] == 1 and row["lab_graph_replays"] == 5
+    assert "max_floor_penetration_mm" not in row
+
+
+@pytest.mark.parametrize("headless", [True, False])
+def test_signed_clearance_and_peak_use_pre_reset_poses(monkeypatch, headless):
+    mj = pytest.importorskip("mujoco")
+    model = mj.MjModel.from_xml_string("""<mujoco><option cone="elliptic"/><worldbody>
+      <geom name="floor" type="plane" size="1 1 .1"/>
+      <body><freejoint/>
+        <geom name="foot_FL" type="sphere" size=".022" pos=".3 0 0"/>
+        <geom name="foot_FR" type="sphere" size=".01" pos=".2 0 0"/>
+        <geom name="foot_RL" type="cylinder" size=".07 .015" zaxis="0 1 0" pos=".1 0 .04"/>
+        <geom name="foot_RR" type="cylinder" size=".07 .015" pos="-.1 0 .05"/>
+      </body></worldbody></mujoco>""")
+    texts = []
+    if not headless:
+        pytest.importorskip("PIL")
+        pytest.importorskip("mujoco_warp")
+        from tools import sim_play
+
+        def open_window(m, data, callback):
+            assert m is not model
+            return nullcontext(SimpleNamespace(
+                sync=lambda: None, is_running=lambda: True, lock=nullcontext,
+                cam=mj.MjvCamera(), viewport=None, set_texts=lambda messages: texts.append(messages[0][2]),
+                user_scn=mj.MjvScene(m, maxgeom=100)))
+
+        monkeypatch.setattr(sim_play, "open_viewer", open_window)
+
+    def state(z, rotation):
+        return (torch.tensor([[0., 0., z]]), rotation[None], torch.zeros(1, 3), torch.zeros(1, 3),
+                torch.empty(1, 0), torch.empty(1, 0))
+
+    # On the final step roll by ninety degrees, swapping the two cylinder
+    # supports. The live state after reset is deliberately unrelated.
+    rolled = torch.tensor([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]])
+    frames = iter([(state(.018, torch.eye(3)), False), (state(.045, rolled), True)])
+    plan = torch.zeros(1, 4, 3)
+    task = SimpleNamespace(aim=lambda *args, **kw: plan, commanded_speed=lambda *_: .65, half_width=.9)
+    legs = SimpleNamespace(task=task, phase=0., state=lambda: state(.4, torch.eye(3)), route=None,
+                           _env=SimpleNamespace(step_dt=.02))
+
+    def step(_):
+        obs, done = next(frames)
+        legs.transition = dict(next_s=obs, done=torch.tensor([done]))
+        legs.info = dict(landing_plan=plan, timeout=torch.tensor([done]))
+
+    env = SimpleNamespace(legs=legs, sim=SimpleNamespace(mj_model=model, replays=0), step_dt=.02, step=step,
+                          reset=lambda: None, begin_rollout=lambda _: None, contact_cone="elliptic")
+    opts = options("--headless") if headless else options("--once", "--no-paused")
+    row = play.play(env, lambda: None, opts, 3, "test")
+    assert row["reason"] == "timeout" and row["steps"] == 2
+    assert row["contact_cone"] == "elliptic"
+    assert row["max_floor_penetration_mm"] == pytest.approx(dict(FL=4., FR=0., RL=12., RR=25.), abs=1e-4)
+    if not headless:
+        assert "FL -4.0" in texts[0] and "FR +8.0" in texts[0]
+        assert "RL +30.0" in texts[1] and "RR -25.0" in texts[1]
 
 
 def test_mirror_and_keys_without_glfw(monkeypatch):

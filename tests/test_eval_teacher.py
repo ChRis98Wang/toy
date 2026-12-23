@@ -65,6 +65,7 @@ class TestEvalTeacher(unittest.TestCase):
             ref = json.loads((path / "toys-4/evaluation.json").read_text())
             self.assertEqual(ref["physics_full_probability"], .2)
             self.assertEqual(ref["toy_shapes"], "classic")
+            self.assertEqual(ref["contact_cone"], "pyramidal")
             self.assertEqual(ref["results"][0]["sha256"], "abc")
             self.assertEqual((ref["episode_seconds"], ref["finish_lead_m"], ref["fan_fov_deg"]), (18, .15, 112))
             self.assertEqual(sum(r["episodes"] for r in data["groups"] if r["group"] == "dr_full"), 20)
@@ -73,6 +74,27 @@ class TestEvalTeacher(unittest.TestCase):
             self.assertFalse((path / "toys-8/evaluation.json").exists())
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 _level(a, 16, a.checkpoint, "abc", lambda *a, **kw: [])
+
+    def test_contact_cone_override_reaches_fmn_reference(self):
+        with self.assertRaises(SystemExit):
+            options(["--checkpoint", __file__, "--backend", "mjlab", "--contact-cone", "pyramidal"])
+        with tempfile.TemporaryDirectory() as d:
+            a = options(["--checkpoint", __file__, "--layouts", "2", "--out", d,
+                         "--backend", "lab", "--contact-cone", "elliptic"])
+
+            def backend(pt, toys, seed, n, device, graph, **kw):
+                self.assertEqual(kw["contact_cone"], "elliptic")
+                return [dict(episode("goal", i), toys=toys, seed=seed, trained_contact_cone="pyramidal",
+                             contact_cone="elliptic" if toys == 4 or i else "pyramidal") for i in range(n)]
+
+            data = _level(a, 4, a.checkpoint, "abc", backend)
+            ref = json.loads((Path(d) / "toys-4/evaluation.json").read_text())
+            for report in (data, ref):
+                self.assertEqual(report["contact_cone"], "elliptic")
+                self.assertEqual(report["trained_contact_cone"], "pyramidal")
+            with self.assertRaisesRegex(ValueError, "contact cone"):
+                _level(a, 8, a.checkpoint, "abc", backend)
+            self.assertFalse((Path(d) / "toys-8/evaluation.json").exists())
 
     def test_reference_requires_matching_guidance_and_full_horizon(self):
         with tempfile.TemporaryDirectory() as d:

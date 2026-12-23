@@ -68,3 +68,7 @@ args=(--checkpoint "$PT" --levels 4 16 64 80 --num-envs 10 --layouts 10 --seed 9
 ## 实测高速能力
 
 每个回合的 `peak_forward_500ms_mps` 是世界 X 方向连续 25 个控制步的最大平均速度。少于 0.5 秒的回合留空。汇总中的 `goal_mean_peak_forward_500ms_mps` 只对成功回合的该值求平均，结合 `goal_mean_net_mps`、到达率、`per_foot.csv` 和支撑滑移一起看。参考档位、瞬时速度和持续前速分开报告。
+
+### 接触模型对照
+
+教师评估默认使用存档的 `record.contact_cone`，旧存档按 `pyramidal` 处理。Isaac Lab 评估可附加 `--contact-cone elliptic`，与同步版学生的物理设置一致。比较时固定权重、布局种子、步态、时限和随机域。逐回合记录与汇总均报告训练和评估的摩擦锥类型。旧 mjlab 评估不支持覆盖。Play 的接触选项与此处的默认值不同，详见 [Lab Play](LAB_PLAY.md)。

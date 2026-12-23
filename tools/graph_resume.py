@@ -42,9 +42,25 @@ _HUB_RUNNERS = {
 }
 
 
+# b6c1154 keeps the original solver on resume. Only interactive mjlab
+# playback opts into the new t1/sim.py constructor arguments.
+_CONE_PARENT = "b6c11548ff7229c5576ccaecd35bb2f0dbeb2ad4"
+_CONE_PATCH = "fb23d68340a6c35a1038bd9cec6e31a3495741607a50d1f40c0bd28d8d3e3bc8"
+_CONE_RUNNERS = {
+    "ad39a7956c0f10e3b939fcb83b35efad2f55c77aa52b3b9e454ef39348e4d2a4":
+        "70052b5a7d110655a86a1f3fe281da835ae648df73a57b7bd77cc0f67ab0e98c",
+    "d69a3bb1afa17764dcec80239f1ea31f17a9e26e32f2ab3a8fc1dab2ce75b48b":
+        "82bde2e3425bf0d4a780cb5b163702bbbc61ee94c7c9c02cd0986a5e70112315",
+}
+
+
 def graph_resume(ck, runner):
     """Match the previous source using the local private XML and pinned Git blobs."""
-    if _HUB_RUNNERS.get(ck.get("runner")) == runner:
+    if runner and _CONE_RUNNERS.get(ck.get("runner")) == runner:
+        if ck.get("record", {}).get("contact_cone", "pyramidal") != "pyramidal":
+            return False
+        parent, patch, changed = _CONE_PARENT, _CONE_PATCH, ("t1/sim.py",)
+    elif _HUB_RUNNERS.get(ck.get("runner")) == runner:
         parent, patch, changed = _HUB_PARENT, _HUB_PATCH, ("t1/dynamics.py",)
     elif _RUNNERS.get(ck.get("runner")) == runner:
         parent, patch, changed = _PARENT, _PATCH, _CHANGED

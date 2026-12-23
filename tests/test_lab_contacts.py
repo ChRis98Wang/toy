@@ -113,7 +113,7 @@ def _sample_reference(legs, guard, tick):
     return _reference(legs, guard, tick)
 
 
-def _compare_two_risers(device):
+def _compare_two_risers(device, cone):
     hinges = "".join(
         f'<body pos="{i} 0 1"><joint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/></body>'
         for i in range(14)
@@ -125,6 +125,7 @@ def _compare_two_risers(device):
       {hinges}</worldbody></mujoco>"""
     m = mujoco.MjModel.from_xml_string(xml)
     m.opt.timestep = .004
+    m.opt.cone = cone
     with wp.ScopedDevice(device):
         model = mjw.put_model(m)
         data = mjw.make_data(m, nworld=2, nconmax=64, njmax=256)
@@ -163,15 +164,17 @@ def _compare_two_risers(device):
         assert outputs["episode_unique_toys"].tolist() == [2, 0]
 
 
-def test_solver_wheel_ground_and_two_risers():
+@pytest.mark.parametrize("cone", [mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC])
+def test_solver_wheel_ground_and_two_risers(cone):
     wp.init()
-    _compare_two_risers("cpu")
+    _compare_two_risers("cpu", cone)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an NVIDIA GPU")
-def test_cuda_graph_contact_parity():
+@pytest.mark.parametrize("cone", [mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC])
+def test_cuda_graph_contact_parity(cone):
     wp.init()
     stream = torch.cuda.Stream(device="cuda:0")
     with torch.cuda.device(0), torch.cuda.stream(stream), wp.ScopedStream(wp.stream_from_torch(stream)):
-        _compare_two_risers("cuda:0")
+        _compare_two_risers("cuda:0", cone)
         stream.synchronize()

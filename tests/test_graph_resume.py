@@ -59,3 +59,18 @@ def test_resume_only_previous_graph_patch(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "check_output", missing_object)
     with pytest.raises(ValueError, match=migration._PARENT):
         migration.graph_resume(ck, runner)
+
+
+def test_old_cone_checkpoint_requires_matching_pyramidal_source(tmp_path, monkeypatch):
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "t1").mkdir()
+    (tmp_path / "assets/t1.xml").write_bytes(b"robot")
+    (tmp_path / "t1/sim.py").write_bytes(b"new")
+    monkeypatch.setattr(migration, "__file__", str(tmp_path / "tools/graph_resume.py"))
+    monkeypatch.setattr(migration, "_CONE_PATCH", hashlib.sha256(b"t1/sim.py\0new").hexdigest())
+    old, current = next(iter(migration._CONE_RUNNERS.items()))
+    ck = dict(runner=old, source=hashlib.sha256(b"assets/t1.xml\0robott1/sim.py\0old").hexdigest())
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd, **kw: b"old")
+    assert migration.graph_resume(ck, current)
+    assert not migration.graph_resume(dict(ck, record=dict(contact_cone="elliptic")), current)
+    assert not migration.graph_resume(dict(ck, source="unrelated"), current)

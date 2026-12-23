@@ -49,7 +49,7 @@ class PlaySimulator(Simulator):
 
     def __init__(
         self, task, kd, mixed_start=False, limit_n=None, *, dynamics_seed=None, dr_profile=None, fan_seed=None, steps=900,
-        continue_on_contact=False,
+        continue_on_contact=False, contact_cone="pyramidal", firm_floor=False,
     ):
         self.limit_n = limit_n
         self.continue_on_contact = continue_on_contact
@@ -57,6 +57,7 @@ class PlaySimulator(Simulator):
         super().__init__(
             task, 1, "cpu", kd, mixed_start=mixed_start, episode_steps=steps,
             replay_dynamics_seed=dynamics_seed, replay_profile=dr_profile, replay_fan_seed=fan_seed,
+            replay_cone=contact_cone, replay_firm_floor=firm_floor,
         )
         self.positions = wp.to_torch(self.sim.wp_data.contact.pos)
         self.weighted = torch.zeros(13, 4)

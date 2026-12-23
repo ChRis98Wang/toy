@@ -134,7 +134,9 @@ class LabEnv:
             if profile == "dynamics"
             else ("geom_friction",)
         )
-        self.ctx = context(xml, n, device, self.physics_dt, fields, args.lab_graph)
+        self.contact_cone = getattr(args, "contact_cone", None) or "pyramidal"
+        self.ctx = context(xml, n, device, self.physics_dt, fields, args.lab_graph,
+                           contact_cone=self.contact_cone)
         try:
             self.sim = self.ctx.backend_manager
             self.ctx.reset()

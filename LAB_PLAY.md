@@ -38,3 +38,19 @@ python -m tools.lab_play --checkpoint "$PT" --headless --device cpu --toys 4 --s
 ```
 
 无窗口模式只跑一个回合。去掉 `--steps` 会使用完整预算。短测提前停止会报告 `truncated`，不改变策略倒计时。终端 JSON 包含终止原因、控制步数、时间、末位置与物理图回放次数。CPU 不使用 CUDA Graph，GPU 排查可临时加 `--no-lab-graph`。多场地成功率和落足精度请用[分档评估](EVAL_TEACHER.md)。
+
+## 足端接触与旧版回放
+
+在更新过的 Toy C-DR 工作区指定冻结权重。旧版编号脚本可能仍指向归档源码，请直接用新工作区的入口，或把编号脚本的执行目录改到这里。以下示例的 `TROT_PT` 指向 20 号高速 Trot 的实际权重，建议核对控制台轮次 13998 和玩具数 64。
+
+```bash
+: "${TROT_PT:?请设置 20 号权重的绝对路径}"
+./play.sh --checkpoint "$TROT_PT" --training-scene --waypoint-seed layout --paused
+./play.sh --checkpoint "$TROT_PT" --training-scene --waypoint-seed layout --headless --contact-cone checkpoint
+./play.sh --checkpoint "$TROT_PT" --training-scene --waypoint-seed layout --headless --firm-floor
+```
+
+- 旧版 mjlab 默认关随机域。安装了原厂 STL 时按 G 在足端碰撞体和原始外观之间切换，或用 `--foot-view mesh` 打开原始外观。G 只切换脚和轮子可见性，机身姿态、关节角、网格坐标和接触计算不变。没有 STL 时显示碰撞几何。T1-V2 原厂前足 STL 在 home 站姿下比半径 22 mm 的球底低约 4.63 mm。
+- 两个 Play 入口都显示有符号的地面间隙，负值表示碰撞几何穿入地面。末尾 JSON 的 `max_floor_penetration_mm` 依 FL、FR、RL、RR 记录正的最大下陷量。每 20 ms 用重置前姿态计算，后轮考虑轴倾角、半径和半宽。它不统计 4 ms 子步之间的峰值，也不表示与玩具的间隙。
+- 交互回放和无窗口 Play 默认使用 `elliptic` 摩擦锥，旨在减小高摩擦下的下陷。它可能改变轨迹和接触力。要核对旧训练，两个入口均可用 `--contact-cone checkpoint`，无此字段的存档按 `pyramidal` 处理。教师评估默认跟随存档，Lab 评估可显式覆盖。教师训练保持原默认，切换接触模型需另起实验，不能在原进程中切换。
+- 仅旧版且关闭随机域时可显式加 `--firm-floor`，将地面接触时间常数设为 10 ms 并让地面材料优先。该选项改变物理响应，不应用它比较教师质量。64 玩具、种子 7、扇形航点、100 步 Trot 参考步态的一次 CPU 对照中，原模型和椭圆锥加硬地面模型的四足最大下陷分别为 9.86 和 4.93 mm，前进距离也从 0.594 变为 0.432 m。该测试没有加载任何训练权重。

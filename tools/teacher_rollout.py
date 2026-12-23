@@ -12,7 +12,7 @@ import torch
 
 
 def _settings(ck, num_envs, device, backend, lab_graph, dr_profile, fmn_root, full_share,
-              *, episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None):
+              *, episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None, contact_cone=None):
     from t1.domain import EVAL_PROFILES, check_checkpoint
 
     if ck.get("format") != "qyro_t1_tgi_v1":
@@ -34,6 +34,14 @@ def _settings(ck, num_envs, device, backend, lab_graph, dr_profile, fmn_root, fu
         raise ValueError(f"Unknown teacher backend {backend}")
     if fmn_root and (backend != "isaaclab" or profile != "deploy"):
         raise ValueError("The FMN distillation path requires Isaac Lab and deploy DR")
+    if contact_cone is not None and backend != "isaaclab":
+        raise ValueError("--contact-cone requires the Isaac Lab backend")
+    if contact_cone is None:
+        contact_cone = record.get("contact_cone", "pyramidal")
+    if contact_cone not in ("elliptic", "pyramidal"):
+        raise ValueError(f"Unsupported contact cone {contact_cone!r}")
+    if backend == "mjlab" and contact_cone != "pyramidal":
+        raise ValueError("Elliptic checkpoints require the Isaac Lab backend")
     if toy_shapes is None:
         toy_shapes = record.get("toy_shapes", "classic")
     if toy_shapes not in ("classic", "rich"):
@@ -56,7 +64,7 @@ def _settings(ck, num_envs, device, backend, lab_graph, dr_profile, fmn_root, fu
         backend=backend, lab_graph=lab_graph and backend == "isaaclab" and device.startswith("cuda"),
         device=device, num_envs=num_envs, out=None, dr_profile=profile, full_share=full_share,
         teacher_speed=teacher_speed, adaptive_speed=record.get("adaptive_speed", False), lab_task=lab_task,
-        episode_seconds=episode_seconds, toy_shapes=toy_shapes,
+        episode_seconds=episode_seconds, toy_shapes=toy_shapes, contact_cone=contact_cone,
         finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg,
         gait=gait, limit_n=limit, waypoint_mode=ck.get("waypoint_mode", "straight"),
         continue_on_contact=ck.get("continue_on_contact", record.get("continue_on_contact", False)),
@@ -327,6 +335,17 @@ def _check_protocol(env, args):
     legs = env.action_manager.get_term("legs")
     if env.max_episode_length != args.episode_seconds * 50:
         raise ValueError("Simulator and evaluation disagree on episode_seconds")
+    # Older Toy Lab builds only supported a pyramidal cone. Do not let a
+    # stale FMN adapter silently turn an elliptic evaluation into that run.
+    cone = getattr(args, "contact_cone", "pyramidal")
+    if getattr(env, "contact_cone", "pyramidal") != cone:
+        raise ValueError("Simulator and evaluation disagree on contact cone. Update Toy and FMN.")
+    if getattr(args, "backend", None) == "isaaclab":
+        import mujoco
+        expected = {"elliptic": mujoco.mjtCone.mjCONE_ELLIPTIC,
+                    "pyramidal": mujoco.mjtCone.mjCONE_PYRAMIDAL}[cone]
+        if any(int(m.opt.cone) != int(expected) for m in (env.sim.mj_model, env.sim.wp_model)):
+            raise ValueError("Lab contact cone does not match the MuJoCo and Warp models")
     if getattr(legs.task, "toy_shapes", "classic") != args.toy_shapes:
         raise ValueError("Simulator and evaluation disagree on toy shapes. Update Toy and FMN.")
     if getattr(legs.task, "adaptive_speed", False) != args.adaptive_speed:
@@ -369,6 +388,8 @@ def _run(args, ck, checkpoint, toys, seed, steps):
         for row in rows:
             row.update(seed=seed, toys=toys, iteration=ck["iteration"], trained_toys=ck["task"].get("toys"),
                        backend=args.backend, lab_task=args.lab_task, execution="fmn" if args.fmn_root else "native",
+                       contact_cone=args.contact_cone,
+                       trained_contact_cone=ck.get("record", {}).get("contact_cone", "pyramidal"),
                        adaptive_speed=args.adaptive_speed,
                        dr_profile=args.dr_profile, gait=args.gait, waypoint_mode=args.waypoint_mode,
                        teacher_speed=ck["task"].get("speed", .20), episode_seconds=args.episode_seconds,
@@ -383,7 +404,7 @@ def _run(args, ck, checkpoint, toys, seed, steps):
 @torch.no_grad()
 def rollout(checkpoint, toys, seed, num_envs, device, lab_graph=True, *,
             dr_profile=None, steps=None, backend="auto", fmn_root=None, full_share=None,
-            episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None):
+            episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None, contact_cone=None):
     """Score the first episode per lane. A smoke budget never changes the policy clock."""
     import warp as wp
     from .eval_teacher import step_budget
@@ -393,7 +414,7 @@ def rollout(checkpoint, toys, seed, num_envs, device, lab_graph=True, *,
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
     args = _settings(ck, num_envs, str(device), backend, lab_graph, dr_profile, fmn_root, full_share,
                      episode_seconds=episode_seconds, finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg,
-                     toy_shapes=toy_shapes)
+                     toy_shapes=toy_shapes, contact_cone=contact_cone)
     steps = step_budget(episode_seconds, finish_lead_m, fan_fov_deg, steps, args.backend)
     wp.init()
     torch.manual_seed(seed)

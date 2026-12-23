@@ -52,6 +52,8 @@ def options(argv=None):
     p.add_argument("--steps", type=int, help="Optional smoke budget. Defaults to the entire episode")
     p.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     p.add_argument("--backend", choices=("auto", "lab", "mjlab"), default="auto")
+    p.add_argument("--contact-cone", choices=("elliptic", "pyramidal"),
+                   help="Isaac Lab only. Default uses the saved contact cone, pyramidal for old checkpoints")
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dr-profile", help="Default uses the checkpoint profile")
     p.add_argument("--full-share", type=float, help="Deploy physics only. 0 weak / 1 full")
@@ -67,6 +69,8 @@ def options(argv=None):
         p.error("Expected unique levels 0..128, nonnegative seed and positive counts")
     if a.full_share is not None and (not 0 <= a.full_share <= 1 or a.dr_profile not in (None, "deploy")):
         p.error("--full-share requires deploy and a probability in [0,1]")
+    if a.contact_cone is not None and a.backend == "mjlab":
+        p.error("--contact-cone requires the Isaac Lab backend")
     if a.fmn_root:
         a.fmn_root = a.fmn_root.resolve()
         if not (a.fmn_root / "forget_me_not/t1/distill_env.py").is_file() or a.backend == "mjlab":
@@ -166,7 +170,7 @@ def _level(a, toys, pinned, sha, runner=None):
             rows = runner(pinned, toys, seed, a.num_envs, a.device, a.lab_graph,
                           episode_seconds=a.episode_seconds, finish_lead_m=a.finish_lead_m, fan_fov_deg=a.fan_fov_deg,
                           steps=a.steps, backend=a.backend, dr_profile=a.dr_profile, toy_shapes=a.toy_shapes,
-                          fmn_root=a.fmn_root, full_share=a.full_share)
+                          fmn_root=a.fmn_root, full_share=a.full_share, contact_cone=a.contact_cone)
             if (len(rows) != a.num_envs or {r["lane"] for r in rows} != set(range(a.num_envs))
                     or any(r["seed"] != seed or r["toys"] != toys for r in rows)):
                 raise ValueError(f"Incomplete or duplicate lanes at {toys=} {seed=}")
@@ -184,8 +188,13 @@ def _level(a, toys, pinned, sha, runner=None):
     if ((a.toy_shapes is not None and shapes != a.toy_shapes)
             or any(r.get("toy_shapes", "classic") != shapes for r in all_rows)):
         raise ValueError("Inconsistent toy shapes in the evaluation")
+    cone = first.get("contact_cone", "pyramidal")
+    if (cone not in ("elliptic", "pyramidal") or (a.contact_cone is not None and cone != a.contact_cone)
+            or any(r.get("contact_cone", "pyramidal") != cone for r in all_rows)):
+        raise ValueError("Inconsistent contact cone in the evaluation")
     meta = dict(toys=toys, trained_toys=first.get("trained_toys"), iteration=first.get("iteration"),
                 backend=first.get("backend"), execution=first.get("execution"), toy_shapes=shapes,
+                contact_cone=cone, trained_contact_cone=first.get("trained_contact_cone", "pyramidal"),
                 lab_task=first.get("lab_task"), adaptive_speed=first.get("adaptive_speed", False),
                 gait=first.get("gait"), teacher_speed=first.get("teacher_speed"), episode_seconds=a.episode_seconds,
                 finish_lead_m=a.finish_lead_m, fan_fov_deg=a.fan_fov_deg, goal_x_m=first.get("goal_x_m"),
@@ -204,6 +213,7 @@ def _level(a, toys, pinned, sha, runner=None):
             and not report["summary"]["truncated"]):
         # FMN checks horizon and physical mix against the current student level.
         ref = dict(task="toys-distill", mode="teacher", toys=toys, toy_shapes=shapes, num_envs=a.num_envs,
+                   contact_cone=cone, trained_contact_cone=meta["trained_contact_cone"],
                    lab_task=meta["lab_task"], adaptive_speed=meta["adaptive_speed"],
                    episode_seconds=a.episode_seconds, finish_lead_m=a.finish_lead_m,
                    gait=meta["gait"], teacher_speed=meta["teacher_speed"], fan_fov_deg=a.fan_fov_deg,
@@ -238,6 +248,9 @@ def main(argv=None):
                 reports[result["toys"]] = result
     ordered = [reports[t] for t in a.levels]
     config["toy_shapes"] = ordered[0]["toy_shapes"]
+    if len({r["contact_cone"] for r in ordered}) != 1:
+        raise ValueError("Cannot combine levels evaluated with different contact cones")
+    config["contact_cone"] = ordered[0]["contact_cone"]
     _write(a.out / "config.json", dict(**config, sha256=sha))
     summary = [{**{k: v for k, v in r.items() if k not in ("summary", "per_foot", "layouts", "groups")}, **r["summary"]}
                for r in ordered]
@@ -252,7 +265,8 @@ def main(argv=None):
         for t in a.levels:
             with (a.out / f"toys-{t}" / "episodes.jsonl").open("rb") as src:
                 shutil.copyfileobj(src, dst)
-    _write(a.out / "evaluation.json", dict(sha256=sha, toy_shapes=config["toy_shapes"], config=config,
+    _write(a.out / "evaluation.json", dict(sha256=sha, toy_shapes=config["toy_shapes"],
+                                           contact_cone=config["contact_cone"], config=config,
                                            results=ordered))
     for row in summary:
         print(json.dumps(row, allow_nan=False))

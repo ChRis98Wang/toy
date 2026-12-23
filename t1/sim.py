@@ -36,14 +36,16 @@ def replay_task_config(ck):
     return {**ck["task"], **{k: saved[k] for k in keys if k in saved}}
 
 
-def create_model(toys, wheel_kd=0.5, *, dr_profile=None, dynamics=False):
+def create_model(toys, wheel_kd=0.5, *, dr_profile=None, dynamics=False, contact_cone="pyramidal"):
+    if contact_cone not in ("pyramidal", "elliptic"):
+        raise ValueError("Unknown contact cone")
     if dr_profile is None:
         dr_profile = "dynamics" if dynamics else "off"
     model = mujoco.MjModel.from_xml_string(
         scene_xml(robot.robot_xml(wheel_kd), toys, dr_profile=dr_profile)
     )
     from mjlab.sim import MujocoCfg
-    cfg = MujocoCfg(timestep=DT / SUBSTEPS, iterations=12, ls_iterations=8, ccd_iterations=32)
+    cfg = MujocoCfg(timestep=DT / SUBSTEPS, iterations=12, ls_iterations=8, ccd_iterations=32, cone=contact_cone)
     cfg.apply(model)
     names = tuple(model.joint(int(j)).name for j in model.actuator_trnid[:, 0])
     if model.nu != 12 or names != tuple(robot.ACTUATED_JOINT_NAMES):
@@ -69,7 +71,8 @@ def contact_groups(m):
 class Simulator:
     def __init__(
         self, task, num_envs, device, wheel_kd=0.5, episode_steps=900, mixed_start=False,
-        *, replay_dynamics_seed=None, replay_profile=None, replay_fan_seed=None,
+        *, replay_dynamics_seed=None, replay_profile=None, replay_fan_seed=None, replay_cone="pyramidal",
+        replay_firm_floor=False,
     ):
         self.task, self.n, self.device = task, num_envs, device
         self.task.wheel_kd = wheel_kd
@@ -81,7 +84,14 @@ class Simulator:
             raise ValueError(f"Unsupported replay profile {replay_profile}")
         if (replay_profile == "off") != (replay_dynamics_seed is None):
             raise ValueError("Supply a dynamics seed exactly when replay DR is enabled")
-        self.model, cfg = create_model(task.toys, wheel_kd, dr_profile=replay_profile)
+        self.model, cfg = create_model(task.toys, wheel_kd, dr_profile=replay_profile, contact_cone=replay_cone)
+        if replay_firm_floor:
+            if replay_profile != "off":
+                raise ValueError("Firm floor is only for nominal playback without DR")
+            # Change only contacts with this plane, never toy material or limb geometry.
+            floor = self.model.geom("floor")
+            floor.priority[0] = 1
+            floor.solref[0] = .010
         from mjlab.sim import Simulation, SimulationCfg
         self.sim = Simulation(
             num_envs, SimulationCfg(mujoco=cfg, nconmax=64, njmax=256), model=self.model, device=device

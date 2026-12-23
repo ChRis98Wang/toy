@@ -20,6 +20,7 @@ from t1.robot import LEGS
 from t1.sim import DT, replay_task_config, replay_waypoint_mode
 from t1.waypoints import FanSampler
 from tools.probes import BODIES, PlaySimulator, PlayTask, predict
+from tools.play_clearance import ground_clearance_mm
 from tools.overlay import GOAL_X, Layers, draw_waypoint, scene_layers, waypoint_status
 from t1.train import load, stack, statistics
 from t1.visual import display_model
@@ -28,7 +29,7 @@ CAMERAS = ("full", "follow", "top")
 VIEWS = {"full": (2.9, 68.0, -37.0), "follow": (1.52, 115.0, -23.0), "top": (2.9, 90.0, -89.9)}
 HELP = (
     "Space run/pause   Right step   R replay   N new fan   V camera   W waypoint   M feet   I HUD\n"
-    "1 FPM   2 scan   3 bodies   4 forces   5 solo   [ ] select   O obs   P panel"
+    "1 FPM   2 scan   3 bodies   4 forces   5 solo   [ ] select   O obs   P panel   G feet mesh/collision"
 )
 
 
@@ -72,6 +73,12 @@ def reset_play(env, seed, *, resample, spawn_rng=None):
 
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--contact-cone", choices=("checkpoint", "elliptic", "pyramidal"), default="elliptic",
+                   help="Use checkpoint to reproduce the original friction cone (old runs used pyramidal)")
+    p.add_argument("--foot-view", choices=("collision", "mesh"), default="collision",
+                   help="Show physical feet or the original STL feet if installed. G switches while paused")
+    p.add_argument("--firm-floor", action="store_true",
+                   help="Nominal playback experiment only. Set the floor time constant to 10 ms (changes physics)")
     p.add_argument("--dr-profile", choices=("off", "dynamics", "deploy"), default="off",
                    help="Use the paired DR sample from strict eval with the same seed and steps")
     p.add_argument("--waypoint-mode", choices=("straight", "fan"),
@@ -127,6 +134,8 @@ def options(argv=None):
         "--headless", action="store_true", help="No GUI, one episode at full compute speed"
     )
     args = p.parse_args(argv)
+    if args.firm_floor and args.dr_profile != "off":
+        p.error("--firm-floor cannot override randomized floor material")
     if args.waypoint_seed is not None:
         if args.waypoint_mode == "straight":
             p.error("--waypoint-seed cannot be combined with --waypoint-mode straight")
@@ -232,13 +241,33 @@ def commands(step, target, contact, stance):
     )
 
 
-def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, marks, layers, waypoint):
+def foot_view(model, mode):
+    """Toggle only visibility on the display copy. Keep the STL coordinate frames intact."""
+    pairs = []
+    for leg in LEGS:
+        foot = model.geom("foot_" + leg).id
+        mesh = np.flatnonzero((model.geom_bodyid == model.geom_bodyid[foot])
+                              & (model.geom_type == mujoco.mjtGeom.mjGEOM_MESH))
+        if len(mesh) == 0:
+            return "collision"
+        pairs.append((foot, mesh))
+    for foot, mesh in pairs:
+        model.geom_rgba[foot] = (.14, .17, .21, float(mode == "collision"))
+        model.geom_rgba[mesh, 3] = float(mode == "mesh")
+    return mode
+
+
+def hud(window, title, task, kd, t, paused, pos, control, hits, good, landings, marks, layers, waypoint,
+        gap=None, feet_view="collision"):
     text = (
         f"{title}     {t * DT:5.2f} s   {'PAUSED' if paused else 'RUN'}\n"
         f"Gait speed {task.gait.speed:.2f} m/s    x {pos[0]:+.2f} m\n"
         f"Rear wheels passive    kd {kd:g}    {task.gait.hz:g} Hz\n"
         f"Field landings {landings}    precise {good}    toy hits {hits}"
     )
+    if gap is not None:
+        text += f"\nFeet {feet_view}   Floor gap mm   " + "  ".join(
+            f"{leg} {value:+.1f}" for leg, value in zip(LEGS, gap))
     if layers.waypoint:
         status = "REACHED" if waypoint["reached"] else f"{waypoint['remaining_x_m']:.2f} m left in X"
         text += f"\nGoal  ({GOAL_X:.2f}, 0.00) m    {status}"
@@ -291,6 +320,10 @@ def open_viewer(model, data, callback):
 def run(args):
     torch.set_num_threads(2)
     ck, cfg = configuration(args)
+    trained = (ck or {}).get("record", {}).get("contact_cone", "pyramidal")
+    cone = trained if args.contact_cone == "checkpoint" else args.contact_cone
+    if ck and cone != trained:
+        print(f"Play uses {cone} contacts. Use --contact-cone checkpoint for the trained {trained} model.")
     torch.manual_seed(cfg["seed"])
     mode, fan_seed, shuffle = route_options(args, ck, cfg["seed"])
     cfg.update(waypoint_mode=mode, dr_profile=args.dr_profile)
@@ -310,7 +343,12 @@ def run(args):
     env = PlaySimulator(
         task, kd, args.mixed_start, limit_n, dynamics_seed=dynamics_seed,
         dr_profile=args.dr_profile, fan_seed=fan_seed, steps=args.steps, continue_on_contact=keep_walking,
+        contact_cone=cone, firm_floor=args.firm_floor,
     )
+    expected = mujoco.mjtCone.mjCONE_ELLIPTIC if cone == "elliptic" else mujoco.mjtCone.mjCONE_PYRAMIDAL
+    if env.model.opt.cone != expected or int(env.sim.wp_model.opt.cone) != int(expected):
+        raise RuntimeError("mjlab did not apply the requested contact cone")
+    probe = mujoco.MjData(env.model)
     layers = Layers(args)
     learner = None
     tag = "Clock + IK"
@@ -324,11 +362,9 @@ def run(args):
         elif learner.physics_dim and env.feedback is None:
             tag += "   policy only (WM needs --dr-profile deploy)"
     title = f"T1   {tag}    {cfg.get('gait', 'trot')}    {cfg['toys']} toys   seed {cfg['seed']}"
-    title += f"   {mode}"
-    if env.dynamics is not None:
-        dr = env.dynamics
-        mu = dr.sim.model.geom_friction[0, dr.floor, 0].item()
-        title += f"   {args.dr_profile}   mu {mu:.3f}   pulse {int(dr.start[0]) * dr.sim.mj_model.opt.timestep:.3f}s"
+    title += f"   {mode}   {args.dr_profile}   {cone}"
+    if args.firm_floor:
+        title += "   firm floor (10 ms)"
     if limit_n is not None:
         title += f"   toy {'log' if keep_walking else 'stop'} > {limit_n:g} N"
     print(title, flush=True)
@@ -336,6 +372,7 @@ def run(args):
     display = nullcontext()
     if not args.headless:
         shown = display_model(task.toys, kd)
+        feet_view = foot_view(shown, args.foot_view)
         data = mujoco.MjData(shown)
         mujoco.mj_resetDataKeyframe(shown, data, 0)
         mujoco.mj_forward(shown, data)
@@ -359,12 +396,22 @@ def run(args):
                 # A requested replay phase may differ from the random reset phase.
                 env.feedback.previous_target.copy_(env.ctrl)
             rows, infos, last = [], [], {}
+            dr = env.dynamics
+            mu = (dr.sim.model.geom_friction[0, dr.floor, 0].item() if dr is not None
+                  else float(env.model.geom("floor").friction[0]))
+            episode_title = f"{title}   mu {mu:.3f}"
+            if dr is not None:
+                episode_title += f"   pulse {int(dr.start[0]) * dr.sim.mj_model.opt.timestep:.3f}s"
+            peak = np.zeros(4)
             t = hits = good = landings = 0
             state = env.state()
             layers.history.clear()
             layers.next_refresh = 0.0
             action, frame = predict(env, learner, state)
             pos = env.qpos[0].numpy().copy()
+            probe.qpos[:] = pos
+            mujoco.mj_fwdPosition(env.model, probe)
+            gap = ground_clearance_mm(env.model, probe)
             waypoint = waypoint_status(pos, route=env.route, half_width=half_gate)
             if fan_seed is not None:
                 waypoint["seed"] = fan_seed
@@ -395,6 +442,9 @@ def run(args):
                         restart = True
                     elif key == ord("M"):
                         marks = not marks
+                    elif key == ord("G"):
+                        with window.lock():
+                            feet_view = foot_view(shown, "mesh" if feet_view == "collision" else "collision")
                     elif key == ord("I"):
                         show_hud = not show_hud
                         if not show_hud:
@@ -419,6 +469,11 @@ def run(args):
                     layers.sample(frame)
                     # The simulator can already have reset env.qpos on a terminal step.
                     pos = info["qpos"][0].numpy()
+                    probe.qpos[:] = pos
+                    mujoco.mj_fwdPosition(env.model, probe)
+                    gap = ground_clearance_mm(env.model, probe)
+                    if gap is not None:
+                        np.maximum(peak, -gap, out=peak)
                     # Show the target of this exact decision, including on the terminal frame.
                     waypoint = waypoint_status(
                         pos, info["goal"][0], route=row.get("route"), half_width=half_gate,
@@ -487,7 +542,7 @@ def run(args):
                     if show_hud:
                         hud(
                             window,
-                            title,
+                            episode_title,
                             task,
                             kd,
                             t,
@@ -500,6 +555,8 @@ def run(args):
                             marks,
                             layers,
                             waypoint,
+                            gap,
+                            feet_view,
                         )
                         layers.panel(window, frame)
                     window.sync()
@@ -524,6 +581,9 @@ def run(args):
                     json.dumps(
                         dict(
                             controller=tag, dr_profile=args.dr_profile, waypoint_mode=mode, waypoint_seed=fan_seed,
+                            contact_cone=cone, trained_contact_cone=trained if ck else None, floor_mu=mu,
+                            firm_floor=args.firm_floor,
+                            max_floor_penetration_mm=dict(zip(LEGS, peak.tolist())) if gap is not None else None,
                             gait=cfg.get("gait", "trot"),
                             steps=t,
                             x_m=float(pos[0]),

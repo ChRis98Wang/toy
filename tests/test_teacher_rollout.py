@@ -159,6 +159,7 @@ def test_checkpoint_protocol():
     assert opts.continue_on_contact and opts.full_share == .5
     assert (opts.teacher_speed, opts.episode_seconds, opts.finish_lead_m, opts.fan_fov_deg) == (.2, 18, .15, 112)
     assert opts.toy_shapes == "classic"
+    assert opts.contact_cone == "pyramidal"
     assert not opts.adaptive_speed
     ck["task"]["speed"] = .5
     ck["record"] = {"toy_shapes": "rich"}
@@ -176,6 +177,25 @@ def test_checkpoint_protocol():
         _settings(ck, 10, "cpu", "auto", False, "off", None, .5)
     with pytest.raises(ValueError, match="FMN"):
         _settings(ck, 10, "cpu", "mjlab", False, None, "fmn", None)
+
+
+def test_contact_cone_uses_saved_setting_or_lab_override_only():
+    ck = dict(format="qyro_t1_tgi_v1", task=dict(toys=64), backend="isaaclab",
+              record=dict(contact_cone="elliptic"))
+    def settings(backend="auto", cone=None):
+        return _settings(ck, 10, "cpu", backend, False, None, None, None, contact_cone=cone)
+    assert settings().contact_cone == "elliptic"
+    assert settings("lab", "pyramidal").contact_cone == "pyramidal"
+    with pytest.raises(ValueError, match="Isaac Lab"):
+        settings("mjlab")
+    ck["backend"] = "mjlab"
+    ck["record"] = {}
+    with pytest.raises(ValueError, match="Isaac Lab"):
+        settings(cone="elliptic")
+    assert settings().contact_cone == "pyramidal"
+    ck["record"] = {"contact_cone": "unknown"}
+    with pytest.raises(ValueError, match="contact cone"):
+        settings("lab")
 
 
 @pytest.mark.parametrize("speed", [.6, .8, 1.])
@@ -201,6 +221,14 @@ def test_protocol_guard_detects_stale_fmn_scene():
         _check_protocol(env, args)
     env.max_episode_length = 1100
     _check_protocol(env, args)
+    args.contact_cone = "elliptic"
+    with pytest.raises(ValueError, match="contact cone"):
+        _check_protocol(env, args)
+    env.contact_cone = "pyramidal"
+    with pytest.raises(ValueError, match="contact cone"):
+        _check_protocol(env, args)
+    env.contact_cone = "elliptic"
+    _check_protocol(env, args)
     args.toy_shapes = "rich"
     with pytest.raises(ValueError, match="toy shapes"):
         _check_protocol(env, args)
@@ -214,6 +242,23 @@ def test_protocol_guard_detects_stale_fmn_scene():
     args.finish_lead_m = 0.
     with pytest.raises(ValueError, match="waypoint"):
         _check_protocol(env, args)
+
+
+def test_lab_cone_must_match_solver_readback():
+    mj = pytest.importorskip("mujoco")
+    env = _Scene(True)
+    env.max_episode_length = 900
+    env.contact_cone = "elliptic"
+    env.task = SimpleNamespace(finish_lead_m=.15, fan_fov_deg=112)
+    env.sim = SimpleNamespace(mj_model=mj.MjModel.from_xml_string('<mujoco><option cone="elliptic"/></mujoco>'),
+                              wp_model=SimpleNamespace(opt=SimpleNamespace(cone=mj.mjtCone.mjCONE_PYRAMIDAL)))
+    args = SimpleNamespace(backend="isaaclab", contact_cone="elliptic", episode_seconds=18,
+                           finish_lead_m=.15, fan_fov_deg=112, teacher_speed=None,
+                           toy_shapes="classic", adaptive_speed=False)
+    with pytest.raises(ValueError, match="Warp"):
+        _check_protocol(env, args)
+    env.sim.wp_model.opt.cone = mj.mjtCone.mjCONE_ELLIPTIC
+    _check_protocol(env, args)
 
 
 def test_measured_top_speed_needs_half_a_second():

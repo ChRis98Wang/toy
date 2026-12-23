@@ -46,6 +46,8 @@ def prepare_backend(args):
         raise ValueError("--lab-task requires --backend isaaclab")
     args.backend = args.backend or ("isaaclab" if args.lab_task else "mjlab")
     lab = args.backend == "isaaclab"
+    if not lab and getattr(args, "contact_cone", None):
+        raise ValueError("--contact-cone is available only on the Isaac Lab backend")
     if lab:
         required = waypoint_trial.PRECISION_TASKS.get(args.lab_task, "cat-smooth")
         if args.gait not in (None, required) or args.contact_course not in (None, "progressive"):
@@ -71,6 +73,10 @@ def validate_resume(ck, args, contract):
         raise ValueError("Cannot resume across simulation backends. Use --init-from for transfer.")
     if args.backend == "isaaclab" and ck.get("lab_task") != getattr(args, "lab_task", None):
         raise ValueError("Resume requires the saved --lab-task")
+    if args.backend == "isaaclab" and (
+        ck.get("record", {}).get("contact_cone", "pyramidal") != getattr(args, "contact_cone", "pyramidal")
+    ):
+        raise ValueError("Resume requires the original contact cone. Use --init-from for transfer.")
     if ck["learner"].get("action_contract") != contract:
         raise ValueError(f"Resume requires the {contract} action contract")
     if ck["learner"].get("physics_mode", "baseline") != args.physics_wm:
@@ -204,6 +210,9 @@ def train(args, pub, ck, deadline):
             initial = load(args.init_from)
             check_checkpoint(initial, args.dr_profile)
             validate_warm_start(initial, args.physics_wm, warmup)
+            if (args.backend == "isaaclab" and args.contact_cone != initial["record"].get("contact_cone", "pyramidal")
+                    and warmup.wm_only_iters < Warmup().wm_only_iters):
+                raise ValueError("Changing the contact cone requires at least 300 WM warm-up iterations")
             if args.lab_task in waypoint_trial.PRECISION_TASKS:
                 curriculum = waypoint_trial.lab_c_course(initial)
     else:
@@ -461,6 +470,7 @@ def train(args, pub, ck, deadline):
             source=source,
             runner=runner,
             backend=args.backend, lab_task=args.lab_task, lab_graph_requested=args.lab_graph,
+            contact_cone=env.contact_cone if lab else "pyramidal",
             physics_wm=args.physics_wm, physics_dim=agent.physics_dim, wm_input_dim=agent.wm.net[0].in_features,
             physics_version=PHYSICS_VERSION if agent.physics_dim else 0,
             physics_graph_replays=getattr(env.sim, "replays", 0),
@@ -560,6 +570,8 @@ def main():
     parser.add_argument("--physics-wm", choices=MODES,
                         help="WM ablation (default timed on Lab, baseline on mjlab)")
     parser.add_argument("--max-iters", type=int, help="Cap additional rollout updates for a smoke test")
+    parser.add_argument("--contact-cone", choices=("pyramidal", "elliptic"),
+                        help="Lab friction cone. Default keeps the original solver or the resumed checkpoint.")
     parser.add_argument("--lab-rebuild-check", action="store_true",
                         help="Fresh Lab smoke test only: rebuild before iteration 7 (C tests 64 toys)")
     parser.add_argument("--seconds", type=float, required=True)
@@ -639,6 +651,8 @@ def main():
         raise FileExistsError("Use a fresh output directory")
     path = args.resume or args.extend_from
     ck = load(path) if path else None
+    if args.backend == "isaaclab" and args.contact_cone is None:
+        args.contact_cone = (ck or {}).get("record", {}).get("contact_cone", "pyramidal")
     try:
         waypoint_trial.configure(args, ck)
         args.explicit_speed = args.teacher_speed is not None

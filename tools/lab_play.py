@@ -8,10 +8,11 @@ import json
 from pathlib import Path
 import time
 
+import numpy as np
 import torch
 
 from . import teacher_rollout as teacher
-from .eval_teacher import step_budget
+from .eval_teacher import FEET, step_budget
 
 
 HELP = "Space run/pause    Right step    R reset    V camera    W waypoint    M foot targets"
@@ -26,6 +27,8 @@ def options(argv=None):
     p.add_argument("--toys", type=int)
     p.add_argument("--toy-shapes", choices=("classic", "rich"))
     p.add_argument("--dr-profile", help="Default uses the checkpoint profile")
+    p.add_argument("--contact-cone", choices=("elliptic", "pyramidal", "checkpoint"), default="elliptic",
+                   help="Elliptic by default. Use checkpoint to reproduce the original contact model")
     p.add_argument("--episode-seconds", type=int, choices=(18, 20, 22))
     p.add_argument("--finish-lead-m", type=float, choices=(0., .15))
     p.add_argument("--fan-fov-deg", type=int, choices=(60, 112))
@@ -60,6 +63,7 @@ def configuration(opts, ck):
         ck, 1, opts.device, "lab", opts.lab_graph, opts.dr_profile, None, None,
         episode_seconds=setting("episode_seconds", 18), finish_lead_m=setting("finish_lead_m", .15),
         fan_fov_deg=setting("fan_fov_deg", 112), toy_shapes=opts.toy_shapes,
+        contact_cone=None if opts.contact_cone == "checkpoint" else opts.contact_cone,
     )
     steps = step_budget(args.episode_seconds, args.finish_lead_m, args.fan_fov_deg, opts.steps, args.backend)
     return args, seed, toys, steps
@@ -68,13 +72,23 @@ def configuration(opts, ck):
 def mirror(data, state, step, dt):
     """Copy the pre-reset transition, even when the live lane has already reset."""
     import mujoco
-    import numpy as np
 
     p, rotation, v, omega, q, qd = (x[0].detach().cpu().numpy() for x in state)
     data.qpos[:3], data.qpos[7:] = p, q
     mujoco.mju_mat2Quat(data.qpos[3:7], np.ascontiguousarray(rotation.ravel(), dtype=np.float64))
     data.qvel[:3], data.qvel[3:6], data.qvel[6:] = v, rotation.T @ omega, qd
     data.time = step * dt
+
+
+def _clearance(model, data, state, step, dt):
+    """Measure the exact same control frame headlessly and in the passive viewer."""
+    import mujoco
+    from .play_clearance import ground_clearance_mm
+
+    mirror(data, state, step, dt)
+    # Reconstruct display geometry only. No mj_step or feedback to the solver.
+    mujoco.mj_forward(model, data)
+    return ground_clearance_mm(model, data)
 
 
 def show(window, model, data, legs, frame, camera, changed, paused, waypoint, marks, title):
@@ -87,10 +101,7 @@ def show(window, model, data, legs, frame, camera, changed, paused, waypoint, ma
     view = window.viewport
     size = (view.width, view.height) if view and view.width and view.height else None
     with window.lock():
-        mirror(data, state, step, legs._env.step_dt)
-        # Reconstruct display geometry from the Lab state. No mj_step, solver
-        # feedback, or writes to the model owned by the physics manager.
-        mujoco.mj_forward(model, data)
+        gap = _clearance(model, data, state, step, legs._env.step_dt)
         pos = data.qpos[:3]
         if changed:
             set_camera(window.cam, camera, pos, viewport=size, half_width=width)
@@ -107,6 +118,8 @@ def show(window, model, data, legs, frame, camera, changed, paused, waypoint, ma
         live = reason or ("PAUSED" if paused else "RUN")
         text = (f"{title}\n{live}   {data.time:.2f} s   X {pos[0]:.3f} m   "
                 f"to gate {status['remaining_x_m']:.3f} m   vx {data.qvel[0]:.3f} m/s")
+        if gap is not None:
+            text += "\nFloor gap (mm)    " + "    ".join(f"{name} {mm:+.1f}" for name, mm in zip(FEET, gap))
         if "target_xy_m" in status:
             tx, ty = status["target_xy_m"]
             text += f"\nWP ({tx:.2f}, {ty:+.2f}) m    white = valid landing targets"
@@ -114,6 +127,7 @@ def show(window, model, data, legs, frame, camera, changed, paused, waypoint, ma
     window.set_texts([(font, int(grid.mjGRID_TOPLEFT), text, ""),
                       (font, int(grid.mjGRID_BOTTOMLEFT), HELP, "")])
     window.sync()
+    return gap
 
 
 def play(env, act, opts, steps, title):
@@ -122,13 +136,14 @@ def play(env, act, opts, steps, title):
     paused, camera = opts.paused, opts.camera
     waypoint = marks = changed = True
     with ExitStack() as stack:
-        window = None
-        if not opts.headless:
+        window = model = None
+        if not opts.headless or getattr(env.sim, "mj_model", None) is not None:
             import mujoco
-            from .sim_play import CAMERAS, open_viewer
-
             model = copy.copy(env.sim.mj_model)
             data = mujoco.MjData(model)
+        if not opts.headless:
+            from .sim_play import CAMERAS, open_viewer
+
             window = stack.enter_context(open_viewer(model, data, keys.append))
             print(HELP, flush=True)
         reset = True
@@ -154,12 +169,14 @@ def play(env, act, opts, steps, title):
                 env.reset()
                 env.begin_rollout(1)
                 step, reset = 0, False
+                peak = None
                 if window is not None:
                     state = legs.state()
                     pace = legs.task.commanded_speed(*state[:2], legs.route)
                     frame = (state, legs.route, legs.task.aim(*state[:2], legs.phase, pace=pace), 0, None)
-            reason = None
-            if single or not paused:
+            reason = gap = None
+            advanced = single or not paused
+            if advanced:
                 env.step(act())
                 step += 1
                 row, info = legs.transition, legs.info
@@ -168,13 +185,20 @@ def play(env, act, opts, steps, title):
                     reason = teacher._NAMES.get(reason, reason)
                 if window is not None:
                     frame = (row["next_s"], row.get("route"), info["landing_plan"], step, reason)
+                elif model is not None:
+                    gap = _clearance(model, data, row["next_s"], step, env.step_dt)
             if window is not None:
-                show(window, model, data, legs, frame, camera, changed, paused, waypoint, marks, title)
+                gap = show(window, model, data, legs, frame, camera, changed, paused, waypoint, marks, title)
                 changed = False
                 time.sleep(max(0., (.04 if paused else env.step_dt / opts.speed) - (time.monotonic() - tic)))
+            if advanced and gap is not None:
+                peak = np.maximum(0. if peak is None else peak, -gap)
             if reason:
                 result = dict(backend="isaaclab", reason=reason, steps=step, seconds=step * env.step_dt,
+                              contact_cone=getattr(env, "contact_cone", "pyramidal"),
                               x_m=float(row["next_s"][0][0, 0]), lab_graph_replays=env.sim.replays)
+                if peak is not None:
+                    result["max_floor_penetration_mm"] = dict(zip(FEET, peak.tolist()))
                 if "episode_toy_events" in info:
                     result.update(toy_events=int(info["episode_toy_events"][0]),
                                   peak_force_n=float(info["episode_peak_toy_force_n"][0]))
@@ -192,6 +216,10 @@ def run(opts):
     torch.set_num_threads(2)
     ck = torch.load(opts.checkpoint.expanduser(), map_location="cpu", weights_only=True)
     args, seed, toys, steps = configuration(opts, ck)
+    trained_cone = ck.get("record", {}).get("contact_cone", "pyramidal")
+    if trained_cone != args.contact_cone:
+        print(f"Play uses {args.contact_cone} contacts. Use --contact-cone checkpoint to reproduce "
+              f"the {trained_cone} training model.", flush=True)
     wp.init()
     torch.manual_seed(seed)
     with ExitStack() as stack:
@@ -213,7 +241,7 @@ def run(opts):
         torch.manual_seed(seed)
         g = legs.task.gait
         title = (f"Lab 3.1   #{ck['iteration']}   {toys} {args.toy_shapes}   seed {seed}   "
-                 f"{g.speed:.2f} m/s ref   {g.hz:g} Hz   {args.dr_profile}")
+                 f"{g.speed:.2f} m/s ref   {g.hz:g} Hz   {args.dr_profile}   {args.contact_cone}")
         print(title, f"  {args.episode_seconds}s   fan {args.fan_fov_deg} deg   lead {args.finish_lead_m} m",
               flush=True)
         return play(env, act, opts, steps, title)
