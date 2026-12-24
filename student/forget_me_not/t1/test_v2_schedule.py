@@ -31,7 +31,8 @@ def _advance(sampler, count=1):
         i = sampler.iteration + 1
         active = sampler.current(i)
         student = samples(300 if active.beta < 1 else 0)
-        student.update(landing_observed_count=128, landing_observed_error_cm=5.)
+        student.update(landing_observed_count=128, landing_observed_error_cm=2.5,
+                       landing_expected_count=128, landing_unsafe_count=0)
         student["domain"] = dict(dr_vision_ramp=1., dr_vision_heavy_share=1., dr_physics_full_share=1.,
                                  dr_vision_strength_mean=1., dr_weak_episodes=0, dr_full_episodes=student["episodes"])
         sampler.advance(i, student, samples(100 if active.beta else 0))
