@@ -3,6 +3,8 @@
 The bank belongs to each controller's recurrent state, never to module globals.
 Only policy ToF, projected gravity and detached FMN increments write to it.
 """
+import math
+
 import torch
 from torch import nn
 
@@ -20,6 +22,36 @@ BANK_SIZE = SLOTS * 4 + GRAVITY_TICKS * 3
 READ_SIZE = 32 * 4
 STATE_SIZE = READ_SIZE + BANK_SIZE
 VETO_RADIUS = .055
+
+
+@torch.no_grad()
+def touchdown_centres(proprio, step, frequency):
+    """Four heading-frame XY queries for one tick or a packed sequence.
+
+    The clock lives in the last two proprioceptive channels. The step is
+    the student's incoming SE(2) increment, never a simulator measurement.
+    For all three PrecisionTrot gears the stride saturates at 190 mm.
+    Nominal X is the neutral X (+/-180 mm) -55 mm + half that stride.
+    """
+    if frequency not in (1.92, 2.56, 3.20):
+        raise ValueError("Local ToF reads require a PrecisionTrot frequency")
+    if (proprio is None or step is None or proprio.shape[-1] != 44
+            or step.shape != (*proprio.shape[:-1], 3)):
+        raise ValueError("Expected aligned 44D proprioception and 3D odometer increments")
+    sine, cosine = proprio[..., -2:].unbind(-1)
+    phase = torch.atan2(sine, cosine) / math.tau
+    # FL/RR and FR/RL form the two diagonal pairs. At lift-off allow the
+    # complete 40% swing, then track the time remaining at the commanded tick.
+    u = torch.stack((phase - .05, phase + .45), -1).remainder(1.)
+    upcoming = (u + frequency * DT).remainder(1.)
+    remaining = torch.where(upcoming < u, .40, (.40 - upcoming).clamp_min(0.))
+    cap = frequency / 3.20
+    speed = (step[..., 0] / DT).clamp(.5 * cap, cap)
+    a, b = (remaining * (speed / frequency)[..., None]).unbind(-1)
+    x = torch.stack((a + .220, b + .220, b - .140, a - .140), -1)
+    y = torch.stack(tuple(torch.full_like(a, v) for v in
+                          (.16615, -.16615, .134065, -.134365)), -1)
+    return torch.stack((x, y), -1)
 
 
 def _advance(bank, step):
@@ -72,7 +104,9 @@ class FootMemory(nn.Module):
         self.query = nn.Linear(44 + 5, 96)
         self.mapper = nn.Sequential(nn.Tanh(), nn.Linear(96, 12, bias=False))
         nn.init.zeros_(self.mapper[-1].weight)
-        self.read_mode = "all"   # Evaluation only: latest or off.
+        self.local_read = False  # Existing checkpoints retain the fixed grid.
+        self.frequency = None
+        self.read_mode = "all"   # Evaluation only: latest, grid or off.
 
     @staticmethod
     def points(state):
@@ -113,19 +147,58 @@ class FootMemory(nn.Module):
                 bank.index_copy_(0, ids, written)
         return torch.cat((bank.flatten(1), history[:, 1:].flatten(1)), 1)
 
-    @torch.no_grad()
-    def read(self, points):
-        """Select the best candidate per cell and sign. Retain precise unquantized XY.
+    def _local_best(self, points, centres):
+        """Restrict evidence to actual reach. Missing quadrants remain unknown.
 
-        No host sync, ragged buffers or cross-lane lookup. A 4x4 partition covers
-        the front/rear and left/right landing zones. Keep both obstacle and
-        support evidence even if they share a cell. Tie-break toward newer points.
+        Slots are [support/veto, FL/FR/RL/RR, quadrant], with one unmodified
+        (forward, left, signed confidence, age) per slot. Front and rear
+        windows may overlap. Left/right windows cannot, so a pair can share
+        one bank pass without expanding 384 points across 32 queries.
         """
+        x, y, conf, age = points.unbind(-1)
+        right = (y < 0.).long()
+        valid = (conf.abs() > 0.) & (conf.abs() <= 1.) & (age >= 0.) & (age < TTL - 1.e-5)
+        quality = conf.abs() * (1. - age / TTL)
+        base = right * 4 + 16 * (conf < 0.).long()
+        best = base.new_zeros(len(points), READ_SIZE // 4)
+        for pair, reach in ((0, .120), (2, .165)):
+            # +/-90 x 75 mm candidate grid plus sole/rim and sampling margin.
+            cx, cy = centres[:, pair:pair+2].unbind(-1)
+            dx = x - cx.gather(1, right)
+            dy = y - cy.gather(1, right)
+            ok = valid & (dx.abs() <= reach) & (dy.abs() <= .110)
+            cell = base + 4 * pair + 2 * (dx >= 0.) + (dy >= 0.)
+            # Reward proximity on the 30 mm candidate spacing. A raised return
+            # along the rear wheel's 110 mm centre line matters even at its ends.
+            if pair:
+                dx = torch.where(conf < 0., (dx.abs() - .055).clamp_min(0.), dx)
+            score = quality / (1. + (dx.square() + dy.square()) / .030**2)
+            self._rank(best, cell, score, ok)
+        return best
+
+    def _rank(self, best, cell, score, valid):
+        # The low digits break score ties toward the newest entry.
+        key = (score * 65535.).long() * SLOTS + SLOTS - self.ordinal[:score.shape[1]]
+        best.scatter_reduce_(1, cell, torch.where(valid, key, 0), reduce="amax", include_self=True)
+
+    @torch.no_grad()
+    def read(self, points, proprio=None, step=None):
+        """Read both signs in each local quadrant or the original 4x4 grid."""
         n = len(points)
         if self.read_mode == "off":
             return points.new_zeros(n, READ_SIZE)
         if self.read_mode == "latest":
             points = points[:, :POINTS]
+        if self.local_read and self.read_mode != "grid":
+            centres = touchdown_centres(proprio, step, self.frequency)
+            best = self._local_best(points, centres)
+        else:
+            best = self._grid_best(points)
+        slots = (-best) % SLOTS
+        selected = points.gather(1, slots[..., None].expand(-1, -1, 4))
+        return torch.where((best > 0)[..., None], selected, 0.).flatten(1)
+
+    def _grid_best(self, points):
         x, y, conf, age = points.unbind(-1)
         valid = (conf != 0.) & (age >= 0.) & (age < TTL - 1.e-5) & (x >= -.40) & (x < .90) & (y.abs() < .42)
         # Split X at -0.20, 0, 0.28 and Y at -0.21, 0, 0.21 metres.
@@ -136,13 +209,9 @@ class FootMemory(nn.Module):
         # Also expose near-field preview before the first historical points
         # enter reach, while preferring points close to a front landing.
         score = score / (1. + 6. * (x - .40).clamp_min(0.))
-        key = (score * 65535.).long() * SLOTS + SLOTS - self.ordinal[:points.shape[1]]
-        key = torch.where(valid, key, 0)
-        best = cell.new_zeros(n, READ_SIZE // 4)
-        best.scatter_reduce_(1, cell, key, reduce="amax", include_self=True)
-        slots = (-best) % SLOTS
-        selected = points.gather(1, slots[..., None].expand(-1, -1, 4))
-        return torch.where((best > 0)[..., None], selected, 0.).flatten(1)
+        best = cell.new_zeros(len(points), READ_SIZE // 4)
+        self._rank(best, cell, score, valid)
+        return best
 
     def forward(self, read, sensors):
         """Learn a bounded joint correction from the same sensory evidence used online."""

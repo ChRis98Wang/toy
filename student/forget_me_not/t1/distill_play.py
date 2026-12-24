@@ -14,6 +14,8 @@ MEMORY_VIEWS = ("all", "latest", "history", "off")
 
 
 def options(argv=None):
+    from .distill import _spatial_options
+
     p = argparse.ArgumentParser(prog="bash distill.sh play", description=__doc__)
     p.add_argument("--toy-root", type=Path, required=True, help="Toy C-DR Lab checkout")
     p.add_argument("--checkpoint", type=Path, required=True, help="FMN student.pt or latest.pt")
@@ -23,6 +25,7 @@ def options(argv=None):
     p.add_argument("--toys", type=int, help="Default to the saved mixed layout, course level or config.toys")
     p.add_argument("--seed", type=int)
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
+    _spatial_options(p, play=True)
     p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True, help="Show ToF panel (T)")
     p.add_argument("--footholds", choices=MEMORY_VIEWS, default="all",
                    help="Mix D/F ground samples from the student's ToF memory (M)")
@@ -330,9 +333,12 @@ def play(env, model, a, title):
             reason = next((k for k in ("numeric_reset", "goal", "fall", "outside", "timeout")
                            if bool(info[k][0])), "truncated")
             result = dict(controller="student", iteration=a.iteration, seed=a.seed, toys=a.toys,
+                          start_mode=a.start_mode, ablate_candidate=a.ablate_candidate,
                           steps=step, seconds=step * env.step_dt, reason=reason,
                           toy_events=int(info["episode_toy_events"][0]),
                           peak_force_n=float(info["episode_peak_toy_force_n"][0]))
+            if has_memory:
+                result["foot_read"] = model.foot_memory.read_mode
             if a.dump_tof:
                 save_frames(a.dump_tof, frames, env.step_dt)
                 result["dump_tof"] = str(a.dump_tof)
@@ -344,7 +350,7 @@ def play(env, model, a, title):
 
 def main(argv=None):
     opts = options(argv)
-    from .distill import resolve_toy, read_student, _model_limits
+    from .distill import resolve_toy, read_student, _apply_spatial_options, _model_limits
     resolve_toy(opts.toy_root)
     import torch
     import warp as wp
@@ -362,13 +368,14 @@ def main(argv=None):
         stack.enter_context(wp.ScopedDevice(opts.device))
         model, ck = read_student(opts.checkpoint.expanduser())
         a = configuration(opts, ck)
+        _apply_spatial_options(model, a)
         a.iteration = ck["iteration"]
         model.to(a.device).eval()
         torch.manual_seed(a.seed)
         env = scene(a, a.seed, a.toys, None)
         stack.callback(env.close)
         _model_limits(model, env.legs)
-        title = f"FMN   #{a.iteration}   {a.student_gait}   {a.toys} toys   seed {a.seed}   {a.vision_dr}"
+        title = f"FMN   #{a.iteration}   {a.student_gait}   {a.toys} toys   seed {a.seed}   {a.vision_dr}   {a.start_mode}"
         print(title, flush=True)
         return play(env, model, a, title)
 
