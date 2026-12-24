@@ -131,6 +131,7 @@ class Stream:
         self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
         if self.adaptive:
             env.legs.adaptive_labels = True
+            env.legs.spatial_v2 = getattr(model, "candidates", None) is not None
         self.precision_distill = precision_distill
         self.fast = fast_distill
         self.clock = None
@@ -175,6 +176,7 @@ class Stream:
             if model is not None:
                 self.state.zero_()
         self.failed_student = None
+        self.landing_air = None
         self.rng.manual_seed(seed + 301)
         # A fixed subset per layout keeps whole demonstration trajectories in
         # the data even after the hand-off. Never replace a student mid-episode.
@@ -237,6 +239,11 @@ class Stream:
         if getattr(self.model, "foot_memory", None) is not None and self.teacher is not None:
             # Own the read before the next in-place tick or lane reset.
             obs["foot_read"] = self.model.foot_memory.cached(self.state).clone()
+            if getattr(self.model, "candidates", None) is not None:
+                # Snapshot the last synchronized odometry increment before reset.
+                # The true pose is consumed only by the offline label builder.
+                core, _ = self.model._split_action_state(self.state)
+                obs["query_pose"] = torch.cat((p[:, :2], R[:, :2, 0], core[:, -3:]), -1)
         if self.clock:
             self.clock.end("student")
         pose = torch.cat((p, torch.atan2(R[:, 1, 0], R[:, 0, 0])[:, None]), -1)
@@ -324,7 +331,8 @@ class Stream:
                 for name in ("toy_events", "toy_contact_s", "episode_peak_toy_force_n"):
                     row[name] = legs.info[name]
             for name in ("measured_q", "foot_contact", "landing_rotation", "landing_error_world",
-                         "terrain_target", "contact_target", "teacher_risk", "foothold_delta", "foothold_valid"):
+                         "candidate_world", "terrain_target", "contact_target",
+                         "teacher_risk", "foothold_delta", "foothold_valid"):
                 if name in legs.info:
                     row[name] = legs.info[name]
         if self.model is not None:
@@ -388,6 +396,21 @@ class Stream:
             batch["depth_frames"] = frames.pack()
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
+        if "landing_error_world" in batch:
+            from .distill_fk import landing_carry
+            if self.landing_air is not None:
+                batch["landing_initial_air"] = self.landing_air
+            self.landing_air = landing_carry(batch)
+        else:
+            self.landing_air = None
+        label_rows = None
+        if "query_pose" in batch:
+            from .candidate_labels import label_rollout
+            if self.clock:
+                self.clock.end("other")
+            label_rows = label_rollout(batch, self.env.legs.task, self.model.foot_memory.frequency)
+            if self.clock:
+                self.clock.end("candidate")
         if self.ppo is not None:
             from .distill_ppo import value
             legs = self.env.legs
@@ -422,6 +445,8 @@ class Stream:
         for name, value in zip(("episodes", "goals", "gentle_goals", "timeouts"), snapshot[-4:]):
             dr["dr_full_" + name] = int(value)
             dr["dr_weak_" + name] = stats[name] - int(value)
+        if label_rows is not None:
+            stats["candidate_geometry_rows"] = label_rows
         stats["domain"] = dr
         if self.clock:
             self.clock.end("other")
@@ -430,6 +455,23 @@ class Stream:
     @torch.no_grad()
     def evaluate(self, *, check_camera=None):
         """Score exactly the first traversal per lane, including all timeouts."""
+        self.landing = None
+        if self.teacher is not None or not getattr(self.model, "adaptive_distill", False):
+            return self._evaluate(check_camera, None)
+        from .distill_fk import LandingObserver
+
+        legs = self.env.legs
+        previous = legs.foot_observer
+        observer = LandingObserver(legs)
+        legs.foot_observer = observer
+        try:
+            totals = self._evaluate(check_camera, observer)
+            self.landing = observer.report()
+            return totals
+        finally:
+            legs.foot_observer = previous
+
+    def _evaluate(self, check_camera, observer):
         from .vision_dr import V25_RAMP_STEPS
 
         pending = torch.ones_like(self.reset)
@@ -441,6 +483,8 @@ class Stream:
             self.env.legs.collect_leg_peaks = True
         for tick in range(self.env.max_episode_length):
             row = self._step(V25_RAMP_STEPS + tick, None)
+            if observer is not None:
+                observer.record(self.env.legs.info, pending)
             if self.measure_forecast:
                 info = self.env.legs.info
                 observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),

@@ -20,6 +20,10 @@ from .distill_teacher import encode_command, supervision_targets
 from .distill_course import domain_mix, episode_seconds, gait_name
 
 
+APPROACH_M = .50
+APPROACH_SHARE = {"standard": 0., "mixed": .5, "approach": 1.}
+
+
 class StudentLabEnv(LabEnv):
     """Toy has a process-wide deploy mix. Lab allows one active scene per process."""
     full_probability = .75
@@ -90,6 +94,8 @@ class JointControl(LegControl):
     """Reuse the Lab-initialized model views, contact buffers and DR machinery."""
 
     collect_leg_peaks = False
+    start_mode = "standard"
+    rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
     foot_observer = None
 
@@ -112,6 +118,22 @@ class JointControl(LegControl):
     def __getattr__(self, name):
         return getattr(self._wired, name)
 
+    def configure_starts(self, mode, seed):
+        """Set the layout's physical start distribution outside all graph captures."""
+        from t1.domain import sub_seed
+
+        self.start_mode = mode
+        self.rear_limit = -.30
+        if mode == "mixed":
+            # An independent stream keeps phase, DR, navigation and teacher
+            # assignment draws unchanged. Only reset lanes get a new draw.
+            self.start_rng = torch.Generator(device=self.device).manual_seed(sub_seed(seed, "approach"))
+            self.rear_limit = self.phase.new_full((self.n,), -.30)
+        elif mode == "approach":
+            self.rear_limit -= APPROACH_M
+        elif mode != "standard":
+            raise ValueError("Expected standard, mixed or approach start mode")
+
     def reset(self, env_ids=None):
         self.pending_plan = None
         if env_ids is None or isinstance(env_ids, slice):
@@ -119,7 +141,23 @@ class JointControl(LegControl):
             env_ids = ids if env_ids is None else ids[env_ids]
         self.last_reset_ids = env_ids
         self.did_reset = True
-        super().reset(env_ids)
+        if self.start_mode == "standard":
+            return super().reset(env_ids)
+        offset = APPROACH_M
+        if self.start_mode == "mixed":
+            draw = torch.rand(len(env_ids), device=self.device, generator=self.start_rng)
+            offset = (draw < APPROACH_SHARE["mixed"]) * APPROACH_M
+            self.rear_limit[env_ids] = -.30 - offset
+        # Supply a per-reset batch of nominal poses *before* the normal DR
+        # pose guard, feedback refresh and fan waypoint draw. The original
+        # home pose and the graph-owned qpos buffer keep their addresses.
+        poses = self._wired.initial.expand(len(env_ids), -1).clone()
+        poses[:, 0] -= offset
+        self.initial = poses
+        try:
+            super().reset(env_ids)
+        finally:
+            del self.initial
 
     def sync_target(self, ids=None):
         # Start the physical delay line from the same fixed stance on both
@@ -170,6 +208,12 @@ class JointControl(LegControl):
             self._leg_peaks.observe_peaks(self.fast_contacts.body_peaks)
         return self.fast_contacts.forces.clone()
 
+    def foot_support(self, forces):
+        # Match the teacher's 2 N rule. Only the bottom sector of a rear
+        # wheel can support it. The fourth solver channel records toy hits.
+        contact, _ = self.wheel_labels.finish_step(forces, SUBSTEPS)
+        return contact.bool()
+
     @torch.no_grad()
     def _label_step(self, before, after, held, contact_s):
         """Training labels only. The scene, its maps and the risk head are frozen."""
@@ -181,6 +225,8 @@ class JointControl(LegControl):
             if getattr(self, "adaptive_labels", False):
                 targets["landing_error_world"] = self.task.feet(after)[..., :2] - held[..., :2]
                 targets["landing_rotation"] = after[1][..., :2, :].clone()
+                if getattr(self, "spatial_v2", False):
+                    targets["candidate_world"] = held[..., :2].clone()
         if self.terrain_labels or self.contact_labels:
             targets.update(supervision_targets(
                 self.task, before, after, {"toy_contact_s": contact_s}, terrain=self.terrain_labels,
@@ -194,7 +240,7 @@ class JointControl(LegControl):
         after = self.state()
         p, rotation = after[:2]
         fall = (p[:, 2] < .205) | (rotation[:, 2, 2] < .62)
-        outside = (p[:, 1].abs() > self.task.half_width - .14) | (p[:, 0] < -.3)
+        outside = (p[:, 1].abs() > self.task.half_width - .14) | (p[:, 0] < self.rear_limit)
         goal = (p[:, 0] > FINISH + .22) & ~outside & ~fall
         timeout = self._env.episode_length_buf >= self._env.max_episode_length
         done = goal | fall | outside | timeout
@@ -206,7 +252,7 @@ class JointControl(LegControl):
         if getattr(self, "adaptive_labels", False):
             # Snapshot before Lab auto-reset. No physical truth enters policy inputs.
             self.info["measured_q"] = after[4].index_select(1, self.actuated)
-            self.info["foot_contact"] = sample[:, :4, 3] > 0
+            self.info["foot_contact"] = self.foot_support(forces)
         if self._leg_peaks is not None:
             self.info["leg_toy_peak_n"] = self._leg_peaks.finish_step()
         if self.foot_observer is not None:
@@ -238,7 +284,10 @@ def scene(args, seed, toys, teacher, *, resident=None):
     adaptive = getattr(args, "adaptive_speed", None)
     if adaptive is None:
         adaptive = getattr(teacher, "adaptive_speed", False)
-    cfg = SimpleNamespace(device=args.device, num_envs=args.num_envs, out=args.out,
+    start_mode = getattr(args, "start_mode", None) or "standard"
+    if start_mode not in APPROACH_SHARE:
+        raise ValueError("Expected standard, mixed or approach start mode")
+    cfg = SimpleNamespace(device=args.device, num_envs=args.num_envs, out=args.out, start_mode=start_mode,
                           dr_profile="deploy", waypoint_mode="fan", gait=gait,
                           teacher_speed=speed, adaptive_speed=adaptive, episode_seconds=seconds,
                           toy_shapes=getattr(args, "toy_shapes", None) or getattr(teacher, "toy_shapes", "classic"),
@@ -289,11 +338,14 @@ def scene(args, seed, toys, teacher, *, resident=None):
             env.robot_mesh = args._robot_mesh
         if resident is None:
             env.legs = JointControl(env.legs, teacher is not None,
-                                    terrain=not args.eval and args.terrain_weight > 0,
+                                    terrain=(not args.eval and args.terrain_weight > 0
+                                             and not getattr(args, "spatial_v2", False)),
                                     contact=not args.eval and args.risk_weight > 0,
                                     foothold=not args.eval and getattr(args, "foothold_weight", 0.) > 0)
             if teacher is not None:
                 teacher.bind(env.legs)
+        # Physical motion and new ToF frames consume the original episode budget.
+        env.legs.configure_starts(cfg.start_mode, seed)
         env.reset()
         if args.out:
             from t1.domain import manifest
@@ -314,6 +366,8 @@ def scene(args, seed, toys, teacher, *, resident=None):
                         vision["robot_mesh_sha256"] = geometry["robot_mesh_sha256"]
                 vision["active"] = not args.eval_teacher
                 dr.update(task="toys-distill", vision=vision, eval_full_dr=getattr(args, "eval_full_dr", False),
+                          start_mode=cfg.start_mode, approach_offset_m=APPROACH_M,
+                          approach_probability=APPROACH_SHARE[cfg.start_mode],
                           episode_seconds=seconds, finish_lead_m=cfg.finish_lead_m, contact_cone=cfg.contact_cone,
                           fan_fov_deg=cfg.fan_fov_deg, toy_shapes=cfg.toy_shapes, teacher_speed=speed, gait=cfg.gait,
                           adaptive_speed=adaptive, teacher_only=args.eval_teacher, continue_on_contact=True)

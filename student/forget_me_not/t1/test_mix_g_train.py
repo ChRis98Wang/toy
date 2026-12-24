@@ -74,6 +74,10 @@ class _Rollout:
                  foot_contact=~swing, landing_rotation=torch.eye(3)[:2].repeat(9, 3, 1, 1),
                  landing_error_world=torch.full((9, 3, 4, 2), .01),
                  toy_events=z, toy_contact_s=z, episode_peak_toy_force_n=z)
+        if self.model.candidates is not None:
+            b.update(liftoff=swing & ~swing.roll(1, 0), candidate_clear=torch.ones(9, 3, 4, 49, dtype=torch.bool),
+                     candidate_goal=torch.zeros(9, 3, 4, 2))
+
         def report(n):
             return dict(episodes=n, goals=n, gentle_goals=n, faults=0, events_per_episode=0., mean_peak_n=0.)
         return self.model.initial(3), b, dict(**report(300 if beta < 1 else 0), teacher_only=report(100),
@@ -113,6 +117,9 @@ def test_train_handoff_save_play_and_resume(monkeypatch, tmp_path):
     assert [r["landing_observed_count"] for r in rows] == [0, 0, 0, 8, 8]
     assert rows[-1]["landing_observed_error_cm"] == pytest.approx(2 ** .5)
     assert rows[-1]["landing_plan_loss"] > 0
+    assert rows[-1]["candidate_count"] > 0
+    assert rows[-1]["candidate_top1_safe_rate"] == 1.
+    assert not rows[-1]["mix_v2_ppo_ready"] and not (out / "ppo-ready.pt").exists()
     JointController.from_checkpoint(out/"student.pt")
     ck = torch.load(latest, map_location="cpu", weights_only=True)
     assert ck["mix_g"]["iteration"] == 5 and ck["mix_g"]["stage"] == 1

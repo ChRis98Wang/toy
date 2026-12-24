@@ -210,6 +210,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         delta = foot(batch["foot_read"].detach(), features[..., :49])
         out["mean"] = out["mean"] + delta / model.joint_scale
         out["foot_delta"] = delta.detach()
+        if getattr(model, "candidates", None) is not None:
+            logits, scores, index, correction = model.candidates(
+                a._memory_features(readout), features[..., :49], batch["foot_read"], increment)
+            out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)
+            out["mean"] = out["mean"] + correction / model.joint_scale
         if model.future_risk is not None:
             logits, correction = model.future_risk(a._memory_features(readout), features[..., :49],
                                                    batch["foot_read"], out["mean"])
