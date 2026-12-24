@@ -30,7 +30,7 @@ TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
                  mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
                                  "hold", "pass", "promote", "autonomous"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
-                 profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
+                 profile=("small", "paper", "m"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
                  toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"),
                  contact_cone=("pyramidal", "elliptic"))
 
@@ -97,6 +97,8 @@ def options(argv=None):
     parser.add_argument("--variant", choices=TB_STATES["mixed_variant"], help="New mixed student only. Default from this checkout")
     parser.add_argument("--perception-warmup", action=argparse.BooleanOptionalAction, default=None,
                         help="Mix H only. Train sensory objectives alone on the first 12 teacher layouts.")
+    parser.add_argument("--memory-probe", choices=("full", "recent", "latest", "no-query", "no-sole"), default="full",
+                        help="Standalone M student eval: all slots, FIFO, latest, no query or no explicit sole features.")
     parser.add_argument("--depth-probe", choices=("normal", "blank", "lagged"), default="normal",
                         help="Student evaluation only. Blank ToF or delay it by one delivered frame.")
     parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
@@ -151,7 +153,7 @@ def options(argv=None):
     parser.add_argument("--swing-weight", type=float,
                         help="Relative swing/stance joint imitation weight, normalized per step (new runs: 2)")
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--profile", choices=("small", "paper"), default="paper")
+    parser.add_argument("--profile", choices=TB_STATES["profile"], default="paper")
     parser.add_argument("--vision-dr", choices=("v25", "off"), default="v25")
     parser.add_argument("--vision-seed-mode", choices=VISION_SEED_MODES,
                         help="ToF seeds per layout (new runs) or legacy shifted lanes. Student eval defaults to the checkpoint.")
@@ -257,6 +259,10 @@ def options(argv=None):
         parser.error("--variant applies only to fresh mixed distillation. Resume inherits the saved variant")
     if args.perception_warmup is not None and not (args.fresh_mix and args.variant == "H"):
         parser.error("--perception-warmup is for fresh Mix H runs only. Resume inherits the stored objective")
+    if args.profile == "m" and not (args.fresh_mix and args.variant == "H" and args.adaptive_mix):
+        parser.error("Use --profile m with fresh Mix H only. Resume, eval and play inherit the checkpoint.")
+    if args.memory_probe != "full" and not args.eval_student:
+        parser.error("--memory-probe requires standalone --eval-student")
     if args.depth_probe != "normal" and not args.eval_student:
         parser.error("--depth-probe is only for --eval-student")
     args.default_foothold = args.foothold_weight is None
@@ -733,6 +739,10 @@ def evaluate(args):
         else:
             model, ck = read_student(path)
             _apply_spatial_options(model, args)
+            if getattr(args, "memory_probe", "full") != "full":
+                if model.profile != "m":
+                    raise ValueError("Memory probes require an M checkpoint")
+                model.sync_reader.probe = args.memory_probe
             if args.ablate_risk:
                 if model.future_risk is None:
                     raise ValueError("--ablate-risk requires a Mix F checkpoint")
@@ -776,6 +786,8 @@ def evaluate(args):
                     row.update(stream.landing)
                 if getattr(stream, "forecast", None) is not None:
                     row["forecast_120ms"] = stream.forecast
+                if getattr(stream, "near_forecast", None) is not None:
+                    row["forecast_40ms"] = stream.near_forecast
                 rows.append(row)
                 print(json.dumps(dict(iteration=iteration, **row)), flush=True)
             finally:
@@ -806,6 +818,8 @@ def evaluate(args):
         summary["ablate_plan"] = args.ablate_plan
         summary["ablate_risk"] = args.ablate_risk
         summary["depth_probe"] = getattr(args, "depth_probe", "normal")
+        summary["memory_probe"] = getattr(args, "memory_probe", "full")
+        summary["profile"] = ck.get("profile")
         summary["ablate_candidate"] = args.ablate_candidate
         summary["adaptive_distill"] = ck["config"].get("adaptive_distill")
         summary["mixed_variant"] = ck["config"].get("mixed_variant")
@@ -1401,6 +1415,10 @@ def train(args, root):
             config["dagger_mse"] = True
         if adaptive or variant == "F":
             from .future_risk import VERSION as RISK_VERSION, WEIGHT, HORIZON
+            if args.profile == "m":
+                from .sole_memory import VERSION as READER
+                from .sole_risk import VERSION as RISK_VERSION, NEAR
+                config.update(sole_reader=READER, near_risk_steps=NEAR)
             config.update(future_risk=RISK_VERSION, future_risk_weight=WEIGHT, future_risk_steps=HORIZON)
         if adaptive or variant in ("D", "F"):
             from .foot_memory import VERSION as FOOT_VERSION
@@ -1666,6 +1684,10 @@ def train(args, root):
             if "future_risk" in config:
                 for key in ("future_risk", "future_risk_steps", "future_risk_weight"):
                     record[key] = config[key]
+            if args.profile == "m":
+                record.update(sole_reader=config["sole_reader"], near_risk_steps=config["near_risk_steps"],
+                              txl_heads=model.actor.layers[0].num_heads, txl_layers=model.actor.num_layers,
+                              txl_recent=model.actor.recent_length, txl_long=model.actor.long_term_length)
             if "plan_lock" in config:
                 record["plan_lock"] = config["plan_lock"]
             line = json.dumps(record, allow_nan=False)
@@ -1705,6 +1727,8 @@ def train(args, root):
                     resume["precision_distill"] = True
                 save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
+                if args.profile == "m" and iteration in (800, 2000):
+                    save(args.out / f"probe-{iteration:06}.pt", payload)
                 if window.get("mix_v2_ppo_ready"):
                     # A later layout may revoke eligibility. Keep this exact qualified policy.
                     save(args.out / "ppo-ready.pt", resume)

@@ -398,7 +398,17 @@ class ForgetMeNotMemory(TransformerXLModule):
             score, entry = -age.to(torch.float32), -math.inf
         else:
             score, entry = self.priority(p, tau_index, age.to(torch.float32)), 0.0
-        replaced_entry, replaced_entry_score = self.replaced_entry(valid[:, :long_term_length], score[:, :long_term_length], tau_index[:, :long_term_length], age[:, :long_term_length], entry)
+        retained = score[:, :long_term_length]
+        # M only: prevent early keys with high accumulated attention from
+        # monopolizing a short bank. Discount retention bids, not attention
+        # logits or the scores stored for the next camera tick.
+        half_life = getattr(self.module_config_dict, "txl_retention_half_life", None)
+        if half_life is not None:
+            tenure = (age[:, :long_term_length] - recent_length).clamp_min(0)
+            retained = retained * torch.exp2(tenure.float() * (-1. / half_life))
+        replaced_entry, replaced_entry_score = self.replaced_entry(
+            valid[:, :long_term_length], retained, tau_index[:, :long_term_length],
+            age[:, :long_term_length], entry)
         # The leaving entry replaces a long-term entry only if its own score is higher
         enters = leaves & (score[:, long_term_length] > replaced_entry_score)
         chosen = enters[:, None] & (torch.arange(long_term_length, device=x.device)[None, :] == replaced_entry[:, None])

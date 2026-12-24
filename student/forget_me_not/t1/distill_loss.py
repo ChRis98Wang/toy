@@ -98,6 +98,15 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         mae = error.abs().mean(-1).sum()
         mse = error.square().mean(-1).sum()
         diagnostics = {}
+        if "sole_attention" in out:
+            from .sole_memory import LONG
+            weights = out["sole_attention"]
+            mass = weights[..., :LONG].sum(-1)
+            diagnostics.update(m_long_attention=(mass * valid).mean(-1).sum(),
+                               m_long_available=((mass > 0.) & valid).any(-1).sum(),
+                               m_long_writes_per_tick=(batch["choice"].any(-1) & batch["valid"]).sum(),
+                               m_rear_long_attention=(mass[..., 2:] * valid).mean(-1).sum(),
+                               m_prior_attention=(weights[..., :-1].sum(-1) * valid).mean(-1).sum())
         if "foot_delta" in out:
             delta = torch.where(valid, out["foot_delta"], 0.)
             slots = inputs["foot_read"].unflatten(-1, (-1, 4))
@@ -197,6 +206,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             # Even an all-zero gradient advances Adam moments and its bias clock.
             from .future_risk import WEIGHT, risk_sums
             forecast, metrics = risk_sums(out["future_logits"], batch["future_y"], batch["future_valid"], future_scale)
+            if "timing_logits" in out:
+                from .sole_risk import timing_sums
+                timing, extra = timing_sums(out["timing_logits"], batch["future_y"], batch["near_y"],
+                                            batch["future_valid"], future_scale)
+                forecast = forecast + timing
+                metrics.update(extra)
             total = total + WEIGHT * forecast
             stats.update(metrics)
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
@@ -280,6 +295,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         # touching one, even if the student already struck a toy earlier.
         labels, complete = future_labels(batch["leg_toy_peak_n"], student, batch["done"])
         batch = dict(batch, future_y=labels, future_valid=complete)
+        if getattr(model, "profile", None) == "m":
+            from .sole_risk import NEAR
+            # Use the stricter six-tick validity mask for both horizons.
+            batch["near_y"], _ = future_labels(batch["leg_toy_peak_n"], student, batch["done"], horizon=NEAR)
         flags["windows"] = complete
     if dagger_mse or perception:
         flags["takeover"] = batch["takeover"]

@@ -59,7 +59,12 @@ class JointStudent(T1Policy):
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
         self.adaptive_distill = adaptive_distill
         self.sync_read = sync_read
-        if sync_read:
+        if profile == "m":
+            from .sole_memory import SoleReader
+            if not adaptive_distill or plan_frequency is not None:
+                raise ValueError("Profile M requires the H distillation contract")
+            self.sync_reader = SoleReader(self.actor)
+        elif sync_read:
             self.sync_reader = SyncReader(self.actor)
         self.critic.requires_grad_(False)
         self.log_std.requires_grad_(False)
@@ -91,7 +96,12 @@ class JointStudent(T1Policy):
         if future_risk:
             from .future_risk import FutureRisk
             with torch.random.fork_rng(devices=[]):
-                self.future_risk = FutureRisk(self.actor.memory_dim).to(self.home)
+                if profile == "m":
+                    from .sole_risk import SoleRisk
+                    self.future_risk = SoleRisk(self.actor.memory_dim).to(self.home)
+                    self.foot_memory.state_size += 8  # additional 40 ms probabilities
+                else:
+                    self.future_risk = FutureRisk(self.actor.memory_dim).to(self.home)
             # Prepend probabilities to D's negative-indexed read/bank tail.
             # They are telemetry only and never feed back into the next tick.
             self.foot_memory.state_size += 8
@@ -122,6 +132,12 @@ class JointStudent(T1Policy):
         if self.future_risk is None:
             raise ValueError("No future risk head in this checkpoint")
         return state[:, -self.foot_memory.state_size:][:, :8].reshape(len(state), 4, 2)
+
+    def near_probabilities(self, state):
+        """View [lanes, legs, contact/hard] in the first two transitions."""
+        if self.profile != "m":
+            raise ValueError("40 ms risk requires profile M")
+        return state[:, -self.foot_memory.state_size:][:, 8:16].reshape(len(state), 4, 2)
 
     def foothold_points(self, state):
         """Read-only viewer interface. Coordinates are relative to the current heading."""
@@ -169,6 +185,12 @@ class JointStudent(T1Policy):
             raise ValueError("Unknown or inconsistent locked plan contract")
         from .foot_memory import VERSION
         from .future_risk import VERSION as RISK_VERSION
+        if ck["profile"] == "m":
+            from .sole_memory import VERSION as READER
+            from .sole_risk import VERSION as RISK_VERSION, NEAR
+            if (not conditioned or cfg.get("profile") != "m" or cfg.get("sole_reader") != READER
+                    or cfg.get("near_risk_steps") != NEAR or cfg.get("future_risk_steps") != 6):
+                raise ValueError("Inconsistent M sole query or risk contract")
         future = adaptive or variant == "F"
         if cfg.get("future_risk") != (RISK_VERSION if future else None):
             raise ValueError("Unknown or inconsistent future risk contract")
@@ -290,6 +312,13 @@ class JointController(T1Controller):
         if self.time_s is None or self.policy.future_risk is None:
             return None
         return self.policy.risk_probabilities(self.memory)[0].cpu().numpy().copy()
+
+    @torch.inference_mode()
+    def near_probabilities(self):
+        """40 ms per-leg probability pair after step(), for M only."""
+        if self.time_s is None or self.policy.profile != "m":
+            return None
+        return self.policy.near_probabilities(self.memory)[0].cpu().numpy().copy()
 
     @torch.inference_mode()
     def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):

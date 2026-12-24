@@ -13,20 +13,22 @@ MAX_CORRECTION_RAD = .05
 
 
 @torch.no_grad()
-def future_labels(peaks, valid, done):
-    """Return [T,N,4,2] events and [T,N] validity for the next six transitions.
+def future_labels(peaks, valid, done, *, horizon=HORIZON):
+    """Return [T,N,4,2] events and [T,N] validity for the requested transitions.
 
     peaks[t] is measured AFTER action t. Include a terminal transition, never
     the reset that follows it. Discard truncated tails and invalid trajectories
     regardless of whether they already contain a positive event.
     """
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("Expected a positive integer forecast horizon")
     if (peaks.shape != (*valid.shape, 4) or valid.ndim != 2 or valid.dtype != torch.bool
             or done.shape != valid.shape or done.dtype != torch.bool):
         raise ValueError("Expected per-leg peaks[T,N,4] and boolean valid/done[T,N]")
     clean = valid & torch.isfinite(peaks).all(-1) & (peaks >= 0).all(-1)
     base = torch.where(clean[..., None], peaks, 0.)
     maximum, complete = base, clean
-    for _ in range(HORIZON - 1):
+    for _ in range(horizon - 1):
         following = F.pad(maximum[1:], (0, 0, 0, 0, 0, 1))
         maximum = torch.maximum(base, torch.where(done[..., None], 0., following))
         complete = clean & (done | F.pad(complete[1:], (0, 0, 0, 1)))
@@ -97,10 +99,10 @@ def risk_sums(logits, target, valid, scale):
 
 
 @torch.no_grad()
-def forecast_report(prob, peaks, pending, done, fault):
+def forecast_report(prob, peaks, pending, done, fault, *, horizon=HORIZON):
     """Evaluate only the first traversal in each lane. Never count reset ticks twice."""
     usable = pending & ~fault
-    targets, complete = future_labels(peaks, usable, done)
+    targets, complete = future_labels(peaks, usable, done, horizon=horizon)
     # An already loaded leg can trivially predict a continuing hit. Exclude
     # the first tick (no previous measurement) from this stricter diagnostic.
     quiet = torch.zeros_like(peaks, dtype=torch.bool)
@@ -111,6 +113,16 @@ def forecast_report(prob, peaks, pending, done, fault):
         y = targets[mask].float()
         p = prob[mask].float()
         result = {"leg_windows": len(y)}
+        # Report each leg separately. Do not let rear-wheel errors disappear
+        # into the aggregate or use a constant estimated on another cohort.
+        if key == "previously_clear":
+            truth, pred = targets[..., 1].float(), prob[..., 1].float()
+            parts = torch.stack((torch.ones_like(truth), truth, pred, (truth - pred).square()))
+            totals = torch.where(mask, parts, 0.).sum((1, 2)).T.cpu().tolist()
+            result["hard_by_leg"] = {
+                leg: dict(leg_windows=int(n), actual=actual / n, predicted=predicted / n, brier=squared / n)
+                for leg, (n, actual, predicted, squared) in zip(LEGS, totals) if n
+            }
         if len(y):
             for i, name in enumerate(("contact", "hard")):
                 predicted, actual = p[:, i], y[:, i]

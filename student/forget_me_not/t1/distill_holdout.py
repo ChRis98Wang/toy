@@ -27,6 +27,7 @@ def _settings(args, folder, toys, seed, student):
     trial.fast_distill = trial.teacher_graph = trial.fused_tof = False
     trial.foot_read = None
     trial.depth_probe = "normal"
+    trial.memory_probe = "full"
     trial.ablate_risk = trial.ablate_candidate = trial.ablate_plan = False
     if not student:
         trial.robot_mesh_dir = None
@@ -42,6 +43,8 @@ def _check(summary, trial, fingerprint):
     if not trial.eval_teacher:
         expected.update(vision_heavy_probability=1., vision_dr="v25", vision_seed_mode="layout",
                         ablate_candidate=False, ablate_risk=False, ablate_plan=False)
+    if summary.get("memory_probe", "full") != "full":
+        raise ValueError("PPO requires the unmodified memory path")
     if summary.get("depth_probe", "normal") != "normal" or any(summary.get(k) != v for k, v in expected.items()):
         raise ValueError("PPO holdout used an unexpected task or DR configuration")
     entry, = summary["results"]

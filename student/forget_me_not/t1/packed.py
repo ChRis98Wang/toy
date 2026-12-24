@@ -118,7 +118,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     a = model.actor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
-        raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
+        raise ValueError("Packed T1 replay requires the T1 actor configuration with pose tags and attention-score selection")
     candidate_lock = model._candidate_state(initial)
     initial, lock = model._split_action_state(initial)
     foot = getattr(model, "foot_memory", None)
@@ -182,10 +182,18 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             rel=(rel, a.age_rel_map[layer]),
         )
     readout = hold(held, a.down_projection(a.final_norm(h)))
+    leg_inputs = ()
     if reader is not None:
+        selection = ()
+        if model.profile == "m":
+            _, number, written, _ = a._split_selection(memory)
+            selection = (batch["choice"], number, written)
         readout = reader.replay(readout, features[..., :-model.depth_dim], batch["depth_age_s"],
                                 cache, flags, a._split_pose(memory).transpose(1, 2), new_tokens,
-                                optical, valid, frame_ep, index, episode, motion)
+                                optical, valid, frame_ep, index, episode, motion, *selection)
+        if model.profile == "m":
+            readout, sole, context, weights = readout
+            leg_inputs = (sole, context)
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
@@ -222,8 +230,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             out["mean"] = out["mean"] + correction / model.joint_scale
         if model.future_risk is not None:
             logits, correction = model.future_risk(a._memory_features(readout), features[..., :49],
-                                                   batch["foot_read"], out["mean"])
-            out["future_logits"] = logits
+                                                   batch["foot_read"], out["mean"], *leg_inputs)
+            if model.profile == "m":
+                out.update(sole_attention=weights, timing_logits=logits)
+            out["future_logits"] = logits[..., :2]
             out["risk_delta"] = correction.detach()
             out["mean"] = out["mean"] + correction / model.joint_scale
     return out

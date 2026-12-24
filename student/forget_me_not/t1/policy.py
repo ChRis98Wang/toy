@@ -40,8 +40,14 @@ def actor_config(profile):
                    txl_dim_feedforward=128, obs_encoding_dim=96)
         cfg["layer_config"]["hidden_dims"] = [128, 64]
         cfg["odometer"].update(hidden_dim=64, encoding_dim=64)
+    elif profile == "m":
+        from .sole_memory import LONG, RECENT
+        cfg.update(txl_d_model=192, txl_nhead=6, txl_num_layers=4,
+                   txl_dim_feedforward=512, obs_encoding_dim=192,
+                   txl_recent_entries=RECENT, txl_memory_length=RECENT + LONG, txl_retention_half_life=8)
+        cfg["layer_config"]["hidden_dims"] = [256, 128]
     elif profile != "paper":
-        raise ValueError("profile should be small or paper")
+        raise ValueError("profile should be small, m or paper")
     cfg["output_dim"] = [12]
     cfg["odometer"]["input_terms"] = ["proprio"]
     cfg["odometer"]["gyro_waist_dofs"] = []
@@ -229,6 +235,14 @@ class T1Policy(nn.Module):
                 active = memory if inplace else memory.clone()
             else:
                 active = storage.index_select(0, ids)[:, :n] if inplace else memory.index_select(0, ids)
+            if self.profile == "m":
+                # Standalone probes start from reset. Erase flags before
+                # every camera update, including in the transformer itself.
+                flags = active[:, a.cache_state_dim - a.memory_length:a.cache_state_dim]
+                if self.sync_reader.probe == "latest":
+                    flags.zero_()
+                elif self.sync_reader.probe == "recent":
+                    flags[:, :a.long_term_length].zero_()
             active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
             a._pose_step = step.detach() if full else step.detach().index_select(0, ids)
             entry_pose = None
@@ -241,6 +255,10 @@ class T1Policy(nn.Module):
                 token, active[None], sequence_grad=True, return_choice=True,
                 replay_choice=replay_choice, entry_pose=entry_pose, inplace_fresh=inplace,
             )
+            if self.profile == "m" and self.sync_reader.probe in ("recent", "latest"):
+                # A departing recent slot may have just entered long storage.
+                start = a.cache_state_dim - a.memory_length
+                new[0, :, start:start + a.long_term_length].zero_()
         if inplace:
             updated = complete
             updated[:, n:].copy_(torch.cat((next_odo[0], vision, *tail), -1))
@@ -265,8 +283,12 @@ class T1Policy(nn.Module):
         readout = updated[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
         if torch.is_grad_enabled():
             readout = readout.clone()
+        leg_inputs = ()
         if self.sync_reader is not None:
             readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim], depth_age_s)
+            if self.profile == "m":
+                readout, sole, context, weights = readout
+                leg_inputs = (sole, context)
         if inplace:
             # Auxiliary labels are trained in packed replay. The T1 policy
             # masks integrated odometry at the action head in both paths.
@@ -319,9 +341,16 @@ class T1Policy(nn.Module):
                     updated = torch.cat((updated, current), -1)
             if self.future_risk is not None:
                 from .future_risk import probabilities
-                logits, correction = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)
+                logits, correction = self.future_risk(a._memory_features(readout), features[..., :49],
+                                                       evidence, mean, *leg_inputs)
                 mean = mean + correction / self.joint_scale
-                aux["future_prob"] = probabilities(logits)
+                aux["future_prob"] = probabilities(logits[..., :2])
+                if self.profile == "m":
+                    from .sole_risk import near_probabilities
+                    aux["near_prob"] = near_probabilities(logits)
+                    if not inplace:
+                        aux["sole_attention"] = weights
+                    evidence = torch.cat((aux["near_prob"].detach().flatten(-2), evidence), -1)
                 evidence = torch.cat((aux["future_prob"].detach().flatten(-2), evidence), -1)
             if inplace:
                 storage[:, -self.foot_memory.state_size:].copy_(torch.cat((evidence, bank), -1))

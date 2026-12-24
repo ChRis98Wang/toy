@@ -322,6 +322,8 @@ class Stream:
         if self.measure_forecast:
             # Capture the issued prediction before any terminal reset.
             row["issued_prob"] = self.model.risk_probabilities(self.state).clone()
+            if getattr(self.model, "profile", None) == "m":
+                row["near_prob"] = self.model.near_probabilities(self.state).clone()
         if self.adaptive:
             # Snapshots of the issued action and actuator delay, before
             # autoreset. Both are training labels only.
@@ -511,9 +513,9 @@ class Stream:
         pending = torch.ones_like(self.reset)
         results = []
         self.measure_forecast = getattr(self.model, "future_risk", None) is not None
-        self.forecast = None
+        self.forecast = self.near_forecast = None
         if self.measure_forecast:
-            observations = []
+            observations, near = [], []
             self.env.legs.collect_leg_peaks = True
         for tick in range(self.env.max_episode_length):
             row = self._step(V25_RAMP_STEPS + tick, None)
@@ -521,6 +523,8 @@ class Stream:
                 observer.record(self.env.legs.info, pending)
             if self.measure_forecast:
                 info = self.env.legs.info
+                if "near_prob" in row:
+                    near.append(row["near_prob"])
                 observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),
                                      self.reset.clone(), info["numeric_reset"]))
             if tick == 0 and check_camera is not None:
@@ -533,5 +537,9 @@ class Stream:
             raise RuntimeError("Missing terminal records at the traversal time limit")
         if self.measure_forecast:
             from .future_risk import forecast_report
-            self.forecast = forecast_report(*(torch.stack(items) for items in zip(*observations)))
+            prob, *outcomes = (torch.stack(items) for items in zip(*observations))
+            self.forecast = forecast_report(prob, *outcomes)
+            if near:
+                from .sole_risk import NEAR
+                self.near_forecast = forecast_report(torch.stack(near), *outcomes, horizon=NEAR)
         return torch.stack(results).sum(0)
