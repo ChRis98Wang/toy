@@ -93,6 +93,7 @@ class T1Policy(nn.Module):
         self.plan_action = None
         self.foot_memory = None
         self.future_risk = None
+        self.candidates = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -133,18 +134,27 @@ class T1Policy(nn.Module):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
         extra += getattr(self.plan_action, "state_size", 0)
+        extra += getattr(self.candidates, "state_size", 0)
         if self.foot_memory is not None:
             extra += self.foot_memory.state_size
         return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim + extra))
 
+    def _candidate_state(self, state):
+        width = getattr(self.candidates, "state_size", 0)
+        if width:
+            end = -self.foot_memory.state_size
+            return state[:, end - width:end]
+        return None
+
     def _split_action_state(self, state):
-        """Base FMN, optional swing lock, then the right-aligned ToF memory.
+        """Base FMN, optional plan and candidate locks, then ToF memory.
 
         Collection writes the lock view in place. Packed replay reads the same
         offset even when a rollout starts halfway through a swing.
         """
         if self.foot_memory is not None:
-            state = state[:, :-self.foot_memory.state_size]
+            tail = self.foot_memory.state_size + getattr(self.candidates, "state_size", 0)
+            state = state[:, :-tail]
         lock_width = getattr(self.plan_action, "state_size", 0)
         if lock_width:
             return state[:, :-lock_width], state[:, -lock_width:]
@@ -285,12 +295,28 @@ class T1Policy(nn.Module):
             # No planner/teacher inputs. Use the same detached, body-local
             # increments as FMN and gravity from the raw proprio stream.
             bank = self.foot_memory.update(storage, proprio[:, 3:6], window, depth, depth_age_s, ids)
-            evidence = self.foot_memory.read(self.foot_memory.points(bank), proprio, step)
+            previous = self._candidate_state(storage)
+            centres = None
+            if previous is not None and not self.candidates.ablate:
+                from .foot_memory import touchdown_centres
+                centres = touchdown_centres(proprio, step, self.candidates.frequency)
+            evidence = self.foot_memory.read(self.foot_memory.points(bank), proprio, step, centres=centres)
             delta = self.foot_memory(evidence, features[..., :49])
             mean = mean + delta / self.joint_scale
-            if getattr(self, "candidates", None) is not None:
-                _, _, _, correction = self.candidates(a._memory_features(readout), features[..., :49], evidence, step)
+            if self.candidates is not None and not self.candidates.ablate:
+                inputs = (a._memory_features(readout), features[..., :49], evidence, step)
+                if previous is not None:
+                    _, _, _, correction, current = self.candidates.locked(*inputs, previous, centres=centres)
+                else:
+                    _, _, _, correction = self.candidates(*inputs)
                 mean = mean + correction / self.joint_scale
+            if previous is not None:
+                if self.candidates.ablate:
+                    current = torch.zeros_like(previous)
+                if inplace:
+                    previous.copy_(current)
+                else:
+                    updated = torch.cat((updated, current), -1)
             if self.future_risk is not None:
                 from .future_risk import probabilities
                 logits, correction = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)

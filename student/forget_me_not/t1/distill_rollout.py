@@ -6,7 +6,7 @@ import torch
 
 from .distill_camera import ToyCamera
 from .distill_frames import DepthFrames
-from .distill_navigation import NavigationBias
+from .distill_navigation import NavigationBias, NavigationPackets
 from .distill_policy import student_observation
 from .distill_speed import SampleClock, StaticGraph
 from .train import _local_step, _sample_action
@@ -132,6 +132,7 @@ class Stream:
         if self.adaptive:
             env.legs.adaptive_labels = True
             env.legs.spatial_v2 = getattr(model, "candidates", None) is not None
+        self.locked_candidates = bool(getattr(getattr(model, "candidates", None), "state_size", 0))
         self.precision_distill = precision_distill
         self.fast = fast_distill
         self.clock = None
@@ -198,7 +199,9 @@ class Stream:
                                     mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh,
                                     fused_tof=self.fused_tof)
             if getattr(model, "sync_read", False):
-                self.navigation = NavigationBias(seed, env.legs.dynamics.intensity)
+                self.camera.stationary_history = self.locked_candidates
+                navigation = NavigationPackets if self.locked_candidates else NavigationBias
+                self.navigation = navigation(seed, env.legs.dynamics.intensity)
             if heavy_probability is not None and self.camera.visual is not None:
                 self.camera.visual.episodes.light_probability = 1. - heavy_probability
 
@@ -206,7 +209,7 @@ class Stream:
         return dict(teacher_graph_replays_this_iter=self.teacher_graph.replays if self.teacher_graph else 0,
                     label_graph_replays_this_iter=getattr(getattr(self.env.legs, "label_graph", None), "replays", 0))
 
-    def _sensors(self, legs, measured):
+    def _sensors(self, legs, measured, *, preview=False):
         _, rotation, _, omega, q, qd = measured
         command = legs.task.waypoint(measured, remaining=legs.remaining, route=legs.route)
         return dict(
@@ -214,7 +217,7 @@ class Stream:
                 (rotation.transpose(-1, -2) @ omega[..., None]).squeeze(-1), -rotation[:, 2],
                 q.index_select(1, legs.actuated), qd.index_select(1, legs.actuated),
                 self.previous_q, legs.phase),
-            command=self.navigation(command) if self.navigation is not None else command,
+            command=self.navigation(command, preview=preview) if self.navigation is not None else command,
         )
 
     def _student(self, legs, measured, control_steps, *, state=None):
@@ -259,7 +262,8 @@ class Stream:
     @torch.no_grad()
     def _step(self, control_steps, beta):
         legs = self.env.legs
-        measured, before = legs.plan_inputs() if self.fast else (legs.policy_state(), None)
+        plan_pair = self.fast or (self.adaptive and self.locked_candidates)
+        measured, before = legs.plan_inputs() if plan_pair else (legs.policy_state(), None)
         if self.model is not None:
             command, row = self._student(legs, measured, control_steps, state=before)
         else:
@@ -267,15 +271,17 @@ class Stream:
         if self.teacher is not None:
             if self.clock:
                 self.clock.end("other")
-            if self.fast:
+            if plan_pair:
                 inputs = (measured, before, legs.prev, legs.phase, legs.held, legs.route,
                           legs.remaining, legs.external_block)
                 if self.teacher_graph is None:
-                    expert, lock, swing = self.teacher.plan_step(legs, *inputs)
+                    expert, lock, swing, agreement = self.teacher.plan_step(legs, *inputs)
                 else:
-                    expert, lock, swing = self.teacher_graph.run(
+                    expert, lock, swing, agreement = self.teacher_graph.run(
                         lambda *args: self.teacher.plan_step(legs, *args), *inputs)
                 legs.pending_plan = (before, lock)
+                if self.locked_candidates:
+                    row["plan_consistent"] = agreement
             else:
                 expert = self.teacher.angles(legs, measured)
             if self.clock:
@@ -298,7 +304,7 @@ class Stream:
                     command = torch.where(self.takeover[:, None], expert, command)
                 # Only supervision consumes the phase mask. Align with the
                 # next-phase target computed by Teacher.angles.
-                if not self.fast:
+                if not plan_pair:
                     stance, _, _ = legs.task.gait.clock(legs.task.advance(legs.phase))
                     swing = ~stance
                 row.update(swing=swing, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
@@ -307,6 +313,11 @@ class Stream:
         if self.measure_forecast:
             # Capture the issued prediction before any terminal reset.
             row["issued_prob"] = self.model.risk_probabilities(self.state).clone()
+        if self.adaptive:
+            # Snapshots of the issued action and actuator delay, before
+            # autoreset. Both are training labels only.
+            row["landing_command"] = command.clone()
+            row["landing_delay_ticks"] = legs.feedback.cmd_ticks.clone()
         self.env.step(command)
         if self.clock:
             self.clock.end("env")
@@ -408,14 +419,19 @@ class Stream:
             from .candidate_labels import label_rollout
             if self.clock:
                 self.clock.end("other")
-            label_rows = label_rollout(batch, self.env.legs.task, self.model.foot_memory.frequency)
+            label_rows = label_rollout(batch, self.env.legs.task, self.model.foot_memory.frequency,
+                                       locked=self.locked_candidates)
+            if "plan_consistent" in batch:
+                planned = batch["liftoff"] & batch["foothold_valid"]
+                physical["plan_lock_count"] = planned.float().sum()
+                physical["plan_conflict_count"] = (planned & ~batch["plan_consistent"]).float().sum()
             if self.clock:
                 self.clock.end("candidate")
         if self.ppo is not None:
             from .distill_ppo import value
             legs = self.env.legs
             # policy_state caches the sample used at the next control tick.
-            batch["bootstrap"] = value(self.model, **self._sensors(legs, legs.policy_state()))
+            batch["bootstrap"] = value(self.model, **self._sensors(legs, legs.policy_state(), preview=True))
         if self.fast:
             totals, counts = _terminal_totals(terminals, self.reset)
         else:
