@@ -1,4 +1,4 @@
-本分支默认新实验见 [Mix D 显式 ToF 记忆](STUDENT_D.md)，基线见 [Mix C 学生全程实控](STUDENT_C.md)。下文为旧 A/B 对照。
+本分支默认新实验见 [Mix E 锁定摆腿落点](STUDENT_E.md)。另见 [Mix D 显式 ToF 记忆](STUDENT_D.md) 和 [Mix C 学生全程实控](STUDENT_C.md)。下文为 A/B 对照。
 
 # Toy 混合难度蒸馏 · 两张卡并行对照
 

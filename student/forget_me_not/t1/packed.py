@@ -119,6 +119,9 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
+    lock_width = getattr(model.plan_action, "state_size", 0)
+    if lock_width:
+        initial, lock = initial[:, :-lock_width], initial[:, -lock_width:]
     foot = getattr(model, "foot_memory", None)
     if foot is not None:
         initial = initial[:, :-foot.state_size]
@@ -197,7 +200,12 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         if return_memory:
             out["memory"] = memory_features
         if model.plan_action is not None:
-            delta = model.plan_action(memory_features, p, features[..., 44:49])
+            if lock_width:
+                delta, xy, held = model.plan_action.replay(
+                    memory_features, p, features[..., 44:49], motion[..., 2], lock, done)
+                out.update(plan_lock_xy=xy, plan_holding=held)
+            else:
+                delta = model.plan_action(memory_features, p, features[..., 44:49])
             out["mean"] = out["mean"] + delta / model.joint_scale
             out["plan_residual_rad"] = delta.detach()
     if foot is not None:

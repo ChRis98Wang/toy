@@ -48,7 +48,8 @@ class JointStudent(T1Policy):
 
     action_contract = FORMAT
 
-    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None, foot_memory=False):
+    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False,
+                 plan_frequency=None, foot_memory=False, locked_plan=False):
         if type(sync_read) is not bool:
             raise ValueError("Expected boolean sync_read")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
@@ -80,8 +81,10 @@ class JointStudent(T1Policy):
             from .foot_memory import FootMemory
             with torch.random.fork_rng(devices=[]):
                 self.foot_memory = FootMemory().to(self.home)
+        if locked_plan and plan_frequency is None:
+            raise ValueError("Locked plans require a Trot clock")
         if plan_frequency is not None:
-            self.enable_plan_action(plan_frequency)
+            self.enable_plan_action(plan_frequency, locked=locked_plan)
 
     def foothold_points(self, state):
         """Read-only viewer interface. Coordinates are relative to the current heading."""
@@ -89,15 +92,19 @@ class JointStudent(T1Policy):
             raise ValueError("This model has no explicit foothold bank")
         return self.foot_memory.points(state)
 
-    def enable_plan_action(self, frequency):
+    def enable_plan_action(self, frequency, *, locked=False):
         from .distill_plan_head import PlanAction
+        from .locked_plan import LockedPlanAction
+        if locked and not self.sync_read:
+            raise ValueError("Locked plans require synchronized Trot")
         if self.foot_memory is not None:
             raise ValueError("Cannot add a plan head to a Mix D student")
         if self.plan_action is not None:
             raise ValueError("Student already uses the plan action head")
         # Keep the subsequent rollout RNG identical to the ordinary Trot student.
         with torch.random.fork_rng(devices=[]):
-            self.plan_action = PlanAction(self.actor.memory_dim, frequency).to(self.home)
+            plan_type = LockedPlanAction if locked else PlanAction
+            self.plan_action = plan_type(self.actor.memory_dim, frequency).to(self.home)
 
     @classmethod
     def from_payload(cls, ck):
@@ -108,13 +115,18 @@ class JointStudent(T1Policy):
         plan = cfg.get("plan_action", False)
         if type(plan) is not bool or (plan and cfg.get("gait") != "trot-precision"):
             raise ValueError("Plan-conditioned actions require a precision Trot student")
+        from .locked_plan import VERSION as LOCK_VERSION
+        locked = cfg.get("mixed_variant") == "E"
+        if (cfg.get("plan_lock") != (LOCK_VERSION if locked else None)
+                or (locked and (not plan or cfg.get("dagger_mse") or not cfg.get("sync_read")))):
+            raise ValueError("Unknown or inconsistent locked plan contract")
         from .foot_memory import VERSION
         explicit = cfg.get("mixed_variant") == "D"
         if (cfg.get("foot_memory") != (VERSION if explicit else None)
                 or (explicit and (cfg.get("gait") != "trot-precision" or not cfg.get("dagger_mse")))):
             raise ValueError("Unknown or inconsistent ToF memory contract")
         model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit,
-                    plan_frequency=ck["frequency"] if plan else None)
+                    plan_frequency=ck["frequency"] if plan else None, locked_plan=locked)
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():

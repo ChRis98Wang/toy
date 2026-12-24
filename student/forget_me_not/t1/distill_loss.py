@@ -98,6 +98,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             base = model.decode(out["mean"] - correction / model.joint_scale)
             base_error = (torch.where(valid, base, 0.) - target).abs().mean(-1)
             diagnostics["plan_joint_mae_gain_rad"] = base_error.sum() - mae
+        if "plan_lock_xy" in out and "foothold_delta" in batch:
+            mask = valid & batch["swing"] & batch["foothold_valid"] & out["plan_holding"]
+            diff = torch.where(mask[..., None], out["plan_lock_xy"] - batch["foothold_delta"], 0.)
+            diagnostics["plan_locked_error_cm"] = 100. * diff.norm(dim=-1).sum()
+            diagnostics["plan_locked_count"] = mask.sum()
         if "swing" in batch:
             angles = error.abs().unflatten(-1, (4, 3)).mean(-1)
             swing = batch["swing"]
@@ -284,6 +289,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             error = result.pop(name + "_error")
             if count:
                 extra[name + "_mae_rad"] = error / count
+    if "plan_locked_count" in result:
+        count = int(result.pop("plan_locked_count"))
+        error = result.pop("plan_locked_error_cm")
+        extra["plan_locked_labels"] = count
+        if count:
+            extra["plan_locked_error_cm"] = error / count
     if "foothold_count" in result:
         count = int(result.pop("foothold_count"))
         error = result.pop("foothold_error_cm")

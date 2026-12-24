@@ -131,6 +131,7 @@ class T1Policy(nn.Module):
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
+        extra += getattr(self.plan_action, "state_size", 0)
         if self.foot_memory is not None:
             extra += self.foot_memory.state_size
         return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim + extra))
@@ -159,6 +160,9 @@ class T1Policy(nn.Module):
         if inplace and (torch.is_grad_enabled() or state.requires_grad or replay_choice is not None):
             raise ValueError("In-place sampling requires detached rollout state and no replay")
         storage = state
+        lock_width = getattr(self.plan_action, "state_size", 0)
+        if lock_width:
+            state = state[:, :-lock_width]
         if self.foot_memory is not None:
             width = self.foot_memory.state_size
             state = state[:, :-width]
@@ -257,7 +261,16 @@ class T1Policy(nn.Module):
             aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
                        stationary=a.aux_stationary_logit, step=step, choice=choice)
         if self.plan_action is not None:
-            delta = self.plan_action(a._memory_features(readout), p, features[..., 44:49])
+            inputs = (a._memory_features(readout), p, features[..., 44:49])
+            if lock_width:
+                delta, locked = self.plan_action.online(*inputs, step.detach(), storage[:, -lock_width:])
+                if inplace:
+                    storage[:, -lock_width:].copy_(locked)
+                    updated = storage
+                else:
+                    updated = torch.cat((updated, locked), -1)
+            else:
+                delta = self.plan_action(*inputs)
             mean = mean + delta / self.joint_scale
         if self.foot_memory is not None:
             # No planner/teacher inputs. Use the same detached, body-local

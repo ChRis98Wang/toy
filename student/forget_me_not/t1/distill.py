@@ -23,7 +23,7 @@ VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
-                 mixed_variant=("A", "B", "C", "D"), mixed_phase=("early", "middle", "late"),
+                 mixed_variant=("A", "B", "C", "D", "E"), mixed_phase=("early", "middle", "late"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
                  profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
                  toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"),
@@ -76,7 +76,7 @@ def _schedule(parser, args):
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
-    parser.add_argument("--variant", choices=("A", "B", "C", "D"), help="New mixed student only. Default from this checkout")
+    parser.add_argument("--variant", choices=("A", "B", "C", "D", "E"), help="New mixed student only. Default from this checkout")
     parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
     parser.add_argument("--teacher-sha256", help="Pin the same frozen snapshot across jobs")
     parser.add_argument("--toy-root", required=True, type=Path, help="Toy C-DR Lab checkout with assets/t1.xml")
@@ -183,6 +183,11 @@ def options(argv=None):
             parser.error("Fresh Mix requires a new Trot student, V25 and no gates or demo lanes")
         args.variant = args.variant or VARIANT
         args.preset = args.preset or SYNC_PRESET
+        if args.variant == "E":
+            if args.preset != SYNC_PRESET:
+                parser.error("Mix E requires synchronized Trot")
+            if args.num_envs is None and not args.smoke:
+                args.num_envs = 2048
         if args.variant in ("C", "D"):
             if (args.preset != SYNC_PRESET or args.precision_distill or args.swing_weight not in (None, 1.)
                     or args.delta_weight or any(getattr(args, key) for key in DEFAULT_AUX)
@@ -193,11 +198,11 @@ def options(argv=None):
                 setattr(args, key, 0.)
         else:
             if args.precision_distill is False or args.foothold_weight == 0:
-                parser.error("Mix A/B require precision loss and foot plans")
+                parser.error("Mix A/B/E require precision loss and foot plans")
             args.precision_distill = True
         args.demo_fraction = 0.
         if args.until is None:
-            args.until = 10000
+            args.until = 50000 if args.variant == "E" else 10000
     elif args.variant:
         parser.error("--variant applies only to fresh mixed distillation. Resume inherits the saved variant")
     args.default_foothold = args.foothold_weight is None
@@ -872,10 +877,10 @@ def _training_modules(model, args, teacher, checkpoint=None):
     return optimizer, heads
 
 
-def _add_plan_action(model, frequency, heads, optimizer):
+def _add_plan_action(model, frequency, heads, optimizer, *, locked=False):
     # Build both base students and all auxiliary weights identically. The only
-    # new optimizer parameters for B are the zero-output swing correction.
-    model.enable_plan_action(frequency)
+    # new optimizer parameters for B/E are the zero-output plan correction.
+    model.enable_plan_action(frequency, locked=locked)
     model.plan_action.predictor = heads.foothold
     optimizer.add_param_group(dict(params=model.plan_action.mapper.parameters()))
 
@@ -955,7 +960,9 @@ def _mixed_resume(args, saved, ck, model):
             or bool(ck.get("precision_distill")) == student_only
             or (args.precision_distill is not None and args.precision_distill == student_only)
             or (getattr(model, "foot_memory", None) is not None) != (variant == "D")
-            or variant not in ("A", "B", "C", "D") or (model.plan_action is not None) != (variant == "B")):
+            or variant not in ("A", "B", "C", "D", "E")
+            or (model.plan_action is not None) != (variant in ("B", "E"))
+            or bool(getattr(model.plan_action, "state_size", 0)) != (variant == "E")):
         raise ValueError("Mixed resume requires the original variant and no extra teacher controls")
     if student_only:
         if (args.preset != SYNC_PRESET or args.swing_weight not in (None, 1.) or args.delta_weight
@@ -1052,6 +1059,8 @@ def train(args, root):
 
     parent = args.init_student or args.ppo_from
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
+    if parent and ck.get("config", {}).get("mixed_variant") == "E":
+        raise ValueError("Mix E requires fresh or resume to preserve its lock contract")
     if parent and model.foot_memory is not None:
         raise ValueError("Mix D requires fresh or resume, not transfer into a different objective")
     # PPO and --init-student inherit the architecture but start an independent schedule.
@@ -1133,8 +1142,11 @@ def train(args, root):
         if variant == "D":
             from .foot_memory import VERSION as FOOT_VERSION
             config["foot_memory"] = FOOT_VERSION
-        if variant == "B":
+        if variant in ("B", "E"):
             config["plan_action"] = True
+        if variant == "E":
+            from .locked_plan import VERSION as LOCK_VERSION
+            config["plan_lock"] = LOCK_VERSION
     calibrate = saved.get("calibration_layouts", 0) if args.resume else (args.layouts if args.calibrate_course else 0)
     if args.calibrate_course and not calibrate:
         raise ValueError("Cannot enable course calibration partway through an existing run")
@@ -1231,8 +1243,8 @@ def train(args, root):
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read,
                                          foot_memory=config.get("mixed_variant") == "D").to(args.device)
                     optimizer, heads = _training_modules(model, args, teacher)
-                    if args.fresh_mix and args.variant == "B":
-                        _add_plan_action(model, teacher.frequency, heads, optimizer)
+                    if args.fresh_mix and args.variant in ("B", "E"):
+                        _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
                 _model_limits(model, env.legs)
                 if stream is not None:
                     stream.start_layout(seed, heavy)
@@ -1361,6 +1373,8 @@ def train(args, root):
                           steps_per_second=round(args.num_envs * args.steps / (t2 - t0)),
                           steps=collected,
                           **env.fault_stats(), **metrics)
+            if "plan_lock" in config:
+                record["plan_lock"] = config["plan_lock"]
             line = json.dumps(record, allow_nan=False)
             with (args.out / "metrics.jsonl").open("a") as f:
                 print(line, file=f)

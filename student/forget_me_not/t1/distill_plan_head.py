@@ -35,8 +35,8 @@ class PlanAction(nn.Module):
         active = (u < .40) & ((sine != 0.) | (cosine != 0.))[..., None]
         return torch.where(active, wave * (1. + .35 * (1. - wave)), 0.)
 
-    def forward(self, memory_features, scaled_proprio_44, command_5):
-        """Return [..., 12] radians for a tick or sequence, given encoded waypoint commands."""
+    def predict_xy(self, memory_features, scaled_proprio_44, command_5):
+        """Detached lift-off to touchdown XY in units of 10 cm, in the current yaw frame."""
         shape = memory_features.shape[:-1]
         if (scaled_proprio_44.shape != (*shape, 44) or command_5.shape != (*shape, 5)
                 or memory_features.shape[-1] != self.predictor[0].in_features - 44):
@@ -45,9 +45,14 @@ class PlanAction(nn.Module):
         # in its original units and clip outlier displacements at 50 cm per axis.
         with torch.no_grad():
             xy = self.predictor(torch.cat((memory_features, scaled_proprio_44), -1))
-            xy = xy.unflatten(-1, (4, 2)).clamp(-5., 5.)
+            return xy.unflatten(-1, (4, 2)).clamp(-5., 5.)
+
+    def forward(self, memory_features, scaled_proprio_44, command_5):
+        xy = self.predict_xy(memory_features, scaled_proprio_44, command_5)
+        return self.map_plan(xy, scaled_proprio_44, command_5, self._swing_gate(scaled_proprio_44))
+
+    def map_plan(self, xy, scaled_proprio_44, command_5, gate):
         matrix = self.mapper(torch.cat((scaled_proprio_44, command_5), -1)).unflatten(-1, (4, 3, 2))
         # No additive path around the plan. Zero XY gives zero correction.
         mapped = (matrix * xy.unsqueeze(-2)).sum(-1)
-        gate = self._swing_gate(scaled_proprio_44)
         return (.08 * gate[..., None] * mapped.tanh()).flatten(-2)
