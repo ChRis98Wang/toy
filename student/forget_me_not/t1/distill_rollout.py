@@ -121,7 +121,7 @@ class Stream:
 
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
                  heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
-                 precision_distill=False, dagger_mse=False):
+                 precision_distill=False, dagger_mse=False, focused_handoff=False):
         self.dagger_mse = dagger_mse
         if dagger_mse and (teacher is None or model is None or ppo or demo_fraction or precision_distill):
             raise ValueError("Student-only sampling requires a labeling teacher and no demonstrations")
@@ -131,9 +131,10 @@ class Stream:
         if self.collect_leg_peaks:
             env.legs.collect_leg_peaks = True
         self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
-        # Mix H uses the scheduled probability even after a failed traversal.
+        # Focused runs use the scheduled probability even after a failed traversal.
         # Older experiments retain their original failure-triggered bonus.
-        self.failure_assist = self.adaptive and getattr(model, "action_profile", None) != "conditioned"
+        self.failure_assist = (self.adaptive and not focused_handoff
+                               and getattr(model, "action_profile", None) != "conditioned")
         if self.adaptive:
             env.legs.adaptive_labels = True
             env.legs.spatial_v2 = getattr(model, "candidates", None) is not None

@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+[B、C、D 感知预热与同架构对照 · 多卡队列和全强度验证](STUDENT_BCD.md)
+
 [Mix H 控制组与感知预热组 · 启动、接管曲线、课程及评估](STUDENT_H.md)
 
 [Trot 学生混合难度蒸馏 · A/B 分支训练与回放](STUDENT_MIX.md)

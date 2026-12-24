@@ -11,12 +11,18 @@ from .test_v2_schedule import _advance, _args, _checkpoint, _resume
 
 
 @pytest.mark.parametrize("warmup", [True, False])
-def test_train_h_and_resume_on_other_checkout(monkeypatch, tmp_path, warmup):
+@pytest.mark.parametrize("variant,profile", [
+    ("H", "conditioned"), ("B", "history"), ("C", "latest"), ("D", "history"),
+])
+def test_train_focused_resume_on_other_checkout(monkeypatch, tmp_path, warmup, variant, profile):
     source, out, base = _training_fixture(monkeypatch, tmp_path)
     monkeypatch.setattr(distill_variant, "PERCEPTION_WARMUP", warmup)
-    args = distill.options(base + ["--fresh-mix", "--out", str(out), "--teacher", str(source),
+    options = [] if variant == "H" else [
+        "--variant", variant, "--perception-warmup" if warmup else "--no-perception-warmup",
+    ]
+    args = distill.options(base + options + ["--fresh-mix", "--out", str(out), "--teacher", str(source),
                                    "--until", "17", "--stop-after", "12"])
-    assert args.variant == "H"
+    assert args.variant == variant
     distill.train(args, tmp_path)
     latest = out / "latest.pt"
     monkeypatch.setattr(distill_variant, "PERCEPTION_WARMUP", not warmup)
@@ -32,17 +38,20 @@ def test_train_h_and_resume_on_other_checkout(monkeypatch, tmp_path, warmup):
     assert 0. < rows[-1]["teacher_probability"] < 1.
     assert rows[-1]["future_risk_samples"] > 0 and rows[-1]["h_student_action_share"] > 0
     assert all(r["mix_g_assist"] == 0. and not r["mix_v2_ppo_ready"] for r in rows)
-    JointController.from_checkpoint(out/"student.pt")
+    JointController.from_checkpoint(out / "probe-000017.pt")
+    assert all(row["mixed_variant"] == variant for row in rows)
     _, ck = distill.read_student(latest)
     assert ck["config"]["mixed_schedule"]["perception_warmup"] is warmup
-    assert ck["config"]["action_profile"] == "conditioned"
+    assert ck["config"]["action_profile"] == profile
+    assert bool(ck["config"].get("plan_action")) == (variant == "B")
+    assert ck["config"]["vision_dr"] == "v25" and ck["config"]["dr_profile"] == "deploy"
     assert ck["mix_g"]["version"] == MixH.version
 
 
 def test_explicit_cli_and_ppo_transition(tmp_path):
     assert _args("--fresh-mix", "--perception-warmup").perception_warmup
     assert not _args("--fresh-mix", "--no-perception-warmup").perception_warmup
-    for extra in (["--variant", "D", "--perception-warmup"], ["--variant", "H", "--legacy-mix"],
+    for extra in (["--variant", "F", "--perception-warmup"], ["--variant", "H", "--legacy-mix"],
                   ["--depth-probe", "blank"]):
         with pytest.raises(SystemExit):
             _args("--fresh-mix", *extra)

@@ -49,8 +49,11 @@ def test_lag_delays_deliveries_not_ticks_and_resets_each_lane():
     assert depth == [1., 3.] and age == pytest.approx([.12, .06]) and ids == [1]
 
 
-@pytest.mark.parametrize("profile, bonus", [("conditioned", False), ("legacy", True)])
-def test_h_uses_scheduled_beta_even_after_student_failure(monkeypatch, profile, bonus):
+@pytest.mark.parametrize("profile, focused, bonus", [
+    ("conditioned", False, False), ("legacy", False, True), ("history", False, True),
+    ("history", True, False), ("latest", True, False),
+])
+def test_h_uses_scheduled_beta_even_after_student_failure(monkeypatch, profile, focused, bonus):
     camera = SimpleNamespace(ToyCamera=lambda *a, **k: None)
     monkeypatch.setitem(sys.modules, __package__ + ".distill_camera", camera)
     rollout = _isolated("distill_rollout")
@@ -64,7 +67,7 @@ def test_h_uses_scheduled_beta_even_after_student_failure(monkeypatch, profile, 
     student = SimpleNamespace(home=torch.zeros(12), initial=lambda n: torch.zeros(n, 3),
                               adaptive_distill=True, action_profile=profile)
     teacher = SimpleNamespace(angles=lambda *a: torch.ones(1, 12))
-    stream = rollout.Stream(env, teacher, student, 1, None)
+    stream = rollout.Stream(env, teacher, student, 1, None, focused_handoff=focused)
     stream.extra_demos = torch.tensor(0)
     stream._student = lambda *a, **kw: (torch.zeros(1, 12), {})
     monkeypatch.setattr(torch, "rand", lambda *a, **kw: torch.tensor([.7]))

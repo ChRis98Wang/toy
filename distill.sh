@@ -8,6 +8,8 @@ export PYTHONPATH="$root/student:$root${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 case "${1:-}" in
+    bcd-report) shift; module=distill_bcd_report ;;
+    bcd) shift; module=distill_bcd ;;
     pair) shift; module=distill_pair ;;
     recover) shift; module=distill_pair; set -- --recover "$@" ;;
     fresh) shift; module=distill; set -- --adaptive-mix --fresh-mix --fast-distill "$@" ;;

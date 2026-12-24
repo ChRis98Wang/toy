@@ -96,7 +96,7 @@ def options(argv=None):
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
     parser.add_argument("--variant", choices=TB_STATES["mixed_variant"], help="New mixed student only. Default from this checkout")
     parser.add_argument("--perception-warmup", action=argparse.BooleanOptionalAction, default=None,
-                        help="Mix H only. Train sensory objectives alone on the first 12 teacher layouts.")
+                        help="B/C/D/H: use the focused handoff. Choose sensory-only or joint training on the first 12 layouts.")
     parser.add_argument("--depth-probe", choices=("normal", "blank", "lagged"), default="normal",
                         help="Student evaluation only. Blank ToF or delay it by one delivered frame.")
     parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
@@ -255,8 +255,9 @@ def options(argv=None):
             args.until = 50000 if args.variant in ("E", "F") else 10000
     elif args.variant:
         parser.error("--variant applies only to fresh mixed distillation. Resume inherits the saved variant")
-    if args.perception_warmup is not None and not (args.fresh_mix and args.variant == "H"):
-        parser.error("--perception-warmup is for fresh Mix H runs only. Resume inherits the stored objective")
+    if args.perception_warmup is not None and not (
+            args.fresh_mix and args.adaptive_mix and args.variant in ("B", "C", "D", "H")):
+        parser.error("Choose B/C/D/H for fresh focused distillation. Resume inherits the stored objective")
     if args.depth_probe != "normal" and not args.eval_student:
         parser.error("--depth-probe is only for --eval-student")
     args.default_foothold = args.foothold_weight is None
@@ -809,6 +810,10 @@ def evaluate(args):
         summary["ablate_candidate"] = args.ablate_candidate
         summary["adaptive_distill"] = ck["config"].get("adaptive_distill")
         summary["mixed_variant"] = ck["config"].get("mixed_variant")
+        cfg = ck["config"]
+        summary["perception_warmup"] = (cfg.get("mixed_schedule") or {}).get("perception_warmup")
+        for key in ("teacher_sha256", "robot_sha256", "action_profile", "seed", "num_envs", "steps"):
+            summary["train_" + key] = cfg.get(key)
         if model.foot_memory is not None:
             summary["foot_read"] = model.foot_memory.read_mode
         summary["vision_heavy_probability"] = heavy if args.vision_dr == "v25" else 0.
@@ -1207,8 +1212,14 @@ def _adaptive_schedule(args, ck, model):
         args.until = cfg["mixed_schedule"]["end"]
     args.spatial_v2 = not args.resume or cfg["adaptive_distill"] == "adaptive_v2"
     args.start_mode = _training_start_mode(args, cfg)
-    is_h = (args.variant if args.fresh_mix else cfg.get("mixed_variant")) == "H"
-    sampler_cls = MixH if is_h else MixAdaptiveV2
+    # The scheduler is independent of the student's action profile. Explicit
+    # --no-perception-warmup selects the matched control, not the legacy sampler.
+    if args.fresh_mix:
+        focused = args.perception_warmup is not None
+    else:
+        saved_focus = (cfg.get("mixed_schedule") or {}).get("adaptive") == MixH.version
+        focused = cfg.get("mixed_variant") == "H" or (bool(args.resume or args.ppo_from) and saved_focus)
+    sampler_cls = MixH if focused else MixAdaptiveV2
     if args.ppo_from:
         if cfg.get("adaptive_distill") != "adaptive_v2" or "ppo" in cfg:
             raise ValueError("PPO requires a graduated adaptive v2 student with full-DR autonomous checks")
@@ -1231,12 +1242,12 @@ def _adaptive_schedule(args, ck, model):
     args.demo_fraction = 0.
     # An upgrade from an old PPO checkpoint is a new distillation run.
     autonomous = bool(args.ppo_from or (args.resume and "ppo" in cfg))
-    teacher_maps = DEMONSTRATION if is_h else WARM_LAYOUTS
+    teacher_maps = DEMONSTRATION if focused else WARM_LAYOUTS
     args.teacher_only_iters = 0 if autonomous else teacher_maps * args.layout_iters
-    args.anneal_iters = (FADE_END - DEMONSTRATION) * args.layout_iters if is_h and not autonomous else 0
+    args.anneal_iters = (FADE_END - DEMONSTRATION) * args.layout_iters if focused and not autonomous else 0
     spec = dict(start=0, end=args.until, warmup=args.teacher_only_iters, anneal=args.anneal_iters,
                 adaptive=sampler_cls.version if args.spatial_v2 else V1)
-    if is_h:
+    if focused:
         # A resumed experiment cannot silently change objectives between checkouts.
         if args.resume:
             args.perception_warmup = cfg["mixed_schedule"].get("perception_warmup")
@@ -1261,7 +1272,7 @@ def _adaptive_schedule(args, ck, model):
                             or cfg.get("vision_ramp_offset") != args.vision_ramp_offset
                             or "start_mode" not in cfg):
             raise ValueError("Adaptive v2 start or DR schedule does not match its initialization")
-        extra = {"perception_warmup": args.perception_warmup} if is_h else {}
+        extra = {"perception_warmup": args.perception_warmup} if focused else {}
         adaptive = sampler_cls(args.seed, args.layout_iters, args.until, state,
                                autonomous_only=autonomous, dr_floor_stage=floor, **extra)
         if args.resume:
@@ -1302,6 +1313,7 @@ def train(args, root):
     if not adaptive:
         args.start_mode = _training_start_mode(args, saved)
         mix = _mixed_resume(args, saved, ck, model)
+    focused = bool(adaptive and "perception_warmup" in mix)
     dagger_mse = bool(mix and mix.get("student_only"))
     memory = None
     if mix and args.device.startswith("cuda"):
@@ -1524,7 +1536,7 @@ def train(args, root):
                                     heavy_probability=heavy if args.progressive_dr else None, ppo=ppo,
                                     fast_distill=args.fast_distill, teacher_graph=args.teacher_graph,
                                     fused_tof=args.fused_tof, precision_distill=args.precision_distill,
-                                    dagger_mse=dagger_mse)
+                                    dagger_mse=dagger_mse, focused_handoff=focused)
                 layout_build_s = time.perf_counter() - build_start
 
             stage = "collect"
@@ -1561,7 +1573,7 @@ def train(args, root):
             if adaptive:
                 batch["adaptive_distill"] = batch["valid"]
             h_phase = None
-            if adaptive and variant == "H" and ppo is None:
+            if focused and ppo is None:
                 h_phase = adaptive.objective(layout)
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      heads=heads, swing_weight=args.swing_weight,
@@ -1705,6 +1717,10 @@ def train(args, root):
                     resume["precision_distill"] = True
                 save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
+                if h_phase and (iteration in (300, 400, 800, 2000) or iteration == last):
+                    # Keep identical comparison points even when the two arms
+                    # graduate at different iterations. Never ship the optimizer.
+                    save(args.out / f"probe-{iteration:06}.pt", payload)
                 if window.get("mix_v2_ppo_ready"):
                     # A later layout may revoke eligibility. Keep this exact qualified policy.
                     save(args.out / "ppo-ready.pt", resume)
