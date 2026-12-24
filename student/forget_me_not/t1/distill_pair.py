@@ -19,9 +19,8 @@ import time
 from .distill import digest
 
 
-# These held-out seeds draw 80 toys twice under mixed_v1. Check the actual logs.
-PROBE = ["--seed", "900497", "--layout-iters", "3", "--teacher-only-iters", "3",
-         "--anneal-iters", "3", "--until", "10000", "--stop-after", "6", "--no-tensorboard"]
+# These held-out seeds draw 80 toys twice during adaptive warmup. Check the actual logs.
+PROBE = ["--seed", "900949", "--layout-iters", "3", "--until", "10000", "--stop-after", "6", "--no-tensorboard"]
 OOM = ("out of memory", "cuda_error_out_of_memory", "failed to allocate",
        "cudaerrormemoryallocation", "outofmemoryerror")
 
@@ -116,7 +115,7 @@ def summarize(rows, variant, lanes, batch, sha, device_peak):
     if len(rows) != 6:
         raise RuntimeError("Expected two complete three-iteration probe layouts")
     for i, r in enumerate(rows):
-        if (r["iteration"] != i + 1 or r["seed"] != 900497 + i // 3 or r["toys"] != 80
+        if (r["iteration"] != i + 1 or r["seed"] != 900949 + i // 3 or r["toys"] != 80
                 or r["mixed_variant"] != variant or r["plan_action"] != (variant == "B")
                 or r["curriculum"] != "mixed" or r["teacher_sha256"] != sha
                 or r["num_envs"] != lanes or r["batch_envs"] != batch or r["rollout"] != 128

@@ -21,10 +21,32 @@ def foothold_label(plan, rotation):
     return torch.where(valid[..., None], delta, 0.), valid
 
 
+SUPPORT_WEIGHT = .02
+
+
+def _support_loss(logits, raised, frames, scale):
+    """Clearance proxy: an observed 3x3 neighborhood with no raised cells.
+
+    Use interior cells only. Outside the 9x9 label patch is unknown. Separate
+    logits keep height regression metric and class confidence independent.
+    """
+    blocked = F.max_pool2d(raised.float().reshape(-1, 4, 9, 9), 3, stride=1)
+    clear = blocked.reshape_as(logits) == 0
+    safe = torch.where(frames, logits, 0.)
+    bce = F.binary_cross_entropy_with_logits(safe, clear.float(), reduction="none")
+    # Balance both classes within a frame even with a tiny toy footprint.
+    pos = clear.sum(-1)
+    neg = clear.shape[-1] - pos
+    nclasses = (pos > 0).float() + (neg > 0).float()
+    per_frame = ((bce * clear).sum(-1) / pos.clamp_min(1)
+                 + (bce * ~clear).sum(-1) / neg.clamp_min(1)) / nclasses
+    return torch.where(frames.squeeze(-1), per_frame, 0.).sum() * scale
+
+
 class MemoryHeads(nn.Module):
     """Decode four foot patches at camera rate and contact probability at control rate."""
 
-    def __init__(self, memory_dim, terrain_weight, risk_weight, teacher_fraction, *, foothold_weight=0.):
+    def __init__(self, memory_dim, terrain_weight, risk_weight, teacher_fraction, *, foothold_weight=0., support=False):
         super().__init__()
         self.terrain_weight = terrain_weight
         self.risk_weight = risk_weight
@@ -44,6 +66,10 @@ class MemoryHeads(nn.Module):
         if foothold_weight:
             self.foothold = nn.Sequential(nn.Linear(memory_dim + 44, 64), nn.ELU(), nn.Linear(64, 8))
 
+        if support and not (terrain_weight and foothold_weight):
+            raise ValueError("Support labels require terrain and foot plan supervision")
+        self.support = nn.Linear(memory_dim, 4 * 7 * 7) if support else None
+
     def forward(self, memory, proprio):
         terrain = self.terrain(memory) if self.terrain is not None else None
         risk = None
@@ -51,6 +77,8 @@ class MemoryHeads(nn.Module):
             risk = self.risk(torch.cat((memory, proprio), -1)).squeeze(-1)
         if self.foothold is not None:
             offsets = self.foothold(torch.cat((memory, proprio), -1)).unflatten(-1, (4, 2))
+            if self.support is not None:
+                return terrain, risk, offsets, self.support(memory)
             return terrain, risk, offsets
         return terrain, risk
 
@@ -81,6 +109,10 @@ class MemoryHeads(nn.Module):
             else:
                 height = (cell_loss * (1. + 3. * raised)).mean(-1).sum() * frame_scale
             cost = cost + self.terrain_weight * height
+            if self.support is not None:
+                support_loss = _support_loss(predictions[3], raised, frames, frame_scale)
+                cost = cost + SUPPORT_WEIGHT * support_loss
+                stats["support_bce"] = support_loss.detach()
             mae_cm = error.detach().abs() * 5.
             stats.update(terrain_loss=height.detach(),
                          terrain_mae_cm=mae_cm.mean(-1).sum() * frame_scale,

@@ -9,6 +9,8 @@ from pathlib import Path
 import time
 
 HELP = "Space pause/run   Right step   T ToF   V camera   R reset"
+MEMORY_HELP = "   M memory view   X vetoes"
+MEMORY_VIEWS = ("all", "latest", "history", "off")
 
 
 def options(argv=None):
@@ -22,7 +24,11 @@ def options(argv=None):
     p.add_argument("--seed", type=int)
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
     p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True, help="Show ToF panel (T)")
-    p.add_argument("--dump-tof", type=Path, help="Write one episode of aligned raw and policy depth to .npz")
+    p.add_argument("--footholds", choices=MEMORY_VIEWS, default="all",
+                   help="Mix D/F ground samples from the student's ToF memory (M)")
+    p.add_argument("--veto", action=argparse.BooleanOptionalAction, default=True,
+                   help="Show rejected Mix D/F samples with red centres (X)")
+    p.add_argument("--dump-tof", type=Path, help="Write aligned raw and policy depth, plus spatial memory and F forecasts when present, to .npz")
     p.add_argument("--headless", action="store_true", help="Run one episode without opening a viewer")
     p.add_argument("--steps", type=int, help="Stop early without changing the episode deadline")
     p.add_argument("--once", action="store_true", help="Close the window at the end of one episode")
@@ -55,7 +61,11 @@ def configuration(opts, ck):
     if a.toys is None and "mixed_schedule" in cfg:
         from .distill_mix import schedule
         spec = cfg["mixed_schedule"]
-        mixed = schedule(spec, cfg["seed"], cfg["layout_iters"], max(spec["start"]+1, ck["iteration"]))
+        if cfg.get("adaptive_distill"):
+            from .distill_mix import MixedLayout
+            mixed = MixedLayout(**ck["mix_g"]["last"])
+        else:
+            mixed = schedule(spec, cfg["seed"], cfg["layout_iters"], max(spec["start"]+1, ck["iteration"]))
         a.toys = mixed.toys
         if a.seed is None:
             a.seed = cfg["seed"] + mixed.layout
@@ -138,7 +148,49 @@ def panel(frame):
     return canvas
 
 
-def show(window, model, data, env, step, title, camera, changed, paused, frame):
+def _project_footholds(points, qpos, mode, veto):
+    """Display only. Memory is already aligned to the current heading, even on held frames."""
+    import numpy as np
+    from .foot_memory import POINTS
+
+    latest = np.arange(len(points)) < POINTS
+    mask = np.isfinite(points).all(axis=1) & (points[:, 2] != 0.)
+    if mode == "latest":
+        mask &= latest
+    elif mode == "history":
+        mask &= ~latest
+    elif mode == "off":
+        mask[:] = False
+    if not veto:
+        mask &= points[:, 2] > 0.
+    # Free root quaternion is wxyz. Rotate (forward, left) by yaw only,
+    # never applying body roll, pitch or a second latency correction.
+    w, x, y, z = qpos[3:7]
+    yaw = np.arctan2(2. * (w * z + x * y), 1. - 2. * (y * y + z * z))
+    c, s = np.cos(yaw), np.sin(yaw)
+    xy = points[mask, :2] @ np.array([[c, s], [-s, c]]) + qpos[:2]
+    return xy, latest[mask], points[mask, 2] < 0.
+
+
+def _draw_footholds(scene, points, qpos, mode, veto):
+    from tools.overlay import CYAN, G, GOLD, shape
+
+    if mode == "off":
+        return "ToF memory off"
+    xy, latest, blocked = _project_footholds(points, qpos, mode, veto)
+    for (x, y), new, rejected in zip(xy, latest, blocked):
+        radius, height, color = (.017, .008, CYAN) if new else (.012, .003, GOLD)
+        shape(scene, G.mjGEOM_CYLINDER, (radius, .001, 0.), (x, y, height), color)
+        if rejected:
+            shape(scene, G.mjGEOM_CYLINDER, (.65 * radius, .001, 0.),
+                  (x, y, height + .0025), (1., .04, .05, 1.))
+    status = f"red veto {blocked.sum()}" if veto else "vetoes hidden"
+    return (f"ToF memory [{mode}]   cyan latest {latest.sum()}   "
+            f"gold history {(~latest).sum()}   {status}")
+
+
+def show(window, model, data, env, step, title, camera, changed, paused, frame,
+         *, points=None, mode="all", veto=True):
     import mujoco
     import numpy as np
     from PIL import Image
@@ -159,11 +211,18 @@ def show(window, model, data, env, step, title, camera, changed, paused, frame):
         window.user_scn.ngeom = 0
         x, y, yaw = env.legs.route[0, :3].tolist()
         draw_waypoint(window.user_scn, pos, target=(x, y), yaw=yaw, half_width=env.legs.task.half_width - .14)
+        if points is not None:
+            legend = _draw_footholds(window.user_scn, points, data.qpos, mode, veto)
     text = (title + f"\n{'PAUSED' if paused else 'RUN'}   {step}   {data.time:.2f} s"
             f"   X {pos[0]:.2f} m   vx {data.qvel[0]:.2f} m/s")
+    if points is not None:
+        text += "\n" + legend
+    if frame is not None and "future_prob" in frame:
+        text += "\n120 ms  contact / >60 N   " + "   ".join(
+            f"{leg} {p:.1%}/{hard:.1%}" for leg, (p, hard) in zip(("FL", "FR", "RL", "RR"), frame["future_prob"]))
     grid, font = mujoco.mjtGridPos, int(mujoco.mjtFont.mjFONT_SHADOW)
     window.set_texts([(font, int(grid.mjGRID_TOPLEFT), text, ""),
-                      (font, int(grid.mjGRID_BOTTOMLEFT), HELP, "")])
+                      (font, int(grid.mjGRID_BOTTOMLEFT), HELP + (MEMORY_HELP if points is not None else ""), "")])
     if frame is None or not size or min(size) < 100:
         window.clear_images()
     else:
@@ -193,6 +252,8 @@ def play(env, model, a, title):
 
     keys = deque()
     paused, camera, changed, visible = a.paused, a.camera, True, a.tof
+    has_memory = getattr(model, "foot_memory", None) is not None
+    mode, veto = a.footholds, a.veto
     with ExitStack() as stack:
         window = None
         if not a.headless:
@@ -202,7 +263,7 @@ def play(env, model, a, title):
             display = copy.copy(env.sim.mj_model)
             data = mujoco.MjData(display)
             window = stack.enter_context(open_viewer(display, data, keys.append))
-            print(HELP, flush=True)
+            print(HELP + (MEMORY_HELP if has_memory else ""), flush=True)
         reset, episode = True, 0
         while window is None or window.is_running():
             start = time.monotonic()
@@ -216,6 +277,10 @@ def play(env, model, a, title):
                 elif key == ord("T"):
                     visible = not visible
                     changed = True
+                elif key == ord("M") and has_memory:
+                    mode = MEMORY_VIEWS[(MEMORY_VIEWS.index(mode) + 1) % len(MEMORY_VIEWS)]
+                elif key == ord("X") and has_memory:
+                    veto = not veto
                 elif key == ord("V"):
                     camera = CAMERAS[(CAMERAS.index(camera) + 1) % len(CAMERAS)]
                     changed = True
@@ -234,9 +299,21 @@ def play(env, model, a, title):
             if not prepared:
                 obs = stream.prepare(tick)
                 frame = snapshot(stream.camera, obs) if window or a.dump_tof else None
+                # Snapshot the memory used for this exact action before physics advances.
+                # Pausing or toggling an overlay must never tick the student again.
+                points = None
+                if frame is not None and has_memory:
+                    points = model.foothold_points(stream.state)[0].detach().float().cpu().numpy().copy()
+                    if model.future_risk is not None:
+                        frame["future_prob"] = model.risk_probabilities(stream.state)[0].detach().cpu().numpy().copy()
+                    if a.dump_tof:
+                        read = model.foot_memory.cached(stream.state)[0].reshape(-1, 4)
+                        frame["foot_bank"] = points
+                        frame["foot_read"] = read.detach().float().cpu().numpy().copy()
                 prepared = True
             if window:
-                show(window, display, data, env, step, title, camera, changed, paused, frame if visible else None)
+                show(window, display, data, env, step, title, camera, changed, paused, frame if visible else None,
+                     points=points, mode=mode, veto=veto)
                 changed = False
                 delay = .04 if paused else env.step_dt / a.speed
                 time.sleep(max(0., delay - (time.monotonic() - start)))
