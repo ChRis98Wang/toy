@@ -37,6 +37,81 @@ def old_row(step, **overrides):
 
 
 class DistillMonitorTest(unittest.TestCase):
+    def test_mixed_variants_and_missing_labels_do_not_fabricate_windows(self):
+        common = dict(task="toys-distill", curriculum="mixed", toys=64, mixed_phase="middle",
+                      mixed_progress=.4, mixed_layout=8, teacher_fraction=0,
+                      joint_mae_rad=.02, copy_mae_rad=.04, student_only=scores(6, 5, 3))
+        self.log(
+            dict(common, iteration=20, mixed_variant="B", plan_residual_abs_rad=.01,
+                 plan_joint_mae_gain_rad=-.004),
+            dict(common, iteration=21, mixed_variant="D", foot_history_share=.75,
+                 foot_rear_history_share=0, foot_read_support_cells=2.25, foot_correction_abs_rad=.002),
+            dict(common, iteration=22, mixed_variant="F", future_risk_samples=0, future_contact_pred=0,
+                 future_contact_pred_FR=0, future_hard_rate_RL=0, future_hard_brier=0),
+        )
+        card = self.card()
+        self.assertEqual(card["latest"]["rolling_episodes"], 6)
+        self.assertEqual(card["course"], "混合难度 · Mix F")
+        self.assertIn("中期 · 计划进度 40.00% · 布局 #8", card["feedback"])
+        for item in ("--toys", "未记录学生课程窗", "含示范样本", "重碰 Brier", "接触预测率"):
+            self.assertNotIn(item, card["feedback"])
+        for key in ("future_contact_pred", "future_contact_pred_FR", "future_hard_rate_RL"):
+            self.assertNotIn(key, card["latest"])
+        b = feedback_at([self.src], card["id"], 20)["feedback"]
+        d = feedback_at([self.src], card["id"], 21)["feedback"]
+        self.assertIn("Mix B", b)
+        self.assertIn("正值更好） -0.004", b)
+        self.assertIn("Mix D", d)
+        self.assertIn("每步可落足格 2.25", d)
+        self.assertIn("后方历史可落点占比 0.00%", d)
+        self.assertNotIn("禁落格", d)
+
+    def test_future_risk_and_arrival_breakdown(self):
+        self.log(dict(iteration=42, task="toys-distill", curriculum="mixed", mixed_variant="F",
+                      toys=16, next_toys=80, future_risk_samples=80, future_risk_loss=.16,
+                      risk_weight=0, future_risk_weight=.01, future_risk_steps=6,
+                      future_contact_rate=.1, future_contact_pred=.08, future_contact_brier=.04,
+                      future_hard_pred=.01, future_hard_brier=.009, risk_correction_abs_rad=.002,
+                      future_hard_pred_RL=.02, future_contact_pred_FL=.03, future_contact_rate_FL=0,
+                      student_only=dict(scores(10, 8, 2), arrival_events_only=1, arrival_peak_only=2,
+                                        arrival_both=3)))
+        card = self.card()
+        self.assertEqual(card["latest"]["future_hard_pred_RL"], .02)
+        self.assertEqual(card["curves"]["future_contact_pred"], [[42, .08]])
+        for text in (card["feedback"], card["diagnosis"]["brief"]):
+            for term in ("下一轮 80 个玩具", "仅次数超限 1，仅峰力超限 2，两项均超 3",
+                         "单步风险权重 0，前瞻风险权重 0.01，风险预测步数 6",
+                         "120 ms 碰撞预测", "有效腿时刻 80", "接触实测率 10.00%", "接触预测率 8.00%",
+                         "重碰 Brier 0.009", "FL 实测 0.00%，FL 预测 3.00%", "RL 预测 2.00%",
+                         "风险修正 rad 0.002"):
+                self.assertIn(term, text)
+            self.assertNotIn("重碰实测率", text)
+            self.assertNotIn("RR 预测", text)
+
+    @unittest.skipUnless(find_spec("tensorboard"), "optional TensorBoard dependency")
+    def test_mixed_tensorboard_variants_and_uppercase_leg_tags(self):
+        from tensorboard.compat.proto.event_pb2 import Event
+        from tensorboard.compat.proto.summary_pb2 import Summary
+        from tensorboard.summary.writer.event_file_writer import EventFileWriter
+
+        writer = EventFileWriter(str(self.root))
+        self.addCleanup(writer.close)
+        for i, variant in enumerate("ABCDEF"):
+            tags = {"ToyState/task": 0, "ToyState/curriculum": 2, "ToyState/mixed_variant": i,
+                    "ToyState/mixed_phase": 2, "train/joint_mae_rad": .03}
+            if variant == "F":
+                tags.update({"train/future_risk_samples": 12, "train/future_contact_rate_FR": .25,
+                             "train/future_contact_pred_FR": .125, "train/future_hard_pred_RR": .01})
+            summary = Summary(value=[Summary.Value(tag=k, simple_value=v) for k, v in tags.items()])
+            writer.add_event(Event(step=i+1, summary=summary))
+            writer.flush()
+            card = self.card()
+            self.assertEqual(card["latest"]["mixed_variant"], variant)
+            self.assertIn("混合难度 · Mix " + variant, card["feedback"])
+            self.assertIn("后期", card["feedback"])
+        self.assertIn("FR 实测 25.00%，FR 预测 12.50%", card["feedback"])
+        self.assertIn("RR 预测 1.00%", card["feedback"])
+
     def test_rolling_curves_use_student_episodes_not_teacher_or_window(self):
         self.log(old_row(1, student_only=scores(1, 1, 1, 1)),
                  old_row(2, seed=31518, student_only=scores(9, 4, 2, 1),

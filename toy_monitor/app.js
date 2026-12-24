@@ -39,6 +39,27 @@
     foothold_labels: '摆腿计划标签数',
     foothold_loss: '摆腿计划损失',
     foothold_weight: '摆腿计划权重',
+    plan_residual_abs_rad: '摆腿平均绝对修正 / rad',
+    plan_joint_mae_gain_rad: '修正后关节 MAE 改善 / rad',
+    plan_locked_error_cm: '锁定计划误差 / cm',
+    plan_locked_labels: '锁定计划标签数',
+    foot_read_support_cells: '每步可落足格',
+    foot_read_veto_cells: '每步禁落格',
+    foot_support_share: '有可落点占比',
+    foot_history_share: '历史可落点占比（>150 ms）',
+    foot_rear_history_share: '后方历史可落点占比',
+    foot_correction_abs_rad: '落足记忆修正 / rad',
+    future_contact_rate: '120 ms 接触实测率',
+    future_contact_pred: '120 ms 接触预测率',
+    future_contact_brier: '120 ms 接触 Brier',
+    future_hard_rate: '120 ms 重碰实测率',
+    future_hard_pred: '120 ms 重碰预测率',
+    future_hard_brier: '120 ms 重碰 Brier',
+    future_risk_samples: '120 ms 有效腿时刻',
+    future_risk_loss: '120 ms 风险损失',
+    future_risk_weight: '前瞻风险权重',
+    future_risk_steps: '风险预测步数',
+    risk_correction_abs_rad: '风险修正 / rad',
     joint_loss: '关节模仿损失',
     odometer_loss: '里程计损失',
     terrain_mae_cm: '地形预测 MAE / cm',
@@ -56,6 +77,12 @@
     physics_replays_this_iter: '本轮物理图回放',
     sample_s: '采样耗时 / s',
     update_s: '更新耗时 / s',
+  }
+  for (const leg of ['FL', 'FR', 'RL', 'RR']) {
+    studentMetrics['future_contact_rate_' + leg] = leg + ' · 120 ms 接触实测率'
+    studentMetrics['future_contact_pred_' + leg] = leg + ' · 120 ms 接触概率'
+    studentMetrics['future_hard_rate_' + leg] = leg + ' · 120 ms 重碰实测率'
+    studentMetrics['future_hard_pred_' + leg] = leg + ' · 120 ms 重碰概率'
   }
   const domainSnapshot = {
     dr_physics_full_share: '物理全强度占比',
@@ -102,7 +129,7 @@
     course_max_toys: '学生课程上限',
     swing_weight: '摆动权重',
     terrain_weight: '地形监督权重',
-    risk_weight: '风险监督权重',
+    risk_weight: '单步风险监督权重',
     ...studentMetrics,
     ...domainSnapshot,
     dr_full_episodes: '物理全强度 · 学生回合数',
@@ -205,7 +232,9 @@
   }
   const metricTitle = (m) => (Object.hasOwn(metrics, m) ? metrics[m] : m)
   const curve = (r, k) => (Object.hasOwn(r.curves, k) ? r.curves[k] : [])
+  const futureRate = (k) => /^future_(contact|hard)_(rate|pred)(_(FL|FR|RL|RR))?$/.test(k)
   const isRate = (k) =>
+    futureRate(k) ||
     /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k) ||
     k === 'stance_duty' ||
     k === 'dr_vision_ramp' ||
@@ -213,6 +242,7 @@
   function value(k, y) {
     if (!num(y)) return '—'
     if (
+      futureRate(k) ||
       [
         'real_toy_rate',
         'predicted_toy_rate',
@@ -544,6 +574,7 @@
     const improvement =
       num(x.joint_mae_rad) && x.copy_mae_rad > 0 ? (x.copy_mae_rad - x.joint_mae_rad) / x.copy_mae_rad : null
     const levels = [
+      x.curriculum === 'mixed' ? esc(r.course) : '',
       num(x.toys)
         ? '学生 ' + fmt(x.toys) + (num(x.course_max_toys) ? ' / ' + fmt(x.course_max_toys) : '') + ' 玩具'
         : '',
@@ -568,6 +599,7 @@
       ['关节 MAE', unit(x.joint_mae_rad, ' rad', 4)],
       ['复制上帧 MAE', unit(x.copy_mae_rad, ' rad', 4)],
       ['较复制误差降低', pct(improvement)],
+      ...readings(x, ['future_contact_rate', 'future_contact_pred', 'future_hard_rate', 'future_hard_pred']),
     ]
     const dr = [
       num(x.dr_physics_full_share) ? '物理全强度 ' + pct(x.dr_physics_full_share) : '',
@@ -1000,6 +1032,17 @@
     'student_forward_mps',
     'teacher_forward_mps',
     'foothold_plan_error_cm',
+    'future_contact_pred',
+    'future_contact_rate',
+    'future_hard_pred',
+    'future_hard_rate',
+    'future_contact_brier',
+    'future_hard_brier',
+    'risk_correction_abs_rad',
+    'plan_joint_mae_gain_rad',
+    'plan_locked_error_cm',
+    'foot_history_share',
+    'foot_rear_history_share',
     'delta_mae_rad',
     'terrain_raised_mae_cm',
     'teacher_fraction',
@@ -1354,6 +1397,8 @@
           'swing_weight',
           'terrain_weight',
           'risk_weight',
+          'future_risk_weight',
+          'future_risk_steps',
           'sample_s',
           'update_s',
           'physics_replays_this_iter',
@@ -1771,7 +1816,8 @@
       'Toy 训练进度和效果' + (data.demo ? '（模拟数据，未连接训练机）' : ''),
       '生成时间 ' + reportStamp + ' 北京时间 · ' + records.length + ' 个任务',
     ]
-    const hasStudents = records.some(({ r }) => r.distill)
+    const hasStudents = records.some(({ r, latest }) => r.distill && latest.curriculum !== 'mixed')
+    const hasMixed = records.some(({ r, latest }) => r.distill && latest.curriculum === 'mixed')
     const hasTraining = records.some(({ r }) => !r.distill)
     if (records.length > 1 && hasTraining)
       parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
@@ -1779,6 +1825,8 @@
       parts.push(
         '蒸馏升档只统计学生自主完成的回合。请结合教师接管比例、关节模仿误差和课程门槛，分析学生瓶颈并建议下一轮验证。',
       )
+    if (hasMixed)
+      parts.push('混合难度按进度抽样。请在相同玩具数和随机域下比较自主回合、碰撞预测与落足表现。')
     if (hasTraining)
       parts.push(
         '请根据强化学习记录分析训练瓶颈和奖励分项，区分步态、课程和模型误差，给出下一轮奖励调整及验证建议。',
@@ -1796,6 +1844,7 @@
           if (n > 0) main.push(k, gentleKey)
           else if (x.rolling_episodes > 0) main.push('rolling_goal_rate', 'rolling_gentle_goal_rate')
           main.push('joint_mae_rad', 'student_forward_mps', 'teacher_forward_mps', 'foothold_plan_error_cm')
+          main.push('future_contact_pred', 'future_hard_pred', 'plan_joint_mae_gain_rad', 'foot_history_share')
         } else main.push(rateKey, 'reward', 'wm_loss', 'teacher_speed', 'teacher_speed_cap',
                          'pace_mps', 'route_along_mps', 'forward_mps')
         const extra =

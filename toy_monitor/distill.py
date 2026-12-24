@@ -21,9 +21,15 @@ _DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
 _DR_COUNTS = ("episodes", "goals", "gentle_goals")
 _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
           "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
+          "mixed_variant", "mixed_phase",
           "gait", "gait_hz", "teacher_speed", "adaptive_speed")
 _OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
 _ROLLING = tuple("rolling_" + key + "_rate" for key in _OUTCOMES)
+_ARRIVAL = ("arrival_events_only", "arrival_peak_only", "arrival_both")
+_LEGS = ("FL", "FR", "RL", "RR")
+_FUTURE = tuple(f"future_{event}_{field}" for event in ("contact", "hard")
+                for field in ("rate", "pred", "brier"))
+_LEG_RATES = tuple(f"{key}_{leg}" for key in _FUTURE if not key.endswith("_brier") for leg in _LEGS)
 
 CURVES = tuple("""
     window_goal_rate window_gentle_rate joint_mae_rad joint_rmse_rad teacher_fraction
@@ -32,7 +38,9 @@ CURVES = tuple("""
     swing_mae_rad stance_mae_rad copy_mae_rad student_mae_rad teacher_mae_rad
     student_forward_mps teacher_forward_mps delta_mae_rad delta_loss
     foothold_plan_error_cm foothold_loss foothold_labels
-""".split()) + _ROLLING
+    plan_joint_mae_gain_rad plan_residual_abs_rad plan_locked_error_cm foot_history_share foot_rear_history_share
+    foot_correction_abs_rad risk_correction_abs_rad future_risk_loss
+""".split()) + _ROLLING + _FUTURE
 FIELDS = set(CURVES) | set("""
     teacher_only student_only steps_per_second steps_per_s elapsed_s physics_graph_replays
     physics_replays_this_iter sample_s update_s terrain_raised_mae_cm terrain_raised_cells
@@ -41,7 +49,11 @@ FIELDS = set(CURVES) | set("""
     terrain_weight risk_weight numeric_reset excluded_lanes steps rolling_episodes
     vision_seed_mode course_reference_applied course_reference_rejected
     teacher_speed gait gait_hz adaptive_speed stance_duty delta_weight delta_pairs foothold_weight
+    mixed_variant mixed_phase mixed_progress mixed_layout mixed_layout_step mixed_until mixed_start
+    foot_read_support_cells foot_read_veto_cells foot_support_share plan_locked_labels
+    future_risk_samples future_risk_weight future_risk_steps
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
+FIELDS.update(_LEG_RATES)
 FIELDS.update(_DR_SNAPSHOT)
 FIELDS.update(f"dr_{domain}_{k}" for domain in _DR_DOMAINS for k in _DR_COUNTS)
 RATES = {
@@ -81,8 +93,13 @@ def normalize(r):
     # A missing target cannot count as a zero-error imitation.
     if r.get("foothold_labels") == 0:
         r.pop("foothold_plan_error_cm", None)
+    if r.get("plan_locked_labels") == 0:
+        r.pop("plan_locked_error_cm", None)
     if r.get("delta_pairs") == 0:
         r.pop("delta_mae_rad", None)
+    if r.get("future_risk_samples") == 0:
+        for key in (*_FUTURE, *_LEG_RATES, "future_risk_loss"):
+            r.pop(key, None)
     return r
 
 
@@ -96,6 +113,9 @@ def _phase(r):
 
 
 def _course(r):
+    if r.get("curriculum") == "mixed":
+        variant = r.get("mixed_variant")
+        return f"混合难度 · Mix {variant}" if variant else "混合难度"
     if "window_episodes" in r or "course_goal_min" in r or r.get("curriculum") == "progressive":
         return "学生课程"
     return "固定难度" if r.get("curriculum") == "fixed" else "蒸馏"
@@ -179,7 +199,7 @@ def _aggregate(rows, group):
     if not n:
         return result
     active = [d for d in data if d["episodes"]]
-    for k in ("goals", "clean_goals", "gentle_goals", "falls", "outside", "timeouts", "faults"):
+    for k in ("goals", "clean_goals", "gentle_goals", "falls", "outside", "timeouts", "faults", *_ARRIVAL):
         if all(number(d.get(k)) and 0 <= d[k] <= d["episodes"] for d in active):
             result[k] = sum(d[k] for d in active)
     for k in _OUTCOMES:
@@ -201,7 +221,8 @@ def fmt(x, percent=False):
 
 
 def _values(r, items):
-    return "，".join(label + " " + fmt(r[k], label.endswith("率") or k == "teacher_fraction")
+    return "，".join(label + " " + fmt(r[k], label.endswith("率") or k.endswith("_share")
+                                     or k == "teacher_fraction" or k in _LEG_RATES)
                      for k, label in items if number(r.get(k)))
 
 
@@ -259,6 +280,18 @@ def summarize(rows):
 
 
 def _gate(r):
+    if r.get("curriculum") == "mixed":
+        parts = ["按训练进度抽样布局，无逐档晋级门槛"]
+        phase = {"early": "前期", "middle": "中期", "late": "后期"}.get(r.get("mixed_phase"))
+        if phase:
+            parts.append(phase)
+        if number(r.get("mixed_progress")):
+            parts.append("计划进度 " + fmt(r["mixed_progress"], True))
+        if number(r.get("mixed_layout")):
+            parts.append("布局 #" + fmt(r["mixed_layout"]))
+        if number(r.get("next_toys")) and r["next_toys"] != r.get("toys"):
+            parts.append("下一轮 " + fmt(r["next_toys"]) + " 个玩具")
+        return " · ".join(parts), "", None
     if _course(r) == "固定难度":
         return "固定难度，未启用升档。新训练省略 --toys 可启用学生课程", "", None
     n, size = r.get("window_episodes"), r.get("course_window")
@@ -293,7 +326,12 @@ def _outcomes(scores, title):
     failed = _values(scores, (("falls", "跌倒"), ("outside", "出界"), ("timeouts", "超时"),
                               ("faults", "数值故障"), ("events_per_episode", "事件/回合"),
                               ("mean_peak_n", "平均峰力 N")))
-    return " · ".join(x for x in (base, _rates(scores), failed) if x)
+    arrival = ""
+    if (all(k in scores for k in (*_ARRIVAL, "goals", "gentle_goals"))
+            and sum(scores[k] for k in _ARRIVAL) == scores["goals"] - scores["gentle_goals"]):
+        arrival = "到达未达标（>2 次、>60 N）" + _values(
+            scores, zip(_ARRIVAL, ("仅次数超限", "仅峰力超限", "两项均超")))
+    return " · ".join(x for x in (base, _rates(scores), failed, arrival) if x)
 
 
 def _domain_signals(rows):
@@ -353,7 +391,9 @@ def details(card, rows):
               and s["copy_mae_rad"] > 0 and s["joint_mae_rad"] >= 0 and s.get("valid_samples") != 0]
     if paired:
         ratio = median(s["joint_mae_rad"] / s["copy_mae_rad"] for s in paired)
-        comparison = f"同档 {len(paired)} 轮关节 MAE / 复制上帧 MAE 的中位数 {ratio:.2%}（含示范样本）"
+        comparison = f"同档 {len(paired)} 轮关节 MAE / 复制上帧 MAE 的中位数 {ratio:.2%}"
+        if any(number(s.get("teacher_fraction")) and s["teacher_fraction"] > 0 for s in paired):
+            comparison += "（含示范样本）"
         if ratio >= 1:
             comparison += "，未优于复制上帧，先查动作标签时序和摆腿跟踪"
         signals.append(comparison)
@@ -374,11 +414,29 @@ def details(card, rows):
                  ("delta_pairs", "增量样本对"), ("delta_loss", "增量损失"))),
         ("摆动足计划辅助头", (("foothold_plan_error_cm", "计划偏移误差 cm"),
                              ("foothold_labels", "有效标签"), ("foothold_loss", "计划损失"))),
+        ("摆腿修正", (("plan_residual_abs_rad", "平均绝对修正 rad"),
+                      ("plan_locked_error_cm", "锁定计划误差 cm"), ("plan_locked_labels", "锁定计划标签"),
+                      ("plan_joint_mae_gain_rad", "同状态关节 MAE 改善 rad（正值更好）"))),
+        ("落足记忆", (("foot_read_support_cells", "每步可落足格"),
+                      ("foot_read_veto_cells", "每步禁落格"), ("foot_support_share", "有可落点占比"),
+                      ("foot_history_share", "历史可落点占比（>150 ms）"),
+                      ("foot_rear_history_share", "后方历史可落点占比"),
+                      ("foot_correction_abs_rad", "平均绝对修正 rad"))),
         ("学习", (("valid_samples", "有效样本"), ("loss", "总损失"), ("joint_loss", "关节损失"),
                  ("odometer_loss", "里程计损失"), ("grad_norm", "梯度范数"))),
         ("辅助监督", (("terrain_mae_cm", "地形 MAE cm"), ("terrain_raised_mae_cm", "凸起 MAE cm"),
                      ("risk_bce", "风险 BCE"), ("risk_contact_rate", "实际接触率"),
                      ("risk_predicted_rate", "预测接触率"), ("risk_brier", "Brier"))),
+        ("120 ms 碰撞预测（含当前步，回合结束截断，按腿时刻平均，接触 >0.5 N，重碰 >60 N）", (
+            ("future_risk_samples", "有效腿时刻"), ("future_contact_rate", "接触实测率"),
+            ("future_contact_pred", "接触预测率"), ("future_contact_brier", "接触 Brier"),
+            ("future_hard_rate", "重碰实测率"), ("future_hard_pred", "重碰预测率"),
+            ("future_hard_brier", "重碰 Brier"), ("future_risk_loss", "预测损失"),
+            ("risk_correction_abs_rad", "风险修正 rad"))),
+        ("120 ms 分足接触", ((f"future_contact_{key}_{leg}", f"{leg} {label}") for leg in _LEGS
+                           for key, label in (("rate", "实测"), ("pred", "预测")))),
+        ("120 ms 分足重碰", ((f"future_hard_{key}_{leg}", f"{leg} {label}") for leg in _LEGS
+                           for key, label in (("rate", "实测"), ("pred", "预测")))),
         ("吞吐", (("steps_per_s", "步/s"), ("sample_s", "采样 s"), ("update_s", "更新 s"),
                  ("physics_replays_this_iter", "物理图回放"))),
     ):
@@ -411,7 +469,8 @@ def details(card, rows):
     config = _values(r, (("teacher_iteration", "教师轮次"), ("num_envs", "环境"), ("rollout", "步长"),
                          ("teacher_demo_lanes", "示范环境"), ("swing_weight", "摆动权重"),
                          ("delta_weight", "增量权重"), ("foothold_weight", "落足计划权重"),
-                         ("risk_weight", "风险权重"), ("terrain_weight", "地形权重")))
+                         ("risk_weight", "单步风险权重"), ("future_risk_weight", "前瞻风险权重"),
+                         ("future_risk_steps", "风险预测步数"), ("terrain_weight", "地形权重")))
     if config:
         settings += " · " + config
     clock = _teacher_clock(r)

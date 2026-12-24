@@ -66,7 +66,8 @@ def _distill_scalars(row):
         for tag, number in list(row.items()):
             group, _, field = tag.partition("/")
             if (group == "train" and field != "iteration" and field not in _DISTILL_GROUPS
-                    and re.fullmatch(r"[a-z][a-z0-9_]{0,95}", field)):
+                    and (re.fullmatch(r"[a-z][a-z0-9_]{0,95}", field)
+                         or re.fullmatch(r"future_(contact|hard)_(pred|rate)_(FL|FR|RL|RR)", field))):
                 row.setdefault(field, int(number) if int(number) == number else number)
 
 

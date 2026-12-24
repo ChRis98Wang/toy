@@ -202,6 +202,34 @@ class DashboardTest(unittest.TestCase):
         p.keyboard.press("Escape")
         self.assertTrue(p.locator("#zoom").is_visible())
 
+    def test_mixed_future_forecast_and_export(self):
+        from playwright.sync_api import expect
+
+        args, _ = options(["--demo"])
+        src = Source({"name": "4004", "root": "/runs"}, args)
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="F", mixed_phase="middle",
+                   iteration=1, toys=64, teacher_fraction=0., student_only=dict(episodes=6, goals=5),
+                   future_risk_samples=80, future_contact_rate=.035, future_contact_pred=.03,
+                   future_hard_pred=.005, future_contact_pred_FL=.01, future_hard_rate_RR=0)
+        src.ingest(dict(time=100, gpus=[], runs=[dict(path="/runs/Risk", mtime=99, events=False,
+                                                       rows=[row, dict(row, iteration=2)])]))
+        state = view([src], args, scope="active")
+        p = self.page
+        p.route("**/api/state?*", lambda route: route.fulfill(json=state))
+        p.reload()
+        expect(p.locator("#studentFocus")).to_contain_text("Mix F")
+        self.assertIn("120 ms 接触预测率", p.inner_text("#studentFocus"))
+        self.assertIn("0.5%", p.inner_text("#studentFocus"))
+        self.assertIn("FL · 120 ms 接触概率", p.inner_text("#measurements"))
+        self.assertNotIn("FR · 120 ms 接触概率", p.inner_text("#measurements"))
+        self.assertTrue(p.is_visible('#charts [data-key="future_contact_pred"]'))
+        p.locator("#deck .oneReport").click()
+        report = p.input_value("#feedbackText")
+        self.assertIn("混合难度按进度抽样", report)
+        self.assertIn("FL 预测 1.00%", report)
+        self.assertNotIn("蒸馏升档", report)
+        self.assertNotIn("--toys", report)
+
     def test_student_only_rates_and_mixed_export(self):
         from playwright.sync_api import expect
 

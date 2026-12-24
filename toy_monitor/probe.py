@@ -38,7 +38,9 @@ _TEXT = set(
 _DISTILL_STATES = {
     "course_decision": ("collect", "hold", "pass", "promote", "complete"),
     "task": ("toys-distill",),
-    "curriculum": ("fixed", "progressive"),
+    "curriculum": ("fixed", "progressive", "mixed"),
+    "mixed_variant": ("A", "B", "C", "D", "E", "F"),
+    "mixed_phase": ("early", "middle", "late"),
     "profile": ("small", "paper"),
     "vision_dr": ("off", "v25"),
     "vision_seed_mode": ("legacy", "layout"),
@@ -49,6 +51,7 @@ _DISTILL_GROUPS = ("student_only", "teacher_only")
 _DISTILL_SCORES = frozenset(
     """
     episodes goals clean_goals gentle_goals falls outside timeouts faults
+    arrival_events_only arrival_peak_only arrival_both
     goal_rate clean_goal_rate gentle_goal_rate events_per_episode mean_peak_n
 """.split()
 )
