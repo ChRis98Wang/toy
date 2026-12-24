@@ -91,6 +91,7 @@ class T1Policy(nn.Module):
         nn.init.zeros_(a.module[-1].bias)
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
         self.plan_action = None
+        self.foot_memory = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -130,6 +131,8 @@ class T1Policy(nn.Module):
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
+        if self.foot_memory is not None:
+            extra += self.foot_memory.state_size
         return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim + extra))
 
     def value(self, proprio, command, height, velocity):
@@ -155,6 +158,10 @@ class T1Policy(nn.Module):
         inplace = rollout_odometer is not None
         if inplace and (torch.is_grad_enabled() or state.requires_grad or replay_choice is not None):
             raise ValueError("In-place sampling requires detached rollout state and no replay")
+        storage = state
+        if self.foot_memory is not None:
+            width = self.foot_memory.state_size
+            state = state[:, :-width]
         complete = state
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
@@ -198,7 +205,7 @@ class T1Policy(nn.Module):
             if full:
                 active = memory if inplace else memory.clone()
             else:
-                active = complete.index_select(0, ids)[:, :n] if inplace else memory.index_select(0, ids)
+                active = storage.index_select(0, ids)[:, :n] if inplace else memory.index_select(0, ids)
             active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
             a._pose_step = step.detach() if full else step.detach().index_select(0, ids)
             entry_pose = None
@@ -252,4 +259,16 @@ class T1Policy(nn.Module):
         if self.plan_action is not None:
             delta = self.plan_action(a._memory_features(readout), p, features[..., 44:49])
             mean = mean + delta / self.joint_scale
+        if self.foot_memory is not None:
+            # No planner/teacher inputs. Use the same detached, body-local
+            # increments as FMN and gravity from the raw proprio stream.
+            bank = self.foot_memory.update(storage, proprio[:, 3:6], window, depth, depth_age_s, ids)
+            evidence = self.foot_memory.read(self.foot_memory.points(bank))
+            delta = self.foot_memory(evidence, features[..., :49])
+            mean = mean + delta / self.joint_scale
+            if inplace:
+                storage[:, -width:].copy_(torch.cat((evidence, bank), -1))
+                updated = storage
+            else:
+                updated = torch.cat((updated, evidence, bank), -1)
         return mean, updated, aux

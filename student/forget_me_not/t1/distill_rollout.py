@@ -226,6 +226,9 @@ class Stream:
             mean, self.state, obs["choice"] = self.model.sample_inplace(obs, self.state, self.camera.fresh_device_ids)
         else:
             mean, self.state, obs["choice"] = _sample_action(self.model, obs, self.state, self.camera.fresh_ids)
+        if getattr(self.model, "foot_memory", None) is not None and self.teacher is not None:
+            # Own the read before the next in-place tick or lane reset.
+            obs["foot_read"] = self.model.foot_memory.cached(self.state).clone()
         if self.clock:
             self.clock.end("student")
         pose = torch.cat((p, torch.atan2(R[:, 1, 0], R[:, 0, 0])[:, None]), -1)

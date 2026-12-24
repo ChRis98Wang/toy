@@ -46,6 +46,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
     if getattr(model, "sync_read", False):
         inputs["depth_age_s"] = batch["depth_age_s"]
+    if getattr(model, "foot_memory", None) is not None:
+        inputs["foot_read"] = batch["foot_read"]
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     # Regress *before* joint limits so an overshooting prediction still gets a
@@ -77,6 +79,17 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         mae = error.abs().mean(-1).sum()
         mse = error.square().mean(-1).sum()
         diagnostics = {}
+        if "foot_delta" in out:
+            delta = torch.where(valid, out["foot_delta"], 0.)
+            slots = inputs["foot_read"].unflatten(-1, (-1, 4))
+            support = (slots[..., 2] > 0.) & valid
+            veto = (slots[..., 2] < 0.) & valid
+            # Age > 150 ms is older than the latest admissible fresh input.
+            old = support & (slots[..., 3] > .15)
+            diagnostics.update(foot_read_support_cells=support.sum(), foot_read_veto_cells=veto.sum(),
+                               foot_support_share=support.any(-1).sum(), foot_history_share=old.any(-1).sum(),
+                               foot_rear_history_share=(old & (slots[..., 0] < 0.)).any(-1).sum(),
+                               foot_correction_abs_rad=delta.abs().mean(-1).sum())
         if "plan_residual_rad" in out:
             correction = torch.where(valid, out["plan_residual_rad"], 0.)
             diagnostics["plan_residual_abs_rad"] = correction.abs().mean(-1).sum()
@@ -144,7 +157,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     motion[t] describes the displacement *into* observation t in the previous
     yaw frame, zero at episode start. done[t] resets memory after action t.
     PPO uses only autonomous samples. With none, keep one supervised update.
-    Mix C uses uniform action MSE (rad²) on student rollouts. The FMN pose
+    Mix C and D use uniform action MSE (rad²) on student rollouts. The FMN pose
     tags remain detached and the odometer has its own optimizer group.
     """
     if batch_envs < 1:
@@ -156,7 +169,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("delta_weight must be non-negative and finite")
     if dagger_mse and (heads is not None or ppo is not None or delta_weight or swing_weight != 1.
                        or precision_distill or "precision_focus" in batch or getattr(model, "plan_action", None) is not None):
-        raise ValueError("Mix C requires uniform action MSE without extra actor objectives or plan correction")
+        raise ValueError("Student-only Mix requires uniform action MSE without extra actor objectives or plan correction")
     if precision_distill and ppo is not None:
         raise ValueError("Precision distillation is supervised only")
     if "swing" in batch or swing_weight != 1. or precision_distill:
@@ -187,7 +200,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         flags.append(batch["takeover"])
     fresh, done, valid, *counts = torch.stack(flags).cpu().numpy()
     if dagger_mse and (counts[-1] & valid).any():
-        raise ValueError("Mix C cannot train on teacher-controlled samples")
+        raise ValueError("Student-only Mix cannot train on teacher-controlled samples")
     samples = int(valid.sum())
     if not samples:
         return dict(valid_samples=0, student_updates=0)

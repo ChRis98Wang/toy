@@ -119,6 +119,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
+    foot = getattr(model, "foot_memory", None)
+    if foot is not None:
+        initial = initial[:, :-foot.state_size]
+        if "foot_read" not in batch:
+            raise ValueError("Mix D replay requires the causal read saved during rollout")
     reader = getattr(model, "sync_reader", None)
     if reader is not None:
         initial, history = initial.detach().split((a.state_dim + model.depth_dim, HISTORY * 3), -1)
@@ -195,4 +200,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             delta = model.plan_action(memory_features, p, features[..., 44:49])
             out["mean"] = out["mean"] + delta / model.joint_scale
             out["plan_residual_rad"] = delta.detach()
+    if foot is not None:
+        # The spatial cache is analytic and the odometer detached. Replay
+        # only the trainable fusion from the sensor-only snapshot at tick t.
+        delta = foot(batch["foot_read"].detach(), features[..., :49])
+        out["mean"] = out["mean"] + delta / model.joint_scale
+        out["foot_delta"] = delta.detach()
     return out

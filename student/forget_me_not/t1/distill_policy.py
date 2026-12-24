@@ -48,7 +48,7 @@ class JointStudent(T1Policy):
 
     action_contract = FORMAT
 
-    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None):
+    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None, foot_memory=False):
         if type(sync_read) is not bool:
             raise ValueError("Expected boolean sync_read")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
@@ -74,11 +74,25 @@ class JointStudent(T1Policy):
                 raise ValueError("Expected 12 leg limits in FL, FR, RL, RR order")
             self.register_buffer(name, bound.detach().reshape(12).clone())
         self.validate_limits()
+        if type(foot_memory) is not bool or (foot_memory and (not sync_read or plan_frequency is not None)):
+            raise ValueError("Explicit ToF memory requires synced observations and the direct joint head")
+        if foot_memory:
+            from .foot_memory import FootMemory
+            with torch.random.fork_rng(devices=[]):
+                self.foot_memory = FootMemory().to(self.home)
         if plan_frequency is not None:
             self.enable_plan_action(plan_frequency)
 
+    def foothold_points(self, state):
+        """Read-only viewer interface. Coordinates are relative to the current heading."""
+        if self.foot_memory is None:
+            raise ValueError("This model has no explicit foothold bank")
+        return self.foot_memory.points(state)
+
     def enable_plan_action(self, frequency):
         from .distill_plan_head import PlanAction
+        if self.foot_memory is not None:
+            raise ValueError("Cannot add a plan head to a Mix D student")
         if self.plan_action is not None:
             raise ValueError("Student already uses the plan action head")
         # Keep the subsequent rollout RNG identical to the ordinary Trot student.
@@ -94,7 +108,12 @@ class JointStudent(T1Policy):
         plan = cfg.get("plan_action", False)
         if type(plan) is not bool or (plan and cfg.get("gait") != "trot-precision"):
             raise ValueError("Plan-conditioned actions require a precision Trot student")
-        model = cls(ck["profile"], sync_read=cfg.get("sync_read", False),
+        from .foot_memory import VERSION
+        explicit = cfg.get("mixed_variant") == "D"
+        if (cfg.get("foot_memory") != (VERSION if explicit else None)
+                or (explicit and (cfg.get("gait") != "trot-precision" or not cfg.get("dagger_mse")))):
+            raise ValueError("Unknown or inconsistent ToF memory contract")
+        model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit,
                     plan_frequency=ck["frequency"] if plan else None)
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
