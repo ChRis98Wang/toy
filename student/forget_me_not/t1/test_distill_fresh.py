@@ -12,7 +12,7 @@ from .distill_policy import JointStudent
 
 
 class FreshMixTest(unittest.TestCase):
-    base = ["--toy-root", ".", "--variant", "A", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt",
+    base = ["--toy-root", ".", "--variant", "A", "--fresh-mix", "--legacy-mix", "--fast-distill", "--teacher", "teacher.pt",
             "--teacher-toys", "80", "--teacher-iteration", "22408", "--teacher-sha256", "a" * 64]
 
     def test_schedule_warmup_handoff_and_teacher(self):
@@ -91,11 +91,13 @@ class FreshMixTest(unittest.TestCase):
 
 class PairTest(unittest.TestCase):
     def test_probe_protocol(self):
-        args = distill.options(FreshMixTest.base + distill_pair.PROBE)
-        spec = distill._mixed_resume(args, {}, {}, None)
+        args = distill.options([v for v in FreshMixTest.base if v != "--legacy-mix"] + distill_pair.PROBE)
+        _, _, _, sampler = distill._adaptive_schedule(args, {}, None)
+        empty = dict(episodes=0, goals=0, gentle_goals=0, faults=0)
         rows = []
         for i in range(1, args.stop_after + 1):
-            s = schedule(spec, args.seed, args.layout_iters, i)
+            s = sampler.current(i)
+            sampler.advance(i, empty, empty)
             rows.append(dict(iteration=i, seed=args.seed + s.layout, toys=s.toys,
                              mixed_variant="B", plan_action=True, curriculum="mixed", teacher_sha256="a",
                              num_envs=2048, batch_envs=64, rollout=128, valid_samples=2048*128, student_updates=1,

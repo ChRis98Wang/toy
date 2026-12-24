@@ -12,7 +12,7 @@ from .distill_mix import VERSION, schedule
 
 
 class AutonomousMix(unittest.TestCase):
-    cli = ["--toy-root", ".", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt",
+    cli = ["--toy-root", ".", "--fresh-mix", "--legacy-mix", "--fast-distill", "--teacher", "teacher.pt",
            "--teacher-toys", "80", "--teacher-iteration", "22408", "--variant", "C"]
 
     def test_matched_layout_and_resume(self):

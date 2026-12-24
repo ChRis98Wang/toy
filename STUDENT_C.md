@@ -1,3 +1,5 @@
+> 当前训练请看[按落足质量交接的蒸馏机制](STUDENT_ADAPTIVE.md)。下文保留旧版对照说明。双卡 pair 新任务采用新版训练。
+
 # Mix C · 学生全程实控
 
 C 从随机初始化开始。每个 20 ms 控制周期先让学生预测 12 个关节目标，再让冻结的 Trot Precision 教师在同一个状态给出标签。环境只执行学生动作。用本轮在线轨迹做监督更新，不保留跨轮数据集。
@@ -15,7 +17,7 @@ C 从随机初始化开始。每个 20 ms 控制周期先让学生预测 12 个�
 export PY="${PY:?请指定 Lab 环境的 Python}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:?请选择一张空卡}"
 OUT="runs/mix-c-$(date +%Y%m%d-%H%M%S)"
-bash distill.sh fresh --variant C --teacher "${TEACHER:?请指定冻结教师}" \
+bash distill.sh legacy --variant C --teacher "${TEACHER:?请指定冻结教师}" \
   --teacher-iteration 22408 --teacher-toys 80 --num-envs 2048 --steps 128 \
   --batch-envs 64 --seed 31517 --until 10000 --out "$OUT" --stop-after 26
 ```
