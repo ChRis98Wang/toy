@@ -308,8 +308,9 @@ def scene(args, seed, toys, teacher, *, resident=None):
         if not args.eval or not 0. <= full <= 1.:
             raise ValueError("Physical mix override requires evaluation and a probability")
     if getattr(args, "eval_full_dr", False):
-        if not args.eval or teacher is not None or full != 1. or args.vision_dr != "v25":
-            raise ValueError("Full DR requires autonomous student evaluation with full physics and V25")
+        if (not args.eval or full != 1. or args.vision_dr != "v25"
+                or args.eval_teacher != (teacher is not None)):
+            raise ValueError("Full DR requires separate teacher or autonomous student evaluation")
         heavy = 1.
     cfg.resident_mix = mixed is not None
     if resident is not None and not cfg.resident_mix:
@@ -373,7 +374,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
                           adaptive_speed=adaptive, teacher_only=args.eval_teacher, continue_on_contact=True)
                 if not args.eval_teacher and getattr(args, "sync_read", False):
                     from .distill_navigation import describe
-                    dr["student_navigation_dr"] = describe()
+                    dr["student_navigation_dr"] = describe(getattr(args, "packet_dr", False))
                     vision["timing"] = "exposure timestamp, skip duplicate and frozen frames"
                 dr["domains"].update(weak_episode_share=1. - full, full_episode_share=full)
                 if mixed is not None:

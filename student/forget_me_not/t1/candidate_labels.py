@@ -4,6 +4,7 @@ import math
 import torch
 from torch.nn import functional as F
 
+from .candidate_lock import cell_evidence
 from .candidate_risk import CELLS, observed_legs
 from .foot_memory import touchdown_centres
 from .gait import DT
@@ -30,7 +31,7 @@ def _rotation(heading):
 
 
 @torch.no_grad()
-def label_rollout(batch, task, frequency):
+def label_rollout(batch, task, frequency, *, locked=False):
     """Build labels on camera ticks and lift-off, before changing layout.
 
     True pose only transforms queries to world coordinates for the simulator.
@@ -45,6 +46,11 @@ def label_rollout(batch, task, frequency):
     selected = valid & (batch["fresh"] | lift.any(-1))
     rows = selected.flatten().nonzero().flatten()
     clear = valid.new_zeros(valid.numel(), 4, CELLS)
+    if locked:
+        # One signed byte per cell for the rollout. Distances below are
+        # computed only on compacted camera/lift rows, in bounded chunks.
+        visible = torch.zeros_like(clear, dtype=torch.int8)
+        near_goal = valid.new_zeros(valid.numel(), 4)
     terrain = pose.new_zeros(valid.numel(), 324)
     goal = pose.new_zeros(valid.numel(), 4, 2)
     # Compact before the expensive geometry. One index list per rollout,
@@ -61,6 +67,16 @@ def label_rollout(batch, task, frequency):
         patch = world[:, :, None] + (task.patch @ yaw.mT)[:, None]
         terrain[ids] = task.hm.query(patch).flatten(-2)
         goal[ids] = (held.flatten(0, 1)[ids] - world) @ yaw
+        if locked:
+            coverage = cell_evidence(batch["foot_read"].flatten(0, 1)[ids], local, task.candidates)
+            visible[ids] = coverage.sign().to(torch.int8)
+            # Do not invent a distant substitute for a hidden teacher target.
+            # The closest supported clear centre must be within one grid pitch.
+            d2 = (task.candidates - goal[ids, :, None]).square().sum(-1)
+            near_goal[ids] = (clear[ids] & (coverage > 0.) & (d2 <= .030**2)).any(-1)
+    if locked:
+        batch.update(candidate_visible=visible.view(*valid.shape, 4, CELLS),
+                     candidate_near_goal=near_goal.view(*valid.shape, 4))
     batch.update(liftoff=lift, candidate_clear=clear.view(*valid.shape, 4, CELLS),
                  candidate_goal=goal.view(*valid.shape, 4, 2), terrain_target=terrain.view(*valid.shape, 324))
     return rows.numel()
@@ -72,8 +88,16 @@ def candidate_weights(batch, samples):
     query = batch["valid"][..., None] & (batch["fresh"][..., None] | lift)
     goal = batch["candidate_goal"]
     planned = lift & query & batch["foothold_valid"] & torch.isfinite(goal).all(-1)
-    observed = observed_legs(batch["foot_read"])
-    planned &= observed & batch["candidate_clear"].any(-1)
+    if "plan_consistent" in batch:
+        planned &= batch["plan_consistent"]
+    if "candidate_visible" in batch:
+        visible = batch["candidate_visible"]
+        observed = visible.gt(0).any(-1)
+        query &= visible.ne(0).any(-1)
+        planned &= observed & batch["candidate_near_goal"]
+    else:
+        observed = observed_legs(batch["foot_read"])
+        planned &= observed & batch["candidate_clear"].any(-1)
     return dict(query_observed=observed, query_weight=query.float() * (samples / query.sum().clamp_min(1)),
                 launch_weight=planned.float() * (samples / planned.sum().clamp_min(1)))
 
@@ -82,13 +106,28 @@ def candidate_sums(out, batch, xy):
     """Classify geometry, then rank the clear cell nearest the locked plan."""
     query, launch = batch["query_weight"], batch["launch_weight"]
     clear = batch["candidate_clear"]
-    logits = torch.where(query[..., None] > 0, out["candidate_logits"], 0.)
+    visibility = batch.get("candidate_visible")
+    known = query[..., None] > 0
+    eligible = clear
+    if visibility is not None:
+        known = known & (visibility != 0)
+        eligible = clear & (visibility > 0)
+    logits = torch.where(known, out["candidate_logits"], 0.)
     bce = F.binary_cross_entropy_with_logits(logits, (~clear).float(), reduction="none")
-    bce = (query * bce.mean(-1)).sum()
+    if visibility is not None:
+        per_leg = (bce * known).sum(-1) / known.sum(-1).clamp_min(1)
+    else:
+        per_leg = bce.mean(-1)
+    bce = (query * per_leg).sum()
     goal = torch.where(launch[..., None] > 0, batch["candidate_goal"], 0.)
     distance = (xy - goal.unsqueeze(-2)).square().sum(-1)
-    label = distance.masked_fill(~clear, torch.inf).argmin(-1)
-    scores = torch.where(launch[..., None] > 0, out["candidate_scores"], 0.)
+    label = distance.masked_fill(~eligible, torch.inf).argmin(-1)
+    scores = out["candidate_scores"]
+    if visibility is not None:
+        # Apply the same feasible set as online selection. All-hidden rows
+        # have no CE target and must receive finite logits before softmax.
+        scores = scores.masked_fill(visibility <= 0, -torch.inf)
+    scores = torch.where(launch[..., None] > 0, scores, 0.)
     rank = F.cross_entropy(scores.reshape(-1, CELLS), label.flatten(), reduction="none")
     rank = (launch * rank.view_as(launch)).sum()
     with torch.no_grad():
@@ -96,8 +135,14 @@ def candidate_sums(out, batch, xy):
         safe = clear.gather(-1, chosen).squeeze(-1)
         error = distance.gather(-1, chosen).squeeze(-1).sqrt() * 100.
         observed = batch["query_observed"]
+        issued = query > 0
+        if visibility is not None:
+            issued = batch["liftoff"] & batch["valid"][..., None] & observed
         stats = dict(candidate_bce=bce.detach(), candidate_rank_loss=rank.detach(),
-                     candidate_count=(query > 0).sum(), candidate_safe_count=((query > 0) & safe).sum(),
-                     foot_query_count=((query > 0) & observed).sum(),
+                     candidate_count=issued.sum(), candidate_safe_count=(issued & safe).sum(),
+                     foot_query_count=(issued & observed).sum(),
                      candidate_plan_count=(launch > 0).sum(), candidate_error_cm=(error * (launch > 0)).sum())
+        if visibility is not None:
+            stats.update(candidate_lift_count=(batch["liftoff"] & batch["valid"][..., None]).sum(),
+                         candidate_available_count=issued.sum())
     return BCE_WEIGHT * bce + RANK_WEIGHT * rank, stats

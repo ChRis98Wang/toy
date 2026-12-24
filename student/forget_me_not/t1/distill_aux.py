@@ -141,6 +141,8 @@ class MemoryHeads(nn.Module):
             if target.shape != predictions[2].shape:
                 raise ValueError("Expected four XY plan labels per control tick")
             mask = valid[..., None] & labels["swing"] & labels["foothold_valid"]
+            if "plan_consistent" in labels:
+                mask &= labels["plan_consistent"]
             residual = torch.where(mask[..., None], predictions[2] - target / .10, 0.)
             xy = F.smooth_l1_loss(residual, torch.zeros_like(residual), beta=.2, reduction="none")
             if "liftoff" in labels:

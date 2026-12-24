@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from .mix_adaptive_v2 import BLOCK, LEVELS, STAGES, WARM_LAYOUTS, MixAdaptiveV2
+from .mix_adaptive_v2 import (BLOCK, LEVELS, STAGES, WARM_LAYOUTS, MixAdaptiveV2,
+                              passes_final_level)
 
 
 def _score(n, bad=False):
@@ -11,7 +12,7 @@ def _score(n, bad=False):
                 events_per_episode=6. if bad else .5, mean_peak_n=240. if bad else 20.)
 
 
-def _step(s, *, fail=(), missing=None, fault=False, hit=False, count=300, readings=None, landing=(256, 4.)):
+def _step(s, *, fail=(), missing=None, fault=False, hit=False, count=300, readings=None, landing=(256, 2.)):
     i = s.iteration + 1
     active = s.current(i)
     student = _score(count if active.beta < 1. else 0, active.toys in fail)
@@ -22,6 +23,8 @@ def _step(s, *, fail=(), missing=None, fault=False, hit=False, count=300, readin
         student["mean_peak_n"] = 200.
     if landing is not None:
         student["landing_observed_count"] = landing[0]
+        student["landing_expected_count"] = landing[2] if len(landing) > 2 else landing[0]
+        student["landing_unsafe_count"] = landing[3] if len(landing) > 3 else 0
         if landing[1] is not None:
             student["landing_observed_error_cm"] = landing[1]
     domain = dict(dr_vision_ramp=1., dr_vision_heavy_share=1., dr_vision_strength_mean=1.,
@@ -135,9 +138,9 @@ def test_full_audits_and_rollbacks_are_independent():
 
 
 @pytest.mark.parametrize("first, second, decision, error", [
-    ((192, 4.), (64, 8.), "autonomous", 5.),
+    ((192, 2.), (64, 4.), "autonomous", 2.5),
     ((192, 6.), (64, 3.), "hold", 5.25),
-    ((0, None), (256, 5.), "autonomous", 5.),
+    ((0, None), (256, 2.5), "autonomous", 2.5),
     ((255, 1.), (0, None), "insufficient", 1.),
     (None, (256, 1.), "insufficient", None),
     ((256, 1.), (1, None), "insufficient", None),
@@ -163,11 +166,12 @@ def test_missing_dense_landings_and_corrupt_replayed_evidence_block_ppo():
     _run_to(s, lambda: s.stage == 4)
     for _ in range(4 * BLOCK):
         dense = s.current(s.iteration + 1).toys == 80
-        row = _step(s, landing=None if dense else (256, 5.))
+        row = _step(s, landing=None if dense else (256, 2.))
         assert not s.ppo_ready
     assert row["mix_v2_verified"] == len(LEVELS) - 1
     _run_to(s, lambda: s.ppo_ready)
-    for invalid in (None, (255, 0.), (256, 1281.), (256, -1.), (256, float("nan")), (256., 1.)):
+    for invalid in (None, (255, 0., 255, 0), (256, 641., 256, 0), (256, -1., 256, 0), (256, float("nan"), 256, 0),
+                    (256., 1., 256, 0), (256, 256., 255, 0), (256, 256., 300, 257), (256, 256.)):
         saved = s.state_dict()
         saved["history"][-1] = (*saved["history"][-1][:-1], invalid)
         with pytest.raises(ValueError, match="graduation record"):
@@ -223,3 +227,100 @@ def test_ppo_never_reenables_teacher_or_requalifies_as_distillation():
         MixAdaptiveV2.require_ppo_ready(s.state_dict(), s.iteration)
     other = MixAdaptiveV2(5, 1, 500, s.state_dict(), autonomous_only=True)
     assert other.current(51) == s.current(51)
+
+
+@pytest.mark.parametrize("landing, expected_stage", [
+    ((300, 20.), 1), ((300, 4.), 2), ((300, 3.), 3),
+    ((300, 2., 400, 0), 1), ((300, 2., 300, 45), 3),
+    ((0, None, 300, 0), 1),
+])
+def test_placement_limits_handoff_even_when_every_episode_succeeds(landing, expected_stage):
+    s = MixAdaptiveV2(31517, 25, 10000)
+    reached = {n: 0 for n in LEVELS}
+    for _ in range(5000):
+        row = _step(s, landing=landing)
+        reached[s.last.toys] = max(reached[s.last.toys], row["mix_g_next_stage"])
+    # Hard counts can regress and then recover; never pass the failing gate.
+    assert set(reached.values()) == {expected_stage}
+    assert s.current(5001).beta > 0.
+    assert not s.ppo_ready
+
+
+def test_pass_then_missing_then_pass_needs_another_pass():
+    s = MixAdaptiveV2(31517, 1, 1000)
+    for _ in range(WARM_LAYOUTS):
+        _step(s)
+    sequence = []
+    for _ in range(4 * BLOCK):
+        toys = s.current(s.iteration + 1).toys
+        row = _step(s, landing=None if toys == 4 and len(sequence) == 1 else (256, 2.))
+        if toys == 4:
+            sequence.append(row["mix_g_decision"])
+    assert sequence == ["pass", "insufficient", "pass", "promote"]
+
+
+@pytest.mark.parametrize("landing", [(300, 20.), (0, None, 300, 0), (300, 2., 300, 45)])
+def test_regular_map_revokes_pass_and_repeated_misses_restore_demonstrations(landing):
+    s = MixAdaptiveV2(31517, 25, 10000)
+    for _ in range(2200):
+        _step(s)
+    assert s.ppo_ready
+    a = s.current(2201)
+    assert a.toys == 24 and a.beta == 0 and a.full == .75
+    for _ in range(25):
+        row = _step(s, landing=landing)
+    assert row["mix_g_decision"] == "hold" and not row["mix_v2_full_exam"]
+    assert not s.ppo_ready and not s.levels[24].verified
+    while s.current(s.iteration + 1).toys != 24:
+        _step(s)
+    for _ in range(25):
+        row = _step(s, landing=landing)
+    assert row["mix_v2_full_exam"] and row["mix_v2_demoted"]
+    while s.current(s.iteration + 1).toys != 24:
+        _step(s)
+    a = s.current(s.iteration + 1)
+    assert a.beta == .10 and a.full >= .75 and a.heavy >= .70
+    assert all(level.stage == 4 for n, level in s.levels.items() if n != 24)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_pre_first_touch_ledger_retains_timeline_and_dr_but_requires_fresh_evidence(partial):
+    s = MixAdaptiveV2(37, 2, 3000)
+    _run_to(s, lambda: s.ppo_ready)
+    if partial:
+        _step(s)
+    saved = s.state_dict()
+    saved.pop("landing_protocol")
+    saved.pop("history_origin")
+    saved["history"] = [(*entry[:-1], entry[-1][:2]) for entry in saved["history"]]
+    saved["landing"] = saved["landing"][:2]
+    restored = MixAdaptiveV2(37, 2, 3000, saved)
+    assert not restored.ppo_ready and restored.iteration == s.iteration
+    assert restored.current(s.iteration + 1).toys == s.current(s.iteration + 1).toys
+    assert restored.dr_stage == 4 and restored.stage == 1
+    with pytest.raises(ValueError, match="graduated"):
+        MixAdaptiveV2.require_ppo_ready(saved, saved["iteration"])
+    again = MixAdaptiveV2(37, 2, 3000, json.loads(json.dumps(restored.state_dict())))
+    assert restored.state_dict() == again.state_dict()
+    if partial:
+        assert _step(again)["mix_g_decision"] == "insufficient"
+    _run_to(again, lambda: again.ppo_ready)
+    MixAdaptiveV2.require_ppo_ready(again.state_dict(), again.iteration)
+
+
+def test_frozen_evaluation_requires_all_final_level_evidence():
+    student = dict(_score(256), landing_observed_count=270, landing_expected_count=300,
+                   landing_observed_error_cm=2.5, landing_unsafe_count=27)
+    teacher = _score(64)
+    assert passes_final_level(student, teacher)
+    for update in ({"landing_observed_error_cm": 2.501}, {"landing_expected_count": 301},
+                   {"landing_unsafe_count": 28}, {"landing_observed_count": 0},
+                   {"faults": 1}, {"gentle_goals": 200}, {"events_per_episode": 4.},
+                   {"mean_peak_n": 81.}, {"mean_peak_n": float("nan")}, {"goals": True}):
+        assert not passes_final_level(dict(student, **update), teacher)
+    for key in student:
+        reduced = student.copy()
+        del reduced[key]
+        assert not passes_final_level(reduced, teacher)
+    assert not passes_final_level(student, _score(63))
+    assert not passes_final_level(student, dict(teacher, faults=1))
