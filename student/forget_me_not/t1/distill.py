@@ -23,7 +23,10 @@ VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
-                 mixed_variant=("A", "B", "C", "D", "E"), mixed_phase=("early", "middle", "late"),
+                 mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late"),
+                 student_phase=("distill", "ppo"), adaptive_distill=("adaptive_v1",),
+                 mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
+                                 "hold", "pass", "promote", "autonomous"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
                  profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
                  toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"),
@@ -37,7 +40,7 @@ def _student_cone(sync_read):
 def _schedule(parser, args):
     """Preserve the old CLI outside the opt-in long Trot rollout."""
     if args.preset:
-        if args.init_student or args.ppo_from or args.eval_student or args.eval_teacher or args.select_teacher:
+        if ((args.init_student or args.ppo_from) and not args.adaptive_mix) or args.eval_student or args.eval_teacher or args.select_teacher:
             parser.error(f"--preset {args.preset} is for a new student or its own --resume")
         if args.toys is not None or args.course_max_toys not in (None, 80):
             parser.error(f"--preset {args.preset} requires the 4 to 80 toy curriculum")
@@ -75,8 +78,11 @@ def _schedule(parser, args):
 
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
+    parser.add_argument("--legacy-mix", action="store_true", help="Reproduce the original mixed experiment")
+    parser.add_argument("--adaptive-mix", action="store_true",
+                        help="Gate teacher exit, density and DR on student episodes. Use with --fresh-mix, --init-student or --ppo-from")
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
-    parser.add_argument("--variant", choices=("A", "B", "C", "D", "E"), help="New mixed student only. Default from this checkout")
+    parser.add_argument("--variant", choices=("A", "B", "C", "D", "E", "F"), help="New mixed student only. Default from this checkout")
     parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
     parser.add_argument("--teacher-sha256", help="Pin the same frozen snapshot across jobs")
     parser.add_argument("--toy-root", required=True, type=Path, help="Toy C-DR Lab checkout with assets/t1.xml")
@@ -105,7 +111,9 @@ def options(argv=None):
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     parser.add_argument("--foot-read", choices=("all", "latest", "off"),
-                        help="Mix D evaluation only. Keep all evidence, last stored frame only, or no spatial residual.")
+                        help="ToF-memory evaluation only. Keep all evidence, last stored frame only, or no spatial residual.")
+    parser.add_argument("--ablate-risk", action="store_true",
+                        help="Forecast evaluation only. Remove only the risk-conditioned joint correction")
     parser.add_argument("--ablate-plan", action="store_true",
                         help="Evaluate a plan student with only its swing correction removed")
     parser.add_argument("--eval-full-dr", action="store_true",
@@ -171,9 +179,31 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.legacy_mix and (not args.fresh_mix or args.adaptive_mix):
+        parser.error("--legacy-mix only applies to a new baseline, without --adaptive-mix")
+    if args.fresh_mix and not args.legacy_mix:
+        args.adaptive_mix = True
+    args.default_until = args.until is None
     if args.resize_mixed_from is not None and (
             not args.resume or args.num_envs is None or not 0 < args.num_envs < args.resize_mixed_from):
         parser.error("Resize only a resumed mixed student with an explicit smaller --num-envs")
+    if args.adaptive_mix:
+        if (sum(bool(x) for x in (args.fresh_mix, args.init_student, args.ppo_from)) != 1
+                or args.resume or args.teacher_reference or args.plateau_assist or args.demo_fraction
+                or args.adaptive_course or args.calibrate_course or args.vision_dr != "v25"
+                or args.preset not in (None, SYNC_PRESET) or args.vision_seed_mode == "legacy"
+                or args.teacher_only_iters is not None or args.anneal_iters is not None):
+            parser.error("Adaptive mix owns the Trot handoff, V25 and DR. Resume inherits it without --adaptive-mix")
+        if (args.precision_distill is False or args.swing_weight == 0 or args.delta_weight == 0
+                or args.foothold_weight == 0 or args.terrain_weight == 0 or args.risk_weight):
+            parser.error("Adaptive mix needs foot, plan, delta and terrain losses. Use the four-leg forecast instead of --risk-weight")
+        args.preset = SYNC_PRESET
+        args.precision_distill = not args.ppo_from
+        args.risk_weight = args.demo_fraction = 0.
+        if args.num_envs is None and not args.smoke:
+            args.num_envs = 2048
+        if args.until is None:
+            args.until = 5000 if args.ppo_from else 50000
     if args.fresh_mix:
         from .distill_variant import VARIANT
         if (args.resume or args.init_student or args.ppo_from or args.eval_student or args.eval_teacher
@@ -183,12 +213,12 @@ def options(argv=None):
             parser.error("Fresh Mix requires a new Trot student, V25 and no gates or demo lanes")
         args.variant = args.variant or VARIANT
         args.preset = args.preset or SYNC_PRESET
-        if args.variant == "E":
+        if args.variant in ("E", "F"):
             if args.preset != SYNC_PRESET:
-                parser.error("Mix E requires synchronized Trot")
+                parser.error("Mix E/F require synchronized Trot")
             if args.num_envs is None and not args.smoke:
                 args.num_envs = 2048
-        if args.variant in ("C", "D"):
+        if not args.adaptive_mix and args.variant in ("C", "D", "F"):
             if (args.preset != SYNC_PRESET or args.precision_distill or args.swing_weight not in (None, 1.)
                     or args.delta_weight or any(getattr(args, key) for key in DEFAULT_AUX)
                     or args.teacher_only_iters is not None or args.anneal_iters is not None):
@@ -202,16 +232,18 @@ def options(argv=None):
             args.precision_distill = True
         args.demo_fraction = 0.
         if args.until is None:
-            args.until = 50000 if args.variant == "E" else 10000
+            args.until = 50000 if args.variant in ("E", "F") else 10000
     elif args.variant:
         parser.error("--variant applies only to fresh mixed distillation. Resume inherits the saved variant")
     args.default_foothold = args.foothold_weight is None
     if args.foot_read and not args.eval_student:
         parser.error("--foot-read is only for --eval-student")
+    if args.ablate_risk and not args.eval_student:
+        parser.error("--ablate-risk is only for --eval-student")
     if args.ablate_plan and not args.eval_student:
         parser.error("--ablate-plan is only for --eval-student")
     _schedule(parser, args)
-    if args.fresh_mix:
+    if args.fresh_mix or args.adaptive_mix:
         args.adaptive_course = False
     args.contact_cone = _student_cone(args.preset == SYNC_PRESET)
     if args.lr is None:
@@ -327,7 +359,7 @@ def options(argv=None):
         args.out = Path(tempfile.mkdtemp(prefix="t1-toys-distill-"))
     if args.device == "cpu":
         args.lab_graph = False
-    if args.stop_after is not None and (not args.fresh_mix or not 1 <= args.stop_after <= args.until):
+    if args.stop_after is not None and (not (args.fresh_mix or args.adaptive_mix) or not 1 <= args.stop_after <= args.until):
         parser.error("--stop-after needs a fresh mix and an iteration between 1 and --until")
     if (not 1 <= args.toys <= 128 or args.seed < 0 or args.teacher_only_iters < 0 or
             min(args.num_envs, args.steps, args.batch_envs, args.until, args.save_every,
@@ -632,8 +664,12 @@ def evaluate(args):
             model, ck = read_student(path)
             if args.foot_read:
                 if model.foot_memory is None:
-                    raise ValueError("--foot-read requires a Mix D student")
+                    raise ValueError("--foot-read requires a Mix D/F student")
                 model.foot_memory.read_mode = args.foot_read
+            if args.ablate_risk:
+                if model.future_risk is None:
+                    raise ValueError("--ablate-risk requires a Mix F checkpoint")
+                model.future_risk.enabled = False
             if args.ablate_plan:
                 if model.plan_action is None:
                     raise ValueError("--ablate-plan requires a plan-conditioned checkpoint")
@@ -667,6 +703,8 @@ def evaluate(args):
                 _verify_graph(env, args.lab_graph)
                 total = totals if total is None else total + totals
                 row = dict(seed=seed, **report(totals), **env.fault_stats())
+                if getattr(stream, "forecast", None) is not None:
+                    row["forecast_120ms"] = stream.forecast
                 rows.append(row)
                 print(json.dumps(dict(iteration=iteration, **row)), flush=True)
             finally:
@@ -696,6 +734,7 @@ def evaluate(args):
         summary["eval_full_dr"] = args.eval_full_dr
         summary["plan_action"] = model.plan_action is not None
         summary["ablate_plan"] = args.ablate_plan
+        summary["ablate_risk"] = args.ablate_risk
         summary["mixed_variant"] = ck["config"].get("mixed_variant")
         if model.foot_memory is not None:
             summary["foot_read"] = model.foot_memory.read_mode
@@ -864,7 +903,8 @@ def _training_modules(model, args, teacher, checkpoint=None):
         # Keep rollout randomness identical when adding / removing supervision.
         with torch.random.fork_rng(devices=[]):
             heads = MemoryHeads(model.actor.memory_dim, args.terrain_weight, args.risk_weight,
-                                .25 * teacher.risk_mix, foothold_weight=args.foothold_weight).to(args.device)
+                                .25 * teacher.risk_mix, foothold_weight=args.foothold_weight,
+                                support=model.adaptive_distill).to(args.device)
         if plan is not None:
             heads.foothold = plan.predictor
         optimizer.add_param_group(dict(params=heads.parameters()))
@@ -941,7 +981,7 @@ def _mixed_resume(args, saved, ck, model):
     from .distill_mix import VERSION, schedule
     if args.fresh_mix:
         spec = dict(start=0, end=args.until, layout0=0, warmup=args.teacher_only_iters, anneal=args.anneal_iters)
-        if args.variant in ("C", "D"):
+        if args.variant in ("C", "D", "F"):
             # These two boundaries remain in the layout spec for matched seeds only.
             spec["student_only"] = 1
             args.teacher_only_iters = args.anneal_iters = 0
@@ -952,15 +992,16 @@ def _mixed_resume(args, saved, ck, model):
     spec = saved["mixed_schedule"]
     schedule(spec, args.seed, args.layout_iters, ck["iteration"] + 1)
     variant = saved.get("mixed_variant")
-    student_only = variant in ("C", "D")
+    student_only = variant in ("C", "D", "F")
     if (not args.curriculum or args.plateau_assist or args.demo_fraction or args.teacher_reference
             or "course" in ck or "plateau_assist" in ck or "ppo" in saved
             or bool(spec.get("student_only")) != student_only
             or bool(saved.get("dagger_mse")) != student_only
             or bool(ck.get("precision_distill")) == student_only
             or (args.precision_distill is not None and args.precision_distill == student_only)
-            or (getattr(model, "foot_memory", None) is not None) != (variant == "D")
-            or variant not in ("A", "B", "C", "D", "E")
+            or (getattr(model, "foot_memory", None) is not None) != (variant in ("D", "F"))
+            or (getattr(model, "future_risk", None) is not None) != (variant == "F")
+            or variant not in ("A", "B", "C", "D", "E", "F")
             or (model.plan_action is not None) != (variant in ("B", "E"))
             or bool(getattr(model.plan_action, "state_size", 0)) != (variant == "E")):
         raise ValueError("Mixed resume requires the original variant and no extra teacher controls")
@@ -1048,6 +1089,62 @@ def _objectives(args, saved):
     return config, ppo
 
 
+def _upgrade_student(model, ck, variant):
+    """Load the original actor exactly. Only absent, zero-output residuals may be new."""
+    from .distill_policy import JointStudent
+    if (not model.sync_read or ck["config"].get("gait") != "trot-precision"
+            or (model.plan_action is not None) != (variant in ("B", "E"))):
+        raise ValueError("Upgrade requires a synchronized Trot checkpoint with matching plan head")
+    if model.adaptive_distill:
+        return model
+    upgraded = JointStudent(ck["profile"], model.lo, model.hi, sync_read=True,
+                            foot_memory=True, future_risk=True, adaptive_distill=True,
+                            plan_frequency=ck["frequency"] if model.plan_action is not None else None,
+                            locked_plan=variant == "E")
+    missing, unexpected = upgraded.load_state_dict(model.state_dict(), strict=False)
+    allowed = tuple(k + "." for k in ("foot_memory", "future_risk") if getattr(model, k) is None)
+    if unexpected or any(not key.startswith(allowed) for key in missing):
+        raise ValueError("Cannot transfer all student weights")
+    return upgraded
+
+
+def _adaptive_schedule(args, ck, model):
+    from .mix_g import MixG, VERSION, WARM_LAYOUTS
+    cfg = ck.get("config", {})
+    if args.resume and args.default_until:
+        args.until = cfg["mixed_schedule"]["end"]
+    if args.resume and not cfg.get("adaptive_distill"):
+        raise ValueError("Use --init-student in a new directory to change distillation mechanism")
+    if args.ppo_from:
+        state = ck.get("mix_g") or {}
+        if (not cfg.get("adaptive_distill") or "ppo" in cfg or state.get("stage") != 4
+                or state.get("iteration") != ck["iteration"] or (state.get("last") or {}).get("beta") != 0.):
+            raise ValueError("PPO requires a graduated adaptive student with autonomous rollout")
+    if (args.preset != SYNC_PRESET or not args.curriculum or args.vision_dr != "v25" or
+            args.plateau_assist or args.demo_fraction or args.teacher_reference or not args.progressive_dr):
+        raise ValueError("Use synchronized precision Trot with V25 and no extra demonstrations")
+    variant = cfg.get("mixed_variant") or ("B" if model is not None and model.plan_action is not None else "A")
+    if args.fresh_mix:
+        variant = args.variant
+    if variant not in TB_STATES["mixed_variant"]:
+        raise ValueError("Unknown source student")
+    if model is not None and not args.resume:
+        model = _upgrade_student(model, ck, variant)
+    args.adaptive_course = args.calibrate_course = False
+    args.demo_fraction = 0.
+    args.teacher_only_iters = WARM_LAYOUTS * args.layout_iters if not (args.ppo_from or "ppo" in cfg) else 0
+    args.anneal_iters = 0
+    spec = dict(start=0, end=args.until, warmup=args.teacher_only_iters, anneal=0, adaptive=VERSION)
+    if args.resume and (cfg.get("mixed_schedule") != spec or not ck.get("mix_g")
+                        or ck["mix_g"]["iteration"] != ck["iteration"]
+                        or bool(ck.get("precision_distill")) != ("ppo" not in cfg)
+                        or args.precision_distill not in (None, "ppo" not in cfg)):
+        raise ValueError("Adaptive schedule, checkpoint and objective must match")
+    adaptive = MixG(args.seed, args.layout_iters, args.until, ck["mix_g"] if args.resume else None,
+                    autonomous_only=bool(args.ppo_from or "ppo" in cfg))
+    return model, variant, spec, adaptive
+
+
 def train(args, root):
     import torch
     from . import distill_assist
@@ -1059,17 +1156,21 @@ def train(args, root):
 
     parent = args.init_student or args.ppo_from
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
-    if parent and ck.get("config", {}).get("mixed_variant") == "E":
+    adaptive = None
+    if args.adaptive_mix or (args.resume and ck["config"].get("adaptive_distill")):
+        model, variant, mix, adaptive = _adaptive_schedule(args, ck, model)
+    if not adaptive and parent and ck.get("config", {}).get("mixed_variant") == "E":
         raise ValueError("Mix E requires fresh or resume to preserve its lock contract")
-    if parent and model.foot_memory is not None:
-        raise ValueError("Mix D requires fresh or resume, not transfer into a different objective")
+    if not adaptive and parent and model.foot_memory is not None:
+        raise ValueError("Mix D/F requires fresh or resume, not transfer into a different objective")
     # PPO and --init-student inherit the architecture but start an independent schedule.
     sync_read = model.sync_read if model is not None else args.preset == SYNC_PRESET
     args.sync_read = sync_read
     _vision_geometry(args, ck.get("config"))
     args.contact_cone = _student_cone(sync_read)
     saved = ck.get("config", {}) if args.resume else {}
-    mix = _mixed_resume(args, saved, ck, model)
+    if not adaptive:
+        mix = _mixed_resume(args, saved, ck, model)
     dagger_mse = bool(mix and mix.get("student_only"))
     memory = None
     if mix and args.device.startswith("cuda"):
@@ -1133,13 +1234,22 @@ def train(args, root):
         config["adaptive_speed"] = teacher.adaptive_speed
     if mix:
         from .distill_mix import VERSION, schedule
-        variant = args.variant if args.fresh_mix else saved["mixed_variant"]
-        first_toys = schedule(mix, args.seed, args.layout_iters, 1).toys if args.fresh_mix else saved["toys"]
+        if adaptive:
+            from .distill_policy import ADAPTIVE_VERSION
+            from .distill_aux import SUPPORT_WEIGHT
+            config.update(adaptive_distill=ADAPTIVE_VERSION, support_weight=SUPPORT_WEIGHT)
+            first_toys = saved["toys"] if args.resume else adaptive.current(1).toys
+        else:
+            variant = args.variant if args.fresh_mix else saved["mixed_variant"]
+            first_toys = schedule(mix, args.seed, args.layout_iters, 1).toys if args.fresh_mix else saved["toys"]
         config.update(curriculum=VERSION, mixed_schedule=mix, toys=first_toys,
                       mixed_variant=variant, course_max_toys=args.course_max_toys)
         if dagger_mse:
             config["dagger_mse"] = True
-        if variant == "D":
+        if adaptive or variant == "F":
+            from .future_risk import VERSION as RISK_VERSION, WEIGHT, HORIZON
+            config.update(future_risk=RISK_VERSION, future_risk_weight=WEIGHT, future_risk_steps=HORIZON)
+        if adaptive or variant in ("D", "F"):
             from .foot_memory import VERSION as FOOT_VERSION
             config["foot_memory"] = FOOT_VERSION
         if variant in ("B", "E"):
@@ -1181,6 +1291,7 @@ def train(args, root):
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher)
         if heads is not None and "auxiliary" in ck and (
+                not adaptive or ck["config"].get("adaptive_distill")) and (
                 ck["config"].get("terrain_weight"), ck["config"].get("risk_weight"),
                 ck["config"].get("foothold_weight", 0.)) == (
                     args.terrain_weight, args.risk_weight, args.foothold_weight):
@@ -1213,8 +1324,9 @@ def train(args, root):
             wall_start = time.perf_counter()
             layout_build_s = 0.
             if mix:
-                active = schedule(mix, args.seed, args.layout_iters, iteration)
-                following = schedule(mix, args.seed, args.layout_iters, iteration + 1)
+                active = adaptive.current(iteration) if adaptive else schedule(mix, args.seed, args.layout_iters, iteration)
+                if not adaptive:
+                    following = schedule(mix, args.seed, args.layout_iters, iteration + 1)
                 layout, toys, full, heavy = active.layout, active.toys, active.full, active.heavy
                 new_map = active.layout_steps == 0
                 args.mixed_layout = active
@@ -1241,7 +1353,8 @@ def train(args, root):
                 env = scene(args, seed, toys, teacher, resident=env)
                 if model is None:
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read,
-                                         foot_memory=config.get("mixed_variant") == "D").to(args.device)
+                                         foot_memory="foot_memory" in config, future_risk="future_risk" in config,
+                                         adaptive_distill=adaptive is not None).to(args.device)
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):
                         _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
@@ -1286,6 +1399,8 @@ def train(args, root):
             t1 = time.perf_counter()
             stage = "update"
             model.train()
+            if adaptive:
+                batch["adaptive_distill"] = batch["valid"]
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
@@ -1298,6 +1413,9 @@ def train(args, root):
                 torch.cuda.current_stream().synchronize()
             t2 = time.perf_counter()
             stage = "metrics"
+            if adaptive:
+                decision = adaptive.advance(iteration, scores, scores["teacher_only"])
+                following = adaptive.current(iteration + 1)
             speed = stream.clock.seconds() if profile else {}
             if args.teacher_graph:
                 for key, count in stream.graph_replays().items():
@@ -1316,6 +1434,9 @@ def train(args, root):
             demos = scores.pop("teacher_only")
             domains = scores.pop("domain")
             window = course.advance(scores, iteration, args.layout_iters) if course else {}
+            if adaptive:
+                window.update(decision, adaptive_distill=config["adaptive_distill"],
+                              support_weight=config["support_weight"])
             if mix:
                 window.update(resident_mix=env.resident_mix, physics_ticks=env.sim.ticks,
                               mixed_variant=config["mixed_variant"], mixed_phase=active.phase, dagger_mse=dagger_mse,
@@ -1373,6 +1494,9 @@ def train(args, root):
                           steps_per_second=round(args.num_envs * args.steps / (t2 - t0)),
                           steps=collected,
                           **env.fault_stats(), **metrics)
+            if "future_risk" in config:
+                for key in ("future_risk", "future_risk_steps", "future_risk_weight"):
+                    record[key] = config[key]
             if "plan_lock" in config:
                 record["plan_lock"] = config["plan_lock"]
             line = json.dumps(record, allow_nan=False)
@@ -1394,6 +1518,8 @@ def train(args, root):
                 progress("save")
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
                                config=config, student=model.state_dict())
+                if adaptive:
+                    payload["mix_g"] = adaptive.state_dict()
                 resume = dict(**payload, optimizer=optimizer.state_dict())
                 resume["steps_collected"] = collected
                 if mixed_initial_envs is not None:

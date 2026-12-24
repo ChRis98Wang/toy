@@ -128,7 +128,7 @@ class LockedStudent(unittest.TestCase):
         self.assertGreater(model.plan_action.mapper[-1].weight.abs().max().item(), 0.)
 
     def test_matched_b_schedule_shared_optimizer_and_resume(self):
-        cli = ["--toy-root", ".", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt",
+        cli = ["--toy-root", ".", "--fresh-mix", "--legacy-mix", "--variant", "E", "--fast-distill", "--teacher", "teacher.pt",
                "--teacher-toys", "80", "--teacher-iteration", "22408", "--device", "cpu"]
         args = distill.options(cli)
         self.assertEqual((args.variant, args.seed, args.until, args.num_envs, args.steps, args.batch_envs),

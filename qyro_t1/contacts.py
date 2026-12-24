@@ -7,6 +7,35 @@ import torch
 DEFAULT_LIMIT_N = 0.5
 
 
+class LegToyPeaks:
+    """Max single-contact force per leg in one control interval, in newtons.
+
+    The solver reuses its by-body buffer after each physics tick. Keep our
+    own maxima and reduce the three body groups only once, at the last tick.
+    """
+
+    def __init__(self):
+        self._peak = None
+
+    def observe_peaks(self, by_body):
+        # contact_groups() packs foot/wheel, shank and upper limb as three
+        # FL/FR/RL/RR quartets. The last channel belongs to the chassis.
+        if by_body.ndim != 2 or by_body.shape[1] != 13:
+            raise ValueError("Expected toy-contact peaks [N,13] by body")
+        limbs = by_body[:, :12]
+        if self._peak is None:
+            self._peak = limbs.clone()
+        else:
+            torch.maximum(self._peak, limbs, out=self._peak)
+
+    def finish_step(self):
+        if self._peak is None:
+            raise RuntimeError("No toy force samples in this control interval")
+        peaks = self._peak.unflatten(-1, (3, 4)).amax(1)
+        self._peak = None
+        return peaks
+
+
 class ToyContacts:
     def __init__(self, n, device, limit_n):
         if not math.isfinite(limit_n) or limit_n < 0:

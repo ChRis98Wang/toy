@@ -1,3 +1,5 @@
+> 当前训练请看[按落足质量交接的蒸馏机制](STUDENT_ADAPTIVE.md)。下文保留旧版对照说明。双卡 pair 新任务采用新版训练。
+
 # Mix D · 学生记住 ToF 看过的落脚位置
 
 **要验证的问题**　前置相机看到一处平地后，机器人继续前进，落脚区逐渐移出视野。等后轮经过时，先前看到的位置还能否帮助学生减少踩玩具和重碰？
@@ -19,7 +21,7 @@ D 在 [C 的全程自主蒸馏](STUDENT_C.md) 上增加一份稀疏空间记忆�
 export PY="${PY:?请指定 Lab 环境的 Python}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:?请选择一张空卡}"
 OUT="runs/mix-d-$(date +%Y%m%d-%H%M%S)"
-bash distill.sh fresh --variant D --teacher "${TEACHER:?请指定冻结教师}" \
+bash distill.sh legacy --variant D --teacher "${TEACHER:?请指定冻结教师}" \
   --teacher-iteration 22408 --teacher-toys 80 --num-envs 2048 --steps 128 \
   --batch-envs 64 --seed 31517 --until 10000 --out "$OUT" --stop-after 26
 ```

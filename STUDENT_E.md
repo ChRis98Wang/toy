@@ -1,3 +1,5 @@
+> 当前训练请看[按落足质量交接的蒸馏机制](STUDENT_ADAPTIVE.md)。下文保留旧版对照说明。双卡 pair 新任务采用新版训练。
+
 # Mix E · 起摆时锁定落足计划
 
 **问题**　同一次摆腿中，新到的深度帧或里程计噪声会不会让学生反复修改落点？E 保留 B 的网络参数量、辅助监督和混合采样，改动关节修正使用计划的时机。检验指标是同一批留出布局上的纯学生轻碰达标率、无碰撞到达率、每回合事件数和峰值力，同时检查到达率、跌倒与出界。
@@ -19,7 +21,7 @@ E 沿用 B 的摆动权重 2、动作增量 0.3、落足计划 0.01、接触概�
 export PY="${PY:?请指定 Lab Python 的绝对路径}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:?请选择一张已空出的卡}"
 OUT="runs/mix-e-$(date +%Y%m%d-%H%M%S)"
-bash distill.sh fresh --variant E --teacher "${TEACHER:?请指定冻结教师}" \
+bash distill.sh legacy --variant E --teacher "${TEACHER:?请指定冻结教师}" \
   --teacher-iteration 22408 --teacher-toys 80 --profile paper \
   --num-envs 2048 --steps 128 --batch-envs 64 --seed 31517 \
   --until 50000 --out "$OUT" --stop-after 26
