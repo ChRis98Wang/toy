@@ -229,6 +229,40 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("混合难度按进度抽样", report)
         self.assertIn("触地 XY 误差 cm 2.3", report)
 
+    def test_v2_distill_per_count_focus_and_export(self):
+        from playwright.sync_api import expect
+        args, _ = options(["--demo"])
+        src = Source({"name": "4004", "root": "/runs"}, args)
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="D",
+                   adaptive_distill="adaptive_v2", student_phase="distill", iteration=1, toys=48,
+                   teacher_fraction=.1, teacher_probability=.1, student_only=dict(episodes=6, goals=5),
+                   mix_g_stage=3, mix_g_next_stage=4, mix_g_decision="promote", mix_g_streak=0,
+                   mix_v2_global_stage=2, mix_v2_stage_48=4, mix_v2_verified=1, mix_v2_graduated=4,
+                   mix_v2_full_exam=True, mix_v2_dr_verified=True, mix_v2_ppo_ready=False,
+                   mix_v2_landing_count=301, mix_v2_landing_error_cm=5.4, mix_v2_landing_pass=False,
+                   candidate_count=50, candidate_top1_safe_rate=.76, foot_query_coverage=.875,
+                   start_mode="standard", landing_observed_count=10, landing_observed_error_cm=1.5)
+        src.ingest(dict(time=100, gpus=[], runs=[dict(path="/runs/Adaptive", mtime=99, events=False,
+                                                      rows=[row, dict(row, iteration=2)])]))
+        state = view([src], args, scope="active")
+        p = self.page
+        p.route("**/api/state?*", lambda route: route.fulfill(json=state))
+        p.reload()
+        expect(p.locator("#studentFocus")).to_contain_text("分档自适应 V2")
+        for label in ("本档阶段 3/4", "标准起步", "满 DR 考核", "九档最低阶段", "自主满 DR 复核通过档数",
+                      "分足历史证据覆盖率", "87.5%", "自主承重触地对计划"):
+            self.assertIn(label, p.inner_text("#studentFocus"))
+        self.assertIn("同档连过两个布局", p.inner_text("#spot"))
+        self.assertIn("本图累计自主承重触地次数", p.inner_text("#studentFocus"))
+        self.assertNotIn("本图触地项通过", p.inner_text("#studentFocus"))
+        self.assertTrue(p.is_visible('#charts [data-key="mix_v2_landing_error_cm"]'))
+        self.assertTrue(p.is_visible('#charts [data-key="candidate_top1_safe_rate"]'))
+        p.locator("#deck .oneReport").click()
+        report = p.input_value("#feedbackText")
+        self.assertIn("V2 按玩具档逐图考核", report)
+        self.assertIn("首选候选安全率 76.00%", report)
+        self.assertNotIn("通过一窗", report)
+
     def test_mixed_future_forecast_and_export(self):
         from playwright.sync_api import expect
 

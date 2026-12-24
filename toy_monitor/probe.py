@@ -42,7 +42,8 @@ _DISTILL_STATES = {
     "mixed_variant": ("A", "B", "C", "D", "E", "F"),
     "mixed_phase": ("early", "middle", "late"),
     "student_phase": ("distill", "ppo"),
-    "adaptive_distill": ("adaptive_v1",),
+    "adaptive_distill": ("adaptive_v1", "adaptive_v2"),
+    "start_mode": ("mixed", "standard", "approach"),
     "mix_g_decision": ("collect", "warmup", "handoff", "insufficient", "fault",
                        "coverage", "hold", "pass", "promote", "autonomous"),
     "profile": ("small", "paper"),
@@ -92,6 +93,7 @@ _WINDOW_FIELDS = frozenset(
     level next_level next_toys course_decision course_goal_min course_gentle_min course_streak
     window_episodes window_goal_rate window_gentle_rate window_faults
     adaptive_distill student_phase mixed_variant mix_g_stage mix_g_next_stage mix_g_decision mix_g_streak
+    start_mode mix_v2_full_exam mix_v2_dr_verified mix_v2_demoted mix_v2_global_stage
 """.split()
 )
 

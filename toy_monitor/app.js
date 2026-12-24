@@ -18,7 +18,25 @@
     offline: '离线',
     finished: '完成',
   }
-  const adaptive = (x) => x.adaptive_distill === 'adaptive_v1' || num(x.mix_g_stage)
+  const adaptiveV2 = (x) => x.adaptive_distill === 'adaptive_v2' || num(x.mix_v2_global_stage)
+  const adaptive = (x) => adaptiveV2(x) || x.adaptive_distill === 'adaptive_v1' || num(x.mix_g_stage)
+  const toyCounts = [4, 8, 12, 16, 24, 32, 48, 64, 80]
+  const startModes = { mixed: '混合起步', standard: '标准起步', approach: '预留接近段' }
+  const v2Labels = {
+    mix_g_stage: '本档阶段',
+    mix_g_next_stage: '结算后本档阶段',
+    mix_g_streak: '结算后同档连续达标布局',
+    mix_g_assist: '本档额外接管',
+    landing_observed_count: '本轮自主承重触地样本',
+    landing_observed_error_cm: '本轮自主承重触地对计划 XY 偏差 / cm',
+  }
+  const v2Flags = {
+    mix_v2_full_exam: '满 DR 考核',
+    mix_v2_dr_verified: '满 DR 采样强度已核验',
+    mix_v2_landing_pass: '训练中复核 · 本图触地项通过',
+    mix_v2_demoted: '本档回退',
+    mix_v2_ppo_ready: '已满足 PPO 条件',
+  }
   const studentMetrics = {
     mix_g_stage: '自适应阶段',
     mix_g_next_stage: '下一轮阶段',
@@ -26,9 +44,30 @@
     mix_g_base_beta: '基础接管概率',
     mix_g_assist: '困难档额外接管',
     mix_g_extra_demo_episodes: '失败后额外示范回合',
-    landing_observed_count: '实际触地样本',
-    landing_observed_error_cm: '实际触地对计划 XY 偏差 cm',
+    mix_v2_global_stage: '九档最低阶段',
+    mix_v2_graduated: '全自主档数',
+    mix_v2_verified: '自主满 DR 复核通过档数',
+    mix_v2_landing_count: '本图累计自主承重触地次数',
+    mix_v2_landing_error_cm: '本图按次加权触地误差 / cm',
+    mix_v2_failures: '本档连续未达标次数',
+    mix_v2_dr_stage: '常规随机域阶段',
+    mix_v2_next_dr_stage: '结算后常规随机域阶段',
+    mix_v2_reference_gentle_gap: '轻碰差（教师基准−学生）',
+    mix_v2_reference_event_ratio: '相对教师基准事件比',
+    mix_v2_reference_peak_gap_n: '峰力差（学生−教师基准）/ N',
+    ...v2Flags,
+    landing_observed_count: '接触记录样本（分版本）',
+    landing_observed_error_cm: '接触记录对计划 XY 偏差（分版本）/ cm',
     landing_plan_loss: '落地计划损失',
+    candidate_count: '落足候选有效样本',
+    candidate_bce: '候选安全 BCE',
+    candidate_rank_loss: '候选排序损失',
+    candidate_plan_count: '候选计划样本',
+    candidate_top1_safe_rate: '首选候选安全率',
+    candidate_plan_error_cm: '候选计划误差 / cm',
+    liftoff_count: '起摆计划样本',
+    liftoff_plan_error_cm: '起摆计划误差 / cm',
+    foot_query_coverage: '分足历史证据覆盖率',
     mix_g_student_episodes: '本布局学生回合',
     mix_g_teacher_episodes: '本布局教师回合',
     mix_g_goal_rate: '本布局学生到达率',
@@ -42,7 +81,7 @@
     fk_touchdown_count: '计划触地样本',
     fk_touchdown_xy_error_cm: '计划触地指令 XY 误差 / cm',
     fk_touchdown_vz_mae_mps: '计划触地垂速 MAE / m/s',
-    fk_measured_count: '自主触地 FK 样本',
+    fk_measured_count: '自主实测关节 FK 样本',
     fk_measured_xy_error_cm: '自主实测关节 FK 对教师指令 XY 误差 / cm',
     fk_touchdown_loss: '计划触地损失',
     fk_swing_loss: '摆腿轨迹损失',
@@ -118,6 +157,7 @@
     sample_s: '采样耗时 / s',
     update_s: '更新耗时 / s',
   }
+  for (const n of toyCounts) studentMetrics['mix_v2_stage_' + n] = n + ' 玩具档阶段'
   for (const leg of ['FL', 'FR', 'RL', 'RR']) {
     studentMetrics['future_contact_rate_' + leg] = leg + ' · 120 ms 接触实测率'
     studentMetrics['future_contact_pred_' + leg] = leg + ' · 120 ms 接触概率'
@@ -276,7 +316,7 @@
   const isRate = (k) =>
     futureRate(k) ||
     /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k) ||
-    ['mix_g_base_beta', 'mix_g_assist', 'ppo_clip_fraction'].includes(k) ||
+    ['mix_g_base_beta', 'mix_g_assist', 'ppo_clip_fraction', 'foot_query_coverage'].includes(k) ||
     k === 'stance_duty' ||
     k === 'dr_vision_ramp' ||
     k === 'dr_vision_strength_mean'
@@ -294,7 +334,7 @@
       ].includes(k)
     )
       return fmt(y * 100, 3) + '%'
-    if (k === 'mix_g_gentle_gap') return unit(y * 100, ' 个百分点', 2)
+    if (k === 'mix_g_gentle_gap' || k === 'mix_v2_reference_gentle_gap') return unit(y * 100, ' 个百分点', 2)
     if (isRate(k)) return pct(y)
     if (Math.abs(y) < 0.001 && y !== 0) return y.toExponential(2)
     return fmt(y, k === 'steps_per_s' || k === 'toys' ? 0 : Math.abs(y) > 10 ? 2 : 3)
@@ -571,7 +611,20 @@
       <div class="stack">${slices.map(([, v, c]) => `<i style="background:${c};width:${v * 100}%"></i>`).join('')}</div>
       <div class="breakdown">${slices.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} <b>${pct(v)}</b></span>`).join('')}</div>`
   }
-  const readings = (x, keys) => keys.filter((k) => num(x[k])).map((k) => [metricTitle(k), value(k, x[k])])
+  const recordLabel = (x, k) => {
+    if (adaptiveV2(x) && Object.hasOwn(v2Labels, k)) return v2Labels[k]
+    if (k === 'landing_observed_count') return '旧版接触记录样本'
+    if (k === 'landing_observed_error_cm') return '旧版接触记录对计划 XY 偏差 / cm'
+    return metricTitle(k)
+  }
+  const readings = (x, keys) => keys.flatMap((k) => {
+    if (Object.hasOwn(v2Flags, k)) {
+      if (k === 'mix_v2_dr_verified' && !x.mix_v2_full_exam) return []
+      if (k === 'mix_v2_ppo_ready' && x.student_phase === 'ppo') return []
+      return [0, 1, false, true].includes(x[k]) ? [[v2Flags[k], x[k] ? '是' : '否']] : []
+    }
+    return num(x[k]) ? [[recordLabel(x, k), value(k, x[k])]] : []
+  })
   function courseReadings(r) {
     const x = r.latest,
       d = r.diagnosis
@@ -617,7 +670,9 @@
       num(x.joint_mae_rad) && x.copy_mae_rad > 0 ? (x.copy_mae_rad - x.joint_mae_rad) / x.copy_mae_rad : null
     const levels = [
       x.curriculum === 'mixed' ? esc(r.course) : '',
-      num(x.mix_g_stage) ? '阶段 ' + fmt(x.mix_g_stage) + '/4' : '',
+      num(x.mix_g_stage) ? (adaptiveV2(x) ? '本档阶段 ' : '阶段 ') + fmt(x.mix_g_stage) + '/4' : '',
+      Object.hasOwn(startModes, x.start_mode) ? startModes[x.start_mode] : '',
+      x.mix_v2_full_exam ? '满 DR 考核' : '',
       num(x.toys)
         ? '学生 ' + fmt(x.toys) + (num(x.course_max_toys) ? ' / ' + fmt(x.course_max_toys) : '') + ' 玩具'
         : '',
@@ -639,6 +694,12 @@
       .join('')
     const supervision = [
       ['教师实控', pct(x.teacher_fraction)],
+      ...(adaptiveV2(x) ? readings(x, ['mix_v2_global_stage', 'mix_v2_graduated', 'mix_v2_verified',
+        'mix_v2_ppo_ready', 'mix_v2_dr_verified', 'mix_v2_landing_count', 'mix_v2_landing_error_cm',
+        'mix_v2_landing_pass', 'foot_query_coverage', 'candidate_top1_safe_rate',
+        'candidate_plan_error_cm', 'liftoff_plan_error_cm']) : []),
+      ...(adaptiveV2(x) && x.mix_g_stage === 4 ? readings(x, ['mix_v2_reference_gentle_gap',
+        'mix_v2_reference_event_ratio', 'mix_v2_reference_peak_gap_n']) : []),
       ...(adaptive(x) ? readings(x, ['teacher_probability', 'mix_g_assist', 'mix_g_gentle_gap',
         'mix_g_event_ratio', 'mix_g_peak_gap_n', 'mix_g_extra_demo_episodes',
         'landing_observed_error_cm', 'fk_touchdown_xy_error_cm', 'fk_measured_xy_error_cm']) : []),
@@ -1069,6 +1130,14 @@
     'rolling_clean_goal_rate',
     'rolling_timeout_rate',
     'mix_g_stage',
+    'mix_v2_global_stage',
+    'mix_v2_graduated',
+    'mix_v2_verified',
+    'mix_v2_landing_error_cm',
+    'foot_query_coverage',
+    'candidate_top1_safe_rate',
+    'candidate_plan_error_cm',
+    'liftoff_plan_error_cm',
     'mix_g_gentle_gap',
     'mix_g_event_ratio',
     'mix_g_peak_gap_n',
@@ -1871,7 +1940,8 @@
     ]
     const hasStudents = records.some(({ r, latest }) => r.distill && latest.curriculum !== 'mixed')
     const hasMixed = records.some(({ r, latest }) => r.distill && latest.curriculum === 'mixed' && !adaptive(latest))
-    const hasAdaptive = records.some(({ r, latest }) => r.distill && adaptive(latest))
+    const hasAdaptive = records.some(({ r, latest }) => r.distill && adaptive(latest) && !adaptiveV2(latest))
+    const hasAdaptiveV2 = records.some(({ r, latest }) => r.distill && adaptiveV2(latest))
     const hasTraining = records.some(({ r }) => !r.distill)
     if (records.length > 1 && hasTraining)
       parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
@@ -1881,6 +1951,8 @@
       )
     if (hasAdaptive)
       parts.push('自适应混合按配对布局表现调整接管。教师与学生回合分开统计，阶段变化不等于玩具数升降。')
+    if (hasAdaptiveV2)
+      parts.push('V2 按玩具档逐图考核，同档连过两个布局才晋级。请分开看九档最低阶段、全自主档数和自主满 DR 复核通过档数。')
     if (hasMixed)
       parts.push('混合难度按进度抽样。请在相同玩具数和随机域下比较自主回合、碰撞预测与落足表现。')
     if (hasTraining)
@@ -1901,6 +1973,9 @@
           else if (x.rolling_episodes > 0) main.push('rolling_goal_rate', 'rolling_gentle_goal_rate')
           main.push('joint_mae_rad', 'student_forward_mps', 'teacher_forward_mps', 'foothold_plan_error_cm')
           if (adaptive(x)) main.push('mix_g_stage', 'mix_g_gentle_gap', 'fk_touchdown_xy_error_cm', 'fk_measured_xy_error_cm')
+          if (adaptiveV2(x)) main.push('mix_v2_global_stage', 'mix_v2_graduated', 'mix_v2_verified',
+            'foot_query_coverage', 'candidate_top1_safe_rate', 'candidate_plan_error_cm', 'liftoff_plan_error_cm',
+            'landing_observed_error_cm', 'mix_v2_landing_count', 'mix_v2_landing_error_cm')
           main.push('future_contact_pred', 'future_hard_pred', 'plan_joint_mae_gain_rad', 'foot_history_share')
         } else main.push(rateKey, 'reward', 'wm_loss', 'teacher_speed', 'teacher_speed_cap',
                          'pace_mps', 'route_along_mps', 'forward_mps')
@@ -1911,12 +1986,12 @@
               ? 'teacher_fraction'
               : 'net_forward_mps'
         const raw = [...main, extra].filter((k) => num(x[k]))
-        const friendly = (k) => (k === 'iteration' ? '轮次' : heading(k))
+        const friendly = (k) => (k === 'iteration' ? '轮次' : r.distill ? recordLabel(x, k) : heading(k))
         const perRun = [feedback]
         if (reportMetric && num(x[reportMetric]))
           perRun.push(
             '选中曲线 · ' +
-              heading(reportMetric) +
+              friendly(reportMetric) +
               ' ' +
               value(reportMetric, x[reportMetric]) +
               '（原值 ' +

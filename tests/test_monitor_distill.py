@@ -46,6 +46,7 @@ class DistillMonitorTest(unittest.TestCase):
                    mix_g_teacher_gentle_rate=.5, mix_g_gentle_gap=.2, mix_g_event_ratio=1.5,
                    mix_g_peak_gap_n=-5, mix_g_base_beta=.3, mix_g_assist=.15,
                    teacher_probability=.45, teacher_fraction=.44, student_only=scores(9, 8, 3),
+                   landing_observed_count=3, landing_observed_error_cm=7.5,
                    fk_touchdown_count=8, fk_touchdown_xy_error_cm=1.8, fk_touchdown_vz_mae_mps=.12,
                    fk_measured_count=3, fk_measured_xy_error_cm=2.4, support_bce=.15,
                    future_risk_steps=6, future_risk_samples=160, future_contact_pred=.04)
@@ -62,6 +63,9 @@ class DistillMonitorTest(unittest.TestCase):
                          "自主执行后关节 FK", "XY 误差 cm 2.4", "接触预测率 4.00%", "落足支持 BCE"):
                 self.assertIn(term, text)
             self.assertNotIn("按训练进度抽样", text)
+            self.assertIn("旧版接触记录对教师计划", text)
+            self.assertIn("XY 偏差 cm 7.5", text)
+            self.assertNotIn("实际触地", text)
         self.log(dict(row, iteration=201, mix_g_stage=4, mix_g_next_stage=4, teacher_fraction=0.,
                       mix_g_teacher_episodes=0, fk_touchdown_count=0, fk_measured_count=0,
                       future_risk_samples=0, mix_g_decision="autonomous"))
@@ -79,6 +83,84 @@ class DistillMonitorTest(unittest.TestCase):
         self.assertIn("PPO 微调 · 自主样本 500", card["feedback"])
         self.assertEqual(card["latest"]["rolling_episodes"], 9)
         self.assertIn("通过一窗", feedback_at([self.src], card["id"], 200)["feedback"])
+
+    def test_per_count_v2_checks_demotion_autonomy_and_foot_evidence(self):
+        stages = {f"mix_v2_stage_{n}": 4 for n in (4, 8, 12, 16, 24, 32, 48, 64, 80)}
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="D",
+                   adaptive_distill="adaptive_v2", start_mode="mixed", student_phase="distill", toys=80,
+                   mix_g_stage=4, mix_g_next_stage=4, mix_g_streak=0, mix_g_decision="autonomous",
+                   mix_g_student_episodes=400, mix_g_teacher_episodes=0, mix_v2_reference_gentle_gap=.06,
+                   mix_v2_reference_peak_gap_n=4, mix_v2_reference_event_ratio=1.25,
+                   teacher_fraction=0., student_only=scores(12, 11, 7), mix_v2_global_stage=4,
+                   mix_v2_full_exam=True, mix_v2_dr_verified=True, mix_v2_dr_stage=4, mix_v2_failures=0,
+                   mix_v2_landing_count=256, mix_v2_landing_error_cm=5., mix_v2_landing_pass=True,
+                   mix_v2_demoted=False, mix_v2_graduated=9, mix_v2_verified=9, mix_v2_ppo_ready=True,
+                   candidate_count=120, candidate_bce=.2, candidate_top1_safe_rate=.8, candidate_rank_loss=.15,
+                   candidate_plan_count=64, liftoff_count=16,
+                   candidate_plan_error_cm=2.4, liftoff_plan_error_cm=3.5, foot_query_coverage=.75,
+                   landing_observed_count=14, landing_observed_error_cm=3., **stages)
+        self.log(dict(row, iteration=201))
+        card = self.card()
+        for k in stages:
+            self.assertEqual(card["latest"][k], 4)
+        self.assertEqual(card["curves"]["foot_query_coverage"], [[201, .75]])
+        self.assertEqual(card["curves"]["mix_v2_landing_error_cm"], [[201, 5.]])
+        for text in (card["feedback"], card["diagnosis"]["brief"]):
+            for label in ("分档自适应 V2", "九档最低阶段 4/4", "全自主 9/9 档", "自主满 DR 复核通过 9/9 档",
+                          "混合起步", "采样强度已核验", "已满足 PPO 条件", "80 个→4", "自主承重触地对教师计划",
+                          "本档自主满 DR 复核通过",
+                          "有效触地次数 256", "按次加权 XY 偏差 cm 5", "触地项通过", "独立评估需另行运行",
+                          "首选候选安全率 80.00%", "候选计划误差 cm 2.4", "起摆计划误差 cm 3.5",
+                          "分足历史证据覆盖率 75.00%", "相对本档冻结教师基准", "+6.00 个百分点"):
+                self.assertIn(label, text)
+            self.assertNotIn("每窗 4 个", text)
+        self.log(dict(row, iteration=202, mix_g_next_stage=3, mix_g_decision="hold", mix_v2_demoted=True,
+                      mix_v2_stage_80=3, mix_v2_global_stage=3, mix_v2_ppo_ready=False,
+                      mix_v2_graduated=8, mix_v2_verified=8, candidate_plan_count=0,
+                      liftoff_count=0, landing_observed_count=0))
+        card = self.card()
+        self.assertIn("本档阶段 4/4 → 3", card["feedback"])
+        self.assertIn("本档连续未达标，回退一级", card["feedback"])
+        self.assertIn("尚未满足 PPO 条件", card["feedback"])
+        self.assertEqual(card["latest"]["candidate_bce"], .2)
+        for k in ("candidate_rank_loss", "candidate_plan_error_cm", "liftoff_plan_error_cm", "landing_observed_error_cm"):
+            self.assertNotIn(k, card["latest"])
+        self.log(dict(row, iteration=203, candidate_count=0, candidate_plan_count=0))
+        latest = self.card()["latest"]
+        for k in ("candidate_bce", "candidate_top1_safe_rate", "foot_query_coverage"):
+            self.assertNotIn(k, latest)
+        report = feedback_at([self.src], card["id"], 201)["feedback"]
+        self.assertIn("80 个→4", report)
+        self.assertNotIn("回退一级", report)
+
+    def test_v2_landing_gate_requires_closed_full_dr_autonomous_map(self):
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="D",
+                   adaptive_distill="adaptive_v2", student_phase="distill", toys=64,
+                   mix_g_stage=4, mix_g_next_stage=4, mix_g_decision="hold",
+                   teacher_probability=0., mix_v2_full_exam=True, mix_v2_dr_verified=True,
+                   mix_v2_landing_count=300, mix_v2_landing_error_cm=5.1, mix_v2_landing_pass=False,
+                   landing_observed_count=22, landing_observed_error_cm=2.5)
+        self.log(dict(row, iteration=1))
+        card = self.card()
+        for term in ("本轮自主承重触地", "XY 偏差 cm 2.5", "本图累计自主承重触地",
+                     "按次加权 XY 偏差 cm 5.1", "触地项未通过", "≥256 次", "≤5 cm"):
+            self.assertIn(term, card["feedback"])
+        self.log(dict(row, iteration=2, mix_g_decision="insufficient", mix_v2_landing_count=None,
+                      mix_v2_landing_error_cm=None))
+        self.assertIn("整图触地记录缺失", self.card()["feedback"])
+        self.log(dict(row, iteration=3, mix_g_decision="collect", mix_v2_landing_count=0,
+                      mix_v2_landing_error_cm=0.))
+        card = self.card()
+        self.assertIn("待整图结算", card["feedback"])
+        self.assertNotIn("mix_v2_landing_error_cm", card["latest"])
+        self.assertNotIn("mix_v2_landing_pass", card["latest"])
+        for step, changes in enumerate((dict(mix_g_stage=3), dict(teacher_probability=.1),
+                                        dict(mix_v2_full_exam=False), dict(student_phase="ppo")), 4):
+            self.log(dict(row, iteration=step, **changes))
+            card = self.card()
+            self.assertEqual(card["latest"]["mix_v2_landing_count"], 300)
+            self.assertNotIn("mix_v2_landing_pass", card["latest"])
+            self.assertNotIn("整图有效承重触地", card["feedback"])
 
     @unittest.skipUnless(find_spec("tensorboard"), "optional TensorBoard dependency")
     def test_adaptive_tensorboard_enums(self):
@@ -98,6 +180,28 @@ class DistillMonitorTest(unittest.TestCase):
         self.assertEqual(card["latest"]["mix_g_decision"], "promote")
         self.assertIn("自适应阶段 1/4 → 2", card["feedback"])
         self.assertIn("连过 2/2 窗", card["feedback"])
+        tags.update({"ToyState/adaptive_distill": 1, "ToyState/start_mode": 2,
+                     "train/mix_v2_stage_80": 1, "train/mix_v2_global_stage": 1,
+                     "train/mix_v2_full_exam": 1, "train/mix_v2_dr_verified": 0})
+        event = Summary(value=[Summary.Value(tag=k, simple_value=v) for k, v in tags.items()])
+        writer.add_event(Event(step=1235, summary=event))
+        writer.flush()
+        card = self.card()
+        self.assertEqual(card["latest"]["adaptive_distill"], "adaptive_v2")
+        self.assertEqual(card["latest"]["start_mode"], "approach")
+        self.assertIn("本档阶段 1/4 → 2", card["feedback"])
+        self.assertIn("连过 2/2 个布局", card["feedback"])
+        self.assertIn("采样强度未核验", card["feedback"])
+        self.assertNotIn("通过一窗", card["feedback"])
+        tags.update({"ToyState/mix_g_decision": 6, "train/mix_g_stage": 4, "train/mix_g_next_stage": 4,
+                     "train/mix_v2_dr_verified": 1, "train/mix_v2_landing_count": 280,
+                     "train/mix_v2_landing_error_cm": 6.5, "train/mix_v2_landing_pass": 0})
+        event = Summary(value=[Summary.Value(tag=k, simple_value=v) for k, v in tags.items()])
+        writer.add_event(Event(step=1236, summary=event))
+        writer.flush()
+        card = self.card()
+        self.assertEqual(card["latest"]["mix_v2_landing_error_cm"], 6.5)
+        self.assertIn("触地项未通过", card["feedback"])
 
     def test_mixed_variants_and_missing_labels_do_not_fabricate_windows(self):
         common = dict(task="toys-distill", curriculum="mixed", toys=64, mixed_phase="middle",

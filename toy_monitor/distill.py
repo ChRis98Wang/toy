@@ -22,11 +22,14 @@ _DR_COUNTS = ("episodes", "goals", "gentle_goals")
 _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
           "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
           "mixed_variant", "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase",
-          "gait", "gait_hz", "teacher_speed", "adaptive_speed")
+          "gait", "gait_hz", "teacher_speed", "adaptive_speed", "start_mode",
+          "mix_v2_dr_stage", "mix_v2_full_exam")
 _OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
 _ROLLING = tuple("rolling_" + key + "_rate" for key in _OUTCOMES)
 _ARRIVAL = ("arrival_events_only", "arrival_peak_only", "arrival_both")
 _LEGS = ("FL", "FR", "RL", "RR")
+_TOY_COUNTS = (4, 8, 12, 16, 24, 32, 48, 64, 80)
+_STARTS = {"standard": "标准起步", "approach": "预留接近段", "mixed": "混合起步"}
 _FUTURE = tuple(f"future_{event}_{field}" for event in ("contact", "hard")
                 for field in ("rate", "pred", "brier"))
 _LEG_RATES = tuple(f"{key}_{leg}" for key in _FUTURE if not key.endswith("_brier") for leg in _LEGS)
@@ -43,6 +46,11 @@ CURVES = tuple("""
     mix_g_extra_demo_episodes landing_observed_count landing_observed_error_cm landing_plan_loss
     mix_g_stage mix_g_gentle_gap mix_g_event_ratio mix_g_peak_gap_n mix_g_assist mix_g_base_beta
     mix_g_goal_rate mix_g_gentle_rate mix_g_teacher_goal_rate mix_g_teacher_gentle_rate
+    mix_v2_global_stage mix_v2_graduated mix_v2_verified mix_v2_dr_stage
+    mix_v2_landing_count mix_v2_landing_error_cm
+    mix_v2_reference_gentle_gap mix_v2_reference_event_ratio mix_v2_reference_peak_gap_n
+    candidate_bce candidate_rank_loss candidate_top1_safe_rate candidate_plan_error_cm candidate_count candidate_plan_count
+    liftoff_plan_error_cm foot_query_coverage
     fk_touchdown_xy_error_cm fk_touchdown_vz_mae_mps fk_measured_xy_error_cm fk_swing_xyz_error_cm
     fk_pre_xy_error_cm precontact_joint_mae_rad ppo_reward ppo_approx_kl
 """.split()) + _ROLLING + _FUTURE
@@ -59,10 +67,13 @@ FIELDS = set(CURVES) | set("""
     future_risk_samples future_risk_weight future_risk_steps
     adaptive_distill student_phase mix_g_next_stage mix_g_decision mix_g_streak support_weight support_bce
     mix_g_student_episodes mix_g_teacher_episodes dr_physics_full_target dr_vision_heavy_target
+    start_mode mix_v2_full_exam mix_v2_dr_verified mix_v2_demoted mix_v2_failures
+    mix_v2_ppo_ready mix_v2_next_dr_stage mix_v2_landing_pass liftoff_count
     fk_touchdown_count fk_measured_count fk_touchdown_loss fk_swing_loss precontact_steps prehard_steps
     ppo_samples ppo_epochs ppo_kl_stop ppo_policy_loss ppo_value_loss ppo_clip_fraction
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
 FIELDS.update(_LEG_RATES)
+FIELDS.update(f"mix_v2_stage_{n}" for n in _TOY_COUNTS)
 FIELDS.update(_DR_SNAPSHOT)
 FIELDS.update(f"dr_{domain}_{k}" for domain in _DR_DOMAINS for k in _DR_COUNTS)
 RATES = {
@@ -77,6 +88,10 @@ _GATE_DECISIONS = {
     "insufficient": "配对回合不足", "fault": "数值故障，清空判定窗",
     "coverage": "等待更高难度布局", "hold": "整窗未达标，维持当前阶段",
     "pass": "通过一窗", "promote": "连过两窗，降低教师接管", "autonomous": "自主阶段",
+}
+_V2_DECISIONS = {
+    **_GATE_DECISIONS, "insufficient": "本图核验或样本不足", "fault": "本图发生数值故障",
+    "hold": "本图未达标", "pass": "通过一个布局", "promote": "同档连过两个布局，降低教师接管",
 }
 
 DECISIONS = {"hold": "维持", "pass": "通过一窗", "promote": "升级", "complete": "满级达标"}
@@ -121,6 +136,10 @@ def normalize(r):
         ("fk_touchdown_count", ("fk_touchdown_xy_error_cm", "fk_touchdown_vz_mae_mps", "fk_touchdown_loss")),
         ("fk_measured_count", ("fk_measured_xy_error_cm",)),
         ("landing_observed_count", ("landing_observed_error_cm",)),
+        ("mix_v2_landing_count", ("mix_v2_landing_error_cm",)),
+        ("candidate_count", ("candidate_bce", "candidate_top1_safe_rate", "foot_query_coverage")),
+        ("candidate_plan_count", ("candidate_rank_loss", "candidate_plan_error_cm")),
+        ("liftoff_count", ("liftoff_plan_error_cm",)),
         ("precontact_steps", ("precontact_joint_mae_rad", "fk_pre_xy_error_cm")),
     ):
         if r.get(count) == 0:
@@ -130,11 +149,29 @@ def normalize(r):
         if r.get(f"mix_g_{role}_episodes") == 0:
             for field in (prefix+"goal_rate", prefix+"gentle_rate", "mix_g_gentle_gap", "mix_g_event_ratio", "mix_g_peak_gap_n"):
                 r.pop(field, None)
+    # In stage 4 the comparison uses a frozen teacher, with no live teacher
+    # episodes on this map. A zero student count still means no comparison.
+    if r.get("mix_g_student_episodes") == 0 or r.get("mix_g_stage") != 4:
+        for key in ("mix_v2_reference_event_ratio", "mix_v2_reference_peak_gap_n", "mix_v2_reference_gentle_gap"):
+            r.pop(key, None)
+    # Counts and errors are cumulative within one layout. A rolling result
+    # or a stage-3 promotion cannot establish an autonomous landing pass.
+    if not _landing_exam(r) or r.get("mix_g_decision") in (None, "collect"):
+        r.pop("mix_v2_landing_pass", None)
     return r
 
 
+def _v2(r):
+    return r.get("adaptive_distill") == "adaptive_v2" or number(r.get("mix_v2_global_stage"))
+
+
+def _landing_exam(r):
+    return (_v2(r) and r.get("student_phase") != "ppo" and r.get("mix_g_stage") == 4
+            and r.get("teacher_probability") in (None, 0) and r.get("mix_v2_full_exam") == 1)
+
+
 def _adaptive(r):
-    return r.get("adaptive_distill") == "adaptive_v1" or number(r.get("mix_g_stage"))
+    return _v2(r) or r.get("adaptive_distill") == "adaptive_v1" or number(r.get("mix_g_stage"))
 
 
 def _phase(r):
@@ -154,7 +191,7 @@ def _course(r):
     if r.get("curriculum") == "mixed":
         variant = r.get("mixed_variant")
         if _adaptive(r):
-            return "自适应混合" + (f" · Mix {variant}" if variant else "")
+            return ("分档自适应 V2" if _v2(r) else "自适应混合") + (f" · Mix {variant}" if variant else "")
         return f"混合难度 · Mix {variant}" if variant else "混合难度"
     if "window_episodes" in r or "course_goal_min" in r or r.get("curriculum") == "progressive":
         return "学生课程"
@@ -319,10 +356,21 @@ def summarize(rows):
                 timings={k: last[k] for k in ("sample_s", "update_s") if k in last})
 
 
+def _decision(r):
+    if _v2(r) and r.get("mix_v2_demoted"):
+        return "本档连续未达标，回退一级"
+    if _v2(r) and r.get("mix_g_decision") == "autonomous" and r.get("student_phase") != "ppo":
+        if _landing_exam(r):
+            return "本档自主满 DR 复核通过" if r.get("mix_v2_landing_pass") else "本档自主满 DR 复核"
+        return "本档自主布局达标"
+    table = _V2_DECISIONS if _v2(r) else _GATE_DECISIONS
+    return table.get(r.get("mix_g_decision"))
+
+
 def _gate(r):
     if _adaptive(r):
         stage, next_stage = r.get("mix_g_stage"), r.get("mix_g_next_stage")
-        parts = ["自适应阶段 " + fmt(stage) + "/4"]
+        parts = [("本档阶段 " if _v2(r) else "自适应阶段 ") + fmt(stage) + "/4"]
         if number(next_stage) and stage != next_stage:
             parts[0] += " → " + fmt(next_stage)
         if number(r.get("mixed_layout")):
@@ -336,11 +384,18 @@ def _gate(r):
         else:
             if number(r.get("mix_g_streak")):
                 passed = 2 if r.get("mix_g_decision") == "promote" else r["mix_g_streak"]
-                parts.append(f"连过 {passed:g}/2 窗")
-            parts.append("每窗 4 个有效配对布局")
-        decision = _GATE_DECISIONS.get(r.get("mix_g_decision"))
-        if decision and stage != 4:
+                parts.append(f"连过 {passed:g}/2 " + ("个布局" if _v2(r) else "窗"))
+            parts.append("同档逐图考核" if _v2(r) else "每窗 4 个有效配对布局")
+        decision = _decision(r)
+        if decision and (stage != 4 or (_v2(r) and r.get("student_phase") != "ppo")):
             parts.append(decision)
+        if _v2(r):
+            if number(r.get("mix_v2_global_stage")):
+                parts.append("九档最低阶段 " + fmt(r["mix_v2_global_stage"]) + "/4")
+            if r.get("mix_v2_full_exam"):
+                parts.append("满 DR 考核")
+            if r.get("mix_v2_ppo_ready"):
+                parts.append("已满足 PPO 条件")
         if number(r.get("next_toys")) and r.get("next_toys") != r.get("toys"):
             parts.append("下一轮 " + fmt(r["next_toys"]) + " 个玩具")
         return " · ".join(parts), "", None
@@ -429,9 +484,57 @@ def _domain_signals(rows):
         yield f"同档近 {len(rows)} 轮学生自主回合（按物理随机域） · " + " ｜ ".join(outcomes)
 
 
+def _v2_signals(r):
+    progress = []
+    for key, name in (("mix_v2_graduated", "全自主"), ("mix_v2_verified", "自主满 DR 复核通过")):
+        if number(r.get(key)):
+            progress.append(f"{name} {fmt(r[key])}/9 档")
+    if r.get("student_phase") != "ppo" and r.get("mix_v2_ppo_ready") in (0, 1):
+        progress.append("已满足 PPO 条件" if r["mix_v2_ppo_ready"] else "尚未满足 PPO 条件")
+    if progress:
+        yield "交接进度 · " + "，".join(progress)
+    stages = [f"{n} 个→{fmt(r[f'mix_v2_stage_{n}'])}" for n in _TOY_COUNTS if number(r.get(f"mix_v2_stage_{n}"))]
+    if stages:
+        yield "玩具数与最新阶段 · " + " ｜ ".join(stages)
+    current = []
+    if isinstance(r.get("start_mode"), str) and r["start_mode"] in _STARTS:
+        current.append(_STARTS[r["start_mode"]])
+    if number(r.get("mix_v2_dr_stage")):
+        dr = "常规随机域阶段 " + fmt(r["mix_v2_dr_stage"])
+        if number(r.get("mix_v2_next_dr_stage")) and r["mix_v2_next_dr_stage"] != r["mix_v2_dr_stage"]:
+            dr += " → " + fmt(r["mix_v2_next_dr_stage"])
+        current.append(dr)
+    if r.get("mix_v2_full_exam"):
+        current.append("满 DR 考核")
+        if r.get("mix_v2_dr_verified") in (0, 1):
+            current.append("采样强度已核验" if r["mix_v2_dr_verified"] else "采样强度未核验")
+    if number(r.get("mix_v2_failures")) and r.get("student_phase") != "ppo":
+        current.append("回退后计数已归零" if r.get("mix_v2_demoted") else
+                       "本档连续未达标 " + fmt(r["mix_v2_failures"]) + " 次")
+    if current:
+        yield "本布局 · " + "，".join(current)
+    landing = _values(r, (("mix_v2_landing_count", "有效触地次数"),
+                          ("mix_v2_landing_error_cm", "按次加权 XY 偏差 cm")))
+    if landing:
+        yield "本图累计自主承重触地 · " + landing
+    if _landing_exam(r):
+        if r.get("mix_g_decision") in (None, "collect"):
+            status = "采集中，待整图结算"
+        elif not number(r.get("mix_v2_landing_count")):
+            status = "整图触地记录缺失，无法确认通过"
+        elif r.get("mix_v2_landing_pass") in (0, 1):
+            status = "触地项通过" if r["mix_v2_landing_pass"] else "触地项未通过"
+        else:
+            status = "缺少整图判定，无法确认通过"
+        yield ("训练中满 DR 自主复核 · 整图有效承重触地≥256 次，按次加权误差≤5 cm，缺失不计通过"
+               f" · {status} · 独立评估需另行运行")
+
+
 def _adaptive_signals(r):
+    if _v2(r):
+        yield from _v2_signals(r)
     control = [label + " " + fmt(r[k], True) for k, label in (
-        ("mix_g_base_beta", "基础接管"), ("mix_g_assist", "困难档额外接管"),
+        ("mix_g_base_beta", "基础接管"), ("mix_g_assist", "本档额外接管" if _v2(r) else "困难档额外接管"),
         ("dr_physics_full_target", "全物理随机目标"), ("dr_vision_heavy_target", "强视觉随机目标")
     ) if number(r.get(k))]
     if number(r.get("mix_g_extra_demo_episodes")):
@@ -448,24 +551,26 @@ def _adaptive_signals(r):
             outcomes.append(item)
     if outcomes:
         yield "本布局累计 · " + " ｜ ".join(outcomes)
-    gaps = []
-    if number(r.get("mix_g_gentle_gap")):
-        gaps.append(f"轻碰达标率差（教师−学生）{r['mix_g_gentle_gap'] * 100:+.2f} 个百分点")
-    if number(r.get("mix_g_event_ratio")):
-        gaps.append("事件比（学生与教师各加 1 次）" + fmt(r["mix_g_event_ratio"]))
-    if number(r.get("mix_g_peak_gap_n")):
-        gaps.append(f"平均峰力差（学生−教师）{r['mix_g_peak_gap_n']:+.2f} N")
-    if gaps:
-        yield "本布局差距 · " + "，".join(gaps)
     stage = r.get("mix_g_stage")
-    if stage in (1, 2, 3):
-        # v1 window criteria. Keep current-layout readings distinct from the
-        # matched-window means used by the actual sampler.
+    frozen = _v2(r) and stage == 4
+    prefix = "mix_v2_reference_" if frozen else "mix_g_"
+    gaps = []
+    if number(r.get(prefix + "gentle_gap")):
+        gaps.append(f"轻碰达标率差（教师−学生）{r[prefix + 'gentle_gap'] * 100:+.2f} 个百分点")
+    if number(r.get(prefix + "event_ratio")):
+        gaps.append("事件比（学生与教师各加 1 次）" + fmt(r[prefix + "event_ratio"]))
+    if number(r.get(prefix + "peak_gap_n")):
+        gaps.append(f"平均峰力差（学生−教师）{r[prefix + 'peak_gap_n']:+.2f} N")
+    if gaps:
+        yield ("相对本档冻结教师基准 · " if frozen else "本布局差距 · ") + "，".join(gaps)
+    if stage in (1, 2, 3) or (_v2(r) and stage == 4 and r.get("student_phase") != "ppo"):
         goal, gentle, gap, events, peak, level = {
             1: (75, 15, 50, 4, 120, 4), 2: (80, 20, 35, 2.5, 90, 24), 3: (85, 25, 20, 1.8, 60, 48)
-        }[stage]
-        yield (f"整窗及 ≥{level} 玩具子集均须达标 · 到达≥{goal}%，轻碰≥{gentle}%，轻碰差≤{gap} 个百分点，"
-               f"事件比≤{events}，峰力差≤{peak} N · 每布局至少学生 256、教师 64 回合")
+        }[min(stage, 3)]
+        scope = "本档逐图判定" if _v2(r) else f"整窗及 ≥{level} 玩具子集均须达标"
+        baseline = "学生至少 256 回合，沿用该档冻结教师基准" if stage == 4 else "每布局至少学生 256、教师 64 回合"
+        yield (f"{scope} · 到达≥{goal}%，轻碰≥{gentle}%，轻碰差≤{gap} 个百分点，"
+               f"事件比≤{events}，峰力差≤{peak} N · {baseline}")
     if r.get("future_risk_samples") == 0:
         yield "本轮暂无完整的自主风险标签，跳过前瞻风险统计"
 
@@ -520,9 +625,14 @@ def details(card, rows):
         ("指令 FK（按计划触地时刻）", (("fk_swing_xyz_error_cm", "摆腿 XYZ 误差 cm"),
                          ("fk_touchdown_count", "触地样本"), ("fk_touchdown_xy_error_cm", "触地 XY 误差 cm"),
                          ("fk_touchdown_vz_mae_mps", "垂速 MAE m/s"), ("fk_touchdown_loss", "触地损失"),
-                         ("fk_swing_loss", "摆腿损失"))),
-        ("自主实际触地对教师计划", (("landing_observed_count", "触地样本"),
-                         ("landing_observed_error_cm", "XY 偏差 cm"), ("landing_plan_loss", "计划损失"))),
+                         ("fk_swing_loss", "摆腿损失"), ("landing_plan_loss", "落地计划损失"))),
+        ("本轮自主承重触地对教师计划" if _v2(r) else "旧版接触记录对教师计划（非承重触地统计）",
+                        (("landing_observed_count", "有效样本"), ("landing_observed_error_cm", "XY 偏差 cm"))),
+        ("分足候选", (("candidate_count", "有效样本"), ("candidate_bce", "候选安全 BCE"),
+                     ("candidate_rank_loss", "候选排序损失"), ("candidate_top1_safe_rate", "首选候选安全率"),
+                     ("candidate_plan_count", "候选计划样本"), ("candidate_plan_error_cm", "候选计划误差 cm"),
+                     ("liftoff_count", "起摆样本"), ("liftoff_plan_error_cm", "起摆计划误差 cm"),
+                     ("foot_query_coverage", "分足历史证据覆盖率"))),
         ("自主执行后关节 FK 对教师指令（机身系）", (("fk_measured_count", "有效样本"),
                          ("fk_measured_xy_error_cm", "XY 误差 cm"))),
         ("碰撞前跟踪", (("precontact_steps", "接触前步数"), ("prehard_steps", "重碰前步数"),
@@ -581,8 +691,10 @@ def details(card, rows):
         for x in closed if x.get("course_decision") in DECISIONS and x["iteration"] <= r["iteration"]
     ]
     if _adaptive(r):
-        history = [f"#{x['iteration']} 阶段 {fmt(x.get('mix_g_stage'))} {_GATE_DECISIONS[x['mix_g_decision']]}"
+        history = [f"#{x['iteration']} " + (f"{fmt(x.get('toys'))} 玩具 " if _v2(x) else "")
+                   + f"阶段 {fmt(x.get('mix_g_stage'))} {_decision(x)}"
                    for x in closed if x.get("mix_g_decision") in _GATE_DECISIONS
+                   and _v2(x) == _v2(r)
                    and x.get("mixed_variant") == r.get("mixed_variant") and x["iteration"] <= r["iteration"]]
     trail = "最近结算 · " + " ｜ ".join(history[-3:]) if history else ""
     settings = (f"教师接管概率 {fmt(r.get('teacher_probability'), True)}"
