@@ -24,7 +24,8 @@ TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
                  mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late"),
-                 student_phase=("distill", "ppo"), adaptive_distill=("adaptive_v1",),
+                 student_phase=("distill", "ppo"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
+                 start_mode=("mixed", "standard", "approach"),
                  mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
                                  "hold", "pass", "promote", "autonomous"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
@@ -76,6 +77,16 @@ def _schedule(parser, args):
         args.until = 20000 // scale if args.preset else 5000
 
 
+def _spatial_options(parser, *, play=False):
+    parser.add_argument("--start-mode", choices=("standard", "mixed", "approach"),
+                        default="standard" if play else None,
+                        help="Original start, 50/50 mix or a physical 0.50 m approach. Eval defaults to standard.")
+    parser.add_argument("--foot-read", choices=("all", "latest", "off", "grid"),
+                        help="Use all ToF history, the last frame, no evidence, or the fixed grid on adaptive v2.")
+    parser.add_argument("--ablate-candidate", action="store_true",
+                        help="Disable the learned candidate correction on adaptive v2.")
+
+
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
     parser.add_argument("--legacy-mix", action="store_true", help="Reproduce the original mixed experiment")
@@ -110,8 +121,7 @@ def options(argv=None):
     parser.add_argument("--adaptive-course", action="store_true",
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
-    parser.add_argument("--foot-read", choices=("all", "latest", "off"),
-                        help="ToF-memory evaluation only. Keep all evidence, last stored frame only, or no spatial residual.")
+    _spatial_options(parser)
     parser.add_argument("--ablate-risk", action="store_true",
                         help="Forecast evaluation only. Remove only the risk-conditioned joint correction")
     parser.add_argument("--ablate-plan", action="store_true",
@@ -238,6 +248,8 @@ def options(argv=None):
     args.default_foothold = args.foothold_weight is None
     if args.foot_read and not args.eval_student:
         parser.error("--foot-read is only for --eval-student")
+    if args.ablate_candidate and not args.eval_student:
+        parser.error("--ablate-candidate is only for --eval-student")
     if args.ablate_risk and not args.eval_student:
         parser.error("--ablate-risk is only for --eval-student")
     if args.ablate_plan and not args.eval_student:
@@ -262,6 +274,8 @@ def options(argv=None):
             parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
         args.eval_teacher = True
     args.eval = args.eval_teacher or args.eval_student is not None
+    if args.eval and args.start_mode is None:
+        args.start_mode = "standard"
     if args.precision_distill and (args.eval or args.ppo_from):
         parser.error("--precision-distill is for supervised distillation only")
     if args.profile_every < 0:
@@ -639,6 +653,36 @@ def _evaluate_full_dr(stream, env, count):
     return stream.evaluate(check_camera=check_camera)
 
 
+def _apply_spatial_options(model, args):
+    """Use identical memory and candidate ablations in evaluation and play."""
+    memory = model.foot_memory
+    if args.foot_read:
+        if memory is None:
+            raise ValueError("--foot-read requires a student with ToF memory")
+        if args.foot_read == "grid":
+            if not getattr(memory, "local_read", False):
+                raise ValueError("--foot-read grid requires an adaptive v2 checkpoint")
+            memory.local_read = False
+        memory.read_mode = args.foot_read
+    if args.ablate_candidate:
+        if getattr(model, "candidates", None) is None:
+            raise ValueError("--ablate-candidate requires an adaptive v2 checkpoint")
+        model.candidates.ablate = True
+
+
+def _landing_summary(rows):
+    """Use measured support edges as the denominator across all layouts."""
+    if not any("landing_observed_count" in row for row in rows):
+        return {}
+    count = sum(row["landing_observed_count"] for row in rows)
+    result = dict(landing_observed_count=count)
+    if count:
+        total = math.fsum(row["landing_observed_count"] * row["landing_observed_error_cm"]
+                          for row in rows if row["landing_observed_count"])
+        result["landing_observed_error_cm"] = total / count
+    return result
+
+
 def evaluate(args):
     import torch
     from .distill_env import scene
@@ -650,6 +694,7 @@ def evaluate(args):
     vision_seed_mode = None
     requested_shapes = args.toy_shapes
     args = argparse.Namespace(**vars(args))
+    args.start_mode = getattr(args, "start_mode", None) or "standard"
     full, heavy = domain_mix(args.toys, getattr(args, "progressive_dr", False))
     if args.eval_full_dr:
         full = heavy = 1.
@@ -662,10 +707,7 @@ def evaluate(args):
             trained_shapes = teacher.toy_shapes
         else:
             model, ck = read_student(path)
-            if args.foot_read:
-                if model.foot_memory is None:
-                    raise ValueError("--foot-read requires a Mix D/F student")
-                model.foot_memory.read_mode = args.foot_read
+            _apply_spatial_options(model, args)
             if args.ablate_risk:
                 if model.future_risk is None:
                     raise ValueError("--ablate-risk requires a Mix F checkpoint")
@@ -702,7 +744,9 @@ def evaluate(args):
                           else stream.evaluate()).cpu()
                 _verify_graph(env, args.lab_graph)
                 total = totals if total is None else total + totals
-                row = dict(seed=seed, **report(totals), **env.fault_stats())
+                row = dict(seed=seed, start_mode=args.start_mode, **report(totals), **env.fault_stats())
+                if getattr(stream, "landing", None) is not None:
+                    row.update(stream.landing)
                 if getattr(stream, "forecast", None) is not None:
                     row["forecast_120ms"] = stream.forecast
                 rows.append(row)
@@ -717,7 +761,7 @@ def evaluate(args):
                             teacher_speed=teacher.settings["speed"] if teacher else args.teacher_speed,
                             frequency=teacher.frequency if teacher else ck["frequency"],
                             teacher_toys=teacher.toys if teacher else ck["config"].get("teacher_toys"),
-                            summary=report(total), layouts=rows))
+                            summary=dict(report(total), **_landing_summary(rows)), layouts=rows))
     # Never promote a run with invalid physics ahead of a fault-free run.
     def rank(entry):
         s = entry["summary"]
@@ -726,7 +770,7 @@ def evaluate(args):
     results.sort(key=rank)
     summary = dict(task=TASK, mode="teacher" if args.eval_teacher else "student",
                    toys=args.toys, toy_shapes=args.toy_shapes, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
-                   episode_seconds=episode_seconds(args.toys, args.progressive_timeout),
+                   episode_seconds=episode_seconds(args.toys, args.progressive_timeout), start_mode=args.start_mode,
                    finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg,
                    physics_full_probability=full, contact_cone=args.contact_cone,
                    results=results)
@@ -735,6 +779,8 @@ def evaluate(args):
         summary["plan_action"] = model.plan_action is not None
         summary["ablate_plan"] = args.ablate_plan
         summary["ablate_risk"] = args.ablate_risk
+        summary["ablate_candidate"] = args.ablate_candidate
+        summary["adaptive_distill"] = ck["config"].get("adaptive_distill")
         summary["mixed_variant"] = ck["config"].get("mixed_variant")
         if model.foot_memory is not None:
             summary["foot_read"] = model.foot_memory.read_mode
@@ -1108,18 +1154,39 @@ def _upgrade_student(model, ck, variant):
     return upgraded
 
 
+def _training_start_mode(args, saved):
+    requested = getattr(args, "start_mode", None)
+    if args.resume:
+        original = saved.get("start_mode", "standard")
+        if requested not in (None, original):
+            raise ValueError("Cannot change --start-mode on resume")
+        requested = original
+    mode = requested or ("mixed" if args.spatial_v2 else "standard")
+    if mode not in TB_STATES["start_mode"]:
+        raise ValueError("Unknown training start mode")
+    return mode
+
+
 def _adaptive_schedule(args, ck, model):
-    from .mix_g import MixG, VERSION, WARM_LAYOUTS
+    from .mix_g import MixG, VERSION as V1, WARM_LAYOUTS
+    from .mix_adaptive_v2 import MixAdaptiveV2, VERSION as V2
+    from .vision_dr import V25_RAMP_STEPS
+
     cfg = ck.get("config", {})
+    if args.resume and cfg.get("adaptive_distill") not in TB_STATES["adaptive_distill"]:
+        raise ValueError("Use --init-student in a new directory to change distillation mechanism")
     if args.resume and args.default_until:
         args.until = cfg["mixed_schedule"]["end"]
-    if args.resume and not cfg.get("adaptive_distill"):
-        raise ValueError("Use --init-student in a new directory to change distillation mechanism")
+    args.spatial_v2 = not args.resume or cfg["adaptive_distill"] == "adaptive_v2"
+    args.start_mode = _training_start_mode(args, cfg)
     if args.ppo_from:
-        state = ck.get("mix_g") or {}
-        if (not cfg.get("adaptive_distill") or "ppo" in cfg or state.get("stage") != 4
-                or state.get("iteration") != ck["iteration"] or (state.get("last") or {}).get("beta") != 0.):
-            raise ValueError("PPO requires a graduated adaptive student with autonomous rollout")
+        if cfg.get("adaptive_distill") != "adaptive_v2" or "ppo" in cfg:
+            raise ValueError("PPO requires a graduated adaptive v2 student with full-DR autonomous checks")
+        state, source_spec = ck.get("mix_g") or {}, cfg.get("mixed_schedule") or {}
+        if (source_spec.get("adaptive") != V2 or state.get("until") != source_spec.get("end")
+                or any(state.get(key) != cfg.get(key) for key in ("seed", "layout_iters", "dr_floor_stage"))):
+            raise ValueError("PPO requires the graduated student's own adaptive schedule")
+        MixAdaptiveV2.require_ppo_ready(state, ck.get("iteration"))
     if (args.preset != SYNC_PRESET or not args.curriculum or args.vision_dr != "v25" or
             args.plateau_assist or args.demo_fraction or args.teacher_reference or not args.progressive_dr):
         raise ValueError("Use synchronized precision Trot with V25 and no extra demonstrations")
@@ -1132,16 +1199,34 @@ def _adaptive_schedule(args, ck, model):
         model = _upgrade_student(model, ck, variant)
     args.adaptive_course = args.calibrate_course = False
     args.demo_fraction = 0.
-    args.teacher_only_iters = WARM_LAYOUTS * args.layout_iters if not (args.ppo_from or "ppo" in cfg) else 0
+    # An upgrade from an old PPO checkpoint is a new distillation run.
+    autonomous = bool(args.ppo_from or (args.resume and "ppo" in cfg))
+    args.teacher_only_iters = 0 if autonomous else WARM_LAYOUTS * args.layout_iters
     args.anneal_iters = 0
-    spec = dict(start=0, end=args.until, warmup=args.teacher_only_iters, anneal=0, adaptive=VERSION)
+    spec = dict(start=0, end=args.until, warmup=args.teacher_only_iters, anneal=0,
+                adaptive=V2 if args.spatial_v2 else V1)
     if args.resume and (cfg.get("mixed_schedule") != spec or not ck.get("mix_g")
                         or ck["mix_g"]["iteration"] != ck["iteration"]
                         or bool(ck.get("precision_distill")) != ("ppo" not in cfg)
                         or args.precision_distill not in (None, "ppo" not in cfg)):
         raise ValueError("Adaptive schedule, checkpoint and objective must match")
-    adaptive = MixG(args.seed, args.layout_iters, args.until, ck["mix_g"] if args.resume else None,
-                    autonomous_only=bool(args.ppo_from or "ppo" in cfg))
+    state = ck["mix_g"] if args.resume else None
+    if args.spatial_v2:
+        # Upgrades retain full V25 strength from the first exposure. Regular
+        # layout shares never go below the last stage of the previous schedule.
+        transferred = "initial_student" in cfg if args.resume else bool(args.init_student or args.ppo_from)
+        args.vision_ramp_offset = V25_RAMP_STEPS if transferred else 0
+        floor = 4 if transferred else 1
+        if args.resume and (cfg.get("dr_floor_stage") != floor
+                            or cfg.get("vision_ramp_offset") != args.vision_ramp_offset
+                            or "start_mode" not in cfg):
+            raise ValueError("Adaptive v2 start or DR schedule does not match its initialization")
+        adaptive = MixAdaptiveV2(args.seed, args.layout_iters, args.until, state,
+                                 autonomous_only=autonomous, dr_floor_stage=floor)
+        if args.resume:
+            adaptive.invalidate_partial_layout()
+    else:
+        adaptive = MixG(args.seed, args.layout_iters, args.until, state, autonomous_only=autonomous)
     return model, variant, spec, adaptive
 
 
@@ -1151,12 +1236,16 @@ def train(args, root):
     from .distill_env import scene
     from .distill_course import STREAK, WINDOW, domain_mix, episode_seconds
     from .distill_loss import update_student
-    from .distill_policy import FORMAT, JointStudent
+    from .distill_policy import ADAPTIVE_VERSION, ADAPTIVE_V2, FORMAT, JointStudent
     from .distill_rollout import Stream
 
     parent = args.init_student or args.ppo_from
+    if parent and args.adaptive_mix:
+        # Seed newly introduced residuals and auxiliary heads before any upgrade.
+        torch.manual_seed(args.seed)
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
     adaptive = None
+    args.spatial_v2 = False
     if args.adaptive_mix or (args.resume and ck["config"].get("adaptive_distill")):
         model, variant, mix, adaptive = _adaptive_schedule(args, ck, model)
     if not adaptive and parent and ck.get("config", {}).get("mixed_variant") == "E":
@@ -1170,6 +1259,7 @@ def train(args, root):
     args.contact_cone = _student_cone(sync_read)
     saved = ck.get("config", {}) if args.resume else {}
     if not adaptive:
+        args.start_mode = _training_start_mode(args, saved)
         mix = _mixed_resume(args, saved, ck, model)
     dagger_mse = bool(mix and mix.get("student_only"))
     memory = None
@@ -1212,6 +1302,8 @@ def train(args, root):
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
     config.update(auxiliary, **imitation, **objective, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
+    if not args.resume or "start_mode" in saved:
+        config["start_mode"] = args.start_mode
     if sync_read:
         from .distill_navigation import describe
         config.update(sync_read=True, student_navigation_dr=describe(), vision_geometry=args.vision_geometry)
@@ -1235,9 +1327,14 @@ def train(args, root):
     if mix:
         from .distill_mix import VERSION, schedule
         if adaptive:
-            from .distill_policy import ADAPTIVE_VERSION
             from .distill_aux import SUPPORT_WEIGHT
-            config.update(adaptive_distill=ADAPTIVE_VERSION, support_weight=SUPPORT_WEIGHT)
+            config.update(adaptive_distill=ADAPTIVE_V2 if args.spatial_v2 else ADAPTIVE_VERSION,
+                          support_weight=SUPPORT_WEIGHT)
+            if args.spatial_v2:
+                from .candidate_labels import BCE_WEIGHT, RANK_WEIGHT
+                config.update(dr_floor_stage=adaptive.dr_floor_stage, vision_ramp_offset=args.vision_ramp_offset,
+                              supervision="touchdown_footprint_v2", candidate_bce_weight=BCE_WEIGHT,
+                              candidate_rank_weight=RANK_WEIGHT)
             first_toys = saved["toys"] if args.resume else adaptive.current(1).toys
         else:
             variant = args.variant if args.fresh_mix else saved["mixed_variant"]
@@ -1288,6 +1385,8 @@ def train(args, root):
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher, ck)
     elif parent:
+        if args.spatial_v2 and ck["config"].get("adaptive_distill") != ADAPTIVE_V2:
+            model.enable_candidates(teacher.frequency)
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher)
         if heads is not None and "auxiliary" in ck and (
@@ -1355,6 +1454,8 @@ def train(args, root):
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read,
                                          foot_memory="foot_memory" in config, future_risk="future_risk" in config,
                                          adaptive_distill=adaptive is not None).to(args.device)
+                    if args.spatial_v2:
+                        model.enable_candidates(teacher.frequency)
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):
                         _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
@@ -1388,7 +1489,9 @@ def train(args, root):
                 torch.cuda.reset_peak_memory_stats()
             t0 = time.perf_counter()
             control_steps = (iteration - 1) * args.steps
-            if ppo is not None:
+            if args.spatial_v2:
+                control_steps += args.vision_ramp_offset
+            elif ppo is not None:
                 from .vision_dr import V25_RAMP_STEPS
                 control_steps += V25_RAMP_STEPS
             initial, batch, scores = stream.collect(args.steps, control_steps, beta, profile)
@@ -1414,7 +1517,11 @@ def train(args, root):
             t2 = time.perf_counter()
             stage = "metrics"
             if adaptive:
-                decision = adaptive.advance(iteration, scores, scores["teacher_only"])
+                evidence = scores
+                if args.spatial_v2:
+                    evidence = dict(scores, landing_observed_count=metrics.get("landing_observed_count"),
+                                    landing_observed_error_cm=metrics.get("landing_observed_error_cm"))
+                decision = adaptive.advance(iteration, evidence, scores["teacher_only"])
                 following = adaptive.current(iteration + 1)
             speed = stream.clock.seconds() if profile else {}
             if args.teacher_graph:
@@ -1431,6 +1538,8 @@ def train(args, root):
                     speed.update(memory.after_update(free_after_update, following.layout != layout))
             collected = previously_collected + (iteration - start) * args.num_envs * args.steps
             fraction = scores.pop("teacher_fraction")
+            if "candidate_geometry_rows" in scores:
+                speed["candidate_geometry_rows"] = scores.pop("candidate_geometry_rows")
             demos = scores.pop("teacher_only")
             domains = scores.pop("domain")
             window = course.advance(scores, iteration, args.layout_iters) if course else {}
@@ -1469,7 +1578,7 @@ def train(args, root):
                           max_episode_length=env.max_episode_length,
                           next_episode_seconds=episode_seconds(next_toys, args.progressive_timeout),
                           task=TASK, curriculum="mixed" if mix else ("progressive" if course else "fixed"), **window,
-                          student_phase="ppo" if ppo is not None else "distill",
+                          student_phase="ppo" if ppo is not None else "distill", start_mode=args.start_mode,
                           delta_weight=args.delta_weight, adaptive_course=args.adaptive_course,
                           precision_distill=args.precision_distill, plan_action=model.plan_action is not None,
                           progressive_dr=args.progressive_dr, dr_physics_full_target=full,
@@ -1536,6 +1645,9 @@ def train(args, root):
                     resume["precision_distill"] = True
                 save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
+                if window.get("mix_v2_ppo_ready"):
+                    # A later layout may revoke eligibility. Keep this exact qualified policy.
+                    save(args.out / "ppo-ready.pt", resume)
                 through = iteration
             progress("train")
         if args.smoke:

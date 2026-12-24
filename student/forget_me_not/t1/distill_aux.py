@@ -24,14 +24,13 @@ def foothold_label(plan, rotation):
 SUPPORT_WEIGHT = .02
 
 
-def _support_loss(logits, raised, frames, scale):
-    """Clearance proxy: an observed 3x3 neighborhood with no raised cells.
-
-    Use interior cells only. Outside the 9x9 label patch is unknown. Separate
-    logits keep height regression metric and class confidence independent.
-    """
-    blocked = F.max_pool2d(raised.float().reshape(-1, 4, 9, 9), 3, stride=1)
-    clear = blocked.reshape_as(logits) == 0
+def _support_loss(logits, raised, frames, scale, clear=None):
+    """V2 uses exact foot/wheel clearance. Preserve the v1 pooled proxy on resume."""
+    if clear is None:
+        blocked = F.max_pool2d(raised.float().reshape(-1, 4, 9, 9), 3, stride=1)
+        clear = blocked.reshape_as(logits) == 0
+    else:
+        clear = clear.reshape_as(logits)
     safe = torch.where(frames, logits, 0.)
     bce = F.binary_cross_entropy_with_logits(safe, clear.float(), reduction="none")
     # Balance both classes within a frame even with a tiny toy footprint.
@@ -110,7 +109,8 @@ class MemoryHeads(nn.Module):
                 height = (cell_loss * (1. + 3. * raised)).mean(-1).sum() * frame_scale
             cost = cost + self.terrain_weight * height
             if self.support is not None:
-                support_loss = _support_loss(predictions[3], raised, frames, frame_scale)
+                support_loss = _support_loss(predictions[3], raised, frames, frame_scale,
+                                             labels.get("candidate_clear"))
                 cost = cost + SUPPORT_WEIGHT * support_loss
                 stats["support_bce"] = support_loss.detach()
             mae_cm = error.detach().abs() * 5.
@@ -143,6 +143,12 @@ class MemoryHeads(nn.Module):
             mask = valid[..., None] & labels["swing"] & labels["foothold_valid"]
             residual = torch.where(mask[..., None], predictions[2] - target / .10, 0.)
             xy = F.smooth_l1_loss(residual, torch.zeros_like(residual), beta=.2, reduction="none")
+            if "liftoff" in labels:
+                lift = mask & labels["liftoff"]
+                boost = lift & labels["query_observed"]
+                xy = xy * (1. + 2. * boost[..., None])
+                error = residual.detach().norm(dim=-1) * 10.
+                stats.update(liftoff_plan_sum_cm=(error * lift).sum(), liftoff_count=lift.sum())
             plan_loss = (xy.mean(-1).sum(-1) / mask.sum(-1).clamp_min(1)).sum()
             cost = cost + self.foothold_weight * plan_loss
             # Label error of the training head, not measured touchdown error.

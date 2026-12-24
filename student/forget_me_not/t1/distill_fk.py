@@ -27,6 +27,51 @@ def command_feet(q):
     return robot.feet(p, rotation, joints)
 
 
+class LandingObserver:
+    """Isolated evaluation of measured support edges against the world plan."""
+
+    def __init__(self, legs):
+        self.held = torch.zeros_like(legs.held)
+        self.contact = legs.contact.bool().clone()
+        self.totals = legs.phase.new_zeros(2)
+
+    @torch.no_grad()
+    def __call__(self, legs, after, forces, foot_hits):
+        from t1 import world_reference
+        from .distill_aux import foothold_label
+
+        # The student runs without a teacher. Reconstruct the same geometric
+        # lock from the pre-step snapshot, leaving all command buffers alone.
+        self.held = world_reference.prepare(legs.task, legs.before, legs.phase, self.held, route=legs.route)
+        _, valid = foothold_label(self.held, legs.before[1])
+        support = legs.foot_support(forces)
+        miss = (legs.task.feet(after)[..., :2] - self.held[..., :2]).norm(dim=-1)
+        landed = support & ~self.contact & valid & torch.isfinite(miss)
+        self.contact = support
+        return dict(landing_count=landed.sum(-1), landing_sum_cm=torch.where(landed, miss, 0.).sum(-1) * 100.)
+
+    def record(self, info, pending):
+        # Wait for Lab's fault check, but include the terminal transition.
+        usable = pending & ~info["numeric_reset"]
+        self.totals += torch.stack(((info["landing_count"] * usable).sum(),
+                                    (info["landing_sum_cm"] * usable).sum()))
+
+    def report(self):
+        count, total = self.totals.tolist()
+        result = dict(landing_observed_count=int(count))
+        if count:
+            result["landing_observed_error_cm"] = total / count
+        return result
+
+
+def landing_carry(batch):
+    """Keep just one device-side air mask for a continuous autonomous episode."""
+    last = batch["valid"][-1:] & ~batch["takeover"][-1:] & ~batch["done"][-1:]
+    last &= torch.isfinite(batch["measured_q"][-1:]).all(-1)
+    last &= torch.isfinite(batch["landing_rotation"][-1:]).all((-2, -1))
+    return last[..., None] & ~batch["foot_contact"][-1:]
+
+
 @torch.no_grad()
 def trajectory_weights(batch, pair, samples):
     """Normalize each trajectory term once per rollout, before lane splits."""
@@ -64,15 +109,24 @@ def trajectory_weights(batch, pair, samples):
     if "landing_error_world" in batch:
         # Project the *command* through FK at the measured post-step base pose.
         # The constant sole radius cancels between commanded and measured FK.
-        world = batch["landing_error_world"][1:]
-        rot = batch["landing_rotation"][1:]
-        ok = pair & valid[1:] & torch.isfinite(q).all(-1) & torch.isfinite(rot).all((-2, -1))
-        goal = ok[..., None] & batch["foothold_valid"][1:] & torch.isfinite(world).all(-1)
+        world = batch["landing_error_world"]
+        rot = batch["landing_rotation"]
+        ok = valid & torch.isfinite(batch["measured_q"]).all(-1) & torch.isfinite(rot).all((-2, -1))
+        goal = ok[..., None] & batch["foothold_valid"] & torch.isfinite(world).all(-1)
+        # The support edge can span rollouts. A fresh layout or a legacy
+        # batch has no trusted predecessor, so skip its first tick.
+        student = ok & ~batch["takeover"]
         contact = batch["foot_contact"]
-        observed = goal & contact[1:] & ~contact[:-1] & ~batch["takeover"][1:, :, None]
-        rot = torch.where(ok[..., None, None], rot, 0.)
+        initial = batch.get("landing_initial_air")
+        if initial is None:
+            initial = torch.zeros_like(contact[:1])
+        air = torch.cat((initial, (pair & student[:-1])[..., None] & ~contact[:-1]))
+        observed = goal & contact & air & student[..., None]
+        # The differentiable command pair still lives inside this replay.
+        goal = goal[1:] & pair[..., None]
+        rot = torch.where((pair & ok[1:])[..., None, None], rot[1:], 0.)
         result.update(landing_weight=normalize(edge & goal, edge_focus),
-                      landing_offset=torch.where(goal[..., None], world, 0.) - actual @ rot.transpose(-1, -2),
+                      landing_offset=torch.where(goal[..., None], world[1:], 0.) - actual @ rot.transpose(-1, -2),
                       landing_rot=rot, landing_observed=observed)
     return result
 
@@ -83,7 +137,7 @@ def landing_loss(predicted, batch):
     xy = F.smooth_l1_loss(error, torch.zeros_like(error), beta=.01, reduction="none").mean(-1)
     loss = (xy * batch["landing_weight"]).sum()
     hit = batch["landing_observed"]
-    miss = batch["landing_error_world"][1:].norm(dim=-1)
+    miss = batch["landing_error_world"].norm(dim=-1)
     return loss, dict(landing_plan_loss=loss.detach(), landing_observed_count=hit.sum(),
                       landing_observed_sum_cm=torch.where(hit, miss, 0.).sum() * 100.)
 
@@ -133,23 +187,25 @@ def foot_loss(command, target, valid, swing, focus, *, precontact=None, trajecto
         predicted = command_feet(torch.where(valid[..., None], command, 0.))
         reference = reference.detach()
     per_foot = F.smooth_l1_loss(predicted, reference, beta=.01, reduction="none").mean(-1)
-    if focus is None:
-        if trajectory is None:
-            raise ValueError("Expected precision focus or trajectory weights")
-        return _trajectory_loss(predicted, reference, per_foot, *trajectory)
-    weights = 1. + swing.to(per_foot.dtype)
-    tick = (per_foot * weights).sum(-1) / weights.sum(-1)
-    loss = (tick * torch.where(valid, focus.detach(), 0.)).sum()
-    with torch.no_grad():
-        error = predicted - reference
-        xy_cm = error[..., :2].norm(dim=-1) * 100.
-        stats = dict(fk_xy_sum_cm=xy_cm.sum(), fk_z_sum_cm=error[..., 2].abs().sum() * 100.,
-                     fk_count=valid.sum() * 4, fk_swing_xy_sum_cm=(xy_cm * swing).sum(),
-                     fk_swing_count=(valid[..., None] & swing).sum())
-        if precontact is not None:
-            mask = valid & precontact
-            stats.update(fk_pre_xy_sum_cm=(xy_cm * mask[..., None]).sum(), fk_pre_count=mask.sum() * 4)
-    stats["fk_loss"] = loss.detach()
+    if focus is None and trajectory is None:
+        raise ValueError("Expected precision focus or trajectory weights")
+    # PPO disables pre-contact reweighting but retains both trajectory and
+    # landing supervision, including the separate measured landing metrics.
+    loss, stats = per_foot.new_zeros(()), {}
+    if focus is not None:
+        weights = 1. + swing.to(per_foot.dtype)
+        tick = (per_foot * weights).sum(-1) / weights.sum(-1)
+        loss = (tick * torch.where(valid, focus.detach(), 0.)).sum()
+        with torch.no_grad():
+            error = predicted - reference
+            xy_cm = error[..., :2].norm(dim=-1) * 100.
+            stats = dict(fk_xy_sum_cm=xy_cm.sum(), fk_z_sum_cm=error[..., 2].abs().sum() * 100.,
+                         fk_count=valid.sum() * 4, fk_swing_xy_sum_cm=(xy_cm * swing).sum(),
+                         fk_swing_count=(valid[..., None] & swing).sum())
+            if precontact is not None:
+                mask = valid & precontact
+                stats.update(fk_pre_xy_sum_cm=(xy_cm * mask[..., None]).sum(), fk_pre_count=mask.sum() * 4)
+        stats["fk_loss"] = loss.detach()
     if trajectory is not None:
         extra, metrics = _trajectory_loss(predicted, reference, per_foot, *trajectory)
         loss = loss + extra
