@@ -1,3 +1,5 @@
+本分支的默认新实验见 [Mix C 学生全程实控](STUDENT_C.md)。下文为旧 A/B 对照。
+
 # Toy 混合难度蒸馏 · 两张卡并行对照
 
 | GitHub 分支 | `bash distill.sh` 创建的学生 |

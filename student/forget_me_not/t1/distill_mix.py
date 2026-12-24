@@ -1,5 +1,5 @@
 # Toy Trot mixed distillation, adapted from ChRis98Wang/forget-me-not eac8f39.
-"""Time-based Toy layout and control schedule shared by both mixed Trot students."""
+"""Time-based Toy layout and control schedule shared by mixed Trot students."""
 from bisect import bisect_right
 from dataclasses import dataclass
 from random import Random
@@ -37,8 +37,10 @@ def schedule(spec, seed, layout_iters, iteration):
     end iteration. No mutable RNG or scene history is needed for resume.
     """
     base = {"start", "end", "layout0"}
-    if not isinstance(spec, dict) or spec.keys() not in (base, base | {"warmup", "anneal"}):
-        raise ValueError("Expected start, end and layout0, optionally with warmup and anneal")
+    cold = base | {"warmup", "anneal"}
+    if (not isinstance(spec, dict) or spec.keys() not in (base, cold, cold | {"student_only"})
+            or spec.get("student_only", 1) != 1):
+        raise ValueError("Invalid mixed layout schedule")
     if any(type(x) is not int or x < 0 for x in (*spec.values(), seed, layout_iters, iteration)):
         raise ValueError("Mixed schedule arguments must be nonnegative integers")
     start, end = spec["start"], spec["end"]
@@ -75,6 +77,9 @@ def schedule(spec, seed, layout_iters, iteration):
     beta, phase = stages[stage]
     if "warmup" in spec and stage == 1:
         beta = 1. - .75 * (index + 1) / (count + 1)
+    # Keep A/B's map boundaries and seed sequence even without any demonstrations.
+    if spec.get("student_only"):
+        beta = 0.
     full, heavy, weights = _MIX[phase]
     # A dedicated generator leaves teacher decisions, map geometry and DR
     # untouched. Each count in a sampled difficulty band is equally likely.

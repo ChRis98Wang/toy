@@ -119,7 +119,10 @@ class Stream:
 
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
                  heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
-                 precision_distill=False):
+                 precision_distill=False, dagger_mse=False):
+        self.dagger_mse = dagger_mse
+        if dagger_mse and (teacher is None or model is None or ppo or demo_fraction or precision_distill):
+            raise ValueError("Student-only sampling requires a labeling teacher and no demonstrations")
         self.env, self.teacher, self.model = env, teacher, model
         self.precision_distill = precision_distill
         self.fast = fast_distill
@@ -264,10 +267,11 @@ class Stream:
             else:
                 # Sample one controller per episode. Label student-visited
                 # states with the teacher too, without switching mid-stride.
-                if legs.did_reset and self.ppo is None:
+                if legs.did_reset and self.ppo is None and not self.dagger_mse:
                     use = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng) < beta
                     self.takeover = torch.where(self.reset, use | self.demo, self.takeover)
-                command = torch.where(self.takeover[:, None], expert, command)
+                if not self.dagger_mse:
+                    command = torch.where(self.takeover[:, None], expert, command)
                 # Only supervision consumes the phase mask. Align with the
                 # next-phase target computed by Teacher.angles.
                 if not self.fast:
@@ -309,6 +313,8 @@ class Stream:
 
     @torch.no_grad()
     def collect(self, steps, control_steps, beta, profile=False):
+        if self.dagger_mse and beta:
+            raise ValueError("Student-only sampling requires beta=0")
         if self.ppo is not None and beta:
             raise ValueError("No teacher takeovers during on-policy fine-tuning")
         self.clock = SampleClock(self.env.device) if profile else None

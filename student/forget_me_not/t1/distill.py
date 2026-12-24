@@ -23,7 +23,7 @@ VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
-                 mixed_variant=("A", "B"), mixed_phase=("early", "middle", "late"),
+                 mixed_variant=("A", "B", "C"), mixed_phase=("early", "middle", "late"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
                  profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
                  toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"),
@@ -75,8 +75,8 @@ def _schedule(parser, args):
 
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
-    parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed A/B student directly from a frozen teacher")
-    parser.add_argument("--variant", choices=("A", "B"), help="New mixed student only. Default from this checkout")
+    parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
+    parser.add_argument("--variant", choices=("A", "B", "C"), help="New mixed student only. Default from this checkout")
     parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
     parser.add_argument("--teacher-sha256", help="Pin the same frozen snapshot across jobs")
     parser.add_argument("--toy-root", required=True, type=Path, help="Toy C-DR Lab checkout with assets/t1.xml")
@@ -176,12 +176,24 @@ def options(argv=None):
         from .distill_variant import VARIANT
         if (args.resume or args.init_student or args.ppo_from or args.eval_student or args.eval_teacher
                 or args.select_teacher or args.teacher_reference or args.plateau_assist or args.demo_fraction
-                or args.calibrate_course or args.adaptive_course or args.precision_distill is False
-                or args.vision_dr != "v25" or args.foothold_weight == 0 or args.toys is not None):
-            parser.error("Fresh Mix requires a new Trot student, V25, precision loss, foot plans and no gates or demo lanes")
+                or args.calibrate_course or args.adaptive_course
+                or args.vision_dr != "v25" or args.toys is not None):
+            parser.error("Fresh Mix requires a new Trot student, V25 and no gates or demo lanes")
         args.variant = args.variant or VARIANT
         args.preset = args.preset or SYNC_PRESET
-        args.precision_distill, args.demo_fraction = True, 0.
+        if args.variant == "C":
+            if (args.preset != SYNC_PRESET or args.precision_distill or args.swing_weight not in (None, 1.)
+                    or args.delta_weight or any(getattr(args, key) for key in DEFAULT_AUX)
+                    or args.teacher_only_iters is not None or args.anneal_iters is not None):
+                parser.error("Student-only Mix uses synchronized Trot, uniform MSE and no hand-off or auxiliary heads")
+            args.precision_distill, args.swing_weight, args.delta_weight = False, 1., 0.
+            for key in DEFAULT_AUX:
+                setattr(args, key, 0.)
+        else:
+            if args.precision_distill is False or args.foothold_weight == 0:
+                parser.error("Mix A/B require precision loss and foot plans")
+            args.precision_distill = True
+        args.demo_fraction = 0.
         if args.until is None:
             args.until = 10000
     elif args.variant:
@@ -913,16 +925,31 @@ def _mixed_resume(args, saved, ck, model):
     from .distill_mix import VERSION, schedule
     if args.fresh_mix:
         spec = dict(start=0, end=args.until, layout0=0, warmup=args.teacher_only_iters, anneal=args.anneal_iters)
+        if args.variant == "C":
+            # These two boundaries remain in the layout spec for matched seeds only.
+            spec["student_only"] = 1
+            args.teacher_only_iters = args.anneal_iters = 0
         schedule(spec, args.seed, args.layout_iters, 1)
         return spec
     if saved.get("curriculum") != VERSION:
         return None
     spec = saved["mixed_schedule"]
     schedule(spec, args.seed, args.layout_iters, ck["iteration"] + 1)
-    if (not args.curriculum or args.plateau_assist or args.demo_fraction or args.teacher_reference or args.precision_distill is False
-            or not ck.get("precision_distill") or "course" in ck or "plateau_assist" in ck or "ppo" in saved
-            or saved.get("mixed_variant") != ("B" if model.plan_action is not None else "A")):
-        raise ValueError("Mixed resume requires the original variant, precision loss and no extra teacher controls")
+    variant = saved.get("mixed_variant")
+    student_only = variant == "C"
+    if (not args.curriculum or args.plateau_assist or args.demo_fraction or args.teacher_reference
+            or "course" in ck or "plateau_assist" in ck or "ppo" in saved
+            or bool(spec.get("student_only")) != student_only
+            or bool(saved.get("dagger_mse")) != student_only
+            or bool(ck.get("precision_distill")) == student_only
+            or (args.precision_distill is not None and args.precision_distill == student_only)
+            or variant not in ("A", "B", "C") or (model.plan_action is not None) != (variant == "B")):
+        raise ValueError("Mixed resume requires the original variant and no extra teacher controls")
+    if student_only:
+        if (args.preset != SYNC_PRESET or args.swing_weight not in (None, 1.) or args.delta_weight
+                or any(getattr(args, k) for k in DEFAULT_AUX) or "auxiliary" in ck):
+            raise ValueError("Student-only resume requires the original uniform action loss")
+        args.teacher_only_iters = args.anneal_iters = 0
     # --preset enables legacy gates by default. Mixed runs have no gate.
     args.adaptive_course = args.calibrate_course = False
     args.demo_fraction = 0.
@@ -1020,6 +1047,7 @@ def train(args, root):
     args.contact_cone = _student_cone(sync_read)
     saved = ck.get("config", {}) if args.resume else {}
     mix = _mixed_resume(args, saved, ck, model)
+    dagger_mse = bool(mix and mix.get("student_only"))
     memory = None
     if mix and args.device.startswith("cuda"):
         from .distill_memory import MixedMemory
@@ -1086,6 +1114,8 @@ def train(args, root):
         first_toys = schedule(mix, args.seed, args.layout_iters, 1).toys if args.fresh_mix else saved["toys"]
         config.update(curriculum=VERSION, mixed_schedule=mix, toys=first_toys,
                       mixed_variant=variant, course_max_toys=args.course_max_toys)
+        if dagger_mse:
+            config["dagger_mse"] = True
         if variant == "B":
             config["plan_action"] = True
     calibrate = saved.get("calibration_layouts", 0) if args.resume else (args.layouts if args.calibrate_course else 0)
@@ -1193,7 +1223,8 @@ def train(args, root):
                                     demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode,
                                     heavy_probability=heavy if args.progressive_dr else None, ppo=ppo,
                                     fast_distill=args.fast_distill, teacher_graph=args.teacher_graph,
-                                    fused_tof=args.fused_tof, precision_distill=args.precision_distill)
+                                    fused_tof=args.fused_tof, precision_distill=args.precision_distill,
+                                    dagger_mse=dagger_mse)
                 layout_build_s = time.perf_counter() - build_start
 
             stage = "collect"
@@ -1228,7 +1259,7 @@ def train(args, root):
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
-                                     precision_distill=args.precision_distill)
+                                     precision_distill=args.precision_distill, dagger_mse=dagger_mse)
             del batch, initial
             if not metrics["student_updates"]:
                 raise RuntimeError("PPO replay KL exceeded before update" if metrics.get("ppo_kl_stop")
@@ -1257,7 +1288,7 @@ def train(args, root):
             window = course.advance(scores, iteration, args.layout_iters) if course else {}
             if mix:
                 window.update(resident_mix=env.resident_mix, physics_ticks=env.sim.ticks,
-                              mixed_variant=config["mixed_variant"], mixed_phase=active.phase,
+                              mixed_variant=config["mixed_variant"], mixed_phase=active.phase, dagger_mse=dagger_mse,
                               mixed_progress=active.progress, mixed_layout=layout,
                               mixed_layout_step=active.layout_steps, next_toys=following.toys,
                               mixed_until=mix["end"], mixed_start=mix["start"])

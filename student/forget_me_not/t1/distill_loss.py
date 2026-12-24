@@ -40,7 +40,7 @@ def _precision_batch(batch, samples):
 
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1.):
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -52,7 +52,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     # corrective gradient. Report the errors of the command sent to the robot.
     raw = model.decode(out["mean"], clamp=False)
     target = torch.where(valid, batch["teacher"], 0.)
-    joint = F.smooth_l1_loss(torch.where(valid, raw, 0.), target, beta=.05, reduction="none")
+    prediction = torch.where(valid, raw, 0.)
+    if dagger_mse:
+        joint = F.mse_loss(prediction, target, reduction="none")
+    else:
+        joint = F.smooth_l1_loss(prediction, target, beta=.05, reduction="none")
     focus = batch.get("precision_focus")
     if focus is not None:
         joint = joint * focus[..., None]
@@ -134,12 +138,14 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
 
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
-                   delta_weight=0., ppo=None, precision_distill=False):
+                   delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
     yaw frame, zero at episode start. done[t] resets memory after action t.
     PPO uses only autonomous samples. With none, keep one supervised update.
+    Mix C uses uniform action MSE (rad²) on student rollouts. The FMN pose
+    tags remain detached and the odometer has its own optimizer group.
     """
     if batch_envs < 1:
         raise ValueError("batch_envs must be positive")
@@ -148,6 +154,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("swing_weight must be positive and finite")
     if not math.isfinite(delta_weight) or delta_weight < 0:
         raise ValueError("delta_weight must be non-negative and finite")
+    if dagger_mse and (heads is not None or ppo is not None or delta_weight or swing_weight != 1.
+                       or precision_distill or "precision_focus" in batch or getattr(model, "plan_action", None) is not None):
+        raise ValueError("Mix C requires uniform action MSE without extra actor objectives or plan correction")
     if precision_distill and ppo is not None:
         raise ValueError("Precision distillation is supervised only")
     if "swing" in batch or swing_weight != 1. or precision_distill:
@@ -160,7 +169,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("Expected valid[T,N] bool, teacher[T,N,12] and motion[T,N,3]")
     if ppo is not None and not ppo.weight:
         ppo = None
-    if "takeover" in batch or ppo is not None:
+    if "takeover" in batch or ppo is not None or dagger_mse:
         if "takeover" not in batch or batch["takeover"].shape != shape or batch["takeover"].dtype != torch.bool:
             raise ValueError("Expected a boolean takeover mask per time and lane")
     optimizer.zero_grad(set_to_none=True)
@@ -174,7 +183,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         flags.append(F.pad(pair, (0, 0, 1, 0)))
     if ppo is not None:
         flags.append(batch["valid"] & ~batch["takeover"])
+    if dagger_mse:
+        flags.append(batch["takeover"])
     fresh, done, valid, *counts = torch.stack(flags).cpu().numpy()
+    if dagger_mse and (counts[-1] & valid).any():
+        raise ValueError("Mix C cannot train on teacher-controlled samples")
     samples = int(valid.sum())
     if not samples:
         return dict(valid_samples=0, student_updates=0)
@@ -219,7 +232,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             loss, metrics = _loss_sums(
                 model, initial[rows], chunk, frames, cuts, heads, frame_scale, swing_weight,
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
-                ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1))
+                ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
+                dagger_mse=dagger_mse)
             (loss / samples).backward()
             for name, value in metrics.items():
                 stats[name] = stats.get(name, 0.) + value

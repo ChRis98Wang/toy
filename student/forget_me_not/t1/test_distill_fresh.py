@@ -12,7 +12,7 @@ from .distill_policy import JointStudent
 
 
 class FreshMixTest(unittest.TestCase):
-    base = ["--toy-root", ".", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt",
+    base = ["--toy-root", ".", "--variant", "A", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt",
             "--teacher-toys", "80", "--teacher-iteration", "22408", "--teacher-sha256", "a" * 64]
 
     def test_schedule_warmup_handoff_and_teacher(self):

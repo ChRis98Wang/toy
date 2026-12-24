@@ -38,7 +38,7 @@ def _arguments(argv, *, mixed=False):
     if mixed:
         from .distill_variant import VARIANT
         if VARIANT not in ("A", "B"):
-            p.error("Expected mixed variant A or B")
+            p.error("Only A/B fork an earlier student. Use bash distill.sh fresh for this variant")
         if VARIANT == "A" and args.control_out is not None:
             p.error("Branch A already prepares the control. Use --control-out only on B")
         args.variant = VARIANT
