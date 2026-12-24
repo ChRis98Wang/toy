@@ -84,7 +84,7 @@ class _Rollout:
                                              teacher_fraction=takeover.float().mean().item(), domain={})
 
 
-def test_train_handoff_save_play_and_resume(monkeypatch, tmp_path):
+def _training_fixture(monkeypatch, tmp_path):
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets/t1.xml").write_text("model fixture")
     source = tmp_path / "teacher.pt"
@@ -104,6 +104,11 @@ def test_train_handoff_save_play_and_resume(monkeypatch, tmp_path):
     out.mkdir()
     base = ["--toy-root", str(tmp_path), "--device", "cpu", "--profile", "small", "--no-tensorboard",
             "--layout-iters", "1", "--fast-distill", "--num-envs", "3"]
+    return source, out, base
+
+
+def test_train_handoff_save_play_and_resume(monkeypatch, tmp_path):
+    source, out, base = _training_fixture(monkeypatch, tmp_path)
     args = distill.options(base + ["--fresh-mix", "--adaptive-mix", "--variant", "E",
                                    "--out", str(out), "--teacher", str(source), "--until", "5", "--stop-after", "3"])
     distill.train(args, tmp_path)

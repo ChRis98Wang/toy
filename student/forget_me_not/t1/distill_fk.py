@@ -4,6 +4,7 @@ from functools import lru_cache
 import torch
 from torch.nn import functional as F
 
+from .distill_h_loss import balance_actions
 from .distill_touchdown import (RESIDUAL_WEIGHT, UNSAFE_M, LandingObserver, credit_targets,
                                 landing_carry, residual_loss)
 
@@ -33,7 +34,7 @@ def command_feet(q):
 
 
 @torch.no_grad()
-def trajectory_weights(batch, pair, samples):
+def trajectory_weights(batch, pair, samples, *, balance=False):
     """Normalize each trajectory term once per rollout, before lane splits."""
     valid = batch["valid"] & batch["adaptive_distill"]
     swing = batch["swing"] & valid[..., None]
@@ -58,6 +59,10 @@ def trajectory_weights(batch, pair, samples):
 
     def normalize(mask, weight):
         w = torch.where(mask, weight, 0.)
+        if balance:
+            # Edge rows are aligned with the second command. The pair mask
+            # has already excluded every reset and controller change.
+            return balance_actions(w, batch["takeover"][len(valid) - len(w):], samples)
         return w * (samples / w.sum().clamp_min(1.e-6))
 
     # The final swing tick can be marked pre-impact even if the first stance

@@ -117,6 +117,8 @@ def _exposure_stats(age, fresh, dt):
 class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
+    depth_probe = "normal"
+
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
                  heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
                  precision_distill=False, dagger_mse=False):
@@ -129,6 +131,9 @@ class Stream:
         if self.collect_leg_peaks:
             env.legs.collect_leg_peaks = True
         self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
+        # Mix H uses the scheduled probability even after a failed traversal.
+        # Older experiments retain their original failure-triggered bonus.
+        self.failure_assist = self.adaptive and getattr(model, "action_profile", None) != "conditioned"
         if self.adaptive:
             env.legs.adaptive_labels = True
             env.legs.spatial_v2 = getattr(model, "candidates", None) is not None
@@ -176,6 +181,7 @@ class Stream:
             self.demo.zero_()
             if model is not None:
                 self.state.zero_()
+        self._depth_filter = None
         self.failed_student = None
         self.landing_air = None
         self.rng.manual_seed(seed + 301)
@@ -238,7 +244,10 @@ class Stream:
         if self.fast:
             mean, self.state, obs["choice"] = self.model.sample_inplace(obs, self.state, self.camera.fresh_device_ids)
         else:
-            mean, self.state, obs["choice"] = _sample_action(self.model, obs, self.state, self.camera.fresh_ids)
+            ids = self.camera.fresh_ids
+            if self._depth_filter is not None:
+                ids = self._depth_filter.apply(obs, self.reset, ids)
+            mean, self.state, obs["choice"] = _sample_action(self.model, obs, self.state, ids)
         if getattr(self.model, "foot_memory", None) is not None and self.teacher is not None:
             # Own the read before the next in-place tick or lane reset.
             obs["foot_read"] = self.model.foot_memory.cached(self.state).clone()
@@ -294,7 +303,7 @@ class Stream:
                 if legs.did_reset and self.ppo is None and not self.dagger_mse:
                     draw = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng)
                     use = draw < beta
-                    if self.adaptive and self.failed_student is not None:
+                    if self.failure_assist and self.failed_student is not None:
                         from .mix_g import reset_assist
                         helped = reset_assist(draw, beta, self.failed_student)
                         self.extra_demos.add_((self.reset & helped & ~use).sum())
@@ -327,7 +336,7 @@ class Stream:
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
-            if self.adaptive and legs.did_reset and self.ppo is None and 0. < beta < 1.:
+            if self.failure_assist and legs.did_reset and self.ppo is None and 0. < beta < 1.:
                 # Frozen snapshot of the last student's outcome. Used solely
                 # for assigning control at the next reset of those lanes.
                 successful = _gentle(legs.info, legs.info["goal"])
@@ -360,6 +369,8 @@ class Stream:
 
     @torch.no_grad()
     def collect(self, steps, control_steps, beta, profile=False):
+        if self.depth_probe != "normal" or self._depth_filter is not None:
+            raise ValueError("ToF probes are only available during standalone student evaluation")
         if self.dagger_mse and beta:
             raise ValueError("Student-only sampling requires beta=0")
         if self.ppo is not None and beta:
@@ -472,6 +483,13 @@ class Stream:
     def evaluate(self, *, check_camera=None):
         """Score exactly the first traversal per lane, including all timeouts."""
         self.landing = None
+        self._depth_filter = None
+        if self.depth_probe != "normal":
+            from .distill_depth_probe import DepthProbe
+
+            if self.teacher is not None or self.model is None or self.fast or self.ppo is not None:
+                raise ValueError("ToF probes are only available during standalone student evaluation")
+            self._depth_filter = DepthProbe(self.depth_probe, self.env.step_dt)
         if self.teacher is not None or not getattr(self.model, "adaptive_distill", False):
             return self._evaluate(check_camera, None)
         from .distill_fk import LandingObserver

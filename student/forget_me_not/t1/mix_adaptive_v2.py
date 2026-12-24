@@ -159,6 +159,9 @@ class _Level:
 class MixAdaptiveV2:
     """Advance once per optimizer update. Only complete layouts change control."""
 
+    version = VERSION
+    warm_layouts = WARM_LAYOUTS
+
     def __init__(self, seed, layout_iters, until, state=None, *, autonomous_only=False, dr_floor_stage=None):
         # Retain v1's warmup maps (including the paired sizing probe).
         warmup = MixG(seed, layout_iters, until, autonomous_only=autonomous_only)
@@ -189,7 +192,7 @@ class MixAdaptiveV2:
 
     @property
     def stage(self):
-        if not self.autonomous_only and self.iteration < WARM_LAYOUTS * self.layout_iters:
+        if not self.autonomous_only and self.iteration < self.warm_layouts * self.layout_iters:
             return 0
         return min(entry.stage for entry in self.levels.values())
 
@@ -243,8 +246,8 @@ class MixAdaptiveV2:
             # Fine-tuning must remain strictly on-policy, even on failed maps.
             level.full_next = not level.full_next
             decision = "autonomous"
-        elif active.layout < WARM_LAYOUTS:
-            decision = "handoff" if active.layout + 1 == WARM_LAYOUTS else "warmup"
+        elif active.layout < self.warm_layouts:
+            decision = "handoff" if active.layout + 1 == self.warm_layouts else "warmup"
         else:
             decision = level.close(self.student, self.teacher, self._verified_dr, self._interrupted, self._landing)
             self.dr_stage = max(self.dr_stage, level.stage)
@@ -311,7 +314,7 @@ class MixAdaptiveV2:
     def state_dict(self):
         # A compact ledger of layout totals lets restore re-derive all passes,
         # reversions and frozen baselines, instead of trusting a stage flag.
-        return dict(version=VERSION, seed=self.seed, layout_iters=self.layout_iters, until=self.until,
+        return dict(version=self.version, seed=self.seed, layout_iters=self.layout_iters, until=self.until,
                     landing_protocol=LANDING_PROTOCOL, history_origin=self._origin,
                     dr_floor_stage=self.dr_floor_stage, dr_stage=self.dr_stage,
                     autonomous_only=self.autonomous_only, iteration=self.iteration, stage=self.stage,

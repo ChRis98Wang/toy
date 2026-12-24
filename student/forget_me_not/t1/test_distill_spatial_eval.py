@@ -52,7 +52,7 @@ def test_play_spatial_overrides_and_old_checkpoint_guards():
 def test_evaluation_records_landing_counts_and_respects_ablations(monkeypatch, tmp_path):
     cli = [*STUDENT, "--device", "cpu", "--toys", "16", "--layouts", "3", "--out", str(tmp_path),
            "--start-mode", "approach", "--ablate-candidate", "--foot-read", "grid"]
-    args = distill.options(cli)
+    args = distill.options(cli + ["--depth-probe", "lagged"])
     model = torch.nn.Module()
     model.lo, model.hi = torch.zeros(12), torch.ones(12)
     model.foot_memory = SimpleNamespace(local_read=True, read_mode="all")
@@ -76,6 +76,7 @@ def test_evaluation_records_landing_counts_and_respects_ablations(monkeypatch, t
                             dict(landing_observed_count=3, landing_observed_error_cm=6.)][i]
 
         def evaluate(self):
+            assert self.depth_probe == "lagged"
             return torch.ones(1)
 
     def report(total):
@@ -88,6 +89,7 @@ def test_evaluation_records_landing_counts_and_respects_ablations(monkeypatch, t
     assert result == json.loads((tmp_path / "evaluation.json").read_text())
     assert result["ablate_candidate"] and result["foot_read"] == "grid"
     assert result["start_mode"] == "approach"
+    assert result["depth_probe"] == "lagged"
     entry = result["results"][0]
     assert [r["landing_observed_count"] for r in entry["layouts"]] == [1, 0, 3]
     assert entry["summary"]["landing_observed_count"] == 4

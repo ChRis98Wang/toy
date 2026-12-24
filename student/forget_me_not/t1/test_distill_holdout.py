@@ -83,7 +83,7 @@ def test_paired_frozen_holdout_has_disjoint_seeds_and_snapshot_provenance(run, p
     (False, "ablate_risk", True), (False, "ablate_candidate", True), (False, "ablate_plan", True),
     (True, "physics_full_probability", .75), (False, "vision_heavy_probability", .7),
     (False, "vision_seed_mode", "legacy"), (True, "fan_fov_deg", 60), (False, "toy_shapes", "classic"),
-    (True, "eval_full_dr", False), (False, "finish_lead_m", 0.),
+    (False, "depth_probe", "blank"), (True, "eval_full_dr", False), (False, "finish_lead_m", 0.),
 ])
 def test_mismatched_probe_protocol_fails_closed(run, teacher_control, field, value):
     def evaluate(trial):

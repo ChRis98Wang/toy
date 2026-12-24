@@ -67,7 +67,7 @@ def test_old_schedule_is_restored_in_place_without_changing_starts(tmp_path):
 
 
 def test_fresh_v2_and_cold_resume_exclude_repeated_draws(tmp_path):
-    args = _args("--fresh-mix", "--until", "200")
+    args = _args("--fresh-mix", "--variant", "D", "--until", "200")
     _, _, spec, sampler = distill._adaptive_schedule(args, {}, None)
     assert args.spatial_v2 and args.start_mode == "mixed" and args.vision_ramp_offset == 0
     assert spec["adaptive"] == V2 and sampler.dr_floor_stage == 1
@@ -103,7 +103,7 @@ def test_upgrade_preserves_strong_randomization_and_restarts_distillation(tmp_pa
 
 
 def test_new_ppo_uses_full_autonomous_evidence_and_can_resume(tmp_path):
-    args = _args("--fresh-mix")
+    args = _args("--fresh-mix", "--variant", "D")
     _, _, spec, sampler = distill._adaptive_schedule(args, {}, None)
     while sampler.stage < 4 and sampler.iteration < 500:
         _advance(sampler)

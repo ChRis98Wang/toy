@@ -26,6 +26,7 @@ def _settings(args, folder, toys, seed, student):
     trial.vision_seed_mode = "layout" if student else None
     trial.fast_distill = trial.teacher_graph = trial.fused_tof = False
     trial.foot_read = None
+    trial.depth_probe = "normal"
     trial.ablate_risk = trial.ablate_candidate = trial.ablate_plan = False
     if not student:
         trial.robot_mesh_dir = None
@@ -41,7 +42,7 @@ def _check(summary, trial, fingerprint):
     if not trial.eval_teacher:
         expected.update(vision_heavy_probability=1., vision_dr="v25", vision_seed_mode="layout",
                         ablate_candidate=False, ablate_risk=False, ablate_plan=False)
-    if any(summary.get(k) != v for k, v in expected.items()):
+    if summary.get("depth_probe", "normal") != "normal" or any(summary.get(k) != v for k, v in expected.items()):
         raise ValueError("PPO holdout used an unexpected task or DR configuration")
     entry, = summary["results"]
     rows = entry["layouts"]

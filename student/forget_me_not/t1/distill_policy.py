@@ -100,13 +100,17 @@ class JointStudent(T1Policy):
         if plan_frequency is not None:
             self.enable_plan_action(plan_frequency, locked=locked_plan)
 
-    def enable_candidates(self, frequency, *, locked=False, use_risk=True):
+    def enable_candidates(self, frequency, *, locked=False, use_risk=True, conditioned=False):
         """Use the same per-leg layout in deployments and packed training."""
         from .candidate_risk import CandidateRisk
+        if conditioned and not (locked and use_risk):
+            raise ValueError("Conditioned actions require a risk-scored swing lock")
         if not self.adaptive_distill or self.candidates is not None:
             raise ValueError("Candidate selection requires an unextended adaptive student")
         with torch.random.fork_rng(devices=[]):
-            self.candidates = CandidateRisk(self.actor.memory_dim, frequency).to(self.home)
+            self.candidates = CandidateRisk(self.actor.memory_dim, frequency, conditioned=conditioned).to(self.home)
+        if conditioned:
+            self.action_profile = "conditioned"
         if locked:
             self.candidates.set_lock(use_risk=use_risk)
             self.foot_memory.stationary_bootstrap = True
@@ -148,8 +152,11 @@ class JointStudent(T1Policy):
         variant = cfg.get("mixed_variant")
         adaptive = cfg.get("adaptive_distill") is not None
         plan = cfg.get("plan_action", False)
+        conditioned = cfg.get("action_profile") == "conditioned"
+        if conditioned != (variant == "H") or (conditioned and cfg.get("adaptive_distill") != ADAPTIVE_V2):
+            raise ValueError("Mix H requires the conditioned adaptive v2 action profile")
         if adaptive and (cfg["adaptive_distill"] not in (ADAPTIVE_VERSION, ADAPTIVE_V2)
-                         or variant not in ("A", "B", "C", "D", "E", "F")
+                         or variant not in ("A", "B", "C", "D", "E", "F", "H")
                          or not cfg.get("sync_read") or cfg.get("dagger_mse", False) is not False
                          or plan != (variant in ("B", "E"))):
             raise ValueError("Unknown or inconsistent adaptive distillation contract")
@@ -179,7 +186,7 @@ class JointStudent(T1Policy):
             raise ValueError("Unknown or inconsistent candidate swing lock")
         if cfg.get("adaptive_distill") == ADAPTIVE_V2:
             model.enable_candidates(ck["frequency"], locked=contract is not None,
-                                    use_risk=cfg.get("candidate_use_risk", True))
+                                    use_risk=cfg.get("candidate_use_risk", True), conditioned=conditioned)
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
