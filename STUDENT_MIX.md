@@ -1,4 +1,4 @@
-本分支默认新实验见 [Mix D 显式 ToF 记忆](STUDENT_D.md)，基线见 [Mix C 学生全程实控](STUDENT_C.md)。下文为旧 A/B 对照。
+> 当前训练请看[按落足质量交接的蒸馏机制](STUDENT_ADAPTIVE.md)。下文保留旧版对照说明。双卡 pair 新任务采用新版训练。
 
 # Toy 混合难度蒸馏 · 两张卡并行对照
 
@@ -60,7 +60,7 @@ bash distill.sh pair --gpus 3 5 --teacher "$TROT_PT" --teacher-iteration 22408 \
 python3 tools/mixed_student_summary.py "$OUT/A" "$OUT/B" --last 500
 ```
 
-单卡手动指定规模时，在相应分支执行 `CUDA_VISIBLE_DEVICES=3 bash distill.sh fresh --teacher "$TROT_PT" --teacher-iteration 22408 --teacher-toys 80 --num-envs 2048 --steps 128 --batch-envs 64 --seed 31517 --until 10000 --out "$OUT"`。可加 `--variant A` 或 `--variant B` 覆盖分支默认值。单卡入口不自动测速。
+单卡手动指定规模时，在相应分支执行 `CUDA_VISIBLE_DEVICES=3 bash distill.sh legacy --teacher "$TROT_PT" --teacher-iteration 22408 --teacher-toys 80 --num-envs 2048 --steps 128 --batch-envs 64 --seed 31517 --until 10000 --out "$OUT"`。可加 `--variant A` 或 `--variant B` 覆盖分支默认值。单卡入口不自动测速。
 
 ### 从已有学生派生两组对照
 

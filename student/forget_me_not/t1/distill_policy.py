@@ -20,6 +20,7 @@ from .policy import T1Policy
 from .sync_read import HISTORY, SyncReader
 
 FORMAT = "fmn_toy_joint_v1"
+ADAPTIVE_VERSION = "adaptive_v1"
 
 
 @lru_cache(maxsize=8)
@@ -48,10 +49,14 @@ class JointStudent(T1Policy):
 
     action_contract = FORMAT
 
-    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None, foot_memory=False):
+    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None,
+                 foot_memory=False, future_risk=False, locked_plan=False, adaptive_distill=False):
         if type(sync_read) is not bool:
             raise ValueError("Expected boolean sync_read")
+        if type(adaptive_distill) is not bool or (adaptive_distill and not (sync_read and foot_memory and future_risk)):
+            raise ValueError("Adaptive distillation requires synchronized ToF memory and future risk")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
+        self.adaptive_distill = adaptive_distill
         self.sync_read = sync_read
         if sync_read:
             self.sync_reader = SyncReader(self.actor)
@@ -74,14 +79,31 @@ class JointStudent(T1Policy):
                 raise ValueError("Expected 12 leg limits in FL, FR, RL, RR order")
             self.register_buffer(name, bound.detach().reshape(12).clone())
         self.validate_limits()
-        if type(foot_memory) is not bool or (foot_memory and (not sync_read or plan_frequency is not None)):
-            raise ValueError("Explicit ToF memory requires synced observations and the direct joint head")
+        if type(foot_memory) is not bool or (foot_memory and not sync_read):
+            raise ValueError("Explicit ToF memory requires synced observations")
         if foot_memory:
             from .foot_memory import FootMemory
             with torch.random.fork_rng(devices=[]):
                 self.foot_memory = FootMemory().to(self.home)
+        if type(future_risk) is not bool or (future_risk and not foot_memory):
+            raise ValueError("Future impact prediction requires explicit synchronized ToF memory")
+        if future_risk:
+            from .future_risk import FutureRisk
+            with torch.random.fork_rng(devices=[]):
+                self.future_risk = FutureRisk(self.actor.memory_dim).to(self.home)
+            # Prepend probabilities to D's negative-indexed read/bank tail.
+            # They are telemetry only and never feed back into the next tick.
+            self.foot_memory.state_size += 8
+        if locked_plan and plan_frequency is None:
+            raise ValueError("Locked plans require a Trot clock")
         if plan_frequency is not None:
-            self.enable_plan_action(plan_frequency)
+            self.enable_plan_action(plan_frequency, locked=locked_plan)
+
+    def risk_probabilities(self, state):
+        """View [lanes, FL/FR/RL/RR, contact/hard] immediately after act()."""
+        if self.future_risk is None:
+            raise ValueError("No future risk head in this checkpoint")
+        return state[:, -self.foot_memory.state_size:][:, :8].reshape(len(state), 4, 2)
 
     def foothold_points(self, state):
         """Read-only viewer interface. Coordinates are relative to the current heading."""
@@ -89,15 +111,19 @@ class JointStudent(T1Policy):
             raise ValueError("This model has no explicit foothold bank")
         return self.foot_memory.points(state)
 
-    def enable_plan_action(self, frequency):
+    def enable_plan_action(self, frequency, *, locked=False):
         from .distill_plan_head import PlanAction
-        if self.foot_memory is not None:
-            raise ValueError("Cannot add a plan head to a Mix D student")
+        from .locked_plan import LockedPlanAction
+        if locked and not self.sync_read:
+            raise ValueError("Locked plans require synchronized Trot")
+        if self.foot_memory is not None and not self.adaptive_distill:
+            raise ValueError("Cannot add a plan head to a spatial-memory student")
         if self.plan_action is not None:
             raise ValueError("Student already uses the plan action head")
         # Keep the subsequent rollout RNG identical to the ordinary Trot student.
         with torch.random.fork_rng(devices=[]):
-            self.plan_action = PlanAction(self.actor.memory_dim, frequency).to(self.home)
+            plan_type = LockedPlanAction if locked else PlanAction
+            self.plan_action = plan_type(self.actor.memory_dim, frequency).to(self.home)
 
     @classmethod
     def from_payload(cls, ck):
@@ -105,16 +131,33 @@ class JointStudent(T1Policy):
         if ck.get("format") != FORMAT:
             raise ValueError(f"Expected a distilled {FORMAT} checkpoint")
         cfg = ck.get("config", {})
+        variant = cfg.get("mixed_variant")
+        adaptive = cfg.get("adaptive_distill") is not None
         plan = cfg.get("plan_action", False)
+        if adaptive and (cfg["adaptive_distill"] != ADAPTIVE_VERSION
+                         or variant not in ("A", "B", "C", "D", "E", "F")
+                         or not cfg.get("sync_read") or cfg.get("dagger_mse", False) is not False
+                         or plan != (variant in ("B", "E"))):
+            raise ValueError("Unknown or inconsistent adaptive distillation contract")
         if type(plan) is not bool or (plan and cfg.get("gait") != "trot-precision"):
             raise ValueError("Plan-conditioned actions require a precision Trot student")
+        from .locked_plan import VERSION as LOCK_VERSION
+        locked = variant == "E"
+        if (cfg.get("plan_lock") != (LOCK_VERSION if locked else None)
+                or (locked and (not plan or cfg.get("dagger_mse") or not cfg.get("sync_read")))):
+            raise ValueError("Unknown or inconsistent locked plan contract")
         from .foot_memory import VERSION
-        explicit = cfg.get("mixed_variant") == "D"
+        from .future_risk import VERSION as RISK_VERSION
+        future = adaptive or variant == "F"
+        if cfg.get("future_risk") != (RISK_VERSION if future else None):
+            raise ValueError("Unknown or inconsistent future risk contract")
+        explicit = adaptive or variant in ("D", "F")
         if (cfg.get("foot_memory") != (VERSION if explicit else None)
-                or (explicit and (cfg.get("gait") != "trot-precision" or not cfg.get("dagger_mse")))):
+                or (explicit and (cfg.get("gait") != "trot-precision"
+                                  or not (adaptive or cfg.get("dagger_mse"))))):
             raise ValueError("Unknown or inconsistent ToF memory contract")
-        model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit,
-                    plan_frequency=ck["frequency"] if plan else None)
+        model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit, future_risk=future,
+                    plan_frequency=ck["frequency"] if plan else None, locked_plan=locked, adaptive_distill=adaptive)
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
@@ -212,6 +255,13 @@ class JointController(T1Controller):
         return z, stamp, fresh
 
     @torch.inference_mode()
+    def risk_probabilities(self):
+        """Latest 4x2 forecast after step(), or None before a tick or for other variants."""
+        if self.time_s is None or self.policy.future_risk is None:
+            return None
+        return self.policy.risk_probabilities(self.memory)[0].cpu().numpy().copy()
+
+    @torch.inference_mode()
     def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):
         """Return a NumPy vector of 12 absolute angles (radians) in gait.MOTORS order.
 
@@ -235,12 +285,16 @@ class JointController(T1Controller):
             raise ValueError("Expected a waypoint within 5 m, a unit heading pair and nonnegative time")
         values = np.concatenate((_vector(omega, 3, "omega"), gravity, _vector(q, 12, "q"),
                                  _vector(qd, 12, "qd"), command))
+        if np.abs(values).max() > np.finfo(np.float32).max:
+            raise ValueError("Sensor values must be representable in float32")
         inputs = torch.as_tensor(values[None], dtype=torch.float32, device=self.device)
         gyro, g, pos, vel, cmd = inputs.split((3, 3, 12, 12, 5), dim=-1)
         x = student_observation(gyro, g, pos, vel, self.previous_q_command, self.phase)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
         timing = {"depth_age_s": x.new_tensor([time_s - stamp])} if self.policy.sync_read else {}
         mean, memory, _ = self.policy.act(x, cmd, depth, torch.tensor([fresh], device=self.device), self.memory, **timing)
+        if not torch.isfinite(mean).all():
+            raise FloatingPointError("Non-finite student command before joint limits")
         angles = self.policy.decode(mean)
         result = angles[0].cpu().numpy().copy()
         if not np.isfinite(result).all():

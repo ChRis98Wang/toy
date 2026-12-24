@@ -92,6 +92,7 @@ class T1Policy(nn.Module):
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
         self.plan_action = None
         self.foot_memory = None
+        self.future_risk = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -131,9 +132,23 @@ class T1Policy(nn.Module):
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
+        extra += getattr(self.plan_action, "state_size", 0)
         if self.foot_memory is not None:
             extra += self.foot_memory.state_size
         return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim + extra))
+
+    def _split_action_state(self, state):
+        """Base FMN, optional swing lock, then the right-aligned ToF memory.
+
+        Collection writes the lock view in place. Packed replay reads the same
+        offset even when a rollout starts halfway through a swing.
+        """
+        if self.foot_memory is not None:
+            state = state[:, :-self.foot_memory.state_size]
+        lock_width = getattr(self.plan_action, "state_size", 0)
+        if lock_width:
+            return state[:, :-lock_width], state[:, -lock_width:]
+        return state, None
 
     def value(self, proprio, command, height, velocity):
         x = torch.cat((proprio * self.scale, self.encode_command(command), 5 * height, velocity), -1)
@@ -159,9 +174,7 @@ class T1Policy(nn.Module):
         if inplace and (torch.is_grad_enabled() or state.requires_grad or replay_choice is not None):
             raise ValueError("In-place sampling requires detached rollout state and no replay")
         storage = state
-        if self.foot_memory is not None:
-            width = self.foot_memory.state_size
-            state = state[:, :-width]
+        state, lock = self._split_action_state(state)
         complete = state
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
@@ -257,7 +270,16 @@ class T1Policy(nn.Module):
             aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
                        stationary=a.aux_stationary_logit, step=step, choice=choice)
         if self.plan_action is not None:
-            delta = self.plan_action(a._memory_features(readout), p, features[..., 44:49])
+            inputs = (a._memory_features(readout), p, features[..., 44:49])
+            if lock is not None:
+                delta, locked = self.plan_action.online(*inputs, step.detach(), lock)
+                if inplace:
+                    lock.copy_(locked)
+                    updated = storage
+                else:
+                    updated = torch.cat((updated, locked), -1)
+            else:
+                delta = self.plan_action(*inputs)
             mean = mean + delta / self.joint_scale
         if self.foot_memory is not None:
             # No planner/teacher inputs. Use the same detached, body-local
@@ -266,8 +288,14 @@ class T1Policy(nn.Module):
             evidence = self.foot_memory.read(self.foot_memory.points(bank))
             delta = self.foot_memory(evidence, features[..., :49])
             mean = mean + delta / self.joint_scale
+            if self.future_risk is not None:
+                from .future_risk import probabilities
+                logits, correction = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)
+                mean = mean + correction / self.joint_scale
+                aux["future_prob"] = probabilities(logits)
+                evidence = torch.cat((aux["future_prob"].detach().flatten(-2), evidence), -1)
             if inplace:
-                storage[:, -width:].copy_(torch.cat((evidence, bank), -1))
+                storage[:, -self.foot_memory.state_size:].copy_(torch.cat((evidence, bank), -1))
                 updated = storage
             else:
                 updated = torch.cat((updated, evidence, bank), -1)

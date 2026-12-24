@@ -27,6 +27,14 @@ def _precision_batch(batch, samples):
     event = (batch["toy_events"] > 0).float()
     hard = (peak[1:] > 60.) & (peak[:-1] <= 60.) & link
     event[1:] = torch.where(hard, 2., event[1:])
+    if "adaptive_distill" in batch and "leg_toy_peak_n" in batch:
+        # Each leg peak covers only this transition. Catch subsequent hard
+        # strikes even after the cumulative episode peak crossed 60 N.
+        peaks = batch["leg_toy_peak_n"]
+        if peaks.shape != (*valid.shape, 4):
+            raise ValueError("Expected four per-leg toy peaks per transition")
+        strike = ((peaks > 60.) & torch.isfinite(peaks)).any(-1)
+        event = torch.where(strike & student, 2., event)
     upcoming = torch.zeros_like(event)
     for _ in range(min(PRECONTACT_TICKS, len(valid) - 1)):
         ahead = torch.maximum(event[1:], upcoming[1:])
@@ -40,7 +48,7 @@ def _precision_batch(batch, samples):
 
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False):
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False, future_scale=1.):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -72,7 +80,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         joint = joint.mean(-1).sum()
     # Compare adjacent bounded commands. Each pair uses two predictions from
     # this replay, so both ends get gradients, including on demonstration lanes.
-    mean = out["mean"] if delta_weight or focus is not None else out["mean"].detach()
+    trajectory = None
+    if "adaptive_distill" in batch:
+        trajectory = (batch["fk_swing_weight"], batch["fk_edge_weight"], batch["fk_measured_miss"])
+    track = delta_weight or focus is not None or trajectory is not None
+    mean = out["mean"] if track else out["mean"].detach()
     command = torch.where(valid, model.decode(mean), 0.)
     with torch.no_grad():
         error = command - target
@@ -98,6 +110,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             base = model.decode(out["mean"] - correction / model.joint_scale)
             base_error = (torch.where(valid, base, 0.) - target).abs().mean(-1)
             diagnostics["plan_joint_mae_gain_rad"] = base_error.sum() - mae
+        if "plan_lock_xy" in out and "foothold_delta" in batch:
+            mask = valid & batch["swing"] & batch["foothold_valid"] & out["plan_holding"]
+            diff = torch.where(mask[..., None], out["plan_lock_xy"] - batch["foothold_delta"], 0.)
+            diagnostics["plan_locked_error_cm"] = 100. * diff.norm(dim=-1).sum()
+            diagnostics["plan_locked_count"] = mask.sum()
         if "swing" in batch:
             angles = error.abs().unflatten(-1, (4, 3)).mean(-1)
             swing = batch["swing"]
@@ -123,14 +140,18 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
     total = joint + odometer
     stats = dict(joint_loss=joint.detach(), odometer_loss=odometer.detach(), joint_mae_rad=mae, mse=mse, **diagnostics)
-    if focus is not None:
+    if focus is not None or trajectory is not None:
         from .distill_fk import foot_loss
 
-        before = batch["precontact"]
-        feet, metrics = foot_loss(command, target, batch["valid"], batch["swing"], focus, precontact=before)
+        before = batch.get("precontact")
+        feet, metrics = foot_loss(command, target, batch["valid"], batch["swing"], focus,
+                                  precontact=before, trajectory=trajectory, reference=batch.get("fk_reference"),
+                                  landing=batch if "landing_weight" in batch else None)
         total = total + feet
-        stats.update(fk_loss=feet.detach(), precontact_count=before.sum(), prehard_count=batch["prehard"].sum(),
-                     precontact_error=(error.abs().mean(-1) * before).sum(), **metrics)
+        stats.update(metrics)
+        if before is not None:
+            stats.update(precontact_count=before.sum(), prehard_count=batch["prehard"].sum(),
+                         precontact_error=(error.abs().mean(-1) * before).sum())
     if delta_weight:
         diff = command.diff(dim=0) - target.diff(dim=0)
         diff = torch.where(batch["delta_pair"][..., None], diff, 0.)
@@ -147,6 +168,15 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo)
         total = total + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
+    if "future_logits" in out:
+        if future_scale:
+            # Leave the predictor gradient unset throughout teacher-only warmup.
+            # Even an all-zero gradient advances Adam moments and its bias clock.
+            from .future_risk import WEIGHT, risk_sums
+            forecast, metrics = risk_sums(out["future_logits"], batch["future_y"], batch["future_valid"], future_scale)
+            total = total + WEIGHT * forecast
+            stats.update(metrics)
+        stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
     return total, dict(stats, loss=total.detach())
 
 
@@ -157,7 +187,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     motion[t] describes the displacement *into* observation t in the previous
     yaw frame, zero at episode start. done[t] resets memory after action t.
     PPO uses only autonomous samples. With none, keep one supervised update.
-    Mix C and D use uniform action MSE (rad²) on student rollouts. The FMN pose
+    Mix C, D and F use uniform action MSE (rad²) on student rollouts. The FMN pose
     tags remain detached and the odometer has its own optimizer group.
     """
     if batch_envs < 1:
@@ -167,12 +197,17 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("swing_weight must be positive and finite")
     if not math.isfinite(delta_weight) or delta_weight < 0:
         raise ValueError("delta_weight must be non-negative and finite")
-    if dagger_mse and (heads is not None or ppo is not None or delta_weight or swing_weight != 1.
+    adaptive = "adaptive_distill" in batch
+    if adaptive and (batch["adaptive_distill"].shape != shape or batch["adaptive_distill"].dtype != torch.bool):
+        raise ValueError("Expected a boolean adaptive_distill mask per time and lane")
+    if adaptive and ("measured_q" not in batch or batch["measured_q"].shape != (*shape, 12)):
+        raise ValueError("Expected measured_q[T,N,12] post-step angles for adaptive distillation")
+    if dagger_mse and (adaptive or heads is not None or ppo is not None or delta_weight or swing_weight != 1.
                        or precision_distill or "precision_focus" in batch or getattr(model, "plan_action", None) is not None):
         raise ValueError("Student-only Mix requires uniform action MSE without extra actor objectives or plan correction")
     if precision_distill and ppo is not None:
         raise ValueError("Precision distillation is supervised only")
-    if "swing" in batch or swing_weight != 1. or precision_distill:
+    if "swing" in batch or swing_weight != 1. or precision_distill or adaptive:
         if ("swing" not in batch or batch["swing"].dtype != torch.bool
                 or batch["swing"].shape != (*shape, 4)):
             raise ValueError("Expected a boolean swing mask per time, lane and leg")
@@ -182,32 +217,50 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("Expected valid[T,N] bool, teacher[T,N,12] and motion[T,N,3]")
     if ppo is not None and not ppo.weight:
         ppo = None
-    if "takeover" in batch or ppo is not None or dagger_mse:
+    predict = getattr(model, "future_risk", None) is not None
+    if "takeover" in batch or ppo is not None or dagger_mse or adaptive or predict:
         if "takeover" not in batch or batch["takeover"].shape != shape or batch["takeover"].dtype != torch.bool:
             raise ValueError("Expected a boolean takeover mask per time and lane")
     optimizer.zero_grad(set_to_none=True)
     # One device-to-host copy for all recurrent boundaries and frame counts.
-    flags = [batch["fresh"], batch["done"], batch["valid"]]
-    if delta_weight:
+    flags = {key: batch[key] for key in ("fresh", "done", "valid")}
+    if delta_weight or adaptive:
         pair = batch["valid"][1:] & batch["valid"][:-1] & ~batch["done"][:-1]
         if "takeover" in batch:
             pair &= batch["takeover"][1:] == batch["takeover"][:-1]
-        batch = dict(batch, delta_pair=pair)
-        flags.append(F.pad(pair, (0, 0, 1, 0)))
-    if ppo is not None:
-        flags.append(batch["valid"] & ~batch["takeover"])
+        if delta_weight:
+            batch = dict(batch, delta_pair=pair)
+            flags["pair"] = F.pad(pair, (0, 0, 1, 0))
+    if ppo is not None or predict:
+        student = batch["valid"] & ~batch["takeover"]
+        if ppo is not None:
+            flags["autonomous"] = student
+    if predict:
+        from .future_risk import future_labels
+        if "leg_toy_peak_n" not in batch:
+            raise ValueError("Risk forecast needs per-leg toy peaks")
+        # A mixed lane can contain teacher demonstrations. Discard all windows
+        # touching one, even if the student already struck a toy earlier.
+        labels, complete = future_labels(batch["leg_toy_peak_n"], student, batch["done"])
+        batch = dict(batch, future_y=labels, future_valid=complete)
+        flags["windows"] = complete
     if dagger_mse:
-        flags.append(batch["takeover"])
-    fresh, done, valid, *counts = torch.stack(flags).cpu().numpy()
-    if dagger_mse and (counts[-1] & valid).any():
+        flags["takeover"] = batch["takeover"]
+    host_flags = dict(zip(flags, torch.stack(list(flags.values())).cpu().numpy()))
+    fresh, done, valid = (host_flags[k] for k in ("fresh", "done", "valid"))
+    if dagger_mse and (host_flags["takeover"] & valid).any():
         raise ValueError("Student-only Mix cannot train on teacher-controlled samples")
     samples = int(valid.sum())
+    windows = int(host_flags["windows"].sum()) if predict else 0
     if not samples:
         return dict(valid_samples=0, student_updates=0)
     if precision_distill:
         batch = _precision_batch(batch, samples)
-    pairs = int(counts[0].sum()) if delta_weight else 0
-    autonomous = int(counts[-1].sum()) if ppo is not None else 0
+    if adaptive:
+        from .distill_fk import trajectory_weights
+        batch = dict(batch, **trajectory_weights(batch, pair, samples))
+    pairs = int(host_flags["pair"].sum()) if delta_weight else 0
+    autonomous = int(host_flags["autonomous"].sum()) if ppo is not None else 0
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo))
     # Only the final bootstrap is lane-major. It has already been consumed.
@@ -246,7 +299,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 model, initial[rows], chunk, frames, cuts, heads, frame_scale, swing_weight,
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
-                dagger_mse=dagger_mse)
+                dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.)
             (loss / samples).backward()
             for name, value in metrics.items():
                 stats[name] = stats.get(name, 0.) + value
@@ -274,6 +327,24 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             value = result.pop(key)
             if n:
                 extra[metric] = value / n
+    if adaptive:
+        if "landing_observed_count" in result:
+            count = extra["landing_observed_count"] = int(result.pop("landing_observed_count"))
+            miss = result.pop("landing_observed_sum_cm")
+            if count:
+                extra["landing_observed_error_cm"] = miss / count
+        swing = int(result.pop("fk_swing_xyz_count"))
+        edges = extra["fk_touchdown_count"] = int(result.pop("fk_touchdown_count"))
+        measured = extra["fk_measured_count"] = int(result.pop("fk_measured_count"))
+        for key, n, metric in (
+            ("fk_swing_xyz_sum_cm", swing, "fk_swing_xyz_error_cm"),
+            ("fk_measured_sum_cm", measured, "fk_measured_xy_error_cm"),
+            ("fk_touchdown_xy_sum_cm", edges, "fk_touchdown_xy_error_cm"),
+            ("fk_touchdown_vz_sum_mps", edges, "fk_touchdown_vz_mae_mps"),
+        ):
+            value = result.pop(key)
+            if n:
+                extra[metric] = value / n
     if delta_weight:
         extra["delta_pairs"] = pairs
     if ppo is not None:
@@ -284,6 +355,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             error = result.pop(name + "_error")
             if count:
                 extra[name + "_mae_rad"] = error / count
+    if "plan_locked_count" in result:
+        count = int(result.pop("plan_locked_count"))
+        error = result.pop("plan_locked_error_cm")
+        extra["plan_locked_labels"] = count
+        if count:
+            extra["plan_locked_error_cm"] = error / count
     if "foothold_count" in result:
         count = int(result.pop("foothold_count"))
         error = result.pop("foothold_error_cm")
@@ -296,6 +373,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         extra.update(terrain_frames=frame_count, terrain_raised_cells=cells)
         if cells:
             extra["terrain_raised_mae_cm"] = error / cells
+    if predict:
+        extra["future_risk_samples"] = 4 * windows
     result = {name: value / samples for name, value in result.items()}
     if "risk_bce" in result:
         result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.

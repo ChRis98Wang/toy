@@ -124,6 +124,13 @@ class Stream:
         if dagger_mse and (teacher is None or model is None or ppo or demo_fraction or precision_distill):
             raise ValueError("Student-only sampling requires a labeling teacher and no demonstrations")
         self.env, self.teacher, self.model = env, teacher, model
+        self.measure_forecast = False
+        self.collect_leg_peaks = teacher is not None and getattr(model, "future_risk", None) is not None
+        if self.collect_leg_peaks:
+            env.legs.collect_leg_peaks = True
+        self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
+        if self.adaptive:
+            env.legs.adaptive_labels = True
         self.precision_distill = precision_distill
         self.fast = fast_distill
         self.clock = None
@@ -167,6 +174,7 @@ class Stream:
             self.demo.zero_()
             if model is not None:
                 self.state.zero_()
+        self.failed_student = None
         self.rng.manual_seed(seed + 301)
         # A fixed subset per layout keeps whole demonstration trajectories in
         # the data even after the hand-off. Never replace a student mid-episode.
@@ -271,7 +279,13 @@ class Stream:
                 # Sample one controller per episode. Label student-visited
                 # states with the teacher too, without switching mid-stride.
                 if legs.did_reset and self.ppo is None and not self.dagger_mse:
-                    use = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng) < beta
+                    draw = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng)
+                    use = draw < beta
+                    if self.adaptive and self.failed_student is not None:
+                        from .mix_g import reset_assist
+                        helped = reset_assist(draw, beta, self.failed_student)
+                        self.extra_demos.add_((self.reset & helped & ~use).sum())
+                        use = helped
                     self.takeover = torch.where(self.reset, use | self.demo, self.takeover)
                 if not self.dagger_mse:
                     command = torch.where(self.takeover[:, None], expert, command)
@@ -283,6 +297,9 @@ class Stream:
                 row.update(swing=swing, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
         if self.clock:
             self.clock.end("other")
+        if self.measure_forecast:
+            # Capture the issued prediction before any terminal reset.
+            row["issued_prob"] = self.model.risk_probabilities(self.state).clone()
         self.env.step(command)
         if self.clock:
             self.clock.end("env")
@@ -292,6 +309,13 @@ class Stream:
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
+            if self.adaptive and legs.did_reset and self.ppo is None and 0. < beta < 1.:
+                # Frozen snapshot of the last student's outcome. Used solely
+                # for assigning control at the next reset of those lanes.
+                successful = _gentle(legs.info, legs.info["goal"])
+                self.failed_student = self.reset & ~self.takeover & ~successful & ~legs.info["numeric_reset"]
+            if self.collect_leg_peaks:
+                row["leg_toy_peak_n"] = legs.info["leg_toy_peak_n"]
             if "step_dx_m" in legs.info:
                 row["step_dx_m"] = legs.info["step_dx_m"]
             if self.precision_distill:
@@ -299,7 +323,8 @@ class Stream:
                 # Only replay's offline loss sees these three labels.
                 for name in ("toy_events", "toy_contact_s", "episode_peak_toy_force_n"):
                     row[name] = legs.info[name]
-            for name in ("terrain_target", "contact_target", "teacher_risk", "foothold_delta", "foothold_valid"):
+            for name in ("measured_q", "foot_contact", "landing_rotation", "landing_error_world",
+                         "terrain_target", "contact_target", "teacher_risk", "foothold_delta", "foothold_valid"):
                 if name in legs.info:
                     row[name] = legs.info[name]
         if self.model is not None:
@@ -328,6 +353,9 @@ class Stream:
         terminals = []
         summaries, demos, full = [], [], []
         physical = _physical_dr(self.env.legs)
+        if self.adaptive:
+            self.extra_demos = torch.zeros((), device=self.env.device, dtype=torch.long)
+            physical["mix_g_extra_demo_episodes"] = self.extra_demos
         for tick in range(steps):
             # Lab resets finished lanes within step(). Snapshot *before* that
             # reset, or the student's outcome is credited to the next domain.
@@ -406,8 +434,17 @@ class Stream:
 
         pending = torch.ones_like(self.reset)
         results = []
+        self.measure_forecast = getattr(self.model, "future_risk", None) is not None
+        self.forecast = None
+        if self.measure_forecast:
+            observations = []
+            self.env.legs.collect_leg_peaks = True
         for tick in range(self.env.max_episode_length):
-            self._step(V25_RAMP_STEPS + tick, None)
+            row = self._step(V25_RAMP_STEPS + tick, None)
+            if self.measure_forecast:
+                info = self.env.legs.info
+                observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),
+                                     self.reset.clone(), info["numeric_reset"]))
             if tick == 0 and check_camera is not None:
                 check_camera(self.camera)
             results.append(episode_totals(self.env.legs.info, pending & self.reset))
@@ -416,4 +453,7 @@ class Stream:
                 break
         if pending.any():
             raise RuntimeError("Missing terminal records at the traversal time limit")
+        if self.measure_forecast:
+            from .future_risk import forecast_report
+            self.forecast = forecast_report(*(torch.stack(items) for items in zip(*observations)))
         return torch.stack(results).sum(0)

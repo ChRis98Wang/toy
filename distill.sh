@@ -10,7 +10,11 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREAD
 case "${1:-}" in
     pair) shift; module=distill_pair ;;
     recover) shift; module=distill_pair; set -- --recover "$@" ;;
-    fresh) shift; module=distill; set -- --fresh-mix --fast-distill "$@" ;;
+    fresh) shift; module=distill; set -- --adaptive-mix --fresh-mix --fast-distill "$@" ;;
+    upgrade) shift; module=distill; set -- --adaptive-mix --fast-distill --init-student "$@" ;;
+    finetune) shift; module=distill; set -- --adaptive-mix --fast-distill --ppo-from "$@" ;;
+    legacy) shift; module=distill; set -- --legacy-mix --fresh-mix --fast-distill "$@" ;;
+    eval) shift; module=distill; set -- --eval-student "$@" ;;
     resume) shift; module=distill ;;
     play) shift; module=distill_play ;;
     *) exec "$py" -m forget_me_not.t1.distill_plan mixed --toy-root "$root" "$@" ;;
