@@ -21,6 +21,7 @@ from .sync_read import HISTORY, SyncReader
 
 FORMAT = "fmn_toy_joint_v1"
 ADAPTIVE_VERSION = "adaptive_v1"
+ADAPTIVE_V2 = "adaptive_v2"
 
 
 @lru_cache(maxsize=8)
@@ -57,6 +58,7 @@ class JointStudent(T1Policy):
             raise ValueError("Adaptive distillation requires synchronized ToF memory and future risk")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
         self.adaptive_distill = adaptive_distill
+        self.candidates = None
         self.sync_read = sync_read
         if sync_read:
             self.sync_reader = SyncReader(self.actor)
@@ -99,6 +101,16 @@ class JointStudent(T1Policy):
         if plan_frequency is not None:
             self.enable_plan_action(plan_frequency, locked=locked_plan)
 
+    def enable_candidates(self, frequency):
+        """Use the same per-leg layout in deployments and packed training."""
+        from .candidate_risk import CandidateRisk
+        if not self.adaptive_distill or self.candidates is not None:
+            raise ValueError("Candidate selection requires an unextended adaptive student")
+        with torch.random.fork_rng(devices=[]):
+            self.candidates = CandidateRisk(self.actor.memory_dim, frequency).to(self.home)
+        self.foot_memory.local_read = True
+        self.foot_memory.frequency = frequency
+
     def risk_probabilities(self, state):
         """View [lanes, FL/FR/RL/RR, contact/hard] immediately after act()."""
         if self.future_risk is None:
@@ -134,7 +146,7 @@ class JointStudent(T1Policy):
         variant = cfg.get("mixed_variant")
         adaptive = cfg.get("adaptive_distill") is not None
         plan = cfg.get("plan_action", False)
-        if adaptive and (cfg["adaptive_distill"] != ADAPTIVE_VERSION
+        if adaptive and (cfg["adaptive_distill"] not in (ADAPTIVE_VERSION, ADAPTIVE_V2)
                          or variant not in ("A", "B", "C", "D", "E", "F")
                          or not cfg.get("sync_read") or cfg.get("dagger_mse", False) is not False
                          or plan != (variant in ("B", "E"))):
@@ -158,6 +170,8 @@ class JointStudent(T1Policy):
             raise ValueError("Unknown or inconsistent ToF memory contract")
         model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit, future_risk=future,
                     plan_frequency=ck["frequency"] if plan else None, locked_plan=locked, adaptive_distill=adaptive)
+        if cfg.get("adaptive_distill") == ADAPTIVE_V2:
+            model.enable_candidates(ck["frequency"])
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():

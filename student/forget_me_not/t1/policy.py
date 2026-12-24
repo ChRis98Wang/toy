@@ -285,9 +285,12 @@ class T1Policy(nn.Module):
             # No planner/teacher inputs. Use the same detached, body-local
             # increments as FMN and gravity from the raw proprio stream.
             bank = self.foot_memory.update(storage, proprio[:, 3:6], window, depth, depth_age_s, ids)
-            evidence = self.foot_memory.read(self.foot_memory.points(bank))
+            evidence = self.foot_memory.read(self.foot_memory.points(bank), proprio, step)
             delta = self.foot_memory(evidence, features[..., :49])
             mean = mean + delta / self.joint_scale
+            if getattr(self, "candidates", None) is not None:
+                _, _, _, correction = self.candidates(a._memory_features(readout), features[..., :49], evidence, step)
+                mean = mean + correction / self.joint_scale
             if self.future_risk is not None:
                 from .future_risk import probabilities
                 logits, correction = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)
