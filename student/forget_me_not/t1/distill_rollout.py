@@ -128,6 +128,9 @@ class Stream:
         self.collect_leg_peaks = teacher is not None and getattr(model, "future_risk", None) is not None
         if self.collect_leg_peaks:
             env.legs.collect_leg_peaks = True
+        self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
+        if self.adaptive:
+            env.legs.adaptive_labels = True
         self.precision_distill = precision_distill
         self.fast = fast_distill
         self.clock = None
@@ -171,6 +174,7 @@ class Stream:
             self.demo.zero_()
             if model is not None:
                 self.state.zero_()
+        self.failed_student = None
         self.rng.manual_seed(seed + 301)
         # A fixed subset per layout keeps whole demonstration trajectories in
         # the data even after the hand-off. Never replace a student mid-episode.
@@ -275,7 +279,13 @@ class Stream:
                 # Sample one controller per episode. Label student-visited
                 # states with the teacher too, without switching mid-stride.
                 if legs.did_reset and self.ppo is None and not self.dagger_mse:
-                    use = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng) < beta
+                    draw = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng)
+                    use = draw < beta
+                    if self.adaptive and self.failed_student is not None:
+                        from .mix_g import reset_assist
+                        helped = reset_assist(draw, beta, self.failed_student)
+                        self.extra_demos.add_((self.reset & helped & ~use).sum())
+                        use = helped
                     self.takeover = torch.where(self.reset, use | self.demo, self.takeover)
                 if not self.dagger_mse:
                     command = torch.where(self.takeover[:, None], expert, command)
@@ -299,6 +309,11 @@ class Stream:
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
+            if self.adaptive and legs.did_reset and self.ppo is None and 0. < beta < 1.:
+                # Frozen snapshot of the last student's outcome. Used solely
+                # for assigning control at the next reset of those lanes.
+                successful = _gentle(legs.info, legs.info["goal"])
+                self.failed_student = self.reset & ~self.takeover & ~successful & ~legs.info["numeric_reset"]
             if self.collect_leg_peaks:
                 row["leg_toy_peak_n"] = legs.info["leg_toy_peak_n"]
             if "step_dx_m" in legs.info:
@@ -308,7 +323,8 @@ class Stream:
                 # Only replay's offline loss sees these three labels.
                 for name in ("toy_events", "toy_contact_s", "episode_peak_toy_force_n"):
                     row[name] = legs.info[name]
-            for name in ("terrain_target", "contact_target", "teacher_risk", "foothold_delta", "foothold_valid"):
+            for name in ("measured_q", "foot_contact", "landing_rotation", "landing_error_world",
+                         "terrain_target", "contact_target", "teacher_risk", "foothold_delta", "foothold_valid"):
                 if name in legs.info:
                     row[name] = legs.info[name]
         if self.model is not None:
@@ -337,6 +353,9 @@ class Stream:
         terminals = []
         summaries, demos, full = [], [], []
         physical = _physical_dr(self.env.legs)
+        if self.adaptive:
+            self.extra_demos = torch.zeros((), device=self.env.device, dtype=torch.long)
+            physical["mix_g_extra_demo_episodes"] = self.extra_demos
         for tick in range(steps):
             # Lab resets finished lanes within step(). Snapshot *before* that
             # reset, or the student's outcome is credited to the next domain.

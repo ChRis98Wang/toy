@@ -178,6 +178,9 @@ class JointControl(LegControl):
             from .distill_aux import foothold_label
             delta, valid = foothold_label(held, before[1])
             targets.update(foothold_delta=delta, foothold_valid=valid)
+            if getattr(self, "adaptive_labels", False):
+                targets["landing_error_world"] = self.task.feet(after)[..., :2] - held[..., :2]
+                targets["landing_rotation"] = after[1][..., :2, :].clone()
         if self.terrain_labels or self.contact_labels:
             targets.update(supervision_targets(
                 self.task, before, after, {"toy_contact_s": contact_s}, terrain=self.terrain_labels,
@@ -200,6 +203,10 @@ class JointControl(LegControl):
         self.info = dict(**episode, step_dx_m=dx, goal=goal, outside=outside & ~fall, fall=fall,
                          timeout=timeout & ~(fall | outside | goal),
                          target_blocked=torch.zeros_like(done))
+        if getattr(self, "adaptive_labels", False):
+            # Snapshot before Lab auto-reset. No physical truth enters policy inputs.
+            self.info["measured_q"] = after[4].index_select(1, self.actuated)
+            self.info["foot_contact"] = sample[:, :4, 3] > 0
         if self._leg_peaks is not None:
             self.info["leg_toy_peak_n"] = self._leg_peaks.finish_step()
         if self.foot_observer is not None:

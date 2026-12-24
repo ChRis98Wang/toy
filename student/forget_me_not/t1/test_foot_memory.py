@@ -106,7 +106,7 @@ class TestSupportHistory(unittest.TestCase):
         self.assertFalse(self.memory(self.memory.read(self.bank), sensors).any())
 
     def test_d_cli_resume_and_evaluation(self):
-        cli = ["--toy-root", ".", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt"]
+        cli = ["--toy-root", ".", "--fresh-mix", "--legacy-mix", "--fast-distill", "--teacher", "teacher.pt"]
         args = distill.options(cli + ["--variant", "D"])
         self.assertEqual(args.variant, "D")
         spec = distill._mixed_resume(args, {}, {}, None)

@@ -61,7 +61,11 @@ def configuration(opts, ck):
     if a.toys is None and "mixed_schedule" in cfg:
         from .distill_mix import schedule
         spec = cfg["mixed_schedule"]
-        mixed = schedule(spec, cfg["seed"], cfg["layout_iters"], max(spec["start"]+1, ck["iteration"]))
+        if cfg.get("adaptive_distill"):
+            from .distill_mix import MixedLayout
+            mixed = MixedLayout(**ck["mix_g"]["last"])
+        else:
+            mixed = schedule(spec, cfg["seed"], cfg["layout_iters"], max(spec["start"]+1, ck["iteration"]))
         a.toys = mixed.toys
         if a.seed is None:
             a.seed = cfg["seed"] + mixed.layout

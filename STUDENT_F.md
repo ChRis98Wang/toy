@@ -1,3 +1,5 @@
+> 当前训练请看[按落足质量交接的蒸馏机制](STUDENT_ADAPTIVE.md)。下文保留旧版对照说明。双卡 pair 新任务采用新版训练。
+
 # Mix F · 四腿碰撞概率与关节修正
 
 **目标**　检验在 [D 的 ToF 空间记忆](STUDENT_D.md) 上增加短时接触预测，能否在维持到达率的同时减少踩玩具和重碰。F 沿用 D 的全程学生实控和等权关节角 MSE，教师第 22408 轮只提供同状态动作标签。这里测试的是概率监督与关节修正的合并效果。
@@ -25,7 +27,7 @@
 export PY="${PY:?请指定 Lab Python 的绝对路径}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:?请选择一张空卡}"
 OUT="runs/mix-f-$(date +%Y%m%d-%H%M%S)"
-bash distill.sh fresh --variant F --teacher "${TEACHER:?请指定冻结教师}" \
+bash distill.sh legacy --variant F --teacher "${TEACHER:?请指定冻结教师}" \
   --teacher-iteration 22408 --teacher-toys 80 --profile paper \
   --num-envs 2048 --steps 128 --batch-envs 64 --seed 31517 \
   --until 50000 --out "$OUT" --stop-after 26

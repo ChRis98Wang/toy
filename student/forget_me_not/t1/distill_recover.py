@@ -76,7 +76,12 @@ def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int
                 or int(_value(tokens, "--steps")) != cfg["steps"]
                 or int(_value(tokens, "--seed")) != cfg["seed"]):
             raise ValueError(f"{variant}: checkpoint and sizing report disagree about training schedule")
-        schedule(spec, cfg["seed"], cfg["layout_iters"], iteration)
+        if cfg.get("adaptive_distill"):
+            from .mix_g import MixG
+            sampling = MixG(cfg["seed"], cfg["layout_iters"], until, ck["mix_g"])
+            sampling.current(iteration + 1)
+        else:
+            schedule(spec, cfg["seed"], cfg["layout_iters"], iteration)
         pair = (spec, cfg["seed"], cfg["steps"], cfg["layout_iters"], cfg["teacher_iteration"],
                 cfg["teacher_toys"], cfg["vision_geometry"])
         if identity is not None and pair != identity:
@@ -96,7 +101,8 @@ def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int
             cmd.extend(("--resize-mixed-from", str(current)))
         for key in ("teacher_iteration", "teacher_toys", "steps", "seed",
                     "layout_iters", "teacher_only_iters", "anneal_iters"):
-            cmd.extend(("--" + key.replace("_", "-"), str(cfg[key])))
+            if not (cfg.get("adaptive_distill") and key in ("teacher_only_iters", "anneal_iters")):
+                cmd.extend(("--" + key.replace("_", "-"), str(cfg[key])))
         if "robot_mesh_sha256" in cfg["vision_geometry"]:
             mesh = Path(_value(tokens, "--robot-mesh-dir"))
             if not mesh.is_absolute():

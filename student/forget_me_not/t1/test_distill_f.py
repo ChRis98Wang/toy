@@ -130,7 +130,7 @@ class Forecast(unittest.TestCase):
         self.assertGreater(stats["risk_correction_abs_rad"], 0.)
 
     def test_cli(self):
-        cli = ["--toy-root", ".", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt",
+        cli = ["--toy-root", ".", "--fresh-mix", "--legacy-mix", "--variant", "F", "--fast-distill", "--teacher", "teacher.pt",
                "--teacher-iteration", "22408", "--teacher-toys", "80", "--num-envs", "2048",
                "--steps", "128", "--batch-envs", "64", "--seed", "31517", "--until", "50000"]
         args = distill.options(cli)
