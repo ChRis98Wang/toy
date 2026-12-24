@@ -92,6 +92,7 @@ class T1Policy(nn.Module):
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
         self.plan_action = None
         self.foot_memory = None
+        self.future_risk = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -266,6 +267,12 @@ class T1Policy(nn.Module):
             evidence = self.foot_memory.read(self.foot_memory.points(bank))
             delta = self.foot_memory(evidence, features[..., :49])
             mean = mean + delta / self.joint_scale
+            if self.future_risk is not None:
+                from .future_risk import probabilities
+                logits, correction = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)
+                mean = mean + correction / self.joint_scale
+                aux["future_prob"] = probabilities(logits)
+                evidence = torch.cat((aux["future_prob"].detach().flatten(-2), evidence), -1)
             if inplace:
                 storage[:, -width:].copy_(torch.cat((evidence, bank), -1))
                 updated = storage

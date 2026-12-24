@@ -124,6 +124,10 @@ class Stream:
         if dagger_mse and (teacher is None or model is None or ppo or demo_fraction or precision_distill):
             raise ValueError("Student-only sampling requires a labeling teacher and no demonstrations")
         self.env, self.teacher, self.model = env, teacher, model
+        self.measure_forecast = False
+        self.collect_leg_peaks = teacher is not None and getattr(model, "future_risk", None) is not None
+        if self.collect_leg_peaks:
+            env.legs.collect_leg_peaks = True
         self.precision_distill = precision_distill
         self.fast = fast_distill
         self.clock = None
@@ -283,6 +287,9 @@ class Stream:
                 row.update(swing=swing, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
         if self.clock:
             self.clock.end("other")
+        if self.measure_forecast:
+            # Capture the issued prediction before any terminal reset.
+            row["issued_prob"] = self.model.risk_probabilities(self.state).clone()
         self.env.step(command)
         if self.clock:
             self.clock.end("env")
@@ -292,6 +299,8 @@ class Stream:
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
+            if self.collect_leg_peaks:
+                row["leg_toy_peak_n"] = legs.info["leg_toy_peak_n"]
             if "step_dx_m" in legs.info:
                 row["step_dx_m"] = legs.info["step_dx_m"]
             if self.precision_distill:
@@ -406,8 +415,17 @@ class Stream:
 
         pending = torch.ones_like(self.reset)
         results = []
+        self.measure_forecast = getattr(self.model, "future_risk", None) is not None
+        self.forecast = None
+        if self.measure_forecast:
+            observations = []
+            self.env.legs.collect_leg_peaks = True
         for tick in range(self.env.max_episode_length):
-            self._step(V25_RAMP_STEPS + tick, None)
+            row = self._step(V25_RAMP_STEPS + tick, None)
+            if self.measure_forecast:
+                info = self.env.legs.info
+                observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),
+                                     self.reset.clone(), info["numeric_reset"]))
             if tick == 0 and check_camera is not None:
                 check_camera(self.camera)
             results.append(episode_totals(self.env.legs.info, pending & self.reset))
@@ -416,4 +434,7 @@ class Stream:
                 break
         if pending.any():
             raise RuntimeError("Missing terminal records at the traversal time limit")
+        if self.measure_forecast:
+            from .future_risk import forecast_report
+            self.forecast = forecast_report(*(torch.stack(items) for items in zip(*observations)))
         return torch.stack(results).sum(0)

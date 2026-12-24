@@ -40,7 +40,7 @@ def _precision_batch(batch, samples):
 
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False):
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False, future_scale=1.):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -147,6 +147,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo)
         total = total + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
+    if "future_logits" in out:
+        from .future_risk import WEIGHT, risk_sums
+        forecast, metrics = risk_sums(out["future_logits"], batch["future_y"], batch["future_valid"], future_scale)
+        total = total + WEIGHT * forecast
+        stats.update(metrics)
+        stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
     return total, dict(stats, loss=total.detach())
 
 
@@ -157,7 +163,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     motion[t] describes the displacement *into* observation t in the previous
     yaw frame, zero at episode start. done[t] resets memory after action t.
     PPO uses only autonomous samples. With none, keep one supervised update.
-    Mix C and D use uniform action MSE (rad²) on student rollouts. The FMN pose
+    Mix C, D and F use uniform action MSE (rad²) on student rollouts. The FMN pose
     tags remain detached and the odometer has its own optimizer group.
     """
     if batch_envs < 1:
@@ -196,12 +202,21 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         flags.append(F.pad(pair, (0, 0, 1, 0)))
     if ppo is not None:
         flags.append(batch["valid"] & ~batch["takeover"])
+    predict = getattr(model, "future_risk", None) is not None
+    if predict:
+        from .future_risk import future_labels
+        if not dagger_mse or "leg_toy_peak_n" not in batch:
+            raise ValueError("Mix F needs student-only rollouts with per-leg toy peaks")
+        labels, complete = future_labels(batch["leg_toy_peak_n"], batch["valid"], batch["done"])
+        batch = dict(batch, future_y=labels, future_valid=complete)
+        flags.append(complete)
     if dagger_mse:
         flags.append(batch["takeover"])
     fresh, done, valid, *counts = torch.stack(flags).cpu().numpy()
     if dagger_mse and (counts[-1] & valid).any():
         raise ValueError("Student-only Mix cannot train on teacher-controlled samples")
     samples = int(valid.sum())
+    windows = int(counts[-2].sum()) if predict else 0
     if not samples:
         return dict(valid_samples=0, student_updates=0)
     if precision_distill:
@@ -246,7 +261,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 model, initial[rows], chunk, frames, cuts, heads, frame_scale, swing_weight,
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
-                dagger_mse=dagger_mse)
+                dagger_mse=dagger_mse, future_scale=samples / max(windows, 1))
             (loss / samples).backward()
             for name, value in metrics.items():
                 stats[name] = stats.get(name, 0.) + value
@@ -296,6 +311,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         extra.update(terrain_frames=frame_count, terrain_raised_cells=cells)
         if cells:
             extra["terrain_raised_mae_cm"] = error / cells
+    if predict:
+        extra["future_risk_samples"] = 4 * windows
+        if not windows:
+            result = {k: v for k, v in result.items() if not k.startswith("future_")}
     result = {name: value / samples for name, value in result.items()}
     if "risk_bce" in result:
         result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.

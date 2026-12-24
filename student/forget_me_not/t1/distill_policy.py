@@ -48,7 +48,8 @@ class JointStudent(T1Policy):
 
     action_contract = FORMAT
 
-    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None, foot_memory=False):
+    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None,
+                 foot_memory=False, future_risk=False):
         if type(sync_read) is not bool:
             raise ValueError("Expected boolean sync_read")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
@@ -80,8 +81,23 @@ class JointStudent(T1Policy):
             from .foot_memory import FootMemory
             with torch.random.fork_rng(devices=[]):
                 self.foot_memory = FootMemory().to(self.home)
+        if type(future_risk) is not bool or (future_risk and not foot_memory):
+            raise ValueError("Future impact prediction requires explicit synchronized ToF memory")
+        if future_risk:
+            from .future_risk import FutureRisk
+            with torch.random.fork_rng(devices=[]):
+                self.future_risk = FutureRisk(self.actor.memory_dim).to(self.home)
+            # Prepend probabilities to D's negative-indexed read/bank tail.
+            # They are telemetry only and never feed back into the next tick.
+            self.foot_memory.state_size += 8
         if plan_frequency is not None:
             self.enable_plan_action(plan_frequency)
+
+    def risk_probabilities(self, state):
+        """View [lanes, FL/FR/RL/RR, contact/hard] immediately after act()."""
+        if self.future_risk is None:
+            raise ValueError("No future risk head in this checkpoint")
+        return state[:, -self.foot_memory.state_size:][:, :8].reshape(len(state), 4, 2)
 
     def foothold_points(self, state):
         """Read-only viewer interface. Coordinates are relative to the current heading."""
@@ -92,7 +108,7 @@ class JointStudent(T1Policy):
     def enable_plan_action(self, frequency):
         from .distill_plan_head import PlanAction
         if self.foot_memory is not None:
-            raise ValueError("Cannot add a plan head to a Mix D student")
+            raise ValueError("Cannot add a plan head to a spatial-memory student")
         if self.plan_action is not None:
             raise ValueError("Student already uses the plan action head")
         # Keep the subsequent rollout RNG identical to the ordinary Trot student.
@@ -109,11 +125,15 @@ class JointStudent(T1Policy):
         if type(plan) is not bool or (plan and cfg.get("gait") != "trot-precision"):
             raise ValueError("Plan-conditioned actions require a precision Trot student")
         from .foot_memory import VERSION
-        explicit = cfg.get("mixed_variant") == "D"
+        from .future_risk import VERSION as RISK_VERSION
+        future = cfg.get("mixed_variant") == "F"
+        if cfg.get("future_risk") != (RISK_VERSION if future else None):
+            raise ValueError("Unknown or inconsistent future risk contract")
+        explicit = cfg.get("mixed_variant") in ("D", "F")
         if (cfg.get("foot_memory") != (VERSION if explicit else None)
                 or (explicit and (cfg.get("gait") != "trot-precision" or not cfg.get("dagger_mse")))):
             raise ValueError("Unknown or inconsistent ToF memory contract")
-        model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit,
+        model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit, future_risk=future,
                     plan_frequency=ck["frequency"] if plan else None)
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
@@ -210,6 +230,13 @@ class JointController(T1Controller):
         if self.policy.sync_read and fresh and not ((z >= NEAR) & (z < FAR)).any():
             raise ValueError("No usable ToF optical Z in metres after preprocessing")
         return z, stamp, fresh
+
+    @torch.inference_mode()
+    def risk_probabilities(self):
+        """Latest 4x2 forecast after step(), or None before a tick or for other variants."""
+        if self.time_s is None or self.policy.future_risk is None:
+            return None
+        return self.policy.risk_probabilities(self.memory)[0].cpu().numpy().copy()
 
     @torch.inference_mode()
     def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):

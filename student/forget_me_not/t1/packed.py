@@ -123,7 +123,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     if foot is not None:
         initial = initial[:, :-foot.state_size]
         if "foot_read" not in batch:
-            raise ValueError("Mix D replay requires the causal read saved during rollout")
+            raise ValueError("Mix D/F replay requires the causal read saved during rollout")
     reader = getattr(model, "sync_reader", None)
     if reader is not None:
         initial, history = initial.detach().split((a.state_dim + model.depth_dim, HISTORY * 3), -1)
@@ -206,4 +206,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         delta = foot(batch["foot_read"].detach(), features[..., :49])
         out["mean"] = out["mean"] + delta / model.joint_scale
         out["foot_delta"] = delta.detach()
+        if model.future_risk is not None:
+            logits, correction = model.future_risk(a._memory_features(readout), features[..., :49],
+                                                   batch["foot_read"], out["mean"])
+            out["future_logits"] = logits
+            out["risk_delta"] = correction.detach()
+            out["mean"] = out["mean"] + correction / model.joint_scale
     return out

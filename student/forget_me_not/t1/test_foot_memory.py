@@ -107,7 +107,7 @@ class TestSupportHistory(unittest.TestCase):
 
     def test_d_cli_resume_and_evaluation(self):
         cli = ["--toy-root", ".", "--fresh-mix", "--fast-distill", "--teacher", "teacher.pt"]
-        args = distill.options(cli)
+        args = distill.options(cli + ["--variant", "D"])
         self.assertEqual(args.variant, "D")
         spec = distill._mixed_resume(args, {}, {}, None)
         self.assertEqual(schedule(spec, args.seed, args.layout_iters, 1).beta, 0.)

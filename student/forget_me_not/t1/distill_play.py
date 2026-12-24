@@ -25,10 +25,10 @@ def options(argv=None):
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
     p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True, help="Show ToF panel (T)")
     p.add_argument("--footholds", choices=MEMORY_VIEWS, default="all",
-                   help="Mix D ground samples from the student's ToF memory (M)")
+                   help="Mix D/F ground samples from the student's ToF memory (M)")
     p.add_argument("--veto", action=argparse.BooleanOptionalAction, default=True,
-                   help="Show rejected Mix D samples with red centres (X)")
-    p.add_argument("--dump-tof", type=Path, help="Write aligned raw and policy depth, plus D memory when present, to .npz")
+                   help="Show rejected Mix D/F samples with red centres (X)")
+    p.add_argument("--dump-tof", type=Path, help="Write aligned raw and policy depth, plus spatial memory and F forecasts when present, to .npz")
     p.add_argument("--headless", action="store_true", help="Run one episode without opening a viewer")
     p.add_argument("--steps", type=int, help="Stop early without changing the episode deadline")
     p.add_argument("--once", action="store_true", help="Close the window at the end of one episode")
@@ -213,6 +213,9 @@ def show(window, model, data, env, step, title, camera, changed, paused, frame,
             f"   X {pos[0]:.2f} m   vx {data.qvel[0]:.2f} m/s")
     if points is not None:
         text += "\n" + legend
+    if frame is not None and "future_prob" in frame:
+        text += "\n120 ms  contact / >60 N   " + "   ".join(
+            f"{leg} {p:.1%}/{hard:.1%}" for leg, (p, hard) in zip(("FL", "FR", "RL", "RR"), frame["future_prob"]))
     grid, font = mujoco.mjtGridPos, int(mujoco.mjtFont.mjFONT_SHADOW)
     window.set_texts([(font, int(grid.mjGRID_TOPLEFT), text, ""),
                       (font, int(grid.mjGRID_BOTTOMLEFT), HELP + (MEMORY_HELP if points is not None else ""), "")])
@@ -297,6 +300,8 @@ def play(env, model, a, title):
                 points = None
                 if frame is not None and has_memory:
                     points = model.foothold_points(stream.state)[0].detach().float().cpu().numpy().copy()
+                    if model.future_risk is not None:
+                        frame["future_prob"] = model.risk_probabilities(stream.state)[0].detach().cpu().numpy().copy()
                     if a.dump_tof:
                         read = model.foot_memory.cached(stream.state)[0].reshape(-1, 4)
                         frame["foot_bank"] = points

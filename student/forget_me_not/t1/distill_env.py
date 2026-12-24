@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
+from qyro_t1.contacts import LegToyPeaks
 from qyro_t1.lab_env import LabEnv
 from qyro_t1.leg_control import LegControl
 from t1 import leg_ik, waypoints, world_reference
@@ -88,6 +89,7 @@ class StudentLabEnv(LabEnv):
 class JointControl(LegControl):
     """Reuse the Lab-initialized model views, contact buffers and DR machinery."""
 
+    collect_leg_peaks = False
     # Optional Toy evaluator instrumentation. Never enable for training.
     foot_observer = None
 
@@ -155,14 +157,17 @@ class JointControl(LegControl):
             self.prev = encode_command(self, self.target)
         self._commands = self.feedback.command_sequence(self.target)
         self.episodes.begin_step()
+        self._leg_peaks = LegToyPeaks() if self.collect_leg_peaks else None
         self.wheel_labels.begin_step()
         self.substep = 0
         self.accum = 0.
 
     def sample_forces(self):
-        # Keep original debouncing at 250 Hz. Skip body attribution and
-        # termination guards since training continues through contact.
+        # Both replay and ordinary stepping populate the same Warp buffers.
+        # Keep per-leg supervision independent of per-toy event debouncing.
         self.episodes.observe_peaks(self.fast_contacts.toy_peaks)
+        if self._leg_peaks is not None:
+            self._leg_peaks.observe_peaks(self.fast_contacts.body_peaks)
         return self.fast_contacts.forces.clone()
 
     @torch.no_grad()
@@ -195,6 +200,8 @@ class JointControl(LegControl):
         self.info = dict(**episode, step_dx_m=dx, goal=goal, outside=outside & ~fall, fall=fall,
                          timeout=timeout & ~(fall | outside | goal),
                          target_blocked=torch.zeros_like(done))
+        if self._leg_peaks is not None:
+            self.info["leg_toy_peak_n"] = self._leg_peaks.finish_step()
         if self.foot_observer is not None:
             self.info.update(self.foot_observer(self, after, forces, sample[:, :4, 3] > 0))
         if self.foothold_labels or self.terrain_labels or self.contact_labels:
