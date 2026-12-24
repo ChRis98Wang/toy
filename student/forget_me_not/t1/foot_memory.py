@@ -106,7 +106,8 @@ class FootMemory(nn.Module):
         nn.init.zeros_(self.mapper[-1].weight)
         self.local_read = False  # Existing checkpoints retain the fixed grid.
         self.frequency = None
-        self.read_mode = "all"   # Evaluation only: latest, grid or off.
+        self.stationary_bootstrap = False
+        self.read_mode = "all"   # Checkpoint profile or explicit evaluation override.
 
     @staticmethod
     def points(state):
@@ -121,8 +122,13 @@ class FootMemory(nn.Module):
         """Advance at 50 Hz. A held frame never refreshes its timestamp or inserts twice."""
         bank = _advance(self.points(state), window[:, -1].detach())
         gravity = gravity.detach()
-        history = torch.cat((state[:, -GRAVITY_TICKS*3:].reshape(-1, GRAVITY_TICKS, 3),
-                             gravity[:, None]), dim=1)
+        previous = state[:, -GRAVITY_TICKS*3:].reshape(-1, GRAVITY_TICKS, 3)
+        if self.stationary_bootstrap:
+            # Only an empty clock permits this initial stationary prior. Never
+            # overwrite real history or use a later IMU sample in old frames.
+            empty = previous.eq(0.).all(dim=(1, 2))
+            previous = torch.where(empty[:, None, None], gravity[:, None], previous)
+        history = torch.cat((previous, gravity[:, None]), dim=1)
         if len(ids):
             full = len(ids) == len(state)
 
@@ -182,7 +188,7 @@ class FootMemory(nn.Module):
         best.scatter_reduce_(1, cell, torch.where(valid, key, 0), reduce="amax", include_self=True)
 
     @torch.no_grad()
-    def read(self, points, proprio=None, step=None):
+    def read(self, points, proprio=None, step=None, *, centres=None):
         """Read both signs in each local quadrant or the original 4x4 grid."""
         n = len(points)
         if self.read_mode == "off":
@@ -190,7 +196,8 @@ class FootMemory(nn.Module):
         if self.read_mode == "latest":
             points = points[:, :POINTS]
         if self.local_read and self.read_mode != "grid":
-            centres = touchdown_centres(proprio, step, self.frequency)
+            if centres is None:
+                centres = touchdown_centres(proprio, step, self.frequency)
             best = self._local_best(points, centres)
         else:
             best = self._grid_best(points)

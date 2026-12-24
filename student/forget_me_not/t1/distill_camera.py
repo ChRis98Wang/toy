@@ -10,6 +10,7 @@ import torch
 import warp as wp
 
 from . import depth, gait, lab_rays, lab_tof, vision_dr as vision
+from .distill_frames import accept_exposures
 from .lab_rays import _FAR, _NEAR, _RAW_H, _RAW_W, _X, _Y
 
 
@@ -144,6 +145,7 @@ class ToyCamera:
         self.fused_tof = bool(fused_tof and self.visual is not None)
         self.ticks = np.full(count, -1, np.int64)
         self.track_exposure = mesh
+        self.stationary_history = False
         self.scene_mesh = None
         self.robot_mesh = robot_mesh
         if robot_mesh is not None and not mesh:
@@ -228,14 +230,12 @@ class ToyCamera:
         due = np.flatnonzero(fresh)
         if self.visual is not None and len(due):
             delay, frozen = self.visual.schedule(due, self.ticks[due])
-            # The initial pose primes the delay line. A second frame from
-            # that same exposure must not create a second memory token.
-            stamp = np.maximum(self.ticks[due] - delay, 0)
-            dropped = due[frozen | (stamp <= self._stamp[due])]
+            prior = self.poses.shape[1] - 1 if self.stationary_history else 0
+            dropped = accept_exposures(self._stamp, self.ticks, due, delay, frozen, reset,
+                                       history_ticks=prior)
             if len(dropped):
                 fresh[dropped] = False
                 self.visual.skip(torch.from_numpy(dropped).to(self.device, non_blocking=True))
-            self._stamp[due] = np.where(fresh[due], stamp, self._stamp[due])
         else:
             self._stamp[due] = self.ticks[due]
         # Allocate a new snapshot each tick. Old ones belong to rollout rows.
@@ -318,6 +318,6 @@ class ToyCamera:
                 self.visual is None or not self.visual.preview_held.item())
             tick = int(self.ticks[0]) - 1
             if self.preview_fresh:
-                self.preview_stamp = max(0, tick - int(delay))
+                self.preview_stamp = tick - int(delay) if self.stationary_history else max(0, tick - int(delay))
             self.preview_age_s = (tick - self.preview_stamp) * gait.DT
         return self.image, torch.from_numpy(fresh).to(self.device, non_blocking=True)

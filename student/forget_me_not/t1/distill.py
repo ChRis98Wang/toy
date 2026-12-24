@@ -295,8 +295,10 @@ def options(argv=None):
             args.preset == SYNC_PRESET or args.eval_student or args.ppo_from or args.init_student or args.resume)):
         parser.error("--robot-mesh-dir requires a sync student")
     if args.eval_full_dr:
-        if not args.eval_student or args.vision_dr != "v25":
-            parser.error("--eval-full-dr requires --eval-student and V25 vision")
+        if (not (args.eval_student or args.eval_teacher) or args.select_teacher
+                or args.vision_dr != "v25"):
+            parser.error("--eval-full-dr needs a teacher or student evaluation with V25")
+        args.contact_cone = "elliptic"
         args.full_share = 1.
     if args.eval_teacher and args.vision_seed_mode is not None:
         parser.error("--vision-seed-mode only applies to students")
@@ -642,6 +644,9 @@ def _evaluate_full_dr(stream, env, count):
     if strength.shape != (count,) or not strength.eq(1.).all():
         raise RuntimeError("Expected full deploy physics in every lane before the first tick")
 
+    if stream.model is None:
+        return stream.evaluate()
+
     def check_camera(camera):
         # ActiveToF samples its episode parameters only at the first exposure.
         visual = camera.visual
@@ -680,6 +685,12 @@ def _landing_summary(rows):
         total = math.fsum(row["landing_observed_count"] * row["landing_observed_error_cm"]
                           for row in rows if row["landing_observed_count"])
         result["landing_observed_error_cm"] = total / count
+    # Never fabricate coverage for legacy rollouts lacking expected swings.
+    if rows and all("landing_expected_count" in row and "landing_unsafe_count" in row for row in rows):
+        expected = sum(row["landing_expected_count"] for row in rows)
+        result.update(landing_expected_count=expected,
+                      landing_unsafe_count=sum(row["landing_unsafe_count"] for row in rows),
+                      landing_coverage=count / expected if expected else None)
     return result
 
 
@@ -717,6 +728,7 @@ def evaluate(args):
                     raise ValueError("--ablate-plan requires a plan-conditioned checkpoint")
                 model.plan_action = None
             args.sync_read = ck["config"].get("sync_read", False)
+            args.packet_dr = bool(ck["config"].get("candidate_lock"))
             _vision_geometry(args, ck["config"])
             args.contact_cone = _student_cone(args.sync_read)
             args.teacher_speed = ck["config"].get("teacher_speed", .2)
@@ -772,10 +784,9 @@ def evaluate(args):
                    toys=args.toys, toy_shapes=args.toy_shapes, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
                    episode_seconds=episode_seconds(args.toys, args.progressive_timeout), start_mode=args.start_mode,
                    finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg,
-                   physics_full_probability=full, contact_cone=args.contact_cone,
+                   physics_full_probability=full, contact_cone=args.contact_cone, eval_full_dr=args.eval_full_dr,
                    results=results)
     if not args.eval_teacher:
-        summary["eval_full_dr"] = args.eval_full_dr
         summary["plan_action"] = model.plan_action is not None
         summary["ablate_plan"] = args.ablate_plan
         summary["ablate_risk"] = args.ablate_risk
@@ -790,7 +801,7 @@ def evaluate(args):
         summary["vision_geometry"] = args.vision_geometry
         if args.sync_read:
             from .distill_navigation import describe
-            summary["student_navigation_dr"] = describe()
+            summary["student_navigation_dr"] = describe(bool(ck["config"].get("candidate_lock")))
         summary["preset"] = ck["config"].get("preset")
     tmp = args.out / "evaluation.json.tmp"
     tmp.write_text(json.dumps(summary, indent=2, allow_nan=False))
@@ -1296,6 +1307,15 @@ def train(args, root):
                 or source.get("robot_sha256") != digest(root / "assets/t1.xml")):
             raise ValueError("Student transfer requires the same frozen teacher and robot")
         objective["initial_student"] = dict(sha256=ck["sha256"], iteration=ck["iteration"])
+        if args.ppo_from and adaptive:
+            from .distill_holdout import qualify
+            # No optimizer or training scene exists yet. The exact student
+            # and pinned teacher must pass the independent full-DR run.
+            if not source.get("action_profile"):
+                raise ValueError("Upgrade the student to first-touch distillation before PPO")
+            devices = [torch.cuda.current_device()] if args.device.startswith("cuda") else []
+            with torch.random.fork_rng(devices=devices):
+                qualify(args, ck, teacher, evaluate)
     course = None if mix else _course(args, teacher.toys, ck)
     assist = distill_assist.configure(args, course, ck, ppo)
     config = {k: getattr(args, k) for k in ("profile", "num_envs", "steps", "seed", "toys", "layout_iters",
@@ -1332,6 +1352,12 @@ def train(args, root):
                           support_weight=SUPPORT_WEIGHT)
             if args.spatial_v2:
                 from .candidate_labels import BCE_WEIGHT, RANK_WEIGHT
+                from .distill_protocol import prepare_actions, protocol_config
+                config.update(protocol_config(variant, ck.get("config", {}), args.resume))
+                args.packet_dr = bool(config.get("candidate_lock"))
+                if args.packet_dr:
+                    config["student_navigation_dr"] = describe(True)
+                    config["initial_depth_history"] = "stationary_timestamped"
                 config.update(dr_floor_stage=adaptive.dr_floor_stage, vision_ramp_offset=args.vision_ramp_offset,
                               supervision="touchdown_footprint_v2", candidate_bce_weight=BCE_WEIGHT,
                               candidate_rank_weight=RANK_WEIGHT)
@@ -1385,8 +1411,8 @@ def train(args, root):
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher, ck)
     elif parent:
-        if args.spatial_v2 and ck["config"].get("adaptive_distill") != ADAPTIVE_V2:
-            model.enable_candidates(teacher.frequency)
+        if args.spatial_v2:
+            prepare_actions(model, config, teacher.frequency)
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher)
         if heads is not None and "auxiliary" in ck and (
@@ -1455,7 +1481,7 @@ def train(args, root):
                                          foot_memory="foot_memory" in config, future_risk="future_risk" in config,
                                          adaptive_distill=adaptive is not None).to(args.device)
                     if args.spatial_v2:
-                        model.enable_candidates(teacher.frequency)
+                        prepare_actions(model, config, teacher.frequency)
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):
                         _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
@@ -1519,8 +1545,8 @@ def train(args, root):
             if adaptive:
                 evidence = scores
                 if args.spatial_v2:
-                    evidence = dict(scores, landing_observed_count=metrics.get("landing_observed_count"),
-                                    landing_observed_error_cm=metrics.get("landing_observed_error_cm"))
+                    evidence = {**scores, **{key: value for key, value in metrics.items()
+                                             if key.startswith("landing_")}}
                 decision = adaptive.advance(iteration, evidence, scores["teacher_only"])
                 following = adaptive.current(iteration + 1)
             speed = stream.clock.seconds() if profile else {}
