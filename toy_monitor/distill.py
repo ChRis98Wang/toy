@@ -21,7 +21,7 @@ _DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
 _DR_COUNTS = ("episodes", "goals", "gentle_goals")
 _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
           "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
-          "mixed_variant", "mixed_phase",
+          "mixed_variant", "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase",
           "gait", "gait_hz", "teacher_speed", "adaptive_speed")
 _OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
 _ROLLING = tuple("rolling_" + key + "_rate" for key in _OUTCOMES)
@@ -40,6 +40,11 @@ CURVES = tuple("""
     foothold_plan_error_cm foothold_loss foothold_labels
     plan_joint_mae_gain_rad plan_residual_abs_rad plan_locked_error_cm foot_history_share foot_rear_history_share
     foot_correction_abs_rad risk_correction_abs_rad future_risk_loss
+    mix_g_extra_demo_episodes landing_observed_count landing_observed_error_cm landing_plan_loss
+    mix_g_stage mix_g_gentle_gap mix_g_event_ratio mix_g_peak_gap_n mix_g_assist mix_g_base_beta
+    mix_g_goal_rate mix_g_gentle_rate mix_g_teacher_goal_rate mix_g_teacher_gentle_rate
+    fk_touchdown_xy_error_cm fk_touchdown_vz_mae_mps fk_measured_xy_error_cm fk_swing_xyz_error_cm
+    fk_pre_xy_error_cm precontact_joint_mae_rad ppo_reward ppo_approx_kl
 """.split()) + _ROLLING + _FUTURE
 FIELDS = set(CURVES) | set("""
     teacher_only student_only steps_per_second steps_per_s elapsed_s physics_graph_replays
@@ -52,6 +57,10 @@ FIELDS = set(CURVES) | set("""
     mixed_variant mixed_phase mixed_progress mixed_layout mixed_layout_step mixed_until mixed_start
     foot_read_support_cells foot_read_veto_cells foot_support_share plan_locked_labels
     future_risk_samples future_risk_weight future_risk_steps
+    adaptive_distill student_phase mix_g_next_stage mix_g_decision mix_g_streak support_weight support_bce
+    mix_g_student_episodes mix_g_teacher_episodes dr_physics_full_target dr_vision_heavy_target
+    fk_touchdown_count fk_measured_count fk_touchdown_loss fk_swing_loss precontact_steps prehard_steps
+    ppo_samples ppo_epochs ppo_kl_stop ppo_policy_loss ppo_value_loss ppo_clip_fraction
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
 FIELDS.update(_LEG_RATES)
 FIELDS.update(_DR_SNAPSHOT)
@@ -62,6 +71,14 @@ RATES = {
     **{p + k: p + "episodes" for p in ("student_", "teacher_")
        for k in ("goal_rate", "gentle_goal_rate", "clean_goal_rate")},
 }
+# Curriculum is evaluated across layouts, never deduced from a single rate.
+_GATE_DECISIONS = {
+    "collect": "收集中", "warmup": "教师预热", "handoff": "进入混合实控",
+    "insufficient": "配对回合不足", "fault": "数值故障，清空判定窗",
+    "coverage": "等待更高难度布局", "hold": "整窗未达标，维持当前阶段",
+    "pass": "通过一窗", "promote": "连过两窗，降低教师接管", "autonomous": "自主阶段",
+}
+
 DECISIONS = {"hold": "维持", "pass": "通过一窗", "promote": "升级", "complete": "满级达标"}
 
 
@@ -100,10 +117,31 @@ def normalize(r):
     if r.get("future_risk_samples") == 0:
         for key in (*_FUTURE, *_LEG_RATES, "future_risk_loss"):
             r.pop(key, None)
+    for count, fields in (
+        ("fk_touchdown_count", ("fk_touchdown_xy_error_cm", "fk_touchdown_vz_mae_mps", "fk_touchdown_loss")),
+        ("fk_measured_count", ("fk_measured_xy_error_cm",)),
+        ("landing_observed_count", ("landing_observed_error_cm",)),
+        ("precontact_steps", ("precontact_joint_mae_rad", "fk_pre_xy_error_cm")),
+    ):
+        if r.get(count) == 0:
+            for field in fields:
+                r.pop(field, None)
+    for role, prefix in (("student", "mix_g_"), ("teacher", "mix_g_teacher_")):
+        if r.get(f"mix_g_{role}_episodes") == 0:
+            for field in (prefix+"goal_rate", prefix+"gentle_rate", "mix_g_gentle_gap", "mix_g_event_ratio", "mix_g_peak_gap_n"):
+                r.pop(field, None)
     return r
 
 
+def _adaptive(r):
+    return r.get("adaptive_distill") == "adaptive_v1" or number(r.get("mix_g_stage"))
+
+
 def _phase(r):
+    if r.get("student_phase") == "ppo":
+        return "PPO 微调"
+    if _adaptive(r) and r.get("teacher_fraction") == 0:
+        return "学生实控 · 教师标注"
     actual = r.get("teacher_fraction")
     if actual == 1:
         return "教师示范"
@@ -115,6 +153,8 @@ def _phase(r):
 def _course(r):
     if r.get("curriculum") == "mixed":
         variant = r.get("mixed_variant")
+        if _adaptive(r):
+            return "自适应混合" + (f" · Mix {variant}" if variant else "")
         return f"混合难度 · Mix {variant}" if variant else "混合难度"
     if "window_episodes" in r or "course_goal_min" in r or r.get("curriculum") == "progressive":
         return "学生课程"
@@ -280,6 +320,30 @@ def summarize(rows):
 
 
 def _gate(r):
+    if _adaptive(r):
+        stage, next_stage = r.get("mix_g_stage"), r.get("mix_g_next_stage")
+        parts = ["自适应阶段 " + fmt(stage) + "/4"]
+        if number(next_stage) and stage != next_stage:
+            parts[0] += " → " + fmt(next_stage)
+        if number(r.get("mixed_layout")):
+            parts.append("布局 #" + fmt(r["mixed_layout"]))
+        if r.get("student_phase") == "ppo":
+            parts.append("PPO 微调，学生全程实控")
+        elif stage == 0:
+            parts.append("前 3 个布局由教师示范")
+        elif stage == 4:
+            parts.append("教师仅提供训练标签")
+        else:
+            if number(r.get("mix_g_streak")):
+                passed = 2 if r.get("mix_g_decision") == "promote" else r["mix_g_streak"]
+                parts.append(f"连过 {passed:g}/2 窗")
+            parts.append("每窗 4 个有效配对布局")
+        decision = _GATE_DECISIONS.get(r.get("mix_g_decision"))
+        if decision and stage != 4:
+            parts.append(decision)
+        if number(r.get("next_toys")) and r.get("next_toys") != r.get("toys"):
+            parts.append("下一轮 " + fmt(r["next_toys"]) + " 个玩具")
+        return " · ".join(parts), "", None
     if r.get("curriculum") == "mixed":
         parts = ["按训练进度抽样布局，无逐档晋级门槛"]
         phase = {"early": "前期", "middle": "中期", "late": "后期"}.get(r.get("mixed_phase"))
@@ -365,13 +429,54 @@ def _domain_signals(rows):
         yield f"同档近 {len(rows)} 轮学生自主回合（按物理随机域） · " + " ｜ ".join(outcomes)
 
 
+def _adaptive_signals(r):
+    control = [label + " " + fmt(r[k], True) for k, label in (
+        ("mix_g_base_beta", "基础接管"), ("mix_g_assist", "困难档额外接管"),
+        ("dr_physics_full_target", "全物理随机目标"), ("dr_vision_heavy_target", "强视觉随机目标")
+    ) if number(r.get(k))]
+    if number(r.get("mix_g_extra_demo_episodes")):
+        control.append(f"失败后额外示范 {r['mix_g_extra_demo_episodes']:g} 回合")
+    if control:
+        yield "按整回合分配控制权 · " + "，".join(control)
+    outcomes = []
+    for role, label, prefix in (("student", "学生", "mix_g_"), ("teacher", "教师", "mix_g_teacher_")):
+        n = r.get(f"mix_g_{role}_episodes")
+        if number(n):
+            item = f"{label} {n:g} 回合"
+            if n > 0:
+                item += " " + _values(r, ((prefix+"goal_rate", "到达率"), (prefix+"gentle_rate", "轻碰达标率")))
+            outcomes.append(item)
+    if outcomes:
+        yield "本布局累计 · " + " ｜ ".join(outcomes)
+    gaps = []
+    if number(r.get("mix_g_gentle_gap")):
+        gaps.append(f"轻碰达标率差（教师−学生）{r['mix_g_gentle_gap'] * 100:+.2f} 个百分点")
+    if number(r.get("mix_g_event_ratio")):
+        gaps.append("事件比（学生与教师各加 1 次）" + fmt(r["mix_g_event_ratio"]))
+    if number(r.get("mix_g_peak_gap_n")):
+        gaps.append(f"平均峰力差（学生−教师）{r['mix_g_peak_gap_n']:+.2f} N")
+    if gaps:
+        yield "本布局差距 · " + "，".join(gaps)
+    stage = r.get("mix_g_stage")
+    if stage in (1, 2, 3):
+        # v1 window criteria. Keep current-layout readings distinct from the
+        # matched-window means used by the actual sampler.
+        goal, gentle, gap, events, peak, level = {
+            1: (75, 15, 50, 4, 120, 4), 2: (80, 20, 35, 2.5, 90, 24), 3: (85, 25, 20, 1.8, 60, 48)
+        }[stage]
+        yield (f"整窗及 ≥{level} 玩具子集均须达标 · 到达≥{goal}%，轻碰≥{gentle}%，轻碰差≤{gap} 个百分点，"
+               f"事件比≤{events}，峰力差≤{peak} N · 每布局至少学生 256、教师 64 回合")
+    if r.get("future_risk_samples") == 0:
+        yield "本轮暂无完整的自主风险标签，跳过前瞻风险统计"
+
+
 def details(card, rows):
     r = normalize(dict(rows[-1]))
     recent = _same_level(rows)
     student = _aggregate(recent, "student_only")
     teacher = _aggregate(recent, "teacher_only")
     gate, remaining, progress = _gate(r)
-    signals = []
+    signals = list(_adaptive_signals(r)) if _adaptive(r) else []
     speed = _values(r, (("student_forward_mps", "纯学生"), ("teacher_forward_mps", "教师实控")))
     if speed:
         signals.append("本轮有效步世界 X 平均速度 m/s · " + speed)
@@ -386,7 +491,7 @@ def details(card, rows):
     if mode:
         signals.append(f"相机随机种子 · {mode}")
     if teacher["iterations"]:
-        signals.append(_outcomes(teacher, "同档教师控制（不计升档）"))
+        signals.append(_outcomes(teacher, "同档教师控制（独立参照）" if _adaptive(r) else "同档教师控制（不计升档）"))
     paired = [s for s in recent if number(s.get("joint_mae_rad")) and number(s.get("copy_mae_rad"))
               and s["copy_mae_rad"] > 0 and s["joint_mae_rad"] >= 0 and s.get("valid_samples") != 0]
     if paired:
@@ -412,6 +517,18 @@ def details(card, rows):
                  ("copy_mae_rad", "复制上帧 MAE rad"), ("student_mae_rad", "学生控制 MAE rad"),
                  ("teacher_mae_rad", "教师控制 MAE rad"), ("delta_mae_rad", "动作增量 MAE rad"),
                  ("delta_pairs", "增量样本对"), ("delta_loss", "增量损失"))),
+        ("指令 FK（按计划触地时刻）", (("fk_swing_xyz_error_cm", "摆腿 XYZ 误差 cm"),
+                         ("fk_touchdown_count", "触地样本"), ("fk_touchdown_xy_error_cm", "触地 XY 误差 cm"),
+                         ("fk_touchdown_vz_mae_mps", "垂速 MAE m/s"), ("fk_touchdown_loss", "触地损失"),
+                         ("fk_swing_loss", "摆腿损失"))),
+        ("自主实际触地对教师计划", (("landing_observed_count", "触地样本"),
+                         ("landing_observed_error_cm", "XY 偏差 cm"), ("landing_plan_loss", "计划损失"))),
+        ("自主执行后关节 FK 对教师指令（机身系）", (("fk_measured_count", "有效样本"),
+                         ("fk_measured_xy_error_cm", "XY 误差 cm"))),
+        ("碰撞前跟踪", (("precontact_steps", "接触前步数"), ("prehard_steps", "重碰前步数"),
+                         ("precontact_joint_mae_rad", "关节 MAE rad"), ("fk_pre_xy_error_cm", "指令 XY 误差 cm"))),
+        ("PPO 微调", (("ppo_samples", "自主样本"), ("ppo_epochs", "更新轮数"), ("ppo_reward", "奖励"),
+                       ("ppo_approx_kl", "近似 KL"), ("ppo_policy_loss", "策略损失"), ("ppo_value_loss", "价值损失"))),
         ("摆动足计划辅助头", (("foothold_plan_error_cm", "计划偏移误差 cm"),
                              ("foothold_labels", "有效标签"), ("foothold_loss", "计划损失"))),
         ("摆腿修正", (("plan_residual_abs_rad", "平均绝对修正 rad"),
@@ -424,7 +541,7 @@ def details(card, rows):
                       ("foot_correction_abs_rad", "平均绝对修正 rad"))),
         ("学习", (("valid_samples", "有效样本"), ("loss", "总损失"), ("joint_loss", "关节损失"),
                  ("odometer_loss", "里程计损失"), ("grad_norm", "梯度范数"))),
-        ("辅助监督", (("terrain_mae_cm", "地形 MAE cm"), ("terrain_raised_mae_cm", "凸起 MAE cm"),
+        ("辅助监督", (("support_bce", "落足支持 BCE"), ("terrain_mae_cm", "地形 MAE cm"), ("terrain_raised_mae_cm", "凸起 MAE cm"),
                      ("risk_bce", "风险 BCE"), ("risk_contact_rate", "实际接触率"),
                      ("risk_predicted_rate", "预测接触率"), ("risk_brier", "Brier"))),
         ("120 ms 碰撞预测（含当前步，回合结束截断，按腿时刻平均，接触 >0.5 N，重碰 >60 N）", (
@@ -463,6 +580,10 @@ def details(card, rows):
         f" {DECISIONS[x['course_decision']]}"
         for x in closed if x.get("course_decision") in DECISIONS and x["iteration"] <= r["iteration"]
     ]
+    if _adaptive(r):
+        history = [f"#{x['iteration']} 阶段 {fmt(x.get('mix_g_stage'))} {_GATE_DECISIONS[x['mix_g_decision']]}"
+                   for x in closed if x.get("mix_g_decision") in _GATE_DECISIONS
+                   and x.get("mixed_variant") == r.get("mixed_variant") and x["iteration"] <= r["iteration"]]
     trail = "最近结算 · " + " ｜ ".join(history[-3:]) if history else ""
     settings = (f"教师接管概率 {fmt(r.get('teacher_probability'), True)}"
                 f" · 教师实控 {fmt(r.get('teacher_fraction'), True)}")
@@ -470,7 +591,8 @@ def details(card, rows):
                          ("teacher_demo_lanes", "示范环境"), ("swing_weight", "摆动权重"),
                          ("delta_weight", "增量权重"), ("foothold_weight", "落足计划权重"),
                          ("risk_weight", "单步风险权重"), ("future_risk_weight", "前瞻风险权重"),
-                         ("future_risk_steps", "风险预测步数"), ("terrain_weight", "地形权重")))
+                         ("future_risk_steps", "风险预测步数"), ("terrain_weight", "地形权重"),
+                         ("support_weight", "落足支持权重")))
     if config:
         settings += " · " + config
     clock = _teacher_clock(r)

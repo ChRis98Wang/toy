@@ -37,6 +37,68 @@ def old_row(step, **overrides):
 
 
 class DistillMonitorTest(unittest.TestCase):
+    def test_adaptive_layout_keeps_control_and_supervision_separate(self):
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="D", mixed_phase="middle",
+                   adaptive_distill="adaptive_v1", student_phase="distill", toys=64,
+                   mix_g_stage=2, mix_g_next_stage=2, mix_g_streak=1, mix_g_decision="pass",
+                   mix_g_student_episodes=1200, mix_g_teacher_episodes=400,
+                   mix_g_goal_rate=.9, mix_g_gentle_rate=.3, mix_g_teacher_goal_rate=.92,
+                   mix_g_teacher_gentle_rate=.5, mix_g_gentle_gap=.2, mix_g_event_ratio=1.5,
+                   mix_g_peak_gap_n=-5, mix_g_base_beta=.3, mix_g_assist=.15,
+                   teacher_probability=.45, teacher_fraction=.44, student_only=scores(9, 8, 3),
+                   fk_touchdown_count=8, fk_touchdown_xy_error_cm=1.8, fk_touchdown_vz_mae_mps=.12,
+                   fk_measured_count=3, fk_measured_xy_error_cm=2.4, support_bce=.15,
+                   future_risk_steps=6, future_risk_samples=160, future_contact_pred=.04)
+        self.log(dict(row, iteration=200))
+        card = self.card()
+        self.assertEqual(card["latest"]["adaptive_distill"], "adaptive_v1")
+        self.assertEqual(card["latest"]["mix_g_next_stage"], 2)
+        self.assertEqual(card["curves"]["fk_touchdown_xy_error_cm"], [[200, 1.8]])
+        for text in (card["feedback"], card["diagnosis"]["brief"]):
+            for term in ("自适应混合 · Mix D", "自适应阶段 2/4", "连过 1/2 窗", "通过一窗",
+                         "基础接管 30.00%", "困难档额外接管 15.00%", "教师实控 44.00%",
+                         "本布局累计 · 学生 1200 回合", "教师 400 回合", "+20.00 个百分点",
+                         "学生−教师）-5.00 N", "触地 XY 误差 cm 1.8", "垂速 MAE m/s 0.12",
+                         "自主执行后关节 FK", "XY 误差 cm 2.4", "接触预测率 4.00%", "落足支持 BCE"):
+                self.assertIn(term, text)
+            self.assertNotIn("按训练进度抽样", text)
+        self.log(dict(row, iteration=201, mix_g_stage=4, mix_g_next_stage=4, teacher_fraction=0.,
+                      mix_g_teacher_episodes=0, fk_touchdown_count=0, fk_measured_count=0,
+                      future_risk_samples=0, mix_g_decision="autonomous"))
+        card = self.card()
+        self.assertEqual(card["phase"], "学生实控 · 教师标注")
+        self.assertEqual(card["latest"]["rolling_episodes"], 9)
+        for key in ("fk_touchdown_xy_error_cm", "fk_measured_xy_error_cm", "mix_g_gentle_gap",
+                    "mix_g_event_ratio", "mix_g_teacher_goal_rate", "future_contact_pred"):
+            self.assertNotIn(key, card["latest"])
+        self.assertIn("本轮暂无完整的自主风险标签", card["feedback"])
+        self.log(dict(row, iteration=202, student_phase="ppo", mix_g_stage=4, mix_g_next_stage=4,
+                      teacher_fraction=0., mix_g_decision="autonomous", mix_g_teacher_episodes=0, ppo_samples=500))
+        card = self.card()
+        self.assertEqual(card["phase"], "PPO 微调")
+        self.assertIn("PPO 微调 · 自主样本 500", card["feedback"])
+        self.assertEqual(card["latest"]["rolling_episodes"], 9)
+        self.assertIn("通过一窗", feedback_at([self.src], card["id"], 200)["feedback"])
+
+    @unittest.skipUnless(find_spec("tensorboard"), "optional TensorBoard dependency")
+    def test_adaptive_tensorboard_enums(self):
+        from tensorboard.compat.proto.event_pb2 import Event
+        from tensorboard.compat.proto.summary_pb2 import Summary
+        from tensorboard.summary.writer.event_file_writer import EventFileWriter
+        writer = EventFileWriter(str(self.root))
+        self.addCleanup(writer.close)
+        tags = {"ToyState/task": 0, "ToyState/curriculum": 2, "ToyState/mixed_variant": 2,
+                "ToyState/adaptive_distill": 0, "ToyState/mix_g_decision": 8, "ToyState/student_phase": 0,
+                "train/mix_g_stage": 1, "train/mix_g_next_stage": 2, "train/mix_g_streak": 0,
+                "train/joint_mae_rad": .04}
+        event = Summary(value=[Summary.Value(tag=k, simple_value=v) for k, v in tags.items()])
+        writer.add_event(Event(step=1234, summary=event))
+        writer.flush()
+        card = self.card()
+        self.assertEqual(card["latest"]["mix_g_decision"], "promote")
+        self.assertIn("自适应阶段 1/4 → 2", card["feedback"])
+        self.assertIn("连过 2/2 窗", card["feedback"])
+
     def test_mixed_variants_and_missing_labels_do_not_fabricate_windows(self):
         common = dict(task="toys-distill", curriculum="mixed", toys=64, mixed_phase="middle",
                       mixed_progress=.4, mixed_layout=8, teacher_fraction=0,

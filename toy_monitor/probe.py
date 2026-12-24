@@ -41,6 +41,10 @@ _DISTILL_STATES = {
     "curriculum": ("fixed", "progressive", "mixed"),
     "mixed_variant": ("A", "B", "C", "D", "E", "F"),
     "mixed_phase": ("early", "middle", "late"),
+    "student_phase": ("distill", "ppo"),
+    "adaptive_distill": ("adaptive_v1",),
+    "mix_g_decision": ("collect", "warmup", "handoff", "insufficient", "fault",
+                       "coverage", "hold", "pass", "promote", "autonomous"),
     "profile": ("small", "paper"),
     "vision_dr": ("off", "v25"),
     "vision_seed_mode": ("legacy", "layout"),
@@ -59,6 +63,7 @@ _MAX_BYTES = 32 * 1024 * 1024
 _DECISION_LIMIT = 8
 _CLOSED = re.compile(
     rb'"(?:strict|block)_decision"\s*:\s*"(?:hold|promote|demote)"'
+    rb'|"mix_g_decision"\s*:\s*"(?:handoff|insufficient|fault|coverage|hold|pass|promote)"'
     rb'|"course_decision"\s*:\s*"(?:hold|pass|promote|complete)"'
 )
 # Only a small projection leaves the sampler for decisions before the chart tail.
@@ -86,6 +91,7 @@ _WINDOW_FIELDS = frozenset(
     course_window course_required_streak course_reference_applied course_reference_rejected
     level next_level next_toys course_decision course_goal_min course_gentle_min course_streak
     window_episodes window_goal_rate window_gentle_rate window_faults
+    adaptive_distill student_phase mixed_variant mix_g_stage mix_g_next_stage mix_g_decision mix_g_streak
 """.split()
 )
 
@@ -100,7 +106,9 @@ def recent_decisions(previous, rows):
         if any(
             row.get(key) in ("hold", "promote", "demote")
             for key in ("strict_decision", "block_decision")
-        ) or row.get("course_decision") in _DISTILL_STATES["course_decision"][1:]:
+        ) or row.get("course_decision") in _DISTILL_STATES["course_decision"][1:] or (
+            row.get("mix_g_decision") in _DISTILL_STATES["mix_g_decision"][2:-1]
+        ):
             kept[i] = {
                 k: v
                 for k, v in row.items()

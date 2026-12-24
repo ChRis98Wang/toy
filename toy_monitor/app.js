@@ -18,7 +18,47 @@
     offline: '离线',
     finished: '完成',
   }
+  const adaptive = (x) => x.adaptive_distill === 'adaptive_v1' || num(x.mix_g_stage)
   const studentMetrics = {
+    mix_g_stage: '自适应阶段',
+    mix_g_next_stage: '下一轮阶段',
+    mix_g_streak: '结算后连续达标窗',
+    mix_g_base_beta: '基础接管概率',
+    mix_g_assist: '困难档额外接管',
+    mix_g_extra_demo_episodes: '失败后额外示范回合',
+    landing_observed_count: '实际触地样本',
+    landing_observed_error_cm: '实际触地对计划 XY 偏差 cm',
+    landing_plan_loss: '落地计划损失',
+    mix_g_student_episodes: '本布局学生回合',
+    mix_g_teacher_episodes: '本布局教师回合',
+    mix_g_goal_rate: '本布局学生到达率',
+    mix_g_gentle_rate: '本布局学生轻碰达标率',
+    mix_g_teacher_goal_rate: '本布局教师到达率',
+    mix_g_teacher_gentle_rate: '本布局教师轻碰达标率',
+    mix_g_gentle_gap: '轻碰差（教师−学生）',
+    mix_g_event_ratio: '事件比（学生与教师各加 1 次）',
+    mix_g_peak_gap_n: '峰力差（学生−教师）/ N',
+    fk_swing_xyz_error_cm: '指令摆腿 XYZ 误差 / cm',
+    fk_touchdown_count: '计划触地样本',
+    fk_touchdown_xy_error_cm: '计划触地指令 XY 误差 / cm',
+    fk_touchdown_vz_mae_mps: '计划触地垂速 MAE / m/s',
+    fk_measured_count: '自主触地 FK 样本',
+    fk_measured_xy_error_cm: '自主实测关节 FK 对教师指令 XY 误差 / cm',
+    fk_touchdown_loss: '计划触地损失',
+    fk_swing_loss: '摆腿轨迹损失',
+    precontact_steps: '接触前步数',
+    prehard_steps: '重碰前步数',
+    precontact_joint_mae_rad: '接触前关节 MAE / rad',
+    fk_pre_xy_error_cm: '接触前指令 XY 误差 / cm',
+    support_weight: '落足支持权重',
+    support_bce: '落足支持 BCE',
+    ppo_samples: 'PPO 自主样本',
+    ppo_epochs: 'PPO 更新轮数',
+    ppo_reward: 'PPO 奖励',
+    ppo_approx_kl: 'PPO 近似 KL',
+    ppo_clip_fraction: 'PPO 裁剪比例',
+    ppo_policy_loss: 'PPO 策略损失',
+    ppo_value_loss: 'PPO 价值损失',
     teacher_probability: '教师接管概率',
     teacher_fraction: '教师实控占比',
     demo_fraction: '固定示范比例',
@@ -236,6 +276,7 @@
   const isRate = (k) =>
     futureRate(k) ||
     /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k) ||
+    ['mix_g_base_beta', 'mix_g_assist', 'ppo_clip_fraction'].includes(k) ||
     k === 'stance_duty' ||
     k === 'dr_vision_ramp' ||
     k === 'dr_vision_strength_mean'
@@ -253,6 +294,7 @@
       ].includes(k)
     )
       return fmt(y * 100, 3) + '%'
+    if (k === 'mix_g_gentle_gap') return unit(y * 100, ' 个百分点', 2)
     if (isRate(k)) return pct(y)
     if (Math.abs(y) < 0.001 && y !== 0) return y.toExponential(2)
     return fmt(y, k === 'steps_per_s' || k === 'toys' ? 0 : Math.abs(y) > 10 ? 2 : 3)
@@ -575,6 +617,7 @@
       num(x.joint_mae_rad) && x.copy_mae_rad > 0 ? (x.copy_mae_rad - x.joint_mae_rad) / x.copy_mae_rad : null
     const levels = [
       x.curriculum === 'mixed' ? esc(r.course) : '',
+      num(x.mix_g_stage) ? '阶段 ' + fmt(x.mix_g_stage) + '/4' : '',
       num(x.toys)
         ? '学生 ' + fmt(x.toys) + (num(x.course_max_toys) ? ' / ' + fmt(x.course_max_toys) : '') + ' 玩具'
         : '',
@@ -596,6 +639,9 @@
       .join('')
     const supervision = [
       ['教师实控', pct(x.teacher_fraction)],
+      ...(adaptive(x) ? readings(x, ['teacher_probability', 'mix_g_assist', 'mix_g_gentle_gap',
+        'mix_g_event_ratio', 'mix_g_peak_gap_n', 'mix_g_extra_demo_episodes',
+        'landing_observed_error_cm', 'fk_touchdown_xy_error_cm', 'fk_measured_xy_error_cm']) : []),
       ['关节 MAE', unit(x.joint_mae_rad, ' rad', 4)],
       ['复制上帧 MAE', unit(x.copy_mae_rad, ' rad', 4)],
       ['较复制误差降低', pct(improvement)],
@@ -1022,6 +1068,13 @@
     'rolling_gentle_goal_rate',
     'rolling_clean_goal_rate',
     'rolling_timeout_rate',
+    'mix_g_stage',
+    'mix_g_gentle_gap',
+    'mix_g_event_ratio',
+    'mix_g_peak_gap_n',
+    'fk_touchdown_xy_error_cm',
+    'fk_measured_xy_error_cm',
+    'fk_touchdown_vz_mae_mps',
     'window_goal_rate',
     'window_gentle_rate',
     'student_goal_rate',
@@ -1817,7 +1870,8 @@
       '生成时间 ' + reportStamp + ' 北京时间 · ' + records.length + ' 个任务',
     ]
     const hasStudents = records.some(({ r, latest }) => r.distill && latest.curriculum !== 'mixed')
-    const hasMixed = records.some(({ r, latest }) => r.distill && latest.curriculum === 'mixed')
+    const hasMixed = records.some(({ r, latest }) => r.distill && latest.curriculum === 'mixed' && !adaptive(latest))
+    const hasAdaptive = records.some(({ r, latest }) => r.distill && adaptive(latest))
     const hasTraining = records.some(({ r }) => !r.distill)
     if (records.length > 1 && hasTraining)
       parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
@@ -1825,6 +1879,8 @@
       parts.push(
         '蒸馏升档只统计学生自主完成的回合。请结合教师接管比例、关节模仿误差和课程门槛，分析学生瓶颈并建议下一轮验证。',
       )
+    if (hasAdaptive)
+      parts.push('自适应混合按配对布局表现调整接管。教师与学生回合分开统计，阶段变化不等于玩具数升降。')
     if (hasMixed)
       parts.push('混合难度按进度抽样。请在相同玩具数和随机域下比较自主回合、碰撞预测与落足表现。')
     if (hasTraining)
@@ -1844,6 +1900,7 @@
           if (n > 0) main.push(k, gentleKey)
           else if (x.rolling_episodes > 0) main.push('rolling_goal_rate', 'rolling_gentle_goal_rate')
           main.push('joint_mae_rad', 'student_forward_mps', 'teacher_forward_mps', 'foothold_plan_error_cm')
+          if (adaptive(x)) main.push('mix_g_stage', 'mix_g_gentle_gap', 'fk_touchdown_xy_error_cm', 'fk_measured_xy_error_cm')
           main.push('future_contact_pred', 'future_hard_pred', 'plan_joint_mae_gain_rad', 'foot_history_share')
         } else main.push(rateKey, 'reward', 'wm_loss', 'teacher_speed', 'teacher_speed_cap',
                          'pace_mps', 'route_along_mps', 'forward_mps')
