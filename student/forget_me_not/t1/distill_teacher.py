@@ -172,7 +172,18 @@ class Teacher:
         target = (nominal + task.scale * bounded).clamp(legs.lo, legs.hi)
         hold = before[4].index_select(1, legs.actuated)
         angles = torch.where(external_block[:, None], hold, target)
-        return angles, next_held, ~task.gait.clock(upcoming)[0]
+        # Preserve the frozen teacher's transition exactly. A delayed sensor
+        # and the true lock can choose different cells at lift. Mark such
+        # labels rather than asking the student to fit two incompatible plans.
+        return angles, next_held, ~task.gait.clock(upcoming)[0], plan_agreement(decision, next_held)
+
+
+def plan_agreement(decision, held):
+    """A valid signed plan within half the narrowest grid spacing (25 mm)."""
+    distance2 = (decision[..., :2] - held[..., :2]).square().sum(-1)
+    # World-frame subtraction at metre scale loses several float32 ULPs.
+    # Allow one micrometre at the 12.5 mm boundary.
+    return (decision[..., 2] > 0) & (held[..., 2] > 0) & (distance2 <= (.0125 + 1.e-6) ** 2)
 
 
 def _swept_probes(task, before, after):

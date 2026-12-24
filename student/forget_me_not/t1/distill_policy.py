@@ -58,7 +58,6 @@ class JointStudent(T1Policy):
             raise ValueError("Adaptive distillation requires synchronized ToF memory and future risk")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
         self.adaptive_distill = adaptive_distill
-        self.candidates = None
         self.sync_read = sync_read
         if sync_read:
             self.sync_reader = SyncReader(self.actor)
@@ -101,13 +100,16 @@ class JointStudent(T1Policy):
         if plan_frequency is not None:
             self.enable_plan_action(plan_frequency, locked=locked_plan)
 
-    def enable_candidates(self, frequency):
+    def enable_candidates(self, frequency, *, locked=False, use_risk=True):
         """Use the same per-leg layout in deployments and packed training."""
         from .candidate_risk import CandidateRisk
         if not self.adaptive_distill or self.candidates is not None:
             raise ValueError("Candidate selection requires an unextended adaptive student")
         with torch.random.fork_rng(devices=[]):
             self.candidates = CandidateRisk(self.actor.memory_dim, frequency).to(self.home)
+        if locked:
+            self.candidates.set_lock(use_risk=use_risk)
+            self.foot_memory.stationary_bootstrap = True
         self.foot_memory.local_read = True
         self.foot_memory.frequency = frequency
 
@@ -170,8 +172,14 @@ class JointStudent(T1Policy):
             raise ValueError("Unknown or inconsistent ToF memory contract")
         model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit, future_risk=future,
                     plan_frequency=ck["frequency"] if plan else None, locked_plan=locked, adaptive_distill=adaptive)
+        from .candidate_risk import LOCK_VERSION as CANDIDATE_LOCK
+        from .distill_protocol import restore_actions
+        contract = cfg.get("candidate_lock")
+        if contract is not None and (contract != CANDIDATE_LOCK or cfg.get("adaptive_distill") != ADAPTIVE_V2):
+            raise ValueError("Unknown or inconsistent candidate swing lock")
         if cfg.get("adaptive_distill") == ADAPTIVE_V2:
-            model.enable_candidates(ck["frequency"])
+            model.enable_candidates(ck["frequency"], locked=contract is not None,
+                                    use_risk=cfg.get("candidate_use_risk", True))
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
@@ -179,6 +187,7 @@ class JointStudent(T1Policy):
                 if other is None or not torch.equal(tensor, other):
                     raise ValueError("Student and auxiliary foothold weights disagree")
         model.validate_limits()
+        restore_actions(model, cfg)
         return model
 
     def validate_limits(self):

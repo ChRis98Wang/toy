@@ -3,6 +3,15 @@ import numpy as np
 import torch
 
 
+def accept_exposures(previous, ticks, due, delay, frozen, reset, *, history_ticks=0):
+    """Update per-lane exposure stamps. The new stance fills the pre-start FIFO."""
+    previous[reset] = -history_ticks - 1
+    stamp = np.maximum(ticks[due] - delay, -history_ticks)
+    accepted = ~frozen & (stamp > previous[due])
+    previous[due] = np.where(accepted, stamp, previous[due])
+    return due[~accepted]
+
+
 class DepthFrames:
     """Collect asynchronous arrivals without keeping references to held images.
 

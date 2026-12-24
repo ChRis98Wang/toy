@@ -112,6 +112,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             diagnostics["plan_joint_mae_gain_rad"] = base_error.sum() - mae
         if "plan_lock_xy" in out and "foothold_delta" in batch:
             mask = valid & batch["swing"] & batch["foothold_valid"] & out["plan_holding"]
+            if "plan_consistent" in batch:
+                mask &= batch["plan_consistent"]
             diff = torch.where(mask[..., None], out["plan_lock_xy"] - batch["foothold_delta"], 0.)
             diagnostics["plan_locked_error_cm"] = 100. * diff.norm(dim=-1).sum()
             diagnostics["plan_locked_count"] = mask.sum()
@@ -338,6 +340,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if adaptive:
         if "landing_observed_count" in result:
             count = extra["landing_observed_count"] = int(result.pop("landing_observed_count"))
+            expected = extra["landing_expected_count"] = int(result.pop("landing_expected_count"))
+            extra["landing_unsafe_count"] = int(result.pop("landing_unsafe_count"))
+            if expected:
+                extra["landing_coverage"] = count / expected
             miss = result.pop("landing_observed_sum_cm")
             if count:
                 extra["landing_observed_error_cm"] = miss / count
@@ -373,6 +379,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         ("candidate_count", (("candidate_safe_count", "candidate_top1_safe_rate"),
                              ("foot_query_count", "foot_query_coverage"))),
         ("candidate_plan_count", (("candidate_error_cm", "candidate_plan_error_cm"),)),
+        ("candidate_lift_count", (("candidate_available_count", "candidate_lift_coverage"),)),
         ("liftoff_count", (("liftoff_plan_sum_cm", "liftoff_plan_error_cm"),)),
     ):
         if key in result:
@@ -381,6 +388,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 value = result.pop(name)
                 if count:
                     extra[metric] = value / count
+    if "candidate_lift_coverage" in extra:
+        extra["foot_query_coverage"] = extra["candidate_lift_coverage"]
     if "foothold_count" in result:
         count = int(result.pop("foothold_count"))
         error = result.pop("foothold_error_cm")
