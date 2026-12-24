@@ -162,6 +162,9 @@ def test_eval_uses_private_lock_and_only_first_traversal(monkeypatch):
                            before=(None, torch.eye(3).repeat(3, 1, 1)), foot_support=lambda forces: forces)
     stream.env = SimpleNamespace(legs=legs, max_episode_length=4)
     steps = []
+    legs.task.advance = lambda phase: phase
+    legs.task.gait = SimpleNamespace(clock=lambda phase: (torch.full((3, 4), len(steps) % 2 == 0),))
+
 
     def prepare(task, before, phase, held, route):
         assert before is legs.before and held.data_ptr() != legs.held.data_ptr()
@@ -197,3 +200,95 @@ def test_eval_uses_private_lock_and_only_first_traversal(monkeypatch):
     steps.clear()
     stream.evaluate()
     assert stream.landing is None
+
+
+def _swing_batch(ticks=8, lanes=1):
+    valid = torch.ones(ticks, lanes, dtype=torch.bool)
+    contact = torch.zeros(*valid.shape, 4, dtype=torch.bool)
+    q = torch.zeros(*valid.shape, 12)
+    return dict(valid=valid, done=~valid, takeover=~valid, adaptive_distill=valid, swing=contact.clone(),
+                foot_contact=contact, measured_q=q, teacher=q, landing_command=q,
+                landing_delay_ticks=torch.zeros_like(valid, dtype=torch.long),
+                landing_error_world=torch.zeros(*valid.shape, 4, 2), foothold_valid=~contact,
+                landing_rotation=torch.eye(3)[:2].repeat(ticks, lanes, 1, 1))
+
+
+def test_one_observation_per_leg_swing_with_bounce_and_missed_plans():
+    from .distill_fk import landing_carry
+    b = _swing_batch()
+    b["swing"][:5] = True
+    b["foot_contact"][1:6:2] = True
+    b["foot_contact"][:, :, 3] = False  # never supported
+    b["foothold_valid"][1, :, 2] = False  # invalid plan on first impact, later chatter cannot rescue
+    b["done"][-1] = True
+    landing_carry(b)
+    assert b["landing_observed"].nonzero().tolist() == [[1, 0, 0], [1, 0, 1]]
+    assert b["landing_expected"].sum() == 4
+    assert b["landing_expected"][-1, 0, 3] == 1
+
+
+@pytest.mark.parametrize("ticks,credited", [(0, [2]), (2, [1, 2]), (5, [1])])
+def test_late_touch_gives_bounded_gradient_to_last_executed_swing(ticks, credited):
+    b = _swing_batch()
+    b["swing"][1:3, :, 0] = True
+    b["foot_contact"][4:, :, 0] = True
+    b["landing_error_world"][4, :, 0, 0] = .10  # 10 cm miss, one control tick late
+    b["landing_delay_ticks"].fill_(ticks)
+    b["landing_command"].requires_grad_()
+    b["landing_error_world"].requires_grad_()
+    w = trajectory_weights(b, b["valid"][:-1], len(b["valid"]))
+    pred = w["fk_reference"].clone().requires_grad_()
+    loss, metrics = landing_loss(pred, dict(b, **w))
+    assert metrics["landing_unsafe_count"] == metrics["landing_expected_count"] == 1
+    assert metrics["landing_plan_loss"] == 0 and metrics["landing_correction_loss"] > 0
+    assert (pred - w["landing_target"]).norm(dim=-1).max().item() == pytest.approx(.02)
+    loss.backward()
+    assert pred.grad.nonzero().tolist() == [[t, 0, 0, 0] for t in credited]
+    assert (pred.grad[credited, 0, 0, 0] > 0).all()  # descend toward negative X
+    assert b["landing_command"].grad is None and b["landing_error_world"].grad is None
+
+
+def test_no_impact_credit_across_reset_takeover_or_new_lift():
+    b = _swing_batch(lanes=4)
+    b["swing"][:2, :, 0] = True
+    b["swing"][4, :, 0] = True
+    b["done"][2, 0] = True
+    b["takeover"][2, 1] = True
+    b["valid"][2, 2] = False
+    b["foot_contact"][5, :, 0] = True
+    b["landing_error_world"][5, :, 0, 0] = .03
+    w = trajectory_weights(b, b["valid"][:-1] & b["valid"][1:] & ~b["done"][:-1], 32)
+    assert not w["landing_credit_weight"][:4].any()
+    assert w["landing_credit_weight"][4, :, 0].gt(0).all()
+    assert w["landing_expected"].sum() == 8
+    assert w["landing_observed"].sum() == 4
+
+
+def test_bounce_after_rollout_boundary_never_rearms_same_swing():
+    from .distill_fk import landing_carry
+    first = _swing_batch(ticks=3)
+    first["swing"][:, :, 0] = True
+    first["foot_contact"][1, :, 0] = True
+    second = _swing_batch(ticks=4)
+    second["landing_initial_air"] = landing_carry(first)
+    second["swing"][[0, 2], :, 0] = True
+    second["foot_contact"][[0, 3], :, 0] = True
+    landing_carry(second)
+    assert first["landing_observed"].sum() == 1
+    assert second["landing_observed"].nonzero().tolist() == [[3, 0, 0]]
+
+
+def test_no_corrective_gradient_for_unexecuted_or_conflicting_student_commands():
+    b = _swing_batch(lanes=4)
+    b["swing"][1:4, :, 0] = True
+    b["foot_contact"][4:, :, 0] = True
+    b["landing_error_world"][4, :, 0, 0] = .10
+    b["takeover"][:, 0] = True
+    b["foothold_valid"][:, 1, 0] = False
+    b["plan_consistent"] = torch.ones_like(b["swing"])
+    b["plan_consistent"][:, 2, 0] = False
+    b["landing_command"][:, 3] = torch.nan
+    w = trajectory_weights(b, b["valid"][:-1], 32)
+    assert not w["landing_credit_weight"].any()
+    assert torch.isfinite(w["landing_target"]).all()
+    assert not w["landing_weight"][:, 1:3].any()

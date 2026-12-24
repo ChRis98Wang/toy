@@ -119,6 +119,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
+    candidate_lock = model._candidate_state(initial)
     initial, lock = model._split_action_state(initial)
     foot = getattr(model, "foot_memory", None)
     if foot is not None and "foot_read" not in batch:
@@ -211,8 +212,12 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         out["mean"] = out["mean"] + delta / model.joint_scale
         out["foot_delta"] = delta.detach()
         if getattr(model, "candidates", None) is not None:
-            logits, scores, index, correction = model.candidates(
-                a._memory_features(readout), features[..., :49], batch["foot_read"], increment)
+            inputs = (a._memory_features(readout), features[..., :49], batch["foot_read"], increment)
+            if candidate_lock is not None:
+                logits, scores, index, correction, _ = model.candidates.locked(
+                    *inputs, candidate_lock, motion=motion, done=done)
+            else:
+                logits, scores, index, correction = model.candidates(*inputs)
             out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)
             out["mean"] = out["mean"] + correction / model.joint_scale
         if model.future_risk is not None:

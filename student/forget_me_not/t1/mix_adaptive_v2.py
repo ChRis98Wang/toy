@@ -12,8 +12,11 @@ VERSION = "adaptive_mix_v2"
 LEVELS = sum(BANDS, ())
 BLOCK = len(LEVELS) + 3
 MIN_LANDINGS = 256
-MAX_LANDING_CM = 5.
-_NO_LANDINGS = (0, 0.)
+LANDING_PROTOCOL = "first_touch_v1"
+# Max mean XY error (cm), minimum observed coverage, max share over 5 cm.
+# The final stage must retain the precision required to withdraw its teacher.
+LANDING_GATES = {1: (5., .80, .40), 2: (3.5, .85, .25), 3: (2.5, .90, .10)}
+_NO_LANDINGS = (0, 0., 0, 0)  # observed, sum cm, completed swings, over 5 cm
 
 
 @lru_cache(maxsize=64)
@@ -39,19 +42,32 @@ def _add_landings(previous, scores):
     # An explicitly empty rollout contributes no contacts. Missing data
     # invalidates the map, even if another rollout has enough observations.
     count, error = scores.get("landing_observed_count"), scores.get("landing_observed_error_cm")
-    if previous is None or type(count) is not int or count < 0:
+    expected = scores.get("landing_expected_count")
+    unsafe = scores.get("landing_unsafe_count")
+    if (previous is None or any(type(x) is not int for x in (count, expected, unsafe))
+            or not 0 <= unsafe <= count <= expected):
         return None
     if not count:
-        return previous
+        error = 0.
     if type(error) not in (int, float) or not isfinite(error) or error < 0:
         return None
     total = previous[1] + count * error
-    return (previous[0] + count, total) if isfinite(total) else None
+    if not isfinite(total):
+        return None
+    return previous[0] + count, total, previous[2] + expected, previous[3] + unsafe
 
 
-def _landing_pass(landing):
-    return (landing is not None and landing[0] >= MIN_LANDINGS
-            and landing[1] <= MAX_LANDING_CM * landing[0])
+def _landing_decision(stage, landing):
+    """A real miss can trigger recovery even if there were no measured strikes."""
+    if landing is None or landing[2] < MIN_LANDINGS:
+        return "insufficient"
+    count, total, expected, unsafe = landing
+    max_error, min_coverage, max_unsafe = LANDING_GATES[stage]
+    if count < min_coverage * expected:
+        return "hold"
+    if count < MIN_LANDINGS:
+        return "insufficient"
+    return "pass" if total <= max_error * count and unsafe <= max_unsafe * count else "hold"
 
 
 def _passes(stage, student, reference):
@@ -60,6 +76,24 @@ def _passes(stage, student, reference):
     arrival_min, gentle_min, gap_max, _ = GATES[stage]
     return (goal >= arrival_min and gentle >= gentle_min and teacher_gentle - gentle <= gap_max
             and _impact_ok(stage, *_impact(student, reference)))
+
+
+def passes_final_level(student, teacher):
+    """Apply the last handoff criteria to two frozen evaluation summaries.
+
+    The evaluator checks matching simulator configuration, full DR, holdout
+    identities and checkpoint provenance before calling this pure function.
+    """
+    try:
+        if any(type(row[k]) not in (int, float) for row in (student, teacher)
+               for k in ("events_per_episode", "mean_peak_n")):
+            return False
+        a, b = _add(_EMPTY, student), _add(_EMPTY, teacher)
+        landing = _add_landings(_NO_LANDINGS, student)
+        return (a[0] >= MIN_STUDENT and b[0] >= MIN_TEACHER and not a[3] and not b[3]
+                and _passes(3, a, b) and _landing_decision(3, landing) == "pass")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 @dataclass
@@ -86,13 +120,17 @@ class _Level:
             self.streak = self.failures = 0
             self.verified = False
             return "fault" if student[3] or teacher[3] else "insufficient"
+        stage = min(self.stage, 3)
+        placement = _landing_decision(stage, landing)
         reference = teacher if self.stage < 4 else self.reference
         if (student[0] < MIN_STUDENT or reference[0] < MIN_TEACHER
-                or None in _impact(student, reference) or (exam and not verified_dr)):
+                or None in _impact(student, reference) or (exam and not verified_dr)
+                or placement == "insufficient"):
             # Missing measurements cannot count as wins or as policy failures.
+            self.streak = self.failures = 0
             self.verified = False
             return "insufficient"
-        if not _passes(min(self.stage, 3), student, reference):
+        if placement != "pass" or not _passes(stage, student, reference):
             self.verified = False
             self.streak = 0
             self.failures = min(self.failures + 1, STREAK)
@@ -103,9 +141,8 @@ class _Level:
             return "hold"
         self.failures = 0
         if self.stage == 4:
-            if exam and not _landing_pass(landing):
-                self.verified = False
-                return "insufficient" if landing is None or landing[0] < MIN_LANDINGS else "hold"
+            # Any miss above invalidates even an earlier full-DR exam.
+            # Every count is re-examined at least once every two visits.
             self.verified |= exam
             return "autonomous"
         self.streak += 1
@@ -146,6 +183,7 @@ class MixAdaptiveV2:
         self._verified_dr = True
         self._interrupted = False
         self._history = []
+        self._origin = None
         if state is not None:
             self._restore(state)
 
@@ -169,7 +207,8 @@ class MixAdaptiveV2:
         except (TypeError, KeyError, ValueError) as exc:
             raise ValueError("Invalid adaptive v2 graduation record") from exc
         raise ValueError("PPO requires a graduated student and full-DR autonomous passes at every toy count "
-                         "with at least 256 observed landings per map and mean error at most 5 cm")
+                         "with at least 256 first contacts, 90% coverage, mean error at most 2.5 cm "
+                         "and at most 10% over 5 cm")
 
     def current(self, iteration):
         if type(iteration) is not int or iteration != self.iteration + 1:
@@ -231,7 +270,9 @@ class MixAdaptiveV2:
         if exam:
             self._verified_dr &= _full_dr(scores)
         self._landing = landing = _add_landings(self._landing, scores)
-        count, total = landing if landing is not None else (None, None)
+        count, total, expected, unsafe = landing if landing is not None else (None,) * 4
+        gate = min(3, max(1, stage))
+        max_error, min_coverage, max_unsafe = LANDING_GATES[gate]
         self.student, self.teacher = student, teacher
         g, q = _rates(student)
         tg, tq = _rates(teacher)
@@ -252,7 +293,12 @@ class MixAdaptiveV2:
                     mix_g_streak=level.streak, mix_g_decision=decision,
                     mix_v2_global_stage=self.stage, mix_v2_full_exam=exam, mix_v2_dr_verified=checked,
                     mix_v2_landing_count=count, mix_v2_landing_error_cm=total/count if count else None,
-                    mix_v2_landing_pass=_landing_pass(landing),
+                    mix_v2_landing_expected=expected, mix_v2_landing_unsafe=unsafe,
+                    mix_v2_landing_coverage=count/expected if expected else None,
+                    mix_v2_landing_unsafe_rate=unsafe/count if count else None,
+                    mix_v2_landing_max_cm=max_error, mix_v2_landing_min_coverage=min_coverage,
+                    mix_v2_landing_max_unsafe_rate=max_unsafe,
+                    mix_v2_landing_pass=_landing_decision(gate, landing) == "pass",
                     mix_v2_dr_stage=dr_stage, mix_v2_next_dr_stage=self.dr_stage,
                     mix_v2_reference_event_ratio=ref_ratio, mix_v2_reference_peak_gap_n=ref_peak,
                     mix_v2_reference_gentle_gap=ref_gap,
@@ -266,6 +312,7 @@ class MixAdaptiveV2:
         # A compact ledger of layout totals lets restore re-derive all passes,
         # reversions and frozen baselines, instead of trusting a stage flag.
         return dict(version=VERSION, seed=self.seed, layout_iters=self.layout_iters, until=self.until,
+                    landing_protocol=LANDING_PROTOCOL, history_origin=self._origin,
                     dr_floor_stage=self.dr_floor_stage, dr_stage=self.dr_stage,
                     autonomous_only=self.autonomous_only, iteration=self.iteration, stage=self.stage,
                     history=list(self._history), student=self.student, teacher=self.teacher,
@@ -282,7 +329,27 @@ class MixAdaptiveV2:
                     or type(state["iteration"]) is not int or state["iteration"] < 0):
                 raise ValueError("Wrong sampler specification")
             complete, step = divmod(state["iteration"], self.layout_iters)
-            if len(state["history"]) != complete:
+            if "landing_protocol" not in state:
+                # Old support-edge counts cannot certify per-swing accuracy.
+                # Preserve the iteration, shuffled map order and highest DR.
+                # Relearn authority with first-contact evidence; never import
+                # old streaks, verification bits or a partial layout as wins.
+                if ("history_origin" in state or len(state["history"]) != complete
+                        or any(item is not None and len(item) != 2 for item in
+                               [state["landing"], *(row[4] for row in state["history"])])):
+                    raise ValueError("Invalid pre-first-touch checkpoint")
+                self._start_history(complete, state["dr_stage"])
+                if step:
+                    self.iteration += step - 1
+                    self.last = self.current(self.iteration + 1)
+                    self.iteration += 1
+                    self._interrupted = True
+                return
+            if state["landing_protocol"] != LANDING_PROTOCOL:
+                raise ValueError("Unknown first-contact protocol")
+            if state["history_origin"] is not None:
+                self._start_history(*state["history_origin"])
+            if len(state["history"]) != complete - self.iteration // self.layout_iters:
                 raise ValueError("Missing completed layouts")
             for student, teacher, dr, interrupted, landing in state["history"]:
                 self.iteration += self.layout_iters - 1
@@ -305,18 +372,33 @@ class MixAdaptiveV2:
             if any(state[k] != actual[k] or type(state[k]) is not type(actual[k])
                    for k in ("stage", "dr_stage", "last", "last_layout", "last_toys", "ppo_ready")):
                 raise ValueError("Inconsistent reconstructed state")
-        except (TypeError, KeyError, ValueError, OverflowError) as exc:
+        except (TypeError, KeyError, IndexError, ValueError, OverflowError) as exc:
             raise ValueError("Invalid or incompatible adaptive v2 sampler checkpoint") from exc
+
+    def _start_history(self, complete, dr_stage):
+        """Rebase the ledger without relaxing DR or trusting previous awards."""
+        if (type(complete) is not int or complete < 0 or type(dr_stage) is not int
+                or not self.dr_stage <= dr_stage < len(STAGES)):
+            raise ValueError("Invalid first-contact history origin")
+        self._origin = (complete, dr_stage)
+        self.dr_stage = dr_stage
+        for entry in self.levels.values():
+            entry.full_next = True
+        if complete:
+            self.iteration = complete * self.layout_iters - 1
+            self.last = self.current(self.iteration + 1)
+            self.iteration += 1
 
     def _load_counts(self, active, student, teacher, dr, interrupted, landing):
         if type(dr) is not bool or type(interrupted) is not bool or (not dr and active.full != 1.):
             raise ValueError("Invalid DR or restart flags")
         if landing is not None:
-            count, total = landing
-            if (type(count) is not int or count < 0 or type(total) not in (int, float)
+            count, total, expected, unsafe = landing
+            if (any(type(x) is not int for x in (count, expected, unsafe))
+                    or not 0 <= unsafe <= count <= expected or type(total) not in (int, float)
                     or not isfinite(total) or total < 0 or (not count and total)):
                 raise ValueError("Invalid landing observations")
-            landing = count, total
+            landing = count, total, expected, unsafe
         self._landing = landing
         self.student, self.teacher = tuple(student), tuple(teacher)
         _check_totals(active, self.student, self.teacher)
