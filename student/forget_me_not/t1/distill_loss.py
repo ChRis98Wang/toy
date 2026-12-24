@@ -168,6 +168,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo)
         total = total + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
+    if "candidate_logits" in out:
+        from .candidate_labels import candidate_sums
+        cost, metrics = candidate_sums(out, batch, model.candidates.xy)
+        total = total + cost
+        stats.update(metrics)
     if "future_logits" in out:
         if future_scale:
             # Leave the predictor gradient unset throughout teacher-only warmup.
@@ -259,6 +264,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if adaptive:
         from .distill_fk import trajectory_weights
         batch = dict(batch, **trajectory_weights(batch, pair, samples))
+    if getattr(model, "candidates", None) is not None:
+        from .candidate_labels import candidate_weights
+        batch = dict(batch, **candidate_weights(batch, samples))
     pairs = int(host_flags["pair"].sum()) if delta_weight else 0
     autonomous = int(host_flags["autonomous"].sum()) if ppo is not None else 0
     if autonomous:
@@ -361,6 +369,18 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         extra["plan_locked_labels"] = count
         if count:
             extra["plan_locked_error_cm"] = error / count
+    for key, metrics in (
+        ("candidate_count", (("candidate_safe_count", "candidate_top1_safe_rate"),
+                             ("foot_query_count", "foot_query_coverage"))),
+        ("candidate_plan_count", (("candidate_error_cm", "candidate_plan_error_cm"),)),
+        ("liftoff_count", (("liftoff_plan_sum_cm", "liftoff_plan_error_cm"),)),
+    ):
+        if key in result:
+            count = extra[key] = int(result.pop(key))
+            for name, metric in metrics:
+                value = result.pop(name)
+                if count:
+                    extra[metric] = value / count
     if "foothold_count" in result:
         count = int(result.pop("foothold_count"))
         error = result.pop("foothold_error_cm")

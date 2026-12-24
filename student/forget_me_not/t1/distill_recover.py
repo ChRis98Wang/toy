@@ -5,7 +5,7 @@ from pathlib import Path
 import shlex
 from types import SimpleNamespace
 
-from .distill import SYNC_PRESET, TASK, _vision_geometry, digest
+from .distill import SYNC_PRESET, TASK, TB_STATES, _vision_geometry, digest
 from .distill_mix import VERSION, schedule
 
 
@@ -77,13 +77,24 @@ def recover_commands(root: Path, out: Path, variants: list[str], batch_envs: int
                 or int(_value(tokens, "--seed")) != cfg["seed"]):
             raise ValueError(f"{variant}: checkpoint and sizing report disagree about training schedule")
         if cfg.get("adaptive_distill"):
-            from .mix_g import MixG
-            sampling = MixG(cfg["seed"], cfg["layout_iters"], until, ck["mix_g"])
+            from .mix_g import MixG, VERSION as V1
+            from .mix_adaptive_v2 import MixAdaptiveV2, VERSION as V2
+            if cfg["adaptive_distill"] == "adaptive_v2" and spec.get("adaptive") == V2:
+                # Pair only starts fresh runs. Each member can graduate at a
+                # different rate, but their original DR and start modes match.
+                if (cfg.get("dr_floor_stage") != 1 or cfg.get("vision_ramp_offset") != 0
+                        or cfg.get("start_mode") not in TB_STATES["start_mode"]):
+                    raise ValueError(f"{variant}: invalid paired initialization")
+                sampling = MixAdaptiveV2(cfg["seed"], cfg["layout_iters"], until, ck["mix_g"], dr_floor_stage=1)
+            elif cfg["adaptive_distill"] == "adaptive_v1" and spec.get("adaptive") == V1:
+                sampling = MixG(cfg["seed"], cfg["layout_iters"], until, ck["mix_g"])
+            else:
+                raise ValueError(f"{variant}: adaptive student and schedule versions disagree")
             sampling.current(iteration + 1)
         else:
             schedule(spec, cfg["seed"], cfg["layout_iters"], iteration)
         pair = (spec, cfg["seed"], cfg["steps"], cfg["layout_iters"], cfg["teacher_iteration"],
-                cfg["teacher_toys"], cfg["vision_geometry"])
+                cfg["teacher_toys"], cfg["vision_geometry"], cfg.get("start_mode", "standard"))
         if identity is not None and pair != identity:
             raise ValueError("A and B do not share one mixed schedule, teacher and camera")
         identity = pair
