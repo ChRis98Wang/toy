@@ -4,4 +4,4 @@
 VARIANT = "H"
 
 # Explicit CLI overrides are persisted. Resume always inherits the stored objective.
-PERCEPTION_WARMUP = False
+PERCEPTION_WARMUP = True
