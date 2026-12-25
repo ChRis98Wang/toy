@@ -56,6 +56,10 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         inputs["depth_age_s"] = batch["depth_age_s"]
     if getattr(model, "foot_memory", None) is not None:
         inputs["foot_read"] = batch["foot_read"]
+    if getattr(model, "risk_field", None) is not None:
+        inputs["field_grid_frames"] = batch["field_grid_frames"]
+        if "field_features" in batch:
+            inputs["field_features"] = batch["field_features"]
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     # Regress *before* joint limits so an overshooting prediction still gets a
@@ -190,6 +194,17 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             total = total + AUX_WEIGHT * extra_loss
             stats.update(metrics)
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
+    if "field_logits" in out:
+        from .risk_field import FIELD_WEIGHT, field_sums
+        f_loss, f_metrics = field_sums(
+            out["field_logits"],
+            batch["field_target_frames"][:frames],
+            batch["field_grid_frames"][:frames],
+            batch["field_valid_frames"][:frames],
+            frame_scale,
+        )
+        total = total + FIELD_WEIGHT * f_loss
+        stats.update(f_metrics)
     return total, dict(stats, loss=total.detach())
 
 
