@@ -136,6 +136,14 @@ class JointStudent(T1Policy):
         if control_mode == "future":
             self.future_risk.attach_field(FEATURE_DIM)
 
+    def enable_sweep(self, *, restore=False):
+        from .swept_risk import SweptRisk
+        if (self.risk_field is None or self.risk_field.control_mode != "future"
+                or not getattr(self.candidates, "state_size", 0)):
+            raise ValueError("Swept ranking needs a future field and locked candidates")
+        if self.risk_field.sweep is None:
+            self.risk_field.sweep = SweptRisk(restore=restore).to(self.home)
+
     def risk_field_map(self, state):
         """Return (prob [N, 32, 24], observed_mask [N, 32, 24]) from recurrent state."""
         if self.risk_field is None:
@@ -245,6 +253,10 @@ class JointStudent(T1Policy):
                 control_mode=mode,
                 detach_memory=bool(cfg.get("risk_field_detach_memory", False)),
             )
+        if "field_rank" in cfg:
+            if cfg["field_rank"] != "swept_v1":
+                raise ValueError("Unknown field ranking version")
+            model.enable_sweep(restore=True)
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():

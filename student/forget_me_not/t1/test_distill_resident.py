@@ -57,6 +57,7 @@ def test_resident_mixed_training():
                                 toy_shapes="rich", adaptive_speed=True, finish_lead_m=.15, fan_fov_deg=112)
                 assert task.toys == expected.toys
                 for a, b in ((task.hm.h, expected.hm.h), (task.hm.support, expected.hm.support),
+                             (task.hm.toy_margin, expected.hm.toy_margin),
                              (task.toy_field.h, expected.toy_field.h),
                              (task.landing_clearance.field.h, expected.landing_clearance.field.h)):
                     torch.testing.assert_close(a, b)

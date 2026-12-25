@@ -215,7 +215,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             inputs = (a._memory_features(readout), features[..., :49], batch["foot_read"], increment)
             if candidate_lock is not None:
                 logits, scores, index, correction, _ = model.candidates.locked(
-                    *inputs, candidate_lock, motion=motion, done=done)
+                    *inputs, candidate_lock, motion=motion, done=done, field_cost=batch.get("field_cost"))
             else:
                 logits, scores, index, correction = model.candidates(*inputs)
             out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)

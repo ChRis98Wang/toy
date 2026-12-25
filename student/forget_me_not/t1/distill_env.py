@@ -55,6 +55,7 @@ class StudentLabEnv(LabEnv):
             hm, _ = fields(task.toys, self.device, half_width=task.half_width)
             task.hm.h.copy_(hm.h)
             task.hm.support.copy_(hm.support)
+            task.hm.toy_margin.copy_(hm.toy_margin)
             task.toy_field.h.copy_(hm.h.masked_fill(hm.h == 0, -1.))
             task.landing_clearance.field.h.copy_(LandingClearance(task).field.h)
             task.toy_footprint = ToyFootprint(task.toys, self.device)

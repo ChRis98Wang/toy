@@ -316,7 +316,7 @@ class T1Policy(nn.Module):
             evidence = self.foot_memory.read(self.foot_memory.points(bank), proprio, step, centres=centres)
             delta = self.foot_memory(evidence, features[..., :49])
             mean = mean + delta / self.joint_scale
-            field_features = None
+            field_features = field_cost = None
             if self.risk_field is not None:
                 _, prev_grid = self.risk_field.split_state(rf_state)
                 rf_grid = self.risk_field.update_grid(
@@ -340,10 +340,18 @@ class T1Policy(nn.Module):
                     field_features = sample_leg_features(rf_prob, rf_centres)
                     self.risk_field._last_features = field_features
                     aux["field_features"] = field_features
+                    sweep = self.risk_field.sweep
+                    if sweep is not None and centres is not None:
+                        hubs = sweep.hubs(proprio[:, 6:18] + self.home, proprio[:, 3:6])
+                        targets = centres[:, :, None] + self.candidates.xy
+                        field_cost = sweep(rf_prob, rf_grid[:, 3] > .5, targets, hubs)
+                        self.risk_field._last_cost = field_cost
+                        aux["field_cost"] = field_cost
             if self.candidates is not None and not self.candidates.ablate:
                 inputs = (a._memory_features(readout), features[..., :49], evidence, step)
                 if previous is not None:
-                    _, _, _, correction, current = self.candidates.locked(*inputs, previous, centres=centres)
+                    _, _, _, correction, current = self.candidates.locked(
+                        *inputs, previous, centres=centres, field_cost=field_cost)
                 else:
                     _, _, _, correction = self.candidates(*inputs)
                 mean = mean + correction / self.joint_scale

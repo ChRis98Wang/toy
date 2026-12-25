@@ -204,6 +204,7 @@ class RiskFieldHead(nn.Module):
         if control_mode not in MODES:
             raise ValueError(f"Expected risk_field control_mode in {MODES}")
         self.control_mode = control_mode
+        self.sweep = None
         self.detach_memory = detach_memory
         self.state_size = STATE_SIZE
         self.sensor = ToFFootprints()
