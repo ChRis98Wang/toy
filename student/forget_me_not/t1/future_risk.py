@@ -13,8 +13,8 @@ MAX_CORRECTION_RAD = .05
 
 
 @torch.no_grad()
-def future_labels(peaks, valid, done):
-    """Return [T,N,4,2] events and [T,N] validity for the next six transitions.
+def future_labels(peaks, valid, done, *, steps=(HORIZON,)):
+    """Return events and validity. Multiple horizons add an axis after [T,N].
 
     peaks[t] is measured AFTER action t. Include a terminal transition, never
     the reset that follows it. Discard truncated tails and invalid trajectories
@@ -26,11 +26,19 @@ def future_labels(peaks, valid, done):
     clean = valid & torch.isfinite(peaks).all(-1) & (peaks >= 0).all(-1)
     base = torch.where(clean[..., None], peaks, 0.)
     maximum, complete = base, clean
-    for _ in range(HORIZON - 1):
+    targets, masks = [], []
+    for tick in range(1, steps[-1] + 1):
+        if tick in steps:
+            targets.append(torch.stack((maximum > .5, maximum > 60.), -1))
+            masks.append(complete)
+        if tick == steps[-1]:
+            break
         following = F.pad(maximum[1:], (0, 0, 0, 0, 0, 1))
         maximum = torch.maximum(base, torch.where(done[..., None], 0., following))
         complete = clean & (done | F.pad(complete[1:], (0, 0, 0, 1)))
-    return torch.stack((maximum > .5, maximum > 60.), -1), complete
+    if len(steps) == 1:
+        return targets[0], masks[0]
+    return torch.stack(targets, 2), torch.stack(masks, 2)
 
 
 def probabilities(logits):
@@ -51,6 +59,14 @@ class FutureRisk(nn.Module):
             nn.init.zeros_(self.correct[-1].weight)
             nn.init.zeros_(self.correct[-1].bias)
         self.enabled = True
+        self.windows = None
+
+    def widen(self):
+        from .risk_windows import RiskWindows
+        if self.windows is not None:
+            raise ValueError("Risk windows already enabled")
+        with torch.random.fork_rng(devices=[]):
+            self.windows = RiskWindows(self.predict[0].in_features).to(self.predict[0].weight)
 
     def forward(self, memory, sensors, evidence, proposal):
         # Use a causal proposal. Never condition on the teacher's label or the
@@ -58,14 +74,19 @@ class FutureRisk(nn.Module):
         xy, confidence, age = evidence.detach().unflatten(-1, (-1, 4)).split((2, 1, 1), -1)
         spatial = torch.cat((xy, confidence, age / TTL), -1).flatten(-2)
         x = torch.cat((memory, sensors, spatial, proposal.detach()), -1)
-        logits = self.predict(x).unflatten(-1, (4, 2))
+        hidden = self.predict[1](self.predict[0](x))
+        logits = self.predict[2](hidden).unflatten(-1, (4, 2))
         # Distillation learns the correction directions. Do not let imitation
         # tune the risk logits as an unconstrained control signal.
         p, hard = probabilities(logits.detach()).unbind(-1)
         gates = torch.stack((p - hard, hard), -1)
         moves = self.correct(x).unflatten(-1, (4, 2, 3)).tanh()
         delta = MAX_CORRECTION_RAD * (moves * gates[..., None]).sum(-2).flatten(-2)
-        return logits, delta if self.enabled else torch.zeros_like(delta)
+        if self.windows is None:
+            return logits, delta if self.enabled else torch.zeros_like(delta)
+        windows, extra = self.windows(x, hidden, probabilities(logits))
+        delta = (delta + extra).clamp(-MAX_CORRECTION_RAD, MAX_CORRECTION_RAD)
+        return logits, delta if self.enabled else torch.zeros_like(delta), windows
 
 
 def risk_sums(logits, target, valid, scale):
@@ -97,10 +118,10 @@ def risk_sums(logits, target, valid, scale):
 
 
 @torch.no_grad()
-def forecast_report(prob, peaks, pending, done, fault):
+def forecast_report(prob, peaks, pending, done, fault, *, steps=HORIZON):
     """Evaluate only the first traversal in each lane. Never count reset ticks twice."""
     usable = pending & ~fault
-    targets, complete = future_labels(peaks, usable, done)
+    targets, complete = future_labels(peaks, usable, done, steps=(steps,))
     # An already loaded leg can trivially predict a continuing hit. Exclude
     # the first tick (no previous measurement) from this stricter diagnostic.
     quiet = torch.zeros_like(peaks, dtype=torch.bool)

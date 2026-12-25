@@ -312,7 +312,9 @@ class Stream:
             self.clock.end("other")
         if self.measure_forecast:
             # Capture the issued prediction before any terminal reset.
-            row["issued_prob"] = self.model.risk_probabilities(self.state).clone()
+            read = (self.model.window_probabilities if self.model.future_risk.windows is not None
+                    else self.model.risk_probabilities)
+            row["issued_prob"] = read(self.state).clone()
         if self.adaptive:
             # Snapshots of the issued action and actuator delay, before
             # autoreset. Both are training labels only.
@@ -515,5 +517,15 @@ class Stream:
             raise RuntimeError("Missing terminal records at the traversal time limit")
         if self.measure_forecast:
             from .future_risk import forecast_report
-            self.forecast = forecast_report(*(torch.stack(items) for items in zip(*observations)))
+            prob, *actual = (torch.stack(items) for items in zip(*observations))
+            if self.model.future_risk.windows is None:
+                self.forecast = forecast_report(prob, *actual)
+            else:
+                from .risk_windows import MS, STEPS, warning_report
+                self.window_reports = {
+                    f"forecast_{ms}ms": forecast_report(prob[:, :, i], *actual, steps=tick)
+                    for i, (ms, tick) in enumerate(zip(MS, STEPS))
+                }
+                self.forecast = self.window_reports.pop("forecast_120ms")
+                self.window_reports["hard_warning"] = warning_report(prob, *actual)
         return torch.stack(results).sum(0)

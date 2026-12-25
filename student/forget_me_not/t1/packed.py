@@ -221,8 +221,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)
             out["mean"] = out["mean"] + correction / model.joint_scale
         if model.future_risk is not None:
-            logits, correction = model.future_risk(a._memory_features(readout), features[..., :49],
-                                                   batch["foot_read"], out["mean"])
+            result = model.future_risk(a._memory_features(readout), features[..., :49],
+                                       batch["foot_read"], out["mean"])
+            logits, correction = result[:2]
+            if len(result) == 3:
+                out["risk_windows"] = result[2]
             out["future_logits"] = logits
             out["risk_delta"] = correction.detach()
             out["mean"] = out["mean"] + correction / model.joint_scale
