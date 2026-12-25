@@ -202,5 +202,6 @@ def fields(toys, device, res=0.015, *, half_width=HALF_WIDTH):
     margin = distance_transform_edt(h == 0) * res if toys else np.full_like(h, 1.0)
     support = gaussian_filter(np.clip((margin - 0.018) / 0.062, 0.0, 1.0), sigma=1.0)
     hm.support = torch.tensor(support, dtype=torch.float32, device=device)
+    hm.toy_margin = torch.tensor(margin, dtype=torch.float32, device=device)
     field = GeometryField(hm.h, origin, res, window=5)
     return hm, field
