@@ -131,6 +131,9 @@
     future_contact_rate: '120 ms 接触实测率',
     future_contact_pred: '120 ms 接触预测率',
     future_contact_brier: '120 ms 接触 Brier',
+    risk_field_loss: 'Risk Field 损失',
+    risk_field_brier: 'Risk Field Brier',
+    wide_risk_loss: '多时域 Risk 损失',
     future_hard_rate: '120 ms 重碰实测率',
     future_hard_pred: '120 ms 重碰预测率',
     future_hard_brier: '120 ms 重碰 Brier',
@@ -156,6 +159,19 @@
     physics_replays_this_iter: '本轮物理图回放',
     sample_s: '采样耗时 / s',
     update_s: '更新耗时 / s',
+  }
+  const warningRates = []
+  for (const ms of [120, 200]) {
+    const stem = 'warn80_' + ms + '_'
+    warningRates.push(stem + 'recall', stem + 'fpr')
+    for (const [key, name] of Object.entries({
+      recall: '召回率', fpr: '误报率', onsets: '突发重碰', detected: '命中',
+      quiet: '无重碰腿窗', false: '误报',
+    })) studentMetrics[stem + key] = '提前 80 ms · ' + ms + ' ms 窗 · ' + name
+  }
+  for (const ms of [40, 80, 200]) {
+    for (const [key, label] of Object.entries({ rate: '实测率', pred: '预测率', brier: 'Brier' }))
+      studentMetrics['future_' + ms + 'ms_hard_' + key] = ms + ' ms 重碰' + label
   }
   for (const n of toyCounts) studentMetrics['mix_v2_stage_' + n] = n + ' 玩具档阶段'
   for (const leg of ['FL', 'FR', 'RL', 'RR']) {
@@ -312,7 +328,7 @@
   }
   const metricTitle = (m) => (Object.hasOwn(metrics, m) ? metrics[m] : m)
   const curve = (r, k) => (Object.hasOwn(r.curves, k) ? r.curves[k] : [])
-  const futureRate = (k) => /^future_(contact|hard)_(rate|pred)(_(FL|FR|RL|RR))?$/.test(k)
+  const futureRate = (k) => warningRates.includes(k) || /^future_(?:(?:40|80|200)ms_)?(contact|hard)_(rate|pred)(_(FL|FR|RL|RR))?$/.test(k)
   const isRate = (k) =>
     futureRate(k) ||
     /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k) ||
@@ -706,6 +722,7 @@
       ['关节 MAE', unit(x.joint_mae_rad, ' rad', 4)],
       ['复制上帧 MAE', unit(x.copy_mae_rad, ' rad', 4)],
       ['较复制误差降低', pct(improvement)],
+      ...readings(x, warningRates),
       ...readings(x, ['future_contact_rate', 'future_contact_pred', 'future_hard_rate', 'future_hard_pred']),
     ]
     const dr = [
@@ -1160,6 +1177,7 @@
     'future_hard_rate',
     'future_contact_brier',
     'future_hard_brier',
+    ...warningRates,
     'risk_correction_abs_rad',
     'plan_joint_mae_gain_rad',
     'plan_locked_error_cm',
@@ -1976,7 +1994,7 @@
           if (adaptiveV2(x)) main.push('mix_v2_global_stage', 'mix_v2_graduated', 'mix_v2_verified',
             'foot_query_coverage', 'candidate_top1_safe_rate', 'candidate_plan_error_cm', 'liftoff_plan_error_cm',
             'landing_observed_error_cm', 'mix_v2_landing_count', 'mix_v2_landing_error_cm')
-          main.push('future_contact_pred', 'future_hard_pred', 'plan_joint_mae_gain_rad', 'foot_history_share')
+          main.push(...warningRates, 'future_contact_pred', 'future_hard_pred', 'plan_joint_mae_gain_rad', 'foot_history_share')
         } else main.push(rateKey, 'reward', 'wm_loss', 'teacher_speed', 'teacher_speed_cap',
                          'pace_mps', 'route_along_mps', 'forward_mps')
         const extra =

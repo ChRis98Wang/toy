@@ -232,6 +232,19 @@ class DistillMonitorTest(unittest.TestCase):
         self.assertIn("后方历史可落点占比 0.00%", d)
         self.assertNotIn("禁落格", d)
 
+    def test_warning_counts_and_empty_denominator(self):
+        self.log(dict(iteration=1, task="toys-distill", future_risk_samples=120,
+                      warn80_120_onsets=5, warn80_120_detected=4,
+                      warn80_120_quiet=50, warn80_120_false=3,
+                      warn80_200_onsets=0, warn80_200_recall=0,
+                      field_rank="swept_v1", risk_field_brier=.08))
+        card = self.card()
+        self.assertEqual(card["latest"]["field_rank"], "swept_v1")
+        self.assertEqual(card["curves"]["warn80_120_recall"], [[1, .8]])
+        self.assertNotIn("warn80_200_recall", card["latest"])
+        for line in ("提前 80 ms 重碰预警", "召回率 80.00%", "误报率 6.00%", "Risk Field"):
+            self.assertIn(line, card["feedback"])
+
     def test_future_risk_and_arrival_breakdown(self):
         self.log(dict(iteration=42, task="toys-distill", curriculum="mixed", mixed_variant="F",
                       toys=16, next_toys=80, future_risk_samples=80, future_risk_loss=.16,

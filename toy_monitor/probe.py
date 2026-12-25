@@ -40,6 +40,7 @@ _DISTILL_STATES = {
     "task": ("toys-distill",),
     "curriculum": ("fixed", "progressive", "mixed"),
     "mixed_variant": ("A", "B", "C", "D", "E", "F"),
+    "field_rank": ("swept_v1",),
     "mixed_phase": ("early", "middle", "late"),
     "student_phase": ("distill", "ppo"),
     "adaptive_distill": ("adaptive_v1", "adaptive_v2"),

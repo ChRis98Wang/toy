@@ -34,6 +34,9 @@ _FUTURE = tuple(f"future_{event}_{field}" for event in ("contact", "hard")
                 for field in ("rate", "pred", "brier"))
 _LEG_RATES = tuple(f"{key}_{leg}" for key in _FUTURE if not key.endswith("_brier") for leg in _LEGS)
 
+_WARN = tuple(f"warn80_{ms}_{key}" for ms in (120, 200)
+              for key in ("recall", "fpr", "onsets", "detected", "quiet", "false"))
+_WIDE = tuple(f"future_{ms}ms_hard_{key}" for ms in (40, 80, 200) for key in ("rate", "pred", "brier"))
 CURVES = tuple("""
     window_goal_rate window_gentle_rate joint_mae_rad joint_rmse_rad teacher_fraction
     student_goal_rate student_clean_goal_rate student_gentle_goal_rate teacher_probability
@@ -42,6 +45,7 @@ CURVES = tuple("""
     student_forward_mps teacher_forward_mps delta_mae_rad delta_loss
     foothold_plan_error_cm foothold_loss foothold_labels
     plan_joint_mae_gain_rad plan_residual_abs_rad plan_locked_error_cm foot_history_share foot_rear_history_share
+    risk_field_loss risk_field_brier wide_risk_loss
     foot_correction_abs_rad risk_correction_abs_rad future_risk_loss
     mix_g_extra_demo_episodes landing_observed_count landing_observed_error_cm landing_plan_loss
     mix_g_stage mix_g_gentle_gap mix_g_event_ratio mix_g_peak_gap_n mix_g_assist mix_g_base_beta
@@ -53,7 +57,7 @@ CURVES = tuple("""
     liftoff_plan_error_cm foot_query_coverage
     fk_touchdown_xy_error_cm fk_touchdown_vz_mae_mps fk_measured_xy_error_cm fk_swing_xyz_error_cm
     fk_pre_xy_error_cm precontact_joint_mae_rad ppo_reward ppo_approx_kl
-""".split()) + _ROLLING + _FUTURE
+""".split()) + _ROLLING + _FUTURE + _WARN + _WIDE
 FIELDS = set(CURVES) | set("""
     teacher_only student_only steps_per_second steps_per_s elapsed_s physics_graph_replays
     physics_replays_this_iter sample_s update_s terrain_raised_mae_cm terrain_raised_cells
@@ -64,7 +68,7 @@ FIELDS = set(CURVES) | set("""
     teacher_speed gait gait_hz adaptive_speed stance_duty delta_weight delta_pairs foothold_weight
     mixed_variant mixed_phase mixed_progress mixed_layout mixed_layout_step mixed_until mixed_start
     foot_read_support_cells foot_read_veto_cells foot_support_share plan_locked_labels
-    future_risk_samples future_risk_weight future_risk_steps
+    future_risk_samples future_risk_weight future_risk_steps mix_v2_student_led field_rank
     adaptive_distill student_phase mix_g_next_stage mix_g_decision mix_g_streak support_weight support_bce
     mix_g_student_episodes mix_g_teacher_episodes dr_physics_full_target dr_vision_heavy_target
     start_mode mix_v2_full_exam mix_v2_dr_verified mix_v2_demoted mix_v2_failures
@@ -129,6 +133,15 @@ def normalize(r):
         r.pop("plan_locked_error_cm", None)
     if r.get("delta_pairs") == 0:
         r.pop("delta_mae_rad", None)
+    for ms in (120, 200):
+        prefix = f"warn80_{ms}_"
+        for key, num, den in (("recall", "detected", "onsets"), ("fpr", "false", "quiet")):
+            n, d = r.get(prefix + num), r.get(prefix + den)
+            if number(d):
+                if d > 0 and number(n) and 0 <= n <= d:
+                    r[prefix + key] = n / d
+                else:
+                    r.pop(prefix + key, None)
     if r.get("future_risk_samples") == 0:
         for key in (*_FUTURE, *_LEG_RATES, "future_risk_loss"):
             r.pop(key, None)
@@ -486,6 +499,10 @@ def _domain_signals(rows):
 
 def _v2_signals(r):
     progress = []
+    if r.get("mix_v2_student_led"):
+        progress.append("接管 40% → 20% → 5% → 0%，失败最多加 10 个百分点")
+    if r.get("field_rank") == "swept_v1":
+        progress.append("每腿 49 点评分与后轮扫掠")
     for key, name in (("mix_v2_graduated", "全自主"), ("mix_v2_verified", "自主满 DR 复核通过")):
         if number(r.get(key)):
             progress.append(f"{name} {fmt(r[key])}/9 档")
@@ -654,6 +671,12 @@ def details(card, rows):
         ("辅助监督", (("support_bce", "落足支持 BCE"), ("terrain_mae_cm", "地形 MAE cm"), ("terrain_raised_mae_cm", "凸起 MAE cm"),
                      ("risk_bce", "风险 BCE"), ("risk_contact_rate", "实际接触率"),
                      ("risk_predicted_rate", "预测接触率"), ("risk_brier", "Brier"))),
+        ("Risk Field", (("risk_field_loss", "损失"), ("risk_field_brier", "Brier"))),
+        *((f"提前 80 ms 重碰预警（{ms} ms 窗，阈值 10%）", [
+            (f"warn80_{ms}_{key}", label) for key, label in (
+                ("onsets", "突发重碰"), ("detected", "命中"), ("recall", "召回率"),
+                ("quiet", "无重碰腿窗"), ("false", "误报"), ("fpr", "误报率"))])
+          for ms in (120, 200)),
         ("120 ms 碰撞预测（含当前步，回合结束截断，按腿时刻平均，接触 >0.5 N，重碰 >60 N）", (
             ("future_risk_samples", "有效腿时刻"), ("future_contact_rate", "接触实测率"),
             ("future_contact_pred", "接触预测率"), ("future_contact_brier", "接触 Brier"),
