@@ -4,7 +4,6 @@ import math
 import numpy as np
 import torch
 
-from .distill_camera import ToyCamera
 from .distill_frames import DepthFrames
 from .distill_navigation import NavigationBias, NavigationPackets
 from .distill_policy import student_observation
@@ -21,13 +20,16 @@ def _gentle(info, goals):
     return events_ok & peak_ok
 
 
-def traversal_reward(info):
+def traversal_reward(info, *, impact=False):
     """Post-distillation only, from the executed transition before Lab resets."""
+    # Independently charge each actual >60 N transition, including repeated
+    # impacts within a single toy event. No predicted risk or teacher label.
+    cost = .10 * (info["leg_toy_peak_n"].amax(-1) > 60.) if impact else 0.
     return (5. * info["step_dx_m"] - .005 + 4. * info["goal"]
             + 2. * _gentle(info, info["goal"]) - 4. * info["fall"]
             - 3. * info["outside"] - 2. * info["timeout"]
             - .25 * info["toy_events"] - .20 * info["toy_event_severity_delta"]
-            - .5 * info["toy_contact_s"])
+            - .5 * info["toy_contact_s"] - cost)
 
 
 _TOTALS_WIDTH = 12
@@ -195,6 +197,7 @@ class Stream:
                 raise ValueError("Unknown ToF seed mode")
             camera_seed = (int(seed) << 32) if vision_seed_mode == "layout" else seed
             self.robot_mesh = getattr(env, "robot_mesh", None)
+            from .distill_camera import ToyCamera
             self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=self.vision_dr,
                                     mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh,
                                     fused_tof=self.fused_tof)
@@ -247,6 +250,14 @@ class Stream:
                 # The true pose is consumed only by the offline label builder.
                 core, _ = self.model._split_action_state(self.state)
                 obs["query_pose"] = torch.cat((p[:, :2], R[:, :2, 0], core[:, -3:]), -1)
+            if getattr(self.model, "risk_field", None) is not None:
+                obs["field_grid"] = self.model.risk_field_grid(self.state).to(torch.float16)
+                if self.model.risk_field.sweep is not None:
+                    obs["field_cost"] = self.model.risk_field._last_cost
+                if self.model.risk_field.control_mode == "future":
+                    obs["field_features"] = self.model.risk_field._last_features.clone()
+                if "query_pose" not in obs:
+                    obs["field_pose"] = torch.cat((p[:, :2], R[:, :2, 0]), -1)
         if self.clock:
             self.clock.end("student")
         pose = torch.cat((p, torch.atan2(R[:, 1, 0], R[:, 0, 0])[:, None]), -1)
@@ -296,7 +307,8 @@ class Stream:
                     use = draw < beta
                     if self.adaptive and self.failed_student is not None:
                         from .mix_g import reset_assist
-                        helped = reset_assist(draw, beta, self.failed_student)
+                        helped = reset_assist(draw, beta, self.failed_student,
+                                              student_led=getattr(self, "student_led", False))
                         self.extra_demos.add_((self.reset & helped & ~use).sum())
                         use = helped
                     self.takeover = torch.where(self.reset, use | self.demo, self.takeover)
@@ -310,11 +322,20 @@ class Stream:
                 row.update(swing=swing, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
         if self.clock:
             self.clock.end("other")
+        if self.collect_leg_peaks and self.model.future_risk.windows is not None:
+            # Keep the actual issued alarms, independent of replay and PPO epochs.
+            row["issued_alarms"] = self.model.window_probabilities(self.state)[:, 2:, :, 1] >= .10
         if self.measure_forecast:
             # Capture the issued prediction before any terminal reset.
             read = (self.model.window_probabilities if self.model.future_risk.windows is not None
                     else self.model.risk_probabilities)
             row["issued_prob"] = read(self.state).clone()
+        if getattr(self, "measure_field", False):
+            rf_prob, rf_obs = self.model.risk_field_map(self.state)
+            st = before if before is not None else legs.state()
+            row["issued_field_prob"] = rf_prob.clone()
+            row["issued_field_obs"] = rf_obs.clone()
+            row["issued_field_pose"] = torch.cat((st[0][:, :2], st[1][:, :2, 0]), -1)
         if self.adaptive:
             # Snapshots of the issued action and actuator delay, before
             # autoreset. Both are training labels only.
@@ -325,7 +346,7 @@ class Stream:
             self.clock.end("env")
         self.reset = row["done"] = legs.transition["done"]
         if self.ppo is not None:
-            row["reward"] = traversal_reward(legs.info)
+            row["reward"] = traversal_reward(legs.info, impact=getattr(self, "impact_penalty", False))
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
@@ -335,7 +356,7 @@ class Stream:
                 successful = _gentle(legs.info, legs.info["goal"])
                 self.failed_student = self.reset & ~self.takeover & ~successful & ~legs.info["numeric_reset"]
             if self.collect_leg_peaks:
-                row["leg_toy_peak_n"] = legs.info["leg_toy_peak_n"]
+                row["leg_toy_peak_n"] = legs.info["leg_toy_peak_n"].clone()
             if "step_dx_m" in legs.info:
                 row["step_dx_m"] = legs.info["step_dx_m"]
             if self.precision_distill:
@@ -371,6 +392,9 @@ class Stream:
         initial = self.state.detach().clone() if self.fast else self.state.detach()
         rows = []
         frames = DepthFrames() if self.fast else None
+        field_grids = (DepthFrames()
+                       if getattr(self.model, "risk_field", None) is not None and self.teacher is not None
+                       else None)
         terminals = []
         summaries, demos, full = [], [], []
         physical = _physical_dr(self.env.legs)
@@ -385,6 +409,8 @@ class Stream:
             rows.append(self._step(control_steps + tick, beta))
             if frames is not None:
                 frames.append(rows[-1].pop("depth"), self.camera.fresh_device_ids, self.camera.fresh_ids)
+            if field_grids is not None:
+                field_grids.append(rows[-1].pop("field_grid"), self.camera.fresh_device_ids, self.camera.fresh_ids)
             if tick == 0:
                 dr = _vision_dr(self.camera, control_steps)
             # Separate student-only episodes even during the hand-off.
@@ -409,6 +435,13 @@ class Stream:
             batch["depth_frames"] = frames.pack()
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
+        if field_grids is not None:
+            from .risk_field import pack_field_labels
+            batch["field_grid_frames"] = field_grids.pack()
+            pose_src = batch["query_pose"] if "query_pose" in batch else batch.pop("field_pose")
+            batch["field_target_frames"], batch["field_valid_frames"] = pack_field_labels(
+                pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"])
+            )
         if "landing_error_world" in batch:
             from .distill_fk import landing_carry
             if self.landing_air is not None:
@@ -495,7 +528,10 @@ class Stream:
         pending = torch.ones_like(self.reset)
         results = []
         self.measure_forecast = getattr(self.model, "future_risk", None) is not None
+        self.measure_field = getattr(self.model, "risk_field", None) is not None
         self.forecast = None
+        self.field_report = None
+        field_obs = []
         if self.measure_forecast:
             observations = []
             self.env.legs.collect_leg_peaks = True
@@ -507,6 +543,12 @@ class Stream:
                 info = self.env.legs.info
                 observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),
                                      self.reset.clone(), info["numeric_reset"]))
+            if self.measure_field and row["fresh"].any():
+                info = self.env.legs.info
+                field_obs.append((
+                    row["issued_field_prob"], row["issued_field_obs"], row["issued_field_pose"],
+                    row["fresh"] & pending & ~info["numeric_reset"],
+                ))
             if tick == 0 and check_camera is not None:
                 check_camera(self.camera)
             results.append(episode_totals(self.env.legs.info, pending & self.reset))
@@ -528,4 +570,8 @@ class Stream:
                 }
                 self.forecast = self.window_reports.pop("forecast_120ms")
                 self.window_reports["hard_warning"] = warning_report(prob, *actual)
+        if self.measure_field and field_obs:
+            from .risk_field import field_report
+            f_probs, f_obs, f_poses, f_valid = (torch.stack(items) for items in zip(*field_obs))
+            self.field_report = field_report(f_probs, f_obs, f_poses, f_valid, self.env.legs.task)
         return torch.stack(results).sum(0)

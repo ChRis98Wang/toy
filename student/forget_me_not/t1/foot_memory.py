@@ -118,9 +118,8 @@ class FootMemory(nn.Module):
         return state[:, -STATE_SIZE:-BANK_SIZE]
 
     @torch.no_grad()
-    def update(self, state, gravity, window, depth, age_s, ids):
-        """Advance at 50 Hz. A held frame never refreshes its timestamp or inserts twice."""
-        bank = _advance(self.points(state), window[:, -1].detach())
+    def gravity_history(self, state, gravity):
+        """Build the [N, GRAVITY_TICKS + 1, 3] IMU history used for exposure tilt."""
         gravity = gravity.detach()
         previous = state[:, -GRAVITY_TICKS*3:].reshape(-1, GRAVITY_TICKS, 3)
         if self.stationary_bootstrap:
@@ -128,7 +127,13 @@ class FootMemory(nn.Module):
             # overwrite real history or use a later IMU sample in old frames.
             empty = previous.eq(0.).all(dim=(1, 2))
             previous = torch.where(empty[:, None, None], gravity[:, None], previous)
-        history = torch.cat((previous, gravity[:, None]), dim=1)
+        return torch.cat((previous, gravity[:, None]), dim=1)
+
+    @torch.no_grad()
+    def update(self, state, gravity, window, depth, age_s, ids):
+        """Advance at 50 Hz. A held frame never refreshes its timestamp or inserts twice."""
+        bank = _advance(self.points(state), window[:, -1].detach())
+        history = self.gravity_history(state, gravity)
         if len(ids):
             full = len(ids) == len(state)
 

@@ -119,6 +119,7 @@ def test_new_ppo_uses_full_autonomous_evidence_and_can_resume(tmp_path):
     with pytest.raises(ValueError, match="own adaptive schedule"):
         distill._adaptive_schedule(ppo, mismatch, None)
     _, _, spec, fine = distill._adaptive_schedule(ppo, _checkpoint(args, spec, sampler), None)
+    assert distill._objectives(ppo, {})[0]["ppo_reward"] == "impact_v2"
     assert isinstance(fine, MixAdaptiveV2) and fine.autonomous_only and fine.dr_floor_stage == 4
     assert spec["warmup"] == 0 and ppo.vision_ramp_offset == V25_RAMP_STEPS
     _advance(fine, 4)

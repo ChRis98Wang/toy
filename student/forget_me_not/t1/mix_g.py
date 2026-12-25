@@ -29,15 +29,21 @@ STREAK = 2
 MIN_STUDENT = 256
 MIN_TEACHER = 64
 BOOST = .15
+STUDENT_LED = (1., .40, .20, .05, 0.)
+RECOVERY = .10
 _EMPTY = (0, 0, 0, 0, 0., 0.)
 
 
-def reset_assist(draw, beta, failed_student):
+def reset_assist(draw, beta, failed_student, *, student_led=False):
     """Add demonstrations on reset only, never during an autonomous episode.
 
     Do not stack this with the layout-level boost. The learner's policy never
     sees the reason for a reset or any teacher authority flag.
     """
+    if student_led:
+        if beta not in STUDENT_LED[1:4]:
+            return draw < beta
+        return (draw < beta) | (failed_student & (draw < beta + RECOVERY))
     if beta not in (STAGES[i][0] for i in GATES):
         return draw < beta
     return (draw < beta) | (failed_student & (draw < beta + BOOST))

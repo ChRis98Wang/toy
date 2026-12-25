@@ -97,11 +97,16 @@ class CandidateRisk(nn.Module):
         delta = torch.where(authority > 0., action * authority, 0.).flatten(-2)
         return torch.zeros_like(delta) if self.ablate else delta
 
-    def locked(self, memory, sensors, evidence, increment, initial, *, motion=None, done=None, centres=None):
+    def locked(self, memory, sensors, evidence, increment, initial, *, motion=None, done=None,
+               centres=None, field_cost=None):
         """Issue one student-selected point. Only the leg's own clock can replace it."""
         hidden, risk, scores = self._features(memory, sensors, evidence, increment)
         if centres is None:
             centres = touchdown_centres(sensors[..., :44], increment, self.frequency)
+        if field_cost is not None and self.use_risk:
+            if field_cost.shape != scores.shape or field_cost.dtype != torch.uint8:
+                raise ValueError("Expected uint8 field costs per leg and candidate")
+            scores = scores - (1.5 / 255.) * field_cost.float()
         support = candidate_lock.cell_evidence(evidence, centres, self.xy)
         # Lower-quality or older evidence should rank below stronger returns
         # at equal preference. Unknown and vetoed cells cannot win at all.

@@ -22,7 +22,7 @@ DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05, foothold_weight=0.)
 VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
-TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
+TB_STATES = dict(field_rank=("swept_v1",), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
                  mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late"),
                  student_phase=("distill", "ppo"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
                  start_mode=("mixed", "standard", "approach"),
@@ -95,6 +95,10 @@ def options(argv=None):
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
     parser.add_argument("--wide-risk", action="store_true",
                         help="Transfer a synchronized H or matching E/F checkpoint into this E/F branch")
+    parser.add_argument("--risk-field", action="store_true",
+                        help="Enable local 2D continuous toy risk probability field (32x24)")
+    parser.add_argument("--risk-field-mode", choices=("observe", "future"), default="future",
+                        help="Risk field coupling: observe (Phase 1) or future (Phase 2 into FutureRisk)")
     parser.add_argument("--variant", choices=("A", "B", "C", "D", "E", "F"), help="New mixed student only. Default from this checkout")
     parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
     parser.add_argument("--teacher-sha256", help="Pin the same frozen snapshot across jobs")
@@ -195,6 +199,8 @@ def options(argv=None):
         parser.error("--legacy-mix only applies to a new baseline, without --adaptive-mix")
     if args.wide_risk and not (args.adaptive_mix and args.init_student):
         parser.error("--wide-risk requires --adaptive-mix and --init-student")
+    if args.risk_field and not (args.adaptive_mix and (args.init_student or args.fresh_mix)):
+        parser.error("--risk-field requires --adaptive-mix with --init-student or --fresh-mix")
     if args.fresh_mix and not args.legacy_mix:
         args.adaptive_mix = True
     args.default_until = args.until is None
@@ -766,6 +772,8 @@ def evaluate(args):
                 if getattr(stream, "forecast", None) is not None:
                     row["forecast_120ms"] = stream.forecast
                     row.update(getattr(stream, "window_reports", {}))
+                if getattr(stream, "field_report", None) is not None:
+                    row["risk_field_report"] = stream.field_report
                 rows.append(row)
                 print(json.dumps(dict(iteration=iteration, **row)), flush=True)
             finally:
@@ -1145,7 +1153,11 @@ def _objectives(args, saved):
             raise ValueError("PPO requires positive actor weight and no teacher controls")
         args.demo_fraction = 0.
         args.teacher_only_iters = 0
-        config.update(ppo=asdict(ppo), ppo_reward="traversal_v1")
+        reward = saved.get("ppo_reward", "traversal_v1") if args.resume else (
+            "impact_v2" if args.adaptive_mix else "traversal_v1")
+        if reward not in ("traversal_v1", "impact_v2"):
+            raise ValueError("Unknown PPO reward")
+        config.update(ppo=asdict(ppo), ppo_reward=reward)
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1209,23 +1221,33 @@ def _adaptive_schedule(args, ck, model):
     variant = cfg.get("mixed_variant") or ("B" if model is not None and model.plan_action is not None else "A")
     if args.fresh_mix:
         variant = args.variant
+        if getattr(args, "risk_field", False) and variant not in ("E", "F"):
+            raise ValueError("Fresh risk-field training requires Mix E or F")
     if getattr(args, "wide_risk", False):
         from .distill_variant import VARIANT
         if (VARIANT not in ("E", "F") or variant not in (VARIANT, "H")
                 or cfg.get("adaptive_distill") != "adaptive_v2" or "ppo" in cfg
                 or cfg.get("action_profile") not in ("full", "conditioned")
-                or "risk_windows" in cfg or model is None or not model.future_risk.enabled):
+                or model is None or not model.future_risk.enabled):
             raise ValueError("Use an original H or matching adaptive E/F student with active risk")
         if variant == "H" and VARIANT == "E":
             if "auxiliary" not in ck or not cfg.get("foothold_weight"):
                 raise ValueError("H to E needs latest.pt with its supervised foothold head")
             model.enable_plan_action(ck["frequency"], locked=True)
-        model.enable_risk_windows()
+        if model.future_risk.windows is None:
+            model.enable_risk_windows()
         variant = VARIANT
     if variant not in TB_STATES["mixed_variant"]:
         raise ValueError("Unknown source student")
     if model is not None and not args.resume:
         model = _upgrade_student(model, ck, variant)
+    if getattr(args, "risk_field", False) and model is not None:
+        if getattr(model, "risk_field", None) is None:
+            model.enable_risk_field(control_mode=args.risk_field_mode)
+        if model.risk_field.control_mode != args.risk_field_mode:
+            raise ValueError("Keep the source field mode during transfer")
+        if args.risk_field_mode == "future":
+            model.enable_sweep()
     args.adaptive_course = args.calibrate_course = False
     args.demo_fraction = 0.
     # An upgrade from an old PPO checkpoint is a new distillation run.
@@ -1251,7 +1273,9 @@ def _adaptive_schedule(args, ck, model):
                             or "start_mode" not in cfg):
             raise ValueError("Adaptive v2 start or DR schedule does not match its initialization")
         adaptive = MixAdaptiveV2(args.seed, args.layout_iters, args.until, state,
-                                 autonomous_only=autonomous, dr_floor_stage=floor)
+                                 autonomous_only=autonomous, dr_floor_stage=floor,
+                                 student_led=bool(getattr(args, "wide_risk", False)
+                                                  or getattr(args, "risk_field", False)))
         if args.resume:
             adaptive.invalidate_partial_layout()
     else:
@@ -1390,9 +1414,21 @@ def train(args, root):
         if adaptive or variant == "F":
             from .future_risk import VERSION as RISK_VERSION, WEIGHT, HORIZON
             config.update(future_risk=RISK_VERSION, future_risk_weight=WEIGHT, future_risk_steps=HORIZON)
-            if model is not None and model.future_risk.windows is not None:
+            new_field = args.fresh_mix and args.risk_field
+            if new_field or (model is not None and model.future_risk.windows is not None):
                 from .risk_windows import VERSION as WINDOWS_VERSION
                 config["risk_windows"] = WINDOWS_VERSION
+            if getattr(args, "risk_field", False) or (model is not None and getattr(model, "risk_field", None) is not None):
+                from .risk_field import VERSION as FIELD_VERSION
+                config["risk_field"] = FIELD_VERSION
+                if ((new_field and args.risk_field_mode == "future")
+                        or getattr(getattr(model, "risk_field", None), "sweep", None) is not None):
+                    config["field_rank"] = "swept_v1"
+                config["risk_field_mode"] = (
+                    model.risk_field.control_mode
+                    if model is not None and getattr(model, "risk_field", None) is not None
+                    else args.risk_field_mode
+                )
         if adaptive or variant in ("D", "F"):
             from .foot_memory import VERSION as FOOT_VERSION
             config["foot_memory"] = FOOT_VERSION
@@ -1504,6 +1540,12 @@ def train(args, root):
                                          adaptive_distill=adaptive is not None).to(args.device)
                     if args.spatial_v2:
                         prepare_actions(model, config, teacher.frequency)
+                    if "risk_windows" in config:
+                        model.enable_risk_windows()
+                    if "risk_field" in config and getattr(model, "risk_field", None) is None:
+                        model.enable_risk_field(control_mode=config.get("risk_field_mode", "observe"))
+                        if "field_rank" in config:
+                            model.enable_sweep()
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):
                         _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
@@ -1517,6 +1559,8 @@ def train(args, root):
                                     fast_distill=args.fast_distill, teacher_graph=args.teacher_graph,
                                     fused_tof=args.fused_tof, precision_distill=args.precision_distill,
                                     dagger_mse=dagger_mse)
+                    stream.student_led = getattr(adaptive, "student_led", False)
+                    stream.impact_penalty = config.get("ppo_reward") == "impact_v2"
                 layout_build_s = time.perf_counter() - build_start
 
             stage = "collect"
@@ -1656,6 +1700,11 @@ def train(args, root):
                     record[key] = config[key]
             if "risk_windows" in config:
                 record["risk_windows"] = config["risk_windows"]
+            if "risk_field" in config:
+                record["risk_field"] = config["risk_field"]
+                if "field_rank" in config:
+                    record["field_rank"] = config["field_rank"]
+                record["risk_field_mode"] = config.get("risk_field_mode", "observe")
             if "plan_lock" in config:
                 record["plan_lock"] = config["plan_lock"]
             line = json.dumps(record, allow_nan=False)

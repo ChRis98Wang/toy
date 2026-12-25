@@ -98,8 +98,9 @@ def test_h_to_branch_actions_and_packed_replay(monkeypatch, variant):
         torch.testing.assert_close(packed[key], after[key], atol=5.e-6, rtol=1.e-4)
 
 
+@pytest.mark.parametrize("field", [True, False])
 @pytest.mark.parametrize("source,target", [("E", "E"), ("H", "E"), ("H", "F")])
-def test_wide_upgrade_train_resume(monkeypatch, tmp_path, source, target):
+def test_wide_upgrade_train_resume(monkeypatch, tmp_path, source, target, field):
     fixtures.test_train_handoff_save_play_and_resume(monkeypatch, tmp_path)
     src = tmp_path / "new" / "latest.pt"
     out = tmp_path / "wide"
@@ -118,7 +119,8 @@ def test_wide_upgrade_train_resume(monkeypatch, tmp_path, source, target):
         torch.save(ck, src)
     base = ["--toy-root", str(tmp_path), "--device", "cpu", "--profile", "small", "--no-tensorboard",
             "--layout-iters", "1", "--fast-distill", "--num-envs", "3"]
-    distill.train(distill.options(base + ["--adaptive-mix", "--init-student", str(src), "--wide-risk",
+    extra = ["--risk-field"] if field else []
+    distill.train(distill.options(base + extra + ["--adaptive-mix", "--init-student", str(src), "--wide-risk",
                                          "--out", str(out), "--until", "6", "--stop-after", "5"]), tmp_path)
     latest = out / "latest.pt"
     distill.train(distill.options(base + ["--resume", str(latest), "--preset", distill.SYNC_PRESET]), tmp_path)
@@ -131,3 +133,9 @@ def test_wide_upgrade_train_resume(monkeypatch, tmp_path, source, target):
     assert "wide_risk_loss" not in rows[0] and rows[-1]["wide_risk_loss"] > 0.
     assert rows[-1]["future_40ms_samples"] > rows[-1]["future_200ms_samples"]
     assert rows[-1]["future_120ms_samples"] == rows[-1]["future_risk_samples"]
+    assert rows[-1]["teacher_probability"] == .4
+    assert rows[-1]["warn80_120_quiet"] > 0 and "warn80_120_recall" not in rows[-1]
+    if field:
+        assert loaded.risk_field.sweep is not None
+        assert rows[-1]["field_rank"] == "swept_v1"
+        assert rows[-1]["risk_field_loss"] > 0

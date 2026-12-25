@@ -61,32 +61,37 @@ def window_sums(prob, target, valid, scale):
 
 
 @torch.no_grad()
-def warning_report(prob, peaks, pending, done, fault, threshold=.1):
-    """Score hard onsets from the forecast issued four ticks earlier.
-
-    Count only legs clear throughout the lead interval. Persistent hits and
-    post-reset ticks cannot earn recall. False alarms are per clear window.
-    """
-    from .future_risk import future_labels
-    valid = pending & ~fault & torch.isfinite(peaks).all(-1) & (peaks >= 0).all(-1)
-    targets, complete = future_labels(peaks, valid, done, steps=STEPS)
-    clear = (targets[:, :, 1, :, 0].logical_not() & complete[:, :, 1, None])
-    # Every transition before the target must belong to the same episode.
-    connected = valid & ~done
+def warning_counts(alarms, peaks, valid, done, targets, complete):
+    """[2 horizons, 4 counts, 4 legs]. Exclude teacher, reset and short leads."""
+    clean = valid & torch.isfinite(peaks).all(-1) & (peaks >= 0).all(-1)
+    clear = ~targets[:-4, :, 1, :, 0] & complete[:-4, :, 1, None]
     if len(peaks) > 4:
-        clear[:-4] &= connected[:-1].unfold(0, 4, 1).all(-1).unsqueeze(-1)
-    onsets = clear[:-4] & valid[4:, :, None] & (peaks[4:] > 60.)
-    report = {}
+        clear &= (clean & ~done)[:-1].unfold(0, 4, 1).all(-1).unsqueeze(-1)
+    clear &= clean[4:, :, None]
+    onset = clear & (peaks[4:] > 60.)
+    counts = []
     for i in (2, 3):
-        alarm = prob[:, :, i, :, 1] >= threshold
-        negatives = complete[:, :, i, None] & ~targets[:, :, i, :, 1] & clear
-        counts = torch.stack((onsets, onsets & alarm[:-4], negatives[:-4],
-                              (negatives & alarm)[:-4])).sum((1, 2)).T.cpu()
+        alarm = alarms[:-4, :, i-2]
+        quiet = clear & complete[:-4, :, i, None] & ~targets[:-4, :, i, :, 1]
+        counts.append(torch.stack((onset, onset & alarm, quiet, quiet & alarm)).sum((1, 2)))
+    return torch.stack(counts)
+
+
+@torch.no_grad()
+def warning_report(prob, peaks, pending, done, fault, threshold=.1):
+    """Recall at an exact 80 ms lead, false alarms per quiet leg-window."""
+    from .future_risk import future_labels
+    valid = pending & ~fault
+    targets, complete = future_labels(peaks, valid, done, steps=STEPS)
+    alarms = prob[:, :, 2:, :, 1] >= threshold
+    totals = warning_counts(alarms, peaks, valid, done, targets, complete).cpu()
+    report = {}
+    for ms, counts in zip(MS[2:], totals.transpose(1, 2)):
         result = {}
         for name, (n, hits, quiet, false) in zip(("FL", "FR", "RL", "RR", "all"),
                                                 counts.tolist() + [counts.sum(0).tolist()]):
             result[name] = dict(onsets=n, detected=hits, recall=hits / n if n else None,
                                 negatives=quiet, false_alarms=false,
                                 false_rate=false / quiet if quiet else None)
-        report[str(MS[i])] = result
+        report[str(ms)] = result
     return dict(lead_ms=80, threshold=threshold, by_horizon_ms=report)

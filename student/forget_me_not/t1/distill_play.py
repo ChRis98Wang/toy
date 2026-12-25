@@ -313,6 +313,10 @@ def play(env, model, a, title):
                         read = model.foot_memory.cached(stream.state)[0].reshape(-1, 4)
                         frame["foot_bank"] = points
                         frame["foot_read"] = read.detach().float().cpu().numpy().copy()
+                        if getattr(model, "risk_field", None) is not None:
+                            rf_prob, rf_obs = model.risk_field_map(stream.state)
+                            frame["risk_field_prob"] = rf_prob[0].detach().float().cpu().numpy().copy()
+                            frame["risk_field_obs"] = rf_obs[0].detach().float().cpu().numpy().copy()
                 prepared = True
             if window:
                 show(window, display, data, env, step, title, camera, changed, paused, frame if visible else None,
