@@ -60,6 +60,19 @@ class FutureRisk(nn.Module):
             nn.init.zeros_(self.correct[-1].bias)
         self.enabled = True
         self.windows = None
+        self.field_predict = None
+        self.field_correct = None
+
+    def attach_field(self, feature_dim=12):
+        """Zero-init projections for detached 2D risk-field (p, grad_x, grad_y) features."""
+        if self.field_predict is not None:
+            raise ValueError("Risk field features already attached")
+        with torch.random.fork_rng(devices=[]):
+            ref = self.predict[0].weight
+            self.field_predict = nn.Linear(feature_dim, 96, bias=False).to(ref)
+            self.field_correct = nn.Linear(feature_dim, 64, bias=False).to(ref)
+            nn.init.zeros_(self.field_predict.weight)
+            nn.init.zeros_(self.field_correct.weight)
 
     def widen(self):
         from .risk_windows import RiskWindows
@@ -68,19 +81,27 @@ class FutureRisk(nn.Module):
         with torch.random.fork_rng(devices=[]):
             self.windows = RiskWindows(self.predict[0].in_features).to(self.predict[0].weight)
 
-    def forward(self, memory, sensors, evidence, proposal):
+    def forward(self, memory, sensors, evidence, proposal, *, field_features=None):
         # Use a causal proposal. Never condition on the teacher's label or the
         # finalized future action sequence. Age of each spatial sample is in s.
         xy, confidence, age = evidence.detach().unflatten(-1, (-1, 4)).split((2, 1, 1), -1)
         spatial = torch.cat((xy, confidence, age / TTL), -1).flatten(-2)
         x = torch.cat((memory, sensors, spatial, proposal.detach()), -1)
-        hidden = self.predict[1](self.predict[0](x))
+        pre_p = self.predict[0](x)
+        pre_c = self.correct[0](x)
+        if self.field_predict is not None:
+            if field_features is None:
+                raise ValueError("Expected detached 2D risk-field leg features")
+            f = field_features.detach()
+            pre_p = pre_p + self.field_predict(f)
+            pre_c = pre_c + self.field_correct(f)
+        hidden = self.predict[1](pre_p)
         logits = self.predict[2](hidden).unflatten(-1, (4, 2))
         # Distillation learns the correction directions. Do not let imitation
         # tune the risk logits as an unconstrained control signal.
         p, hard = probabilities(logits.detach()).unbind(-1)
         gates = torch.stack((p - hard, hard), -1)
-        moves = self.correct(x).unflatten(-1, (4, 2, 3)).tanh()
+        moves = self.correct[2](self.correct[1](pre_c)).unflatten(-1, (4, 2, 3)).tanh()
         delta = MAX_CORRECTION_RAD * (moves * gates[..., None]).sum(-2).flatten(-2)
         if self.windows is None:
             return logits, delta if self.enabled else torch.zeros_like(delta)
