@@ -122,6 +122,34 @@ class JointStudent(T1Policy):
         # Replace 8 telemetry values with 4 x 8. The bank remains at the tail.
         self.foot_memory.state_size += 24
 
+    def enable_risk_field(self, control_mode="observe", *, detach_memory=False):
+        """Attach the local 2D continuous toy risk probability field head."""
+        from .risk_field import FEATURE_DIM, RiskFieldHead
+        if self.foot_memory is None or self.future_risk is None:
+            raise ValueError("Risk field requires explicit ToF memory and future risk")
+        if self.risk_field is not None:
+            raise ValueError("Risk field already enabled")
+        with torch.random.fork_rng(devices=[]):
+            self.risk_field = RiskFieldHead(
+                self.actor.memory_dim, control_mode=control_mode, detach_memory=detach_memory
+            ).to(self.home)
+        if control_mode == "future":
+            self.future_risk.attach_field(FEATURE_DIM)
+
+    def risk_field_map(self, state):
+        """Return (prob [N, 32, 24], observed_mask [N, 32, 24]) from recurrent state."""
+        if self.risk_field is None:
+            raise ValueError("No 2D risk field head in this checkpoint")
+        prob, grid = self.risk_field.split_state(self._risk_field_state(state))
+        return prob, (grid[:, 3] > 0.5)
+
+    def risk_field_grid(self, state):
+        """Return [N, 4, 32, 24] evidence grid from recurrent state."""
+        if self.risk_field is None:
+            raise ValueError("No 2D risk field head in this checkpoint")
+        _, grid = self.risk_field.split_state(self._risk_field_state(state))
+        return grid
+
     def window_probabilities(self, state):
         """[lane, 40/80/120/200 ms, leg, contact/hard]."""
         if self.future_risk is None or self.future_risk.windows is None:
@@ -208,6 +236,15 @@ class JointStudent(T1Policy):
                     or cfg.get("adaptive_distill") != ADAPTIVE_V2):
                 raise ValueError("Unknown risk windows contract")
             model.enable_risk_windows()
+        if "risk_field" in cfg:
+            from .risk_field import MODES as FIELD_MODES, VERSION as FIELD_VERSION
+            mode = cfg.get("risk_field_mode", "observe")
+            if cfg["risk_field"] != FIELD_VERSION or mode not in FIELD_MODES:
+                raise ValueError("Unknown risk field contract")
+            model.enable_risk_field(
+                control_mode=mode,
+                detach_memory=bool(cfg.get("risk_field_detach_memory", False)),
+            )
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
@@ -319,6 +356,14 @@ class JointController(T1Controller):
         if self.time_s is None or self.policy.future_risk is None:
             return None
         return self.policy.risk_probabilities(self.memory)[0].cpu().numpy().copy()
+
+    @torch.inference_mode()
+    def risk_field(self):
+        """Latest (prob[32,24], observed[32,24]) 2D risk field after step(), or None."""
+        if self.time_s is None or self.policy.risk_field is None:
+            return None
+        prob, obs = self.policy.risk_field_map(self.memory)
+        return prob[0].cpu().numpy().copy(), obs[0].cpu().numpy().copy()
 
     @torch.inference_mode()
     def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):
