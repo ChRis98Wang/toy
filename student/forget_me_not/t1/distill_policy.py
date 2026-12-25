@@ -100,23 +100,40 @@ class JointStudent(T1Policy):
         if plan_frequency is not None:
             self.enable_plan_action(plan_frequency, locked=locked_plan)
 
-    def enable_candidates(self, frequency, *, locked=False, use_risk=True):
+    def enable_candidates(self, frequency, *, locked=False, use_risk=True, conditioned=False):
         """Use the same per-leg layout in deployments and packed training."""
         from .candidate_risk import CandidateRisk
+        if conditioned and not (locked and use_risk):
+            raise ValueError("Conditioned actions require a risk-scored swing lock")
         if not self.adaptive_distill or self.candidates is not None:
             raise ValueError("Candidate selection requires an unextended adaptive student")
         with torch.random.fork_rng(devices=[]):
-            self.candidates = CandidateRisk(self.actor.memory_dim, frequency).to(self.home)
+            self.candidates = CandidateRisk(self.actor.memory_dim, frequency, conditioned=conditioned).to(self.home)
+        if conditioned:
+            self.action_profile = "conditioned"
         if locked:
             self.candidates.set_lock(use_risk=use_risk)
             self.foot_memory.stationary_bootstrap = True
         self.foot_memory.local_read = True
         self.foot_memory.frequency = frequency
 
+    def enable_risk_windows(self):
+        self.future_risk.widen()
+        # Replace 8 telemetry values with 4 x 8. The bank remains at the tail.
+        self.foot_memory.state_size += 24
+
+    def window_probabilities(self, state):
+        """[lane, 40/80/120/200 ms, leg, contact/hard]."""
+        if self.future_risk is None or self.future_risk.windows is None:
+            raise ValueError("No multi-horizon predictor")
+        return state[:, -self.foot_memory.state_size:][:, :32].reshape(len(state), 4, 4, 2)
+
     def risk_probabilities(self, state):
         """View [lanes, FL/FR/RL/RR, contact/hard] immediately after act()."""
         if self.future_risk is None:
             raise ValueError("No future risk head in this checkpoint")
+        if self.future_risk.windows is not None:
+            return self.window_probabilities(state)[:, 2]
         return state[:, -self.foot_memory.state_size:][:, :8].reshape(len(state), 4, 2)
 
     def foothold_points(self, state):
@@ -148,8 +165,12 @@ class JointStudent(T1Policy):
         variant = cfg.get("mixed_variant")
         adaptive = cfg.get("adaptive_distill") is not None
         plan = cfg.get("plan_action", False)
+        conditioned = cfg.get("action_profile") == "conditioned"
+        if (variant == "H" and not conditioned) or (conditioned and (
+                variant not in ("H", "E", "F") or cfg.get("adaptive_distill") != ADAPTIVE_V2)):
+            raise ValueError("Unknown conditioned student contract")
         if adaptive and (cfg["adaptive_distill"] not in (ADAPTIVE_VERSION, ADAPTIVE_V2)
-                         or variant not in ("A", "B", "C", "D", "E", "F")
+                         or variant not in ("A", "B", "C", "D", "E", "F", "H")
                          or not cfg.get("sync_read") or cfg.get("dagger_mse", False) is not False
                          or plan != (variant in ("B", "E"))):
             raise ValueError("Unknown or inconsistent adaptive distillation contract")
@@ -179,7 +200,14 @@ class JointStudent(T1Policy):
             raise ValueError("Unknown or inconsistent candidate swing lock")
         if cfg.get("adaptive_distill") == ADAPTIVE_V2:
             model.enable_candidates(ck["frequency"], locked=contract is not None,
-                                    use_risk=cfg.get("candidate_use_risk", True))
+                                    use_risk=cfg.get("candidate_use_risk", True), conditioned=conditioned)
+        if "risk_windows" in cfg:
+            from .risk_windows import VERSION as WINDOWS_VERSION
+            if (cfg["risk_windows"] != WINDOWS_VERSION or variant not in ("E", "F")
+                    or cfg.get("action_profile") not in ("conditioned", "full")
+                    or cfg.get("adaptive_distill") != ADAPTIVE_V2):
+                raise ValueError("Unknown risk windows contract")
+            model.enable_risk_windows()
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
@@ -276,6 +304,14 @@ class JointController(T1Controller):
         if self.policy.sync_read and fresh and not ((z >= NEAR) & (z < FAR)).any():
             raise ValueError("No usable ToF optical Z in metres after preprocessing")
         return z, stamp, fresh
+
+    @torch.inference_mode()
+    def window_probabilities(self):
+        """Sensor-only 40/80/120/200 ms forecasts, or None for older policies."""
+        head = self.policy.future_risk
+        if self.time_s is None or head is None or head.windows is None:
+            return None
+        return self.policy.window_probabilities(self.memory)[0].cpu().numpy().copy()
 
     @torch.inference_mode()
     def risk_probabilities(self):

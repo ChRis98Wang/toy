@@ -12,6 +12,7 @@ from .gait import DT
 
 CELLS = 49
 MAX_DELTA_RAD = .05
+CONDITIONED_LIMIT_RAD = .12
 
 
 def observed_legs(evidence):
@@ -29,7 +30,7 @@ def offsets():
 class CandidateRisk(nn.Module):
     """Rank candidate centres by preference and predicted footprint clearance."""
 
-    def __init__(self, memory_dim, frequency):
+    def __init__(self, memory_dim, frequency, *, conditioned=False):
         super().__init__()
         if frequency not in (1.92, 2.56, 3.20):
             raise ValueError("Candidate selection requires a PrecisionTrot clock")
@@ -41,9 +42,16 @@ class CandidateRisk(nn.Module):
         self.register_buffer("phase", torch.tensor([0., .5, .5, 0.]), persistent=False)
         self.encoder = nn.Sequential(nn.Linear(memory_dim + 49 + READ_SIZE + 1, 128), nn.ELU())
         self.predict = nn.Linear(128, 4 * CELLS * 2)
-        self.mapper = nn.Linear(128, 4 * 3 * 2)
-        nn.init.zeros_(self.mapper.weight)
-        nn.init.zeros_(self.mapper.bias)
+        self.conditioned = conditioned
+        if conditioned:
+            # Share one decoder over FL/FR/RL/RR. Each leg gets a distinct
+            # 32-D projection of FMN + its own joint feedback and held point.
+            self.mapper = nn.Sequential(nn.Linear(48, 32), nn.ELU(), nn.Linear(32, 3))
+            output = self.mapper[-1]
+        else:
+            self.mapper = output = nn.Linear(128, 4 * 3 * 2)
+        nn.init.zeros_(output.weight)
+        nn.init.zeros_(output.bias)
 
     def set_lock(self, *, use_risk=True):
         if type(use_risk) is not bool:
@@ -68,6 +76,27 @@ class CandidateRisk(nn.Module):
         delta = (basis * direction.unsqueeze(-2)).sum(-1).tanh().flatten(-2) * MAX_DELTA_RAD
         return torch.zeros_like(delta) if self.ablate else delta
 
+    def _conditioned(self, hidden, sensors, lock, centres, gate):
+        """Read the held student target at every tick, including a centre hit.
+
+        Body-relative XY, offset from nominal and confidence contribute five
+        inputs. The other eleven local inputs are phase sin/cos and the
+        sensed joint positions, velocities and last issued command. All
+        operands have the same layout online and in time-major replay.
+        """
+        xy, confidence = lock.split((2, 1), -1)
+        offset = ((xy - centres) / .09).clamp(-2., 2.)
+        clock = sensors[..., None, 42:44].expand(*xy.shape)
+        joints = sensors[..., 6:42].unflatten(-1, (3, 4, 3)).transpose(-3, -2).flatten(-2)
+        features = torch.cat((hidden.unflatten(-1, (4, 32)), joints, clock,
+                              xy / .4, offset, confidence), -1)
+        action = self.mapper(features).tanh() * CONDITIONED_LIMIT_RAD
+        authority = confidence.clamp(0., 1.) * gate[..., None]
+        # An unknown cell or expired lock cannot issue a correction, even
+        # with nonzero decoder biases. Final actuator limits stay in decode.
+        delta = torch.where(authority > 0., action * authority, 0.).flatten(-2)
+        return torch.zeros_like(delta) if self.ablate else delta
+
     def locked(self, memory, sensors, evidence, increment, initial, *, motion=None, done=None, centres=None):
         """Issue one student-selected point. Only the leg's own clock can replace it."""
         hidden, risk, scores = self._features(memory, sensors, evidence, increment)
@@ -88,13 +117,16 @@ class CandidateRisk(nn.Module):
                 lock = candidate_lock.advance(initial, proposal, lift, active, increment)
             else:
                 lock = candidate_lock.replay(initial, proposal, lift, active, motion, done)
-            direction = ((lock[..., :2] - centres) / .09).clamp(-1., 1.)
-            direction = direction * lock[..., 2:] * gate[..., None]
-        return risk, scores, index, self._correct(hidden, direction), lock.flatten(-2)
+        if self.conditioned:
+            correction = self._conditioned(hidden, sensors, lock, centres.detach(), gate)
+        else:
+            direction = ((lock[..., :2] - centres.detach()) / .09).clamp(-1., 1.)
+            correction = self._correct(hidden, direction * lock[..., 2:] * gate[..., None])
+        return risk, scores, index, correction, lock.flatten(-2)
 
     def forward(self, memory, sensors, evidence, increment):
         """Original per-tick action contract for existing V2 checkpoints."""
-        if self.state_size:
+        if self.state_size or self.conditioned:
             raise ValueError("Visible swing selection requires per-lane lock state")
         hidden, risk, scores = self._features(memory, sensors, evidence, increment)
         with torch.no_grad():

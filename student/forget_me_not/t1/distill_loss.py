@@ -48,7 +48,7 @@ def _precision_batch(batch, samples):
 
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False, future_scale=1.):
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False, future_scale=1., window_scale=None):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -183,6 +183,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             forecast, metrics = risk_sums(out["future_logits"], batch["future_y"], batch["future_valid"], future_scale)
             total = total + WEIGHT * forecast
             stats.update(metrics)
+        if window_scale is not None:
+            from .risk_windows import AUX_WEIGHT, window_sums
+            extra_loss, metrics = window_sums(out["risk_windows"], batch["wide_y"],
+                                              batch["wide_valid"], window_scale)
+            total = total + AUX_WEIGHT * extra_loss
+            stats.update(metrics)
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
     return total, dict(stats, loss=total.detach())
 
@@ -248,7 +254,15 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             raise ValueError("Risk forecast needs per-leg toy peaks")
         # A mixed lane can contain teacher demonstrations. Discard all windows
         # touching one, even if the student already struck a toy earlier.
-        labels, complete = future_labels(batch["leg_toy_peak_n"], student, batch["done"])
+        if model.future_risk.windows is not None:
+            from .risk_windows import STEPS
+            targets, masks = future_labels(batch["leg_toy_peak_n"], student, batch["done"], steps=STEPS)
+            batch = dict(batch, wide_y=targets, wide_valid=masks)
+            for tick, mask in zip(STEPS, masks.unbind(-1)):
+                flags[f"windows_{tick}"] = mask
+            labels, complete = targets[:, :, 2], masks[:, :, 2]
+        else:
+            labels, complete = future_labels(batch["leg_toy_peak_n"], student, batch["done"])
         batch = dict(batch, future_y=labels, future_valid=complete)
         flags["windows"] = complete
     if dagger_mse:
@@ -261,6 +275,13 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     windows = int(host_flags["windows"].sum()) if predict else 0
     if not samples:
         return dict(valid_samples=0, student_updates=0)
+    window_scale = None
+    window_counts = {}
+    if predict and model.future_risk.windows is not None:
+        counts = [int(host_flags[f"windows_{tick}"].sum()) for tick in STEPS]
+        window_counts = {f"future_{tick * 20}ms_samples": 4 * n for tick, n in zip(STEPS, counts)}
+        if any(counts):
+            window_scale = initial.new_tensor([samples / n if n else 0. for n in counts], dtype=torch.float32)
     if precision_distill:
         batch = _precision_batch(batch, samples)
     if adaptive:
@@ -309,7 +330,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 model, initial[rows], chunk, frames, cuts, heads, frame_scale, swing_weight,
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
-                dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.)
+                dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
+                window_scale=window_scale)
             (loss / samples).backward()
             for name, value in metrics.items():
                 stats[name] = stats.get(name, 0.) + value
@@ -404,6 +426,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             extra["terrain_raised_mae_cm"] = error / cells
     if predict:
         extra["future_risk_samples"] = 4 * windows
+        extra.update(window_counts)
     result = {name: value / samples for name, value in result.items()}
     if "risk_bce" in result:
         result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.

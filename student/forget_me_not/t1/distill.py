@@ -93,6 +93,8 @@ def options(argv=None):
     parser.add_argument("--adaptive-mix", action="store_true",
                         help="Gate teacher exit, density and DR on student episodes. Use with --fresh-mix, --init-student or --ppo-from")
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
+    parser.add_argument("--wide-risk", action="store_true",
+                        help="Transfer a synchronized H or matching E/F checkpoint into this E/F branch")
     parser.add_argument("--variant", choices=("A", "B", "C", "D", "E", "F"), help="New mixed student only. Default from this checkout")
     parser.add_argument("--teacher-iteration", type=int, help="Reject a frozen teacher from any other iteration")
     parser.add_argument("--teacher-sha256", help="Pin the same frozen snapshot across jobs")
@@ -191,6 +193,8 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if args.legacy_mix and (not args.fresh_mix or args.adaptive_mix):
         parser.error("--legacy-mix only applies to a new baseline, without --adaptive-mix")
+    if args.wide_risk and not (args.adaptive_mix and args.init_student):
+        parser.error("--wide-risk requires --adaptive-mix and --init-student")
     if args.fresh_mix and not args.legacy_mix:
         args.adaptive_mix = True
     args.default_until = args.until is None
@@ -761,6 +765,7 @@ def evaluate(args):
                     row.update(stream.landing)
                 if getattr(stream, "forecast", None) is not None:
                     row["forecast_120ms"] = stream.forecast
+                    row.update(getattr(stream, "window_reports", {}))
                 rows.append(row)
                 print(json.dumps(dict(iteration=iteration, **row)), flush=True)
             finally:
@@ -1204,6 +1209,19 @@ def _adaptive_schedule(args, ck, model):
     variant = cfg.get("mixed_variant") or ("B" if model is not None and model.plan_action is not None else "A")
     if args.fresh_mix:
         variant = args.variant
+    if getattr(args, "wide_risk", False):
+        from .distill_variant import VARIANT
+        if (VARIANT not in ("E", "F") or variant not in (VARIANT, "H")
+                or cfg.get("adaptive_distill") != "adaptive_v2" or "ppo" in cfg
+                or cfg.get("action_profile") not in ("full", "conditioned")
+                or "risk_windows" in cfg or model is None or not model.future_risk.enabled):
+            raise ValueError("Use an original H or matching adaptive E/F student with active risk")
+        if variant == "H" and VARIANT == "E":
+            if "auxiliary" not in ck or not cfg.get("foothold_weight"):
+                raise ValueError("H to E needs latest.pt with its supervised foothold head")
+            model.enable_plan_action(ck["frequency"], locked=True)
+        model.enable_risk_windows()
+        variant = VARIANT
     if variant not in TB_STATES["mixed_variant"]:
         raise ValueError("Unknown source student")
     if model is not None and not args.resume:
@@ -1372,6 +1390,9 @@ def train(args, root):
         if adaptive or variant == "F":
             from .future_risk import VERSION as RISK_VERSION, WEIGHT, HORIZON
             config.update(future_risk=RISK_VERSION, future_risk_weight=WEIGHT, future_risk_steps=HORIZON)
+            if model is not None and model.future_risk.windows is not None:
+                from .risk_windows import VERSION as WINDOWS_VERSION
+                config["risk_windows"] = WINDOWS_VERSION
         if adaptive or variant in ("D", "F"):
             from .foot_memory import VERSION as FOOT_VERSION
             config["foot_memory"] = FOOT_VERSION
@@ -1415,11 +1436,12 @@ def train(args, root):
             prepare_actions(model, config, teacher.frequency)
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher)
-        if heads is not None and "auxiliary" in ck and (
-                not adaptive or ck["config"].get("adaptive_distill")) and (
-                ck["config"].get("terrain_weight"), ck["config"].get("risk_weight"),
-                ck["config"].get("foothold_weight", 0.)) == (
-                    args.terrain_weight, args.risk_weight, args.foothold_weight):
+        aux_keys = ("terrain_weight", "risk_weight", "foothold_weight")
+        same_heads = all(ck["config"].get(key, 0.) == getattr(args, key) for key in aux_keys)
+        if args.wide_risk and ck["config"]["mixed_variant"] == "H" and variant == "E" and not same_heads:
+            raise ValueError("Keep H auxiliary weights for transfer to E")
+        if (heads is not None and "auxiliary" in ck and same_heads
+                and (not adaptive or ck["config"].get("adaptive_distill"))):
             heads.load_state_dict(ck["auxiliary"])
         del ck
     if args.teacher_reference and not course:
@@ -1632,6 +1654,8 @@ def train(args, root):
             if "future_risk" in config:
                 for key in ("future_risk", "future_risk_steps", "future_risk_weight"):
                     record[key] = config[key]
+            if "risk_windows" in config:
+                record["risk_windows"] = config["risk_windows"]
             if "plan_lock" in config:
                 record["plan_lock"] = config["plan_lock"]
             line = json.dumps(record, allow_nan=False)

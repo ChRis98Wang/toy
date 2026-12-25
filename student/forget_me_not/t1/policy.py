@@ -319,10 +319,15 @@ class T1Policy(nn.Module):
                     updated = torch.cat((updated, current), -1)
             if self.future_risk is not None:
                 from .future_risk import probabilities
-                logits, correction = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)
+                result = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)
+                logits, correction = result[:2]
                 mean = mean + correction / self.joint_scale
                 aux["future_prob"] = probabilities(logits)
-                evidence = torch.cat((aux["future_prob"].detach().flatten(-2), evidence), -1)
+                telemetry = aux["future_prob"].detach().flatten(-2)
+                if len(result) == 3:
+                    aux["risk_windows"] = result[2]
+                    telemetry = result[2].detach().flatten(-3)
+                evidence = torch.cat((telemetry, evidence), -1)
             if inplace:
                 storage[:, -self.foot_memory.state_size:].copy_(torch.cat((evidence, bank), -1))
                 updated = storage
