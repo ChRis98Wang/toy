@@ -220,9 +220,17 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
                 logits, scores, index, correction = model.candidates(*inputs)
             out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)
             out["mean"] = out["mean"] + correction / model.joint_scale
+        if getattr(model, "risk_field", None) is not None:
+            if "field_grid_frames" not in batch:
+                raise ValueError("Risk field replay requires cached fresh field_grid_frames")
+            mem_all = a._memory_features(readout)
+            mem_frames = mem_all[frame_t, b[:, None]]
+            grid_frames = batch["field_grid_frames"][:frames].transpose(0, 1)
+            out["field_logits"] = model.risk_field(grid_frames, mem_frames).transpose(0, 1)
         if model.future_risk is not None:
             result = model.future_risk(a._memory_features(readout), features[..., :49],
-                                       batch["foot_read"], out["mean"])
+                                       batch["foot_read"], out["mean"],
+                                       field_features=batch.get("field_features"))
             logits, correction = result[:2]
             if len(result) == 3:
                 out["risk_windows"] = result[2]
