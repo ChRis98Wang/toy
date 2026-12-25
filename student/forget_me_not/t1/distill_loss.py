@@ -56,6 +56,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         inputs["depth_age_s"] = batch["depth_age_s"]
     if getattr(model, "foot_memory", None) is not None:
         inputs["foot_read"] = batch["foot_read"]
+    if getattr(model, "risk_field", None) is not None:
+        inputs["field_grid_frames"] = batch["field_grid_frames"]
+        if model.risk_field.sweep is not None:
+            inputs["field_cost"] = batch["field_cost"]
+        if "field_features" in batch:
+            inputs["field_features"] = batch["field_features"]
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     # Regress *before* joint limits so an overshooting prediction still gets a
@@ -189,7 +195,26 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                                               batch["wide_valid"], window_scale)
             total = total + AUX_WEIGHT * extra_loss
             stats.update(metrics)
+            if "issued_alarms" in batch:
+                from .risk_windows import warning_counts
+                counts = warning_counts(batch["issued_alarms"], batch["leg_toy_peak_n"],
+                                        batch["valid"] & ~batch["takeover"], batch["done"],
+                                        batch["wide_y"], batch["wide_valid"]).sum(-1)
+                for ms, row in zip((120, 200), counts):
+                    for key, count in zip(("onsets", "detected", "quiet", "false"), row):
+                        stats[f"warn80_{ms}_{key}"] = count
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
+    if "field_logits" in out:
+        from .risk_field import FIELD_WEIGHT, field_sums
+        f_loss, f_metrics = field_sums(
+            out["field_logits"],
+            batch["field_target_frames"][:frames],
+            batch["field_grid_frames"][:frames],
+            batch["field_valid_frames"][:frames],
+            frame_scale,
+        )
+        total = total + FIELD_WEIGHT * f_loss
+        stats.update(f_metrics)
     return total, dict(stats, loss=total.detach())
 
 
@@ -427,6 +452,14 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if predict:
         extra["future_risk_samples"] = 4 * windows
         extra.update(window_counts)
+        for ms in (120, 200):
+            prefix = f"warn80_{ms}_"
+            if prefix + "onsets" in result:
+                for key in ("onsets", "detected", "quiet", "false"):
+                    extra[prefix + key] = int(result.pop(prefix + key))
+                for metric, num, den in (("recall", "detected", "onsets"), ("fpr", "false", "quiet")):
+                    if extra[prefix + den]:
+                        extra[prefix + metric] = extra[prefix + num] / extra[prefix + den]
     result = {name: value / samples for name, value in result.items()}
     if "risk_bce" in result:
         result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.

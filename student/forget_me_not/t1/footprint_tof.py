@@ -76,7 +76,7 @@ class ToFFootprints(nn.Module):
         self.register_buffer("preference", preference.flatten(), persistent=False)
 
     @torch.no_grad()
-    def forward(self, depth, gravity):
+    def _project(self, depth, gravity):
         if depth.ndim != 3 or depth.shape[1:] != (HEIGHT, WIDTH) or gravity.shape != (len(depth), 3):
             raise ValueError("Expected V25 depth [N,42,72] and projected gravity [N,3]")
         image = depth[:, _ROWS, _COLS]
@@ -115,14 +115,28 @@ class ToFFootprints(nn.Module):
         worst = torch.where(distance < .70, near, far)
         supported = visible.reshape_as(image)[core] & (distance >= .36) & (distance < .90)
         confidence = torch.where(supported, (1. - worst / .012).clamp_min(0.), 0.)
-        x, y = x.reshape_as(image), y.reshape_as(image)
-        good = _select(x[core], y[core], confidence, 3, 4, self.preference)
+        x_img, y_img = x.reshape_as(image), y.reshape_as(image)
 
         # Vetoes may occur on the image edge. Require a second elevated
         # return nearby to avoid converting isolated range noise to a toy.
         raised = (visible & (relief > .012)).reshape_as(image)
         count = F.avg_pool2d(raised[:, None].float(), 3, stride=1, padding=1,
                              divisor_override=1).squeeze(1)
-        risk = (relief.reshape_as(image) / .035).clamp(0., 1.)
-        bad = _select(x, y, torch.where(raised & (count >= 2.), -risk, 0.), 2, 2)
+        return x_img, y_img, relief.reshape_as(image), visible.reshape_as(image), confidence, raised, count, core
+
+    @torch.no_grad()
+    def dense_projection(self, depth, gravity):
+        """Return dense crop [N,16,44] (x, y, relief_norm, support_conf, visible) for 2D grids."""
+        x_img, y_img, relief, visible, confidence, raised, count, core = self._project(depth, gravity)
+        relief_norm = torch.where(raised & (count >= 2.), (relief / .05).clamp(0., 1.), 0.)
+        support_full = torch.zeros_like(relief_norm)
+        support_full[core] = confidence
+        return x_img, y_img, relief_norm, support_full, visible
+
+    @torch.no_grad()
+    def forward(self, depth, gravity):
+        x_img, y_img, relief, _, confidence, raised, count, core = self._project(depth, gravity)
+        good = _select(x_img[core], y_img[core], confidence, 3, 4, self.preference)
+        risk = (relief / .035).clamp(0., 1.)
+        bad = _select(x_img, y_img, torch.where(raised & (count >= 2.), -risk, 0.), 2, 2)
         return torch.cat((good, bad), 1)

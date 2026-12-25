@@ -94,6 +94,7 @@ class T1Policy(nn.Module):
         self.foot_memory = None
         self.future_risk = None
         self.candidates = None
+        self.risk_field = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -134,6 +135,7 @@ class T1Policy(nn.Module):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
         extra += getattr(self.plan_action, "state_size", 0)
+        extra += getattr(self.risk_field, "state_size", 0)
         extra += getattr(self.candidates, "state_size", 0)
         if self.foot_memory is not None:
             extra += self.foot_memory.state_size
@@ -146,14 +148,23 @@ class T1Policy(nn.Module):
             return state[:, end - width:end]
         return None
 
+    def _risk_field_state(self, state):
+        width = getattr(self.risk_field, "state_size", 0)
+        if width:
+            end = -(self.foot_memory.state_size + getattr(self.candidates, "state_size", 0))
+            return state[:, end - width:end]
+        return None
+
     def _split_action_state(self, state):
-        """Base FMN, optional plan and candidate locks, then ToF memory.
+        """Base FMN, optional plan lock, risk field, candidate lock, then ToF memory.
 
         Collection writes the lock view in place. Packed replay reads the same
         offset even when a rollout starts halfway through a swing.
         """
         if self.foot_memory is not None:
-            tail = self.foot_memory.state_size + getattr(self.candidates, "state_size", 0)
+            tail = (self.foot_memory.state_size
+                    + getattr(self.candidates, "state_size", 0)
+                    + getattr(self.risk_field, "state_size", 0))
             state = state[:, :-tail]
         lock_width = getattr(self.plan_action, "state_size", 0)
         if lock_width:
@@ -294,7 +305,9 @@ class T1Policy(nn.Module):
         if self.foot_memory is not None:
             # No planner/teacher inputs. Use the same detached, body-local
             # increments as FMN and gravity from the raw proprio stream.
+            g_hist = self.foot_memory.gravity_history(storage, proprio[:, 3:6]) if self.risk_field is not None else None
             bank = self.foot_memory.update(storage, proprio[:, 3:6], window, depth, depth_age_s, ids)
+            rf_state = self._risk_field_state(storage)
             previous = self._candidate_state(storage)
             centres = None
             if previous is not None and not self.candidates.ablate:
@@ -303,10 +316,42 @@ class T1Policy(nn.Module):
             evidence = self.foot_memory.read(self.foot_memory.points(bank), proprio, step, centres=centres)
             delta = self.foot_memory(evidence, features[..., :49])
             mean = mean + delta / self.joint_scale
+            field_features = field_cost = None
+            if self.risk_field is not None:
+                _, prev_grid = self.risk_field.split_state(rf_state)
+                rf_grid = self.risk_field.update_grid(
+                    prev_grid, step.detach(), depth, g_hist, window, depth_age_s, ids
+                )
+                rf_logits = self.risk_field(rf_grid, a._memory_features(readout))
+                rf_prob = rf_logits.detach().sigmoid()
+                rf_next = self.risk_field.pack_state(rf_prob, rf_grid)
+                if inplace:
+                    rf_state.copy_(rf_next)
+                else:
+                    updated = torch.cat((updated, rf_next), -1)
+                aux["risk_field_prob"] = rf_prob
+                if self.risk_field.control_mode == "future":
+                    from .foot_memory import touchdown_centres
+                    from .risk_field import sample_leg_features
+                    rf_centres = centres
+                    if rf_centres is None:
+                        freq = self.foot_memory.frequency or getattr(self.candidates, "frequency", None) or 2.56
+                        rf_centres = touchdown_centres(proprio, step, freq)
+                    field_features = sample_leg_features(rf_prob, rf_centres)
+                    self.risk_field._last_features = field_features
+                    aux["field_features"] = field_features
+                    sweep = self.risk_field.sweep
+                    if sweep is not None and centres is not None:
+                        hubs = sweep.hubs(proprio[:, 6:18] + self.home, proprio[:, 3:6])
+                        targets = centres[:, :, None] + self.candidates.xy
+                        field_cost = sweep(rf_prob, rf_grid[:, 3] > .5, targets, hubs)
+                        self.risk_field._last_cost = field_cost
+                        aux["field_cost"] = field_cost
             if self.candidates is not None and not self.candidates.ablate:
                 inputs = (a._memory_features(readout), features[..., :49], evidence, step)
                 if previous is not None:
-                    _, _, _, correction, current = self.candidates.locked(*inputs, previous, centres=centres)
+                    _, _, _, correction, current = self.candidates.locked(
+                        *inputs, previous, centres=centres, field_cost=field_cost)
                 else:
                     _, _, _, correction = self.candidates(*inputs)
                 mean = mean + correction / self.joint_scale
@@ -319,7 +364,10 @@ class T1Policy(nn.Module):
                     updated = torch.cat((updated, current), -1)
             if self.future_risk is not None:
                 from .future_risk import probabilities
-                result = self.future_risk(a._memory_features(readout), features[..., :49], evidence, mean)
+                result = self.future_risk(
+                    a._memory_features(readout), features[..., :49], evidence, mean,
+                    field_features=field_features,
+                )
                 logits, correction = result[:2]
                 mean = mean + correction / self.joint_scale
                 aux["future_prob"] = probabilities(logits)

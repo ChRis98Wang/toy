@@ -159,7 +159,16 @@ class _Level:
 class MixAdaptiveV2:
     """Advance once per optimizer update. Only complete layouts change control."""
 
-    def __init__(self, seed, layout_iters, until, state=None, *, autonomous_only=False, dr_floor_stage=None):
+    def __init__(self, seed, layout_iters, until, state=None, *, autonomous_only=False, dr_floor_stage=None,
+                 student_led=False):
+        from .mix_g import STUDENT_LED, RECOVERY
+        if isinstance(state, dict):
+            student_led = state.get("student_led", False)
+        if type(student_led) is not bool:
+            raise ValueError("Invalid student-led schedule")
+        self.student_led = student_led
+        self.authority = STUDENT_LED if student_led else tuple(row[0] for row in STAGES)
+        self.boost = RECOVERY if student_led else BOOST
         # Retain v1's warmup maps (including the paired sizing probe).
         warmup = MixG(seed, layout_iters, until, autonomous_only=autonomous_only)
         self._warmup = []
@@ -223,9 +232,9 @@ class MixAdaptiveV2:
         index, slot = divmod(layout - (0 if self.autonomous_only else WARM_LAYOUTS), BLOCK)
         toys = _block(self.seed, index)[slot]
         level = self.levels[toys]
-        beta = STAGES[level.stage][0]
+        beta = self.authority[level.stage]
         if level.failures and level.stage < 4:
-            beta += BOOST
+            beta += self.boost
         if level.exam():
             full = heavy = 1.
         return MixedLayout(layout, step, toys, full, heavy, beta, phase,
@@ -262,7 +271,7 @@ class MixAdaptiveV2:
         active = self.current(iteration)
         level = self.levels[active.toys]
         stage = level.stage if self.stage else 0
-        beta = STAGES[stage][0]
+        beta = self.authority[stage]
         exam = active.full == active.heavy == 1.
         dr_stage = self.dr_stage
         student, teacher = _add(self.student, scores), _add(self.teacher, demos)
@@ -285,7 +294,7 @@ class MixAdaptiveV2:
         self.iteration, self.last = iteration, active
         following = level.stage if self.stage else 0
         return dict(mix_g_stage=stage, mix_g_next_stage=following, mix_g_base_beta=beta,
-                    mix_g_assist=BOOST if active.beta > beta else 0.,
+                    mix_v2_student_led=self.student_led, mix_g_assist=self.boost if active.beta > beta else 0.,
                     mix_g_student_episodes=student[0], mix_g_teacher_episodes=teacher[0],
                     mix_g_goal_rate=g, mix_g_gentle_rate=q, mix_g_teacher_goal_rate=tg,
                     mix_g_teacher_gentle_rate=tq, mix_g_event_ratio=ratio, mix_g_peak_gap_n=peak,
@@ -312,7 +321,7 @@ class MixAdaptiveV2:
         # A compact ledger of layout totals lets restore re-derive all passes,
         # reversions and frozen baselines, instead of trusting a stage flag.
         return dict(version=VERSION, seed=self.seed, layout_iters=self.layout_iters, until=self.until,
-                    landing_protocol=LANDING_PROTOCOL, history_origin=self._origin,
+                    student_led=self.student_led, landing_protocol=LANDING_PROTOCOL, history_origin=self._origin,
                     dr_floor_stage=self.dr_floor_stage, dr_stage=self.dr_stage,
                     autonomous_only=self.autonomous_only, iteration=self.iteration, stage=self.stage,
                     history=list(self._history), student=self.student, teacher=self.teacher,

@@ -53,13 +53,29 @@ class _Rollout:
         b = replay.batch
         state = self.model.initial(3)
         choices, reads = [], []
+        fields, costs, features, alarms = [], [], [], []
         for tick, done in enumerate(b["done"]):
             obs = {k: v[tick] for k, v in b.items() if k != "done"}
             _, state, aux = self.model.act(**obs, state=state)
             choices.append(aux["choice"])
+            if self.model.future_risk.windows is not None:
+                alarms.append(self.model.window_probabilities(state)[:, 2:, :, 1] >= .1)
+            if self.model.risk_field is not None:
+                fields.append(self.model.risk_field_grid(state).clone())
+                costs.append(aux["field_cost"])
+                features.append(aux["field_features"])
             reads.append(self.model.foot_memory.cached(state).clone())
             state[done] = 0.
         b.update(choice=torch.stack(choices), foot_read=torch.stack(reads))
+        if alarms:
+            b["issued_alarms"] = torch.stack(alarms)
+        if fields:
+            times = torch.arange(9)[:, None]
+            ids = torch.where(b["fresh"], times, 9).T.sort(1).values[:, :3].T
+            grids = torch.stack(fields)[ids.clamp_max(8), torch.arange(3)]
+            b.update(field_grid_frames=grids.half(), field_cost=torch.stack(costs),
+                     field_features=torch.stack(features), field_valid_frames=ids < 9,
+                     field_target_frames=torch.zeros_like(grids[:, :, 0]))
         valid = torch.ones_like(b["done"])
         z = torch.zeros_like(valid, dtype=torch.float)
         teacher = self.model.home + torch.randn(9, 3, 12) * .02
