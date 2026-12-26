@@ -1,0 +1,98 @@
+"""Synthetic log checks without Lab, a GPU or private checkpoints."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from tools.mix_i_quality import check_run, compare
+
+
+def training(i):
+    layout, step = divmod(i - 1, 25)
+    phase, teacher, explore = (("early", .3, .2) if i <= 500 else
+                               ("middle", .1, .4) if i <= 1500 else ("late", 0., .6))
+    full, heavy = (1., 1.) if layout // 12 % 2 else (.75, .70)
+    row = dict(iteration=i, impact_version="impact_v3", mixed_layout=layout, mixed_layout_step=step, mixed_phase=phase,
+               mix_i="mix_i_v1", mixed_until=50_000, student_phase="joint", num_envs=1024,
+               teacher_probability=teacher, mix_i_ppo_target=explore, sync_read=True,
+               teacher_fraction=round(teacher*1024)/1024, mix_i_ppo_fraction=round(explore*1024)/1024,
+               dr_profile="deploy", vision_dr="v25", dr_vision_ramp=1., dr_physics_full_target=full,
+               dr_physics_full_share=full, dr_vision_heavy_target=heavy, dr_vision_heavy_share=heavy,
+               student_only=dict(faults=0), teacher_only=dict(faults=0), student_updates=1,
+               loss=-.1, grad_norm=.2, ppo_samples=24, mix_i_ppo_episodes=int(step == 23),
+               mix_i_greedy_episodes=int(step == 24), mix_i_point_draws=10. if step == 20 else 0.,
+               device_total_mib=24000, device_update_used_mib=21000, device_sample_used_mib=20000)
+    if step:
+        row.update(dr_tof_fresh_hz=9., dr_tof_age_ms_mean=100., dr_tof_stress_share=.2,
+                   dr_vision_strength_mean=heavy, dr_imu_ms_mean=10., dr_encoder_ms_mean=11.,
+                   dr_feedback_ms_mean=8., dr_tof_mount_mm_max=9.9, dr_payload_kg_max=2.9)
+    return row
+
+
+def evaluation(goals=3, seed=7, n=4):
+    summary = dict(episodes=n, first_forward_mps=.47, faults=0, goals=goals, clean_goals=1, gentle_goals=goals-1,
+                   events_per_episode=4.-goals, mean_peak_n=100.-goals, falls=n-goals,
+                   wheel_hard_episodes=n-goals, wheel_hard_rate=(n-goals)/n)
+    return dict(mode="student", dr="deploy", vision_dr="v25", toys=4, num_envs=n,
+                mix_i_dr=True, eval_full_dr=True, physics_full_probability=1.,
+                vision_heavy_probability=1., results=[dict(summary=summary, layouts=[dict(summary, seed=seed)])])
+
+
+class QualityTest(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+
+    def write(self, rows):
+        with (self.root / "metrics.jsonl").open("w") as stream:
+            for row in rows:
+                print(json.dumps(row), file=stream)
+
+    def test_schedule_and_warning(self):
+        rows = [training(i) for i in range(1, 1526)]
+        del rows[0]["dr_vision_ramp"], rows[0]["dr_vision_heavy_share"]
+        rows[500]["device_free_before_trim_mib"] = 1024
+        self.write(rows)
+        result = check_run(self.root, 1525)
+        self.assertEqual((result["layouts"], result["greedy_episodes"], result["ppo_episodes"],
+                          result["point_draws"], result["min_gpu_margin_mib"]), (61, 61, 61, 610, 1024))
+        self.assertTrue(result["warnings"])
+        json.dumps(result, allow_nan=False)
+        with self.assertRaises(ValueError):
+            check_run(self.root, 1524)
+
+    def test_faults_and_wrong_settings(self):
+        for key, bad in dict(iteration=1, mixed_until=1500, student_phase="ppo", teacher_fraction=.1,
+                             mix_i_ppo_fraction=.4, dr_vision_heavy_target=.3, dr_imu_ms_mean=8.,
+                             loss=float("inf"), grad_norm=float("nan"), numeric_reset=1,
+                             student_only=dict(faults=1), dr_tof_age_ms_mean=0.).items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.write([training(1), dict(training(2), **{key: bad})])
+                check_run(self.root, 2)
+
+    def test_empty_layout(self):
+        for key in ("mix_i_point_draws", "mix_i_ppo_episodes", "mix_i_greedy_episodes",
+                    "dr_tof_stress_share", "ppo_samples"):
+            self.write(dict(training(i), **{key: 0}) for i in range(1, 26))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_run(self.root, 25)
+
+    def test_comparison(self):
+        base, current = evaluation(2), evaluation()
+        delta = compare(base, current)
+        self.assertEqual((delta["paired_wins"], delta["events_per_episode_reduction"]), (1, .5))
+        self.assertAlmostEqual(delta["mean_peak_n_reduction"], 1 / 98)
+        self.assertEqual((delta["goals"], delta["gentle_goal_rate"], delta["events_per_episode"],
+                          delta["mean_peak_n"], delta["fall_rate"], delta["wheel_hard_rate"]),
+                         (1, .25, -1., -1., -.25, -.25))
+        self.assertEqual(compare(current, base)["goals"], -1)
+        del current["results"][0]["summary"]["wheel_hard_episodes"]
+        del current["results"][0]["summary"]["wheel_hard_rate"]
+        self.assertNotIn("wheel_hard_rate", compare(base, current))
+        faulty = evaluation()
+        faulty["results"][0]["layouts"][0]["epa_reset"] = 1
+        for other in (evaluation(seed=8), evaluation(n=8), faulty, dict(current, mix_i_dr=False),
+                      dict(current, eval_full_dr=False), dict(current, vision_heavy_probability=.7)):
+            with self.assertRaises(ValueError):
+                compare(base, other)

@@ -22,17 +22,21 @@ class LegToyPeaks:
         # FL/FR/RL/RR quartets. The last channel belongs to the chassis.
         if by_body.ndim != 2 or by_body.shape[1] != 13:
             raise ValueError("Expected toy-contact peaks [N,13] by body")
-        limbs = by_body[:, :12]
         if self._peak is None:
-            self._peak = limbs.clone()
+            self._peak = by_body.clone()
         else:
-            torch.maximum(self._peak, limbs, out=self._peak)
+            torch.maximum(self._peak, by_body, out=self._peak)
 
-    def finish_step(self):
+    def finish_step(self, *, include_body=False):
+        """Optionally return the two wheel peaks and the peak across all 13 bodies."""
         if self._peak is None:
             raise RuntimeError("No toy force samples in this control interval")
-        peaks = self._peak.unflatten(-1, (3, 4)).amax(1)
-        self._peak = None
+        bodies, self._peak = self._peak, None
+        peaks = bodies[:, :12].unflatten(-1, (3, 4)).amax(1)
+        if include_body:
+            # Slots 2/3 are RL/RR wheels. Rear knees and hips also contribute
+            # to the leg forecast, but must never trigger the wheel penalty.
+            return peaks, bodies[:, 2:4], bodies.amax(-1)
         return peaks
 
 

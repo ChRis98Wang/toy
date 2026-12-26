@@ -96,6 +96,7 @@ class JointControl(LegControl):
 
     sensor_history = None
     collect_leg_peaks = False
+    collect_body_peaks = False
     start_mode = "standard"
     rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
@@ -199,7 +200,7 @@ class JointControl(LegControl):
             self.prev = encode_command(self, self.target)
         self._commands = self.feedback.command_sequence(self.target)
         self.episodes.begin_step()
-        self._leg_peaks = LegToyPeaks() if self.collect_leg_peaks else None
+        self._leg_peaks = LegToyPeaks() if self.collect_leg_peaks or self.collect_body_peaks else None
         self.wheel_labels.begin_step()
         self.substep = 0
         self.accum = 0.
@@ -260,7 +261,12 @@ class JointControl(LegControl):
             self.info["measured_q"] = after[4].index_select(1, self.actuated)
             self.info["foot_contact"] = self.foot_support(forces)
         if self._leg_peaks is not None:
-            self.info["leg_toy_peak_n"] = self._leg_peaks.finish_step()
+            if self.collect_body_peaks:
+                # Final substep has been sampled. Keep peaks through Lab autoreset.
+                peaks, self.wheel_peak_n, self.body_peak_n = self._leg_peaks.finish_step(include_body=True)
+            else:
+                peaks = self._leg_peaks.finish_step()
+            self.info["leg_toy_peak_n"] = peaks
         if self.foot_observer is not None:
             self.info.update(self.foot_observer(self, after, forces, sample[:, :4, 3] > 0))
         if self.foothold_labels or self.terrain_labels or self.contact_labels:
@@ -353,6 +359,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
                 teacher.bind(env.legs)
         # Physical motion and new ToF frames consume the original episode budget.
         env.legs.configure_starts(cfg.start_mode, seed)
+        env.legs.collect_body_peaks = args.eval or getattr(args, "mix_i", False)
         if getattr(args, "mix_i", False):
             from . import mix_i_dr
             dynamics = env.legs.dynamics
