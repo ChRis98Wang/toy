@@ -108,7 +108,8 @@ class JointRollout(_Rollout):
         return initial, b, scores
 
 
-def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
+@pytest.mark.parametrize("terms", [[], ["wheel", "precision", "swing"]])
+def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, terms):
     from . import distill_variant
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets/t1.xml").write_text("model fixture")
@@ -131,11 +132,13 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
     base = ["--toy-root", str(tmp_path), "--device", "cpu", "--no-tensorboard", "--layout-iters", "1",
             "--fast-distill", "--num-envs", "3", "--batch-envs", "2"]
     field = hasattr(JointStudent, "enable_sweep")
-    profile = "m" if hasattr(JointStudent, "near_probabilities") else "small"
+    profile = "m" if not terms and hasattr(JointStudent, "near_probabilities") else "small"
     variant = distill_variant.VARIANT
     distill.train(distill.options(base + ["--fresh-mix", "--profile", profile, "--variant", variant,
                                           "--out", str(old), "--teacher", str(source), "--until", "1"]), tmp_path)
     flags = ["--risk-field", "--wide-risk"] if field else []
+    if terms:
+        flags.extend(["--impact-terms", *terms])
     distill.train(distill.options(base + flags + ["--adaptive-mix", "--mix-i", "--init-student",
                                                  str(old/"latest.pt"), "--until", "4", "--stop-after", "2",
                                                  "--out", str(new)]), tmp_path)
@@ -144,8 +147,21 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
     saved = torch.load(new/"latest.pt", map_location="cpu", weights_only=True)
     assert saved["iteration"] == 3 and saved["config"]["ppo_reward"] == "impact_v3"
     assert saved["config"]["mixed_schedule"]["end"] == 4
+    if terms:
+        assert saved["config"]["impact_terms"] == ["precision", "swing", "wheel"]
+        assert saved["config"]["impact_revision"] == "per_leg_v1"
+        with pytest.raises(SystemExit):
+            distill.options(bounded_resume + ["--impact-terms", "precision"])
+        with pytest.raises(ValueError, match="revision"):
+            args = distill.options(bounded_resume)
+            args.mix_i = True
+            args.adaptive_course = False
+            distill._objectives(args, dict(saved["config"], impact_revision="unknown"))
+    else:
+        assert "impact_terms" not in saved["config"] and "impact_revision" not in saved["config"]
     distill.train(distill.options(bounded_resume), tmp_path)
     rows = [json.loads(line) for line in (new/"metrics.jsonl").read_text().splitlines()]
+    assert all(row.get("impact_terms", []) == sorted(terms) for row in rows)
     assert [r["teacher_probability"] for r in rows] == [.3, .1, .1, 0.]
     assert [r["ppo_samples"] for r in rows] == [9, 9, 9, 18]
     assert all(r["student_updates"] and r["student_phase"] == "joint" for r in rows)

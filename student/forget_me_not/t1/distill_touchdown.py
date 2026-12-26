@@ -105,7 +105,19 @@ class LandingObserver:
     def __init__(self, legs):
         self.held = torch.zeros_like(legs.held)
         self.waiting = self.swing = self.air = torch.zeros_like(legs.contact, dtype=torch.bool)
-        self.totals = legs.phase.new_zeros(4)
+        self.totals = legs.phase.new_zeros(4, 4)
+        self.candidates = None
+        self.legs = legs
+
+    def capture(self, model, state, proprio):
+        """Only a locked, enabled candidate head actually commits a student target."""
+        head = getattr(model, "candidates", None)
+        if not getattr(head, "state_size", 0) or head.ablate:
+            return
+        if self.candidates is None:
+            from .distill_foot_eval import CandidateObserver
+            self.candidates = CandidateObserver(self.legs, head)
+        self.candidates.capture(model, state, proprio)
 
     @torch.no_grad()
     def __call__(self, legs, after, forces, foot_hits):
@@ -116,27 +128,27 @@ class LandingObserver:
         _, valid = foothold_label(self.held, legs.before[1])
         support = legs.foot_support(forces)
         swing = ~legs.task.gait.clock(legs.task.advance(legs.phase))[0]
-        miss = (legs.task.feet(after)[..., :2] - self.held[..., :2]).norm(dim=-1)
+        feet = legs.task.feet(after)[..., :2]
+        miss = (feet - self.held[..., :2]).norm(dim=-1)
         terminal = (legs.info["goal"] | legs.info["fall"] | legs.info["outside"] | legs.info["timeout"])
         hit, expected, self.waiting = _resolve(self.waiting, swing & ~self.swing, support & self.air,
                                                torch.ones_like(self.air), terminal[:, None])
+        if self.candidates is not None:
+            self.candidates.measure(legs.before, feet, support & self.air, terminal[:, None])
         self.swing, self.air = swing, ~support
         observed = hit & valid & torch.isfinite(miss)
+        self.by_leg = torch.stack((observed, torch.where(observed, miss, 0.) * 100.,
+                                   expected, observed & (miss > UNSAFE_M)), -1)
         return dict(landing_count=observed.sum(-1), landing_expected=expected.sum(-1),
                     landing_unsafe=(observed & (miss > UNSAFE_M)).sum(-1),
                     landing_sum_cm=torch.where(observed, miss, 0.).sum(-1) * 100.)
 
     def record(self, info, pending):
         usable = pending & ~info["numeric_reset"]
-        keys = ("landing_count", "landing_sum_cm", "landing_expected", "landing_unsafe")
-        self.totals += torch.stack([(info[k] * usable).sum() for k in keys])
+        self.totals += (self.by_leg * usable[:, None, None]).sum(0)
+        if self.candidates is not None:
+            self.candidates.record(usable)
 
     def report(self):
-        count, total, expected, unsafe = self.totals.tolist()
-        result = dict(landing_observed_count=int(count), landing_expected_count=int(expected),
-                      landing_unsafe_count=int(unsafe))
-        if expected:
-            result["landing_coverage"] = count / expected
-        if count:
-            result["landing_observed_error_cm"] = total / count
-        return result
+        from .distill_foot_eval import landing_report
+        return landing_report(self.totals, self.candidates)

@@ -12,9 +12,9 @@ import sys
 import tempfile
 
 if __package__:
-    from .mix_i_quality import check_run, compare
+    from .mix_i_quality import IMPACT_ARMS, LEVELS, check_run, compare
 else:
-    from mix_i_quality import check_run, compare
+    from mix_i_quality import IMPACT_ARMS, LEVELS, check_run, compare
 
 ROOT = Path(__file__).resolve().parents[1]
 # source prefix, target branch suffix. H and I deliberately share an initialization.
@@ -27,7 +27,8 @@ TRIALS = {
     "M": ("memory-m-", "memory-m"),
     "I": ("mix-h-gpu5-", "mix-i"),
 }
-LEVELS = (16, 24, 48, 80)
+# H pre-PPO snapshots, with the same policy architecture on every arm.
+IMPACT_BRANCH = "experiment/toy-distill-memory-m"
 COMMON = ["--num-envs", "1024", "--batch-envs", "32", "--steps", "128",
           "--until", "50000", "--seed", "31517"]
 
@@ -56,7 +57,7 @@ def jobs(spec):
     groups, seen = {}, set()
     for part in spec.split(","):
         gpu, sep, key = part.partition(":")
-        require(sep and key in TRIALS and gpu.isdecimal() and key not in seen,
+        require(sep and (key in TRIALS or key in IMPACT_ARMS) and gpu.isdecimal() and key not in seen,
                 f"Expected unique GPU:trial entries, got {part}")
         seen.add(key)
         groups.setdefault(int(gpu), []).append(key)
@@ -106,6 +107,8 @@ def prepare(args, keys):
 
     overrides = dict(item.split("=", 1) for item in args.source)
     require(set(overrides) <= set(TRIALS), "Unknown source key")
+    if set(keys).intersection(IMPACT_ARMS):
+        require("H" in overrides and args.teacher, "Impact arms require --source H=... and --teacher")
     if "H" in overrides and ("H" not in keys or args.action == "plan"):
         overrides.setdefault("I", overrides["H"])
     xml = args.xml.resolve(strict=True)
@@ -113,14 +116,19 @@ def prepare(args, keys):
     shared = None
     prepared = {}
     for key in sorted(keys):
-        branch = "experiment/toy-distill-" + TRIALS[key][1]
+        arm = key in IMPACT_ARMS
+        branch = IMPACT_BRANCH if arm else "experiment/toy-distill-" + TRIALS[key][1]
         ref = git("rev-parse", "--verify", "refs/remotes/origin/" + branch + "^{commit}")
         require("impact_v3" in git("show", ref + ":student/forget_me_not/t1/distill.py"),
                 f"{branch} is stale. Fetch the seven current experiment branches first")
+        if arm:
+            require(ref == git("rev-parse", "HEAD") and
+                    "--impact-terms" in git("show", ref + ":student/forget_me_not/t1/distill.py"),
+                    "Launch the impact controls from the fetched memory-m commit")
         if key == "I" and "H" in prepared and "I" not in overrides and args.action == "pilot":
             src, teacher = args.out / "H/source.pt", args.out / "H/teacher.pt"
         else:
-            src = source(args.runs, key, overrides)
+            src = source(args.runs, "H" if arm else key, overrides)
             teacher = args.teacher or src.with_name("frozen_teacher.pt")
         trial = args.out / key
         if args.action == "pilot":
@@ -148,6 +156,13 @@ def prepare(args, keys):
             require(signature.hexdigest() == cfg["vision_geometry"]["robot_mesh_sha256"], f"{key}: wrong mesh")
         info = dict(branch=branch, ref=ref, source=digest(src), iteration=ck["iteration"],
                     teacher=fingerprint, robot=robot, mesh=str(args.mesh.resolve(strict=True)) if mesh else None)
+        if arm:
+            info["impact_terms"] = IMPACT_ARMS[key]
+            require(cfg.get("action_profile") == "conditioned", "Use a conditioned H source")
+            for other in prepared.values():
+                if "impact_terms" in other:
+                    require((info["source"], ref) == (other["source"], other["ref"]),
+                            "Impact arms need identical frozen H weights and code")
         print(f"{key} {branch}@{ref[:8]} step={ck['iteration']} source={info['source'][:10]} "
               f"teacher={fingerprint[:10]} mesh={mesh}", flush=True)
         prepared[key] = info
@@ -189,7 +204,7 @@ def command(trial, uid, name, args):
         raise RuntimeError(f"{name} exited {proc.returncode}. Inspect {log}")
 
 
-def assess(trial, uid, ck, tag, mesh):
+def assess(trial, uid, ck, tag, mesh, *, seed=890001, layouts=3):
     summary = {}
     for n in LEVELS:
         folder = trial / f"eval-{tag}-{n}"
@@ -198,10 +213,14 @@ def assess(trial, uid, ck, tag, mesh):
             if folder.exists():
                 raise RuntimeError(f"Incomplete evaluation {folder}. Move it aside before retrying")
             command(trial, uid, folder.name, ["eval", ck, "--eval-full-dr", "--eval-mix-i-dr",
-                    "--toys", n, "--layouts", 3, "--seed", 890001, "--num-envs", 128,
+                    "--toys", n, "--layouts", layouts, "--seed", seed, "--num-envs", 128,
                     "--start-mode", "standard", "--out", folder, *mesh])
         record = read(result)
         require(record["results"][0]["sha256"] == digest(ck), f"Stale result at {folder}")
+        if seed != 890001 or layouts != 3:
+            require(record["toys"] == n and record["num_envs"] == 128 and record["start_mode"] == "standard"
+                    and [x["seed"] for x in record["results"][0]["layouts"]] == list(range(seed, seed + layouts)),
+                    f"Unexpected recheck protocol at {folder}")
         summary[n] = record
     return summary
 
@@ -221,14 +240,47 @@ def verdict(deltas, through):
     return "pass"
 
 
-def run_trial(trial, uid, through, *, audit=False):
-    info = read(trial / "manifest.json")
+def check_snapshot(trial, info):
     code = trial / "code"
     require(git("-C", str(code), "rev-parse", "HEAD") == info["ref"]
             and not git("-C", str(code), "status", "--porcelain", "--untracked-files=no")
             and digest(code / "assets/t1.xml") == info["robot"], f"Code or robot changed in {code}")
     src, teacher = trial / "source.pt", trial / "teacher.pt"
     require(digest(src) == info["source"] and digest(teacher) == info["teacher"], "Snapshot changed")
+
+
+def recheck(trial, uid):
+    """Paired holdout at the original and 300 checkpoints. Never change a gate."""
+    info = read(trial / "manifest.json")
+    check_snapshot(trial, info)
+    report = read(trial / "report-300.json")
+    src, export = trial / "source.pt", trial / "student-300.pt"
+    target = trial / "recheck-300.json"
+    require(not target.exists() and report["health"]["through"] == 300, f"Check {target}")
+    # Old reports did not fingerprint student.pt. Use all original evaluation
+    # records to identify the exported policy even after training has continued.
+    student = digest(export)
+    for n in LEVELS:
+        result, = read(trial / f"eval-300-{n}/evaluation.json")["results"]
+        require(result["sha256"] == student and result["iteration"] == 300, "Recheck student mismatch")
+    mesh = ["--robot-mesh-dir", info["mesh"]] if info["mesh"] else []
+    protocol = dict(seed=890101, layouts=6)
+    base = assess(trial, uid, src, "holdout-0", mesh, **protocol)
+    now = assess(trial, uid, export, "holdout-300", mesh, **protocol)
+    delta = {n: compare(base[n], now[n]) for n in LEVELS}
+    write(target, dict(**protocol, source=info["source"], student=student, delta=delta,
+                       original_verdict=report["verdict"], holdout_screen=verdict(delta, 300)))
+    print(trial.name, "holdout only", verdict(delta, 300), target, flush=True)
+    return True
+
+
+def run_trial(trial, uid, through, *, audit=False):
+    info = read(trial / "manifest.json")
+    terms = IMPACT_ARMS.get(trial.name)
+    require(info.get("impact_terms") == terms and (terms is None or info["branch"] == IMPACT_BRANCH),
+            f"Unexpected trial objective at {trial}")
+    check_snapshot(trial, info)
+    src, teacher = trial / "source.pt", trial / "teacher.pt"
     mesh = ["--robot-mesh-dir", info["mesh"]] if info["mesh"] else []
     train = trial / "train"
     result = trial / f"report-{through}.json"
@@ -241,12 +293,16 @@ def run_trial(trial, uid, through, *, audit=False):
         require(through == 300 and not train.exists(), "Use a new empty run directory")
         launch = ["mix-i", src, "--teacher", teacher, "--teacher-iteration", 22408, "--teacher-toys", 80,
                   "--out", train]
+        if terms:
+            launch.extend(["--impact-terms", *terms])
     else:
         import torch
         last = train / "latest.pt"
         checkpoint = torch.load(last, weights_only=True, map_location="cpu")
         step = checkpoint["iteration"]
         require(step in (through, previous) and checkpoint["config"]["initial_student"]["sha256"] == info["source"]
+                and checkpoint["config"].get("impact_terms", []) == (terms or [])
+                and (not terms or checkpoint["config"].get("impact_revision") == "per_leg_v1")
                 and checkpoint["config"]["ppo_reward"] == "impact_v3", f"Unexpected checkpoint at {last}")
         if step == previous:
             require(digest(last) == checked["checkpoint"], f"Checkpoint changed after the last evaluation: {last}")
@@ -256,7 +312,7 @@ def run_trial(trial, uid, through, *, audit=False):
     require(not (audit and launch), "audit requires a completed pilot checkpoint")
     if launch:
         command(trial, uid, f"train-{through}", [*launch, *COMMON, "--stop-after", through, *mesh])
-    health = check_run(train, through)
+    health = (check_run(train, through) if terms is None else check_run(train, through, impact_terms=terms))
     export = trial / f"student-{through}.pt"
     if not export.exists():
         pin(train / "student.pt", export)
@@ -269,12 +325,13 @@ def run_trial(trial, uid, through, *, audit=False):
         decision = "review: missing GPU usage"
     elif health["min_gpu_margin_mib"] < 1536:
         decision = "review: less than 1536 MiB observed GPU margin"
-    write(result, dict(health=health, delta=delta, verdict=decision, checkpoint=digest(train / "latest.pt")))
+    write(result, dict(health=health, delta=delta, verdict=decision, student=digest(export),
+                       checkpoint=digest(train / "latest.pt")))
     print(trial.name, decision, result, flush=True)
     return decision == "pass"
 
 
-def run_group(gpu, keys, out, through, audit):
+def run_group(gpu, keys, out, through, audit, *, holdout=False):
     uid = gpu_uuid(gpu)
     require(uid.startswith("GPU-") and "/" not in uid, "Expected a physical GPU UUID")
     lockdir = Path(tempfile.gettempdir()) / f"toy-mix-i-{os.getuid()}"
@@ -288,7 +345,10 @@ def run_group(gpu, keys, out, through, audit):
             try:
                 with (trial / "run.lock").open("a") as guard:
                     fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    success = run_trial(trial, uid, through, audit=audit) and success
+                    if holdout:
+                        recheck(trial, uid)
+                    else:
+                        success = run_trial(trial, uid, through, audit=audit) and success
             except Exception as exc:
                 print(f"{key} GPU {gpu}: {exc}", file=sys.stderr, flush=True)
                 success = False
@@ -297,8 +357,8 @@ def run_group(gpu, keys, out, through, audit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "pilot", "audit", "handoff", "train"))
-    parser.add_argument("--jobs", required=True, help="1:HW,3:F,4:E,5:H,7:RF,6:I or 0:M. Reuse an index to queue.")
+    parser.add_argument("action", choices=("plan", "pilot", "audit", "recheck", "handoff", "train"))
+    parser.add_argument("--jobs", required=True, help="1:HW,3:F,4:E,5:H,7:RF,6:I or 0:M or 1:P,3:S,5:C0,7:W. Reuse an index to queue.")
     parser.add_argument("--runs", type=Path, default=ROOT / "runs")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--source", action="append", default=[], metavar="TRIAL=/path/to/latest.pt")
@@ -315,9 +375,10 @@ def main():
         prepare(args, [key for group in groups.values() for key in group])
         if args.action == "plan":
             return
-    through = dict(pilot=300, audit=300, handoff=1800, train=50000)[args.action]
+    through = dict(pilot=300, audit=300, recheck=300, handoff=1800, train=50000)[args.action]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
-        futures = {pool.submit(run_group, gpu, keys, args.out, through, args.action == "audit"): gpu
+        futures = {pool.submit(run_group, gpu, keys, args.out, through, args.action == "audit",
+                               holdout=args.action == "recheck"): gpu
                    for gpu, keys in groups.items()}
         ok = True
         for future in concurrent.futures.as_completed(futures):

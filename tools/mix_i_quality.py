@@ -4,6 +4,10 @@ import math
 from pathlib import Path
 
 
+LEVELS = (16, 24, 48, 80)
+IMPACT_ARMS = {"C0": [], "P": ["precision"], "S": ["swing"], "W": ["wheel"]}
+
+
 _FAULTS = ("faults", "numeric_reset", "epa_reset", "excluded_lanes", "lab_epa_hits",
            "lab_badqacc_hits", "lab_nonfinite_hits", "mix_i_greedy_faults", "mix_i_ppo_faults")
 _COUNTS = ("greedy_episodes", "ppo_episodes", "point_draws")
@@ -72,7 +76,7 @@ def _training_row(row, i):
             raise ValueError("Heavy vision below full strength")
 
 
-def check_run(path: Path, through: int) -> dict:
+def check_run(path: Path, through: int, *, impact_terms=None) -> dict:
     """Validate an exact training prefix. Count completed episodes over whole layouts."""
     if type(through) is not int or not 1 <= through <= 50_000:
         raise ValueError("Expected through in 1..50000")
@@ -83,6 +87,16 @@ def check_run(path: Path, through: int) -> dict:
             for i, line in enumerate(lines, 1):
                 row = json.loads(line)
                 _training_row(row, i)
+                if impact_terms is not None:
+                    if row.get("impact_terms", []) != impact_terms or (impact_terms and
+                            row.get("impact_revision") != "per_leg_v1"):
+                        raise ValueError(f"Wrong impact objective at iteration {i}")
+                    for term in ("precision", "swing", "wheel"):
+                        key = "mix_i_cost_" + term
+                        if term in impact_terms:
+                            _number(row, key)
+                        elif key in row:
+                            raise ValueError(f"Unexpected {key} at iteration {i}")
                 if i % 25 == 1:
                     layout = dict.fromkeys((*_COUNTS, "ppo_samples", "tof_stress"), 0)
                 for key in _COUNTS:

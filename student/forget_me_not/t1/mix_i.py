@@ -92,10 +92,22 @@ class PointPolicy:
                    point_active=self.active, point_lock=self.lock)
 
 
+def _contact_cost(peaks):
+    """Charge each affected limb per control tick, including sub-60 N grazes."""
+    ramp = ((peaks - .5) / (60. - .5)).clamp(0., 1.)
+    return torch.where((peaks > .5) & torch.isfinite(peaks), .02 + .02 * ramp + .02 * (peaks > 60.), 0.)
+
+
 @torch.no_grad()
-def impact_costs(batch):
-    """Additional measured costs. Charge first support once, never an unknown target."""
+def impact_costs(batch, *, precision=False, swing=False, wheel=False):
+    """Measured costs before the PPO lane mask and GAE.
+
+    The optional terms add to impact_v3. A rear wheel hit during commanded
+    swing belongs to both ablations when both are enabled.
+    """
     costs = {}
+    if (precision or swing or wheel) and not {"wheel_peak_n", "body_peak_n"} <= batch.keys():
+        raise ValueError("Optional Mix I costs require impact_v3 wheel and body peaks")
     if "wheel_peak_n" in batch:
         peak, wheels = batch["body_peak_n"], batch["wheel_peak_n"]
         if wheels.shape != (*peak.shape, 2) or peak.shape != batch["landing_observed"].shape[:-1]:
@@ -106,8 +118,29 @@ def impact_costs(batch):
         # Existing Mix I checkpoints already pay a leg-only hard penalty in traversal_reward.
         legs = batch["leg_toy_peak_n"]
         peak, rear = legs.amax(-1), legs[..., 2:].amax(-1)
+    observed = batch["landing_observed"]
+    if precision and (observed.dtype != torch.bool or observed.shape != (*peak.shape, 4)
+                      or batch["landing_error_world"].shape != (*peak.shape, 4, 2)):
+        raise ValueError("Expected four first-support masks and XY errors per tick and lane")
     excess = ((peak - 60.) / 120.).clamp(0., 2.)
     miss = batch["landing_error_world"].norm(dim=-1)
-    landing = torch.where(batch["landing_observed"], (miss / .05).clamp_max(2.), 0.).sum(-1)
-    return dict(**costs, impact_excess=.05 * excess, rear_contact=.04 * (rear > .5) + .06 * (rear > 60.),
-                touchdown=.04 * landing)
+    landing = torch.where(observed, (miss / .05).clamp_max(2.), 0.).sum(-1)
+    costs.update(impact_excess=.05 * excess, rear_contact=.04 * (rear > .5) + .06 * (rear > 60.),
+                 touchdown=.04 * landing)
+    if precision:
+        # landing_carry marks only the first measured support against a valid
+        # frozen teacher target, including swings spanning a rollout boundary.
+        penalty = ((miss - .01) / .04).clamp(0., 1.)
+        costs["precision"] = .04 * torch.where(observed & torch.isfinite(miss), penalty, 0.).sum(-1)
+    if swing:
+        # Teacher.plan_step snapshots the phase of the executed command.
+        # A toy can itself produce upward support, so do not gate on unloading.
+        active, legs = batch.get("swing"), batch.get("leg_toy_peak_n")
+        if (active is None or legs is None or active.dtype != torch.bool
+                or active.shape != (*peak.shape, 4) or legs.shape != active.shape):
+            raise ValueError("Expected four swing masks and leg toy peaks per tick and lane")
+        costs["swing"] = torch.where(active, _contact_cost(legs), 0.).sum(-1)
+    if wheel:
+        # Keep both measured wheels separate from rear shanks, hips and chassis.
+        costs["wheel"] = _contact_cost(wheels).sum(-1)
+    return costs

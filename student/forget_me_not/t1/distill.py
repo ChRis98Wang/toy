@@ -88,10 +88,16 @@ def _spatial_options(parser, *, play=False):
                         help="Disable the learned candidate correction on adaptive v2.")
 
 
+IMPACT_TERMS = ("precision", "swing", "wheel")
+IMPACT_REVISION = "per_leg_v1"
+
+
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
     parser.add_argument("--legacy-mix", action="store_true", help="Reproduce the original mixed experiment")
     parser.add_argument("--mix-i", action="store_true", help="Joint DAgger and PPO from conditioned H/M")
+    parser.add_argument("--impact-terms", nargs="+", choices=IMPACT_TERMS,
+                        help="Add selected per-leg PPO costs on a new Mix I run. Resume inherits the checkpoint.")
     parser.add_argument("--adaptive-mix", action="store_true",
                         help="Gate teacher exit, density and DR on student episodes. Use with --fresh-mix, --init-student or --ppo-from")
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
@@ -207,6 +213,8 @@ def options(argv=None):
     if args.resize_mixed_from is not None and (
             not args.resume or args.num_envs is None or not 0 < args.num_envs < args.resize_mixed_from):
         parser.error("Resize only a resumed mixed student with an explicit smaller --num-envs")
+    if args.impact_terms and (not args.mix_i or args.resume or len(set(args.impact_terms)) != len(args.impact_terms)):
+        parser.error("Specify distinct --impact-terms only with a new mix-i STUDENT run")
     if args.mix_i and not (args.adaptive_mix and args.fast_distill and args.init_student):
         parser.error("Use distill.sh mix-i STUDENT with packed replay")
     if args.adaptive_mix:
@@ -721,6 +729,8 @@ def _landing_summary(rows):
         result.update(landing_expected_count=expected,
                       landing_unsafe_count=sum(row["landing_unsafe_count"] for row in rows),
                       landing_coverage=count / expected if expected else None)
+    from .distill_foot_eval import diagnostic_summary
+    result.update(diagnostic_summary(rows))
     return result
 
 
@@ -737,12 +747,8 @@ def evaluate(args):
             distance = sum(row["first_dx_m"] for row in rows)
             metrics.update(first_dx_m=distance, first_seconds=seconds,
                            first_forward_mps=distance / seconds if seconds else None)
-        for group in ("rear", "wheel"):
-            key = f"{group}_hard_episodes"
-            if all(key in row for row in rows):
-                metrics[key] = sum(row[key] for row in rows)
-                episodes = metrics["episodes"]
-                metrics[f"{group}_hard_rate"] = metrics[key] / episodes if episodes else None
+        from .traversal_metrics import add_metrics
+        add_metrics(metrics, rows)
 
     results = []
     vision_seed_mode = None
@@ -1205,6 +1211,13 @@ def _objectives(args, saved):
         args.teacher_only_iters = 0
         reward = saved.get("ppo_reward", "impact_v3") if getattr(args, "mix_i", False) else "traversal_v1"
         config.update(ppo=asdict(ppo), ppo_reward=reward)
+        terms = saved.get("impact_terms") if args.resume else getattr(args, "impact_terms", None)
+        if terms is not None or "impact_revision" in saved:
+            if (reward != "impact_v3" or not isinstance(terms, list) or not terms
+                    or any(k not in IMPACT_TERMS for k in terms) or len(set(terms)) != len(terms)
+                    or (args.resume and saved.get("impact_revision") != IMPACT_REVISION)):
+                raise ValueError("Incompatible Mix I impact objective or revision")
+            config.update(impact_terms=[k for k in IMPACT_TERMS if k in terms], impact_revision=IMPACT_REVISION)
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1603,6 +1616,7 @@ def train(args, root):
                                     dagger_mse=dagger_mse)
                 if args.mix_i:
                     stream.wheel_impact = config["ppo_reward"] == "impact_v3"
+                    stream.impact_terms = config.get("impact_terms", ())
                     stream.set_mix_i(active, seed)
                 layout_build_s = time.perf_counter() - build_start
 
@@ -1745,6 +1759,8 @@ def train(args, root):
                           **env.fault_stats(), **metrics)
             if args.mix_i:
                 record["impact_version"] = config["ppo_reward"]
+                if "impact_terms" in config:
+                    record.update(impact_terms=config["impact_terms"], impact_revision=config["impact_revision"])
             if "future_risk" in config:
                 for key in ("future_risk", "future_risk_steps", "future_risk_weight"):
                     record[key] = config[key]

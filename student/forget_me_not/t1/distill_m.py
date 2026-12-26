@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from . import distill
+from .traversal_metrics import CSV_FIELDS
 
 PROBES = {
     "full": (),
@@ -108,7 +109,10 @@ def summarize(report, toys, name, layouts, digest, *, allow_missing_near=False):
             or total["episodes"] != layouts * LANES):
         raise ValueError(f"Unmatched or faulty M evaluation: {toys}/{name}")
     fields = ("goal_rate", "gentle_goal_rate", "clean_goal_rate", "events_per_episode", "mean_peak_n",
-              "landing_observed_count", "landing_expected_count", "landing_coverage", "landing_observed_error_cm")
+              "landing_observed_count", "landing_expected_count", "landing_coverage", "landing_observed_error_cm",
+              "first_forward_mps", "candidate_lift_count", "candidate_safe_available_rate", "candidate_supported_safe_rate",
+              "candidate_selected_rate", "candidate_safe_selected_rate", "candidate_touchdown_coverage",
+              "candidate_touchdown_error_cm") + CSV_FIELDS
     missing = [r["seed"] for r in rows if r.get("forecast_40ms") is None]
     if missing and not allow_missing_near:
         raise ValueError(f"Missing forecast_40ms for {toys}/{name}, seeds={missing}")

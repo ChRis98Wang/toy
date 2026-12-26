@@ -96,3 +96,22 @@ class QualityTest(unittest.TestCase):
                       dict(current, eval_full_dr=False), dict(current, vision_heavy_probability=.7)):
             with self.assertRaises(ValueError):
                 compare(base, other)
+
+
+def test_impact_cost_logs_are_exclusive_and_required(tmp_path):
+    import pytest
+    path = tmp_path / "metrics.jsonl"
+    base = training(1)
+    path.write_text(json.dumps(base))
+    check_run(tmp_path, 1, impact_terms=[])
+    with pytest.raises(ValueError, match="objective"):
+        check_run(tmp_path, 1, impact_terms=["swing"])
+    s = dict(base, impact_terms=["swing"], impact_revision="per_leg_v1")
+    path.write_text(json.dumps(s))
+    with pytest.raises(ValueError, match="mix_i_cost_swing"):
+        check_run(tmp_path, 1, impact_terms=["swing"])
+    path.write_text(json.dumps(dict(s, mix_i_cost_swing=0.03)))
+    check_run(tmp_path, 1, impact_terms=["swing"])
+    path.write_text(json.dumps(dict(s, mix_i_cost_swing=0.03, mix_i_cost_wheel=.01)))
+    with pytest.raises(ValueError, match="Unexpected"):
+        check_run(tmp_path, 1, impact_terms=["swing"])
