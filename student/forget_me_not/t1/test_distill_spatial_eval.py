@@ -70,14 +70,24 @@ def test_evaluation_records_landing_counts_and_respects_ablations(monkeypatch, t
 
     class Stream:
         def __init__(self, env, teacher, policy, seed, *a, **kw):
+            assert teacher is None and policy is model
+            self.student_only = False
             i = seed - args.seed
             self.landing = [dict(landing_observed_count=1, landing_observed_error_cm=2.),
                             dict(landing_observed_count=0),
                             dict(landing_observed_count=3, landing_observed_error_cm=6.)][i]
 
+        def require_student_only(self):
+            self.student_only = True
+
         def evaluate(self):
             assert self.depth_probe == "lagged"
+            assert self.student_only
+            self.ticks = 1
             return torch.ones(1)
+
+        def control_audit(self):
+            return {"ticks": self.ticks}
 
     def report(total):
         return dict(episodes=int(total.item()), faults=0, goals=1, gentle_goals=1, clean_goals=0,
@@ -88,10 +98,14 @@ def test_evaluation_records_landing_counts_and_respects_ablations(monkeypatch, t
     result = distill.evaluate(args)
     assert result == json.loads((tmp_path / "evaluation.json").read_text())
     assert result["ablate_candidate"] and result["foot_read"] == "grid"
+    assert result["student_only"] and result["landing_reference"] == "metrics_only"
+    assert result["policy_mode"] == "override"
+    assert result["policy_overrides"] == {"ablate_candidate": True, "foot_read": "grid", "depth_probe": "lagged"}
     assert result["start_mode"] == "approach"
     assert result["depth_probe"] == "lagged"
     entry = result["results"][0]
     assert [r["landing_observed_count"] for r in entry["layouts"]] == [1, 0, 3]
+    assert all(r["control_audit"] == {"ticks": 1} for r in entry["layouts"])
     assert entry["summary"]["landing_observed_count"] == 4
     assert entry["summary"]["landing_observed_error_cm"] == 5.
     assert distill._landing_summary([entry["layouts"][1]]) == {"landing_observed_count": 0}

@@ -25,6 +25,7 @@ def options(argv=None):
     p.add_argument("--toys", type=int, help="Default to the saved mixed layout, course level or config.toys")
     p.add_argument("--seed", type=int)
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
+    p.add_argument("--full-dr", action="store_true", help="Require full deploy physics and strong V25 on every reset")
     _spatial_options(p, play=True)
     p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True, help="Show ToF panel (T)")
     p.add_argument("--footholds", choices=MEMORY_VIEWS, default="all",
@@ -41,6 +42,8 @@ def options(argv=None):
     a = p.parse_args(argv)
     if a.headless and a.paused:
         p.error("Cannot pause a headless run")
+    if a.full_dr and a.vision_dr == "off":
+        p.error("--full-dr requires V25")
     if a.paused is None:
         a.paused = not a.headless
     if a.steps is not None and a.steps < 1:
@@ -74,7 +77,7 @@ def configuration(opts, ck):
             raise ValueError("Mix I checkpoint and playback schedule disagree")
         previous = dict(state, iteration=iteration - 1)
         mixed = MixI(cfg["seed"], cfg["layout_iters"], end, previous).current(iteration)
-    elif a.toys is None and "mixed_schedule" in cfg:
+    elif "mixed_schedule" in cfg:
         from .distill_mix import schedule
         spec = cfg["mixed_schedule"]
         if cfg.get("adaptive_distill"):
@@ -102,10 +105,30 @@ def configuration(opts, ck):
                          ("progressive_timeout", False), ("finish_lead_m", 0.), ("fan_fov_deg", 60)):
         setattr(a, key, cfg.get(key, default))
     _vision_geometry(a, cfg)
-    _, a.heavy_probability = domain_mix(a.toys, a.progressive_dr)
+    a.full_share, a.heavy_probability = domain_mix(a.toys, a.progressive_dr)
     if mixed is not None:
         a.full_share, a.heavy_probability = mixed.full, mixed.heavy
+    a.eval_full_dr = a.full_dr
+    if a.full_dr:
+        a.full_share = a.heavy_probability = 1.
+        a.vision_dr = "v25"
+    elif a.vision_dr == "off":
+        a.heavy_probability = 0.
     return a
+
+
+def _live_dr(stream, a, tick):
+    """Read the first exposure and physics before any terminal auto-reset."""
+    from .distill_rollout import _physical_dr, _vision_dr
+
+    sampled = {**_physical_dr(stream.env.legs), **_vision_dr(stream.camera, tick)}
+    values = {k: float(v) for k, v in sampled.items()}
+    visual = stream.camera.visual
+    if a.full_dr and (values["dr_physics_full_share"] != 1. or values.get("dr_vision_heavy_share") != 1.
+                      or values.get("dr_vision_strength_mean") != 1. or visual is None or not visual.enhanced
+                      or not (visual.params["strength"].eq(1.) & visual.steps.gt(0)).all()):
+        raise RuntimeError("Full DR verification failed before the first student action")
+    return values
 
 
 def snapshot(camera, row):
@@ -272,6 +295,37 @@ def play(env, model, a, title):
     paused, camera, changed, visible = a.paused, a.camera, True, a.tof
     has_memory = getattr(model, "foot_memory", None) is not None
     mode, veto = a.footholds, a.veto
+    overrides = {name: getattr(a, name) for name in ("ablate_candidate", "foot_read") if getattr(a, name)}
+    policy = "override" if overrides else "checkpoint"
+    title = f"STUDENT ONLY   {title}   {a.sha256[:12]}"
+    if overrides:
+        title += "\nOVERRIDE   " + "   ".join(f"{key}={value}" for key, value in overrides.items())
+    one_episode = a.once or a.headless or bool(a.dump_tof)
+
+    def finish(reason):
+        # Before the first executed tick, legs.info may belong to a previous episode.
+        info = env.legs.info if step else None
+        events = int(info["episode_toy_events"][0]) if info else 0
+        peak = float(info["episode_peak_toy_force_n"][0]) if info else 0.
+        audit = stream.control_audit()
+        if audit["control_ticks"] != step:
+            raise RuntimeError("Student action count does not match playback")
+        result = dict(controller="student", student_only=True, episode=episode, control_audit=audit,
+                      iteration=a.iteration, sha256=a.sha256, seed=a.seed, toys=a.toys, start_mode=a.start_mode,
+                      policy_mode=policy, policy_overrides=overrides, ablate_candidate=a.ablate_candidate,
+                      vision_dr=a.vision_dr, mix_i_dr=a.mix_i, full_dr=a.full_dr, actual_dr=dr,
+                      physics_full_probability=a.full_share, vision_heavy_probability=a.heavy_probability,
+                      steps=step, seconds=step * env.step_dt, reason=reason, toy_events=events, peak_force_n=peak,
+                      truncated=reason in ("manual_reset", "closed", "truncated"),
+                      goal=reason == "goal", gentle_goal=reason == "goal" and events <= 2 and peak <= 60.)
+        if has_memory:
+            result["foot_read"] = model.foot_memory.read_mode
+        if a.dump_tof and frames:
+            save_frames(a.dump_tof, frames, env.step_dt)
+            result["dump_tof"] = str(a.dump_tof)
+        print(json.dumps(result, allow_nan=False), flush=True)
+        return result
+
     with ExitStack() as stack:
         window = None
         if not a.headless:
@@ -282,8 +336,8 @@ def play(env, model, a, title):
             data = mujoco.MjData(display)
             window = stack.enter_context(open_viewer(display, data, keys.append))
             print(HELP + (MEMORY_HELP if has_memory else ""), flush=True)
-        reset, episode = True, 0
-        while window is None or window.is_running():
+        reset, episode, result = True, 0, None
+        while not episode or window is None or window.is_running():
             start = time.monotonic()
             single = False
             while keys:
@@ -302,7 +356,10 @@ def play(env, model, a, title):
                 elif key == ord("V"):
                     camera = CAMERAS[(CAMERAS.index(camera) + 1) % len(CAMERAS)]
                     changed = True
-                elif key == ord("R"):
+                elif key == ord("R") and not reset:
+                    result = finish("manual_reset")
+                    if one_episode:
+                        return result
                     reset = True
             if reset:
                 if episode:
@@ -311,11 +368,21 @@ def play(env, model, a, title):
                 env.begin_rollout(episode)
                 stream = LiveStudent(env, None, model, a.seed, a.vision_dr,
                                      vision_seed_mode=a.vision_seed_mode, heavy_probability=a.heavy_probability)
+                stream.require_student_only()
                 stream.camera.enable_preview()
                 step, frames, prepared, reset = 0, [], False, False
             tick = V25_RAMP_STEPS + step
             if not prepared:
                 obs = stream.prepare(tick)
+                if step == 0:
+                    dr = _live_dr(stream, a, tick)
+                    physics = "full" if dr["dr_physics_full_share"] else "weak"
+                    vision = "off" if a.vision_dr == "off" else ("strong" if dr["dr_vision_heavy_share"] else "light")
+                    header = f"{title}\nEpisode {episode}   Physics {physics}   Vision {vision}   Display {a.speed:g}x"
+                    if result:
+                        header += (f"\nPrevious {result['reason']}   Events {result['toy_events']}"
+                                   f"   Peak {result['peak_force_n']:.1f} N")
+                    print(header, flush=True)
                 frame = snapshot(stream.camera, obs) if window or a.dump_tof else None
                 # Snapshot the memory used for this exact action before physics advances.
                 # Pausing or toggling an overlay must never tick the student again.
@@ -330,11 +397,15 @@ def play(env, model, a, title):
                         frame["foot_read"] = read.detach().float().cpu().numpy().copy()
                 prepared = True
             if window:
-                show(window, display, data, env, step, title, camera, changed, paused, frame if visible else None,
+                if not window.is_running():
+                    break
+                show(window, display, data, env, step, header, camera, changed, paused, frame if visible else None,
                      points=points, mode=mode, veto=veto)
                 changed = False
                 delay = .04 if paused else env.step_dt / a.speed
                 time.sleep(max(0., delay - (time.monotonic() - start)))
+                if not window.is_running():
+                    break
                 if paused and not single:
                     continue
             row = stream._step(tick, None)
@@ -342,25 +413,18 @@ def play(env, model, a, title):
                 frames.append(frame)
             step += 1
             prepared = False
-            if not bool(row["done"][0]) and (a.steps is None or step < a.steps):
+            done = bool(row["done"][0])
+            if not done and (a.steps is None or step < a.steps):
                 continue
             info = env.legs.info
             reason = next((k for k in ("numeric_reset", "goal", "fall", "outside", "timeout")
-                           if bool(info[k][0])), "truncated")
-            result = dict(controller="student", iteration=a.iteration, seed=a.seed, toys=a.toys,
-                          start_mode=a.start_mode, ablate_candidate=a.ablate_candidate,
-                          steps=step, seconds=step * env.step_dt, reason=reason,
-                          toy_events=int(info["episode_toy_events"][0]),
-                          peak_force_n=float(info["episode_peak_toy_force_n"][0]))
-            if has_memory:
-                result["foot_read"] = model.foot_memory.read_mode
-            if a.dump_tof:
-                save_frames(a.dump_tof, frames, env.step_dt)
-                result["dump_tof"] = str(a.dump_tof)
-            print(json.dumps(result, allow_nan=False), flush=True)
-            if a.once or a.headless or a.dump_tof:
+                           if done and bool(info[k][0])), "truncated")
+            result = finish(reason)
+            if one_episode:
                 return result
             reset = True
+        if not reset:
+            return finish("closed")
 
 
 def main(argv=None):
@@ -385,13 +449,13 @@ def main(argv=None):
         a = configuration(opts, ck)
         _apply_spatial_options(model, a)
         a.iteration = ck["iteration"]
+        a.sha256 = ck["sha256"]
         model.to(a.device).eval()
         torch.manual_seed(a.seed)
         env = scene(a, a.seed, a.toys, None)
         stack.callback(env.close)
         _model_limits(model, env.legs)
         title = f"FMN   #{a.iteration}   {a.student_gait}   {a.toys} toys   seed {a.seed}   {a.vision_dr}   {a.start_mode}"
-        print(title, flush=True)
         return play(env, model, a, title)
 
 

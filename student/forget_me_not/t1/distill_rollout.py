@@ -253,6 +253,21 @@ class Stream:
             if heavy_probability is not None and self.camera.visual is not None:
                 self.camera.visual.episodes.light_probability = 1. - heavy_probability
 
+    _student_commands = None
+
+    def require_student_only(self):
+        """Install the same guarded path for interactive and batched inference."""
+        from .student_control import StudentCommands
+
+        if self._student_commands is not None:
+            raise RuntimeError("Student control already initialized")
+        self._student_commands = self.env.legs.student_commands = StudentCommands(self)
+
+    def control_audit(self):
+        if self._student_commands is None:
+            raise RuntimeError("No student control audit")
+        return self._student_commands.audit()
+
     def set_mix_i(self, active, seed):
         from .mix_i import roles
         if not (self.ppo and self.fast and self.locked_candidates and self.precision_distill):
@@ -293,6 +308,12 @@ class Stream:
             self.clock.end("camera")
         if getattr(self.model, "sync_read", False):
             obs["depth_age_s"] = self.camera.depth_age_s
+        if self._student_commands is not None:
+            # This exit also excludes true motion and all other training labels.
+            ids = self.camera.fresh_ids
+            if self._depth_filter is not None:
+                ids = self._depth_filter.apply(obs, self.reset, ids)
+            return self._student_commands.predict(self, obs, ids)
         selection = None
         if getattr(self, "ppo_lanes", None) is not None:
             from .mix_i import PointPolicy
@@ -333,6 +354,11 @@ class Stream:
     @torch.no_grad()
     def _step(self, control_steps, beta):
         legs = self.env.legs
+        control = self._student_commands
+        if control is not None:
+            control.check(self)
+            if beta is not None or legs.student_commands is not control:
+                raise RuntimeError("Unexpected takeover schedule or detached student control")
         plan_pair = self.fast or (self.adaptive and self.locked_candidates)
         measured, before = legs.plan_inputs() if plan_pair else (legs.policy_state(), None)
         if self.model is not None:
@@ -394,7 +420,13 @@ class Stream:
             # autoreset. Both are training labels only.
             row["landing_command"] = command.clone()
             row["landing_delay_ticks"] = legs.feedback.cmd_ticks.clone()
+        if control is not None:
+            control.check(self)
+            if control.pending is None:
+                raise RuntimeError("No fresh student action")
         self.env.step(command)
+        if control is not None and control.pending is not None:
+            raise RuntimeError("Environment bypassed student action verification")
         if self.clock:
             self.clock.end("env")
         self.reset = row["done"] = legs.transition["done"]
@@ -568,6 +600,8 @@ class Stream:
             if self.teacher is not None or self.model is None or self.fast or self.ppo is not None:
                 raise ValueError("ToF probes are only available during standalone student evaluation")
             self._depth_filter = DepthProbe(self.depth_probe, self.env.step_dt)
+        if self.model is not None and self.teacher is not None:
+            raise RuntimeError("Cannot evaluate a student and teacher in the same stream")
         if self.teacher is not None or not getattr(self.model, "adaptive_distill", False):
             return self._evaluate(check_camera, None)
         from .distill_fk import LandingObserver
@@ -623,6 +657,8 @@ class Stream:
                 break
         if pending.any():
             raise RuntimeError("Missing terminal records at the traversal time limit")
+        if self._student_commands is not None and self._student_commands.ticks != len(results):
+            raise RuntimeError("Student action count does not match the evaluation ticks")
         self.first_speed = {}
         if motion and len(motion) == len(results):
             dx, ticks = (torch.stack(items).sum() for items in zip(*motion))

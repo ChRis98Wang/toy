@@ -203,8 +203,18 @@ def test_paired_eval_and_csv(monkeypatch, tmp_path):
         def __init__(self, env, teacher, policy, *args, **kwargs):
             self.model = policy
             assert kwargs["heavy_probability"] == 1.
+            assert teacher is None
+            self.student_only = False
+
+        def require_student_only(self):
+            self.student_only = True
+
+        def control_audit(self):
+            assert self.student_only
+            return dict(control_ticks=9, student_commands=9 * count, teacher_commands=0)
 
         def evaluate(self, check_camera):
+            assert self.student_only
             check_camera(SimpleNamespace(visual=SimpleNamespace(enhanced=True, steps=torch.ones(count),
                                                                params={"strength": torch.ones(count)})))
             done = z(9, count, dtype=torch.bool)
