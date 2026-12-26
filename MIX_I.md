@@ -62,3 +62,18 @@ done
 在学习停止或使用固定副本时评估。JointController.step 只接收时间戳、光轴深度（米）、机身陀螺与单位重力、12 个关节角和角速度、UWB 航点指令（机身水平系 x、y、航向误差正余弦和剩余秒数）。相位、上次输出和记忆在内部更新。输出为 gait.MOTORS 顺序的 12 个绝对关节目标（弧度）。教师、地形高程和接触真值不传入控制器。
 
 check-deploy 只运行离线合成输入，检查重置、缺帧超时、限位和 20 ms 计算预算。还需在目标机上用录制的传感器流核对轴向、时钟、航向、关节顺序、控制时延及失联保护。单独检查同场纯学生的事件数、轻碰率、后轮重碰和跌倒。通过硬件在环及保护架低速测试后再决定是否落地。
+
+## 核对学生实际控制
+
+用冻结的学生权重分别回放和评估。以下命令针对 Mix I 随机域，使用训练时相同的机器人资源。原存档启用了机身遮挡时，两条命令都需追加 `--robot-mesh-dir "$MESH"`。
+
+```bash
+bash distill.sh play --checkpoint "$OUT/student.pt" --full-dr --toys 80 --seed 990001
+bash distill.sh eval "$OUT/student.pt" --eval-full-dr --eval-mix-i-dr --toys 80 \
+  --layouts 10 --seed 990001 --num-envs 128 --out "$OUT/verify-80-$(date +%Y%m%d-%H%M%S)"
+```
+
+- 学生回放请用 `distill.sh play`。`play.sh` 属于旧的教师工具。普通学生回放沿用保存的随机域配置，`--full-dr` 要求全强度物理和 V25 强视觉。相同种子下单环境回放和批量评估可能采到不同扰动。
+- Play 和 Eval 均只允许学生网络输出控制指令。每步在执行器延迟队列入口对照学生动作经固定比例、零位和关节限位解码后的 12 个关节角。教师混入、非有限值、动作被替换、重复或漏发均中止。延迟、执行器响应和物理扰动保留。真值只用于传感器仿真、环境终止和诊断，不参与动作修正。
+- 检查回放的每条 JSON 和 `evaluation.json` 各布局的 `control_audit`。要求 `teacher_commands=0`，`student_commands=control_ticks × 环境数`。`clipped_joints` 计被限幅的关节次数。批量指令数覆盖整批执行的控制步，成绩只取每个环境首次穿越。手动重置、关闭和截断均不算成功。
+- 原生权重验收用 `policy_mode=checkpoint`。改变地图、记忆读法或候选评分的消融以配置和 `policy_overrides` 区分。历史结果缺少逐步核验字段时需单独标明，不能补填为已验证。

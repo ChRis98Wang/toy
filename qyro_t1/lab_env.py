@@ -280,7 +280,11 @@ class LabEnv:
         legs = self.legs
         self.tick += 1
         invalid_action = ~torch.isfinite(action).all(-1)
-        legs.process_actions(torch.where(invalid_action[:, None], 0., action))
+        if getattr(legs, "student_only", False):
+            # JointControl verifies the original command before any physics.
+            legs.process_actions(action)
+        else:
+            legs.process_actions(torch.where(invalid_action[:, None], 0., action))
         graph = self.sim.graph
         if graph is None:
             # The first interval primes kernels. The next captures the

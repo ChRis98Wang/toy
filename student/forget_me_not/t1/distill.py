@@ -200,6 +200,9 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.eval_student and (args.demo_fraction or args.teacher_only_iters or args.anneal_iters is not None
+                              or args.teacher_iteration is not None or args.teacher_sha256 is not None):
+        parser.error("--eval-student accepts no teacher schedule, demonstrations or teacher checkpoint pins")
     if args.legacy_mix and (not args.fresh_mix or args.adaptive_mix):
         parser.error("--legacy-mix only applies to a new baseline, without --adaptive-mix")
     if args.mix_i and not (args.wide_risk and args.risk_field and args.risk_field_mode == "future"
@@ -736,9 +739,20 @@ def _landing_summary(rows):
 
 
 def evaluate(args):
+    # PPO qualification and teacher calibration also call this directly.
+    # Never let a teacher path take precedence over the requested student.
+    if args.eval_teacher:
+        if args.eval_student is not None or not args.teacher:
+            raise ValueError("Teacher evaluation requires only teacher checkpoints")
+        from .distill_teacher import load_teacher
+        paths = args.teacher
+    else:
+        if args.eval_student is None or args.teacher or args.demo_fraction:
+            raise ValueError("Student evaluation requires only a student checkpoint and no demonstrations")
+        paths = [args.eval_student]
+
     import torch
     from .distill_env import scene
-    from .distill_teacher import load_teacher
     from .distill_rollout import Stream, report
     from .distill_course import domain_mix, episode_seconds, gait_name
 
@@ -763,7 +777,7 @@ def evaluate(args):
     full, heavy = domain_mix(args.toys, getattr(args, "progressive_dr", False))
     if args.eval_full_dr:
         full = heavy = 1.
-    for path in args.teacher or [args.eval_student]:
+    for path in paths:
         model, teacher = None, None
         if args.eval_teacher:
             teacher = load_teacher(path)
@@ -811,11 +825,15 @@ def evaluate(args):
                     _model_limits(model, env.legs)
                 stream = Stream(env, teacher, model, seed, args.vision_dr, vision_seed_mode=vision_seed_mode,
                                 heavy_probability=heavy if model is not None else None)
+                if not args.eval_teacher:
+                    stream.require_student_only()
                 totals = (_evaluate_full_dr(stream, env, args.num_envs) if args.eval_full_dr
                           else stream.evaluate()).cpu()
                 _verify_graph(env, args.lab_graph)
                 total = totals if total is None else total + totals
                 row = dict(seed=seed, start_mode=args.start_mode, **report(totals), **env.fault_stats())
+                if not args.eval_teacher:
+                    row["control_audit"] = stream.control_audit()
                 add_first_traversals(row, [{**getattr(stream, "first_speed", {}),
                                             **getattr(stream, "hard_contacts", {})}])
                 if getattr(stream, "landing", None) is not None:
@@ -853,6 +871,12 @@ def evaluate(args):
                    physics_full_probability=full, contact_cone=args.contact_cone, eval_full_dr=args.eval_full_dr,
                    mix_i_dr=bool(getattr(args, "mix_i", False)), results=results)
     if not args.eval_teacher:
+        overrides = {name: getattr(args, name) for name in (
+            "ablate_candidate", "ablate_plan", "ablate_risk", "foot_read", "eval_risk_map"
+        ) if getattr(args, name, None)}
+        summary.update(student_only=True, policy_overrides=overrides,
+                       policy_mode="override" if overrides else "checkpoint",
+                       landing_reference="metrics_only" if "landing_observed_count" in aggregate else None)
         if getattr(model, "risk_field", None) is not None:
             summary.update(map_mode=model.risk_field.map_mode, field_rank=model.risk_field.sweep is not None)
         if getattr(args, "eval_risk_map", None):

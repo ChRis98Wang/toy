@@ -28,14 +28,19 @@ CUDA_VISIBLE_DEVICES=4 python tools/eval_risk_map.py "$STUDENT" --out "runs/map-
 
 没有增加可训练参数或改变 FMN 记忆容量。每环境新增 3531 个 FP32 状态值，单份状态约增加 13.8 MiB / 1024 环境或 27.6 MiB / 2048 环境，不含回放副本和临时张量。实际吞吐和峰值显存需在训练卡测量。仿真标签只用于训练和评估，推理仍使用 ToF、IMU、关节、UWB 航点与内部历史。
 
-## 保留原实验并切换到新版
+## 从同一份权重分叉续训 600 轮
 
-新建带风险场的 `mix-i` 迁移默认使用 `anchored`。原 v1 存档直接 resume、play 或部署保持 `legacy`。先对照，再按结果决定是否迁移。若要从旧版联合训练保留进度，使用完整的、可信的 `latest.pt`，同目录应有 `frozen_teacher.pt`。在布局边界暂停，且总预算仍有余量。TRAIN 指向原训练目录，不带末尾斜杠。
+新建带风险场的 `mix-i` 迁移默认使用 `anchored`。原 v1 存档直接 resume、play 或部署保持 `legacy`。每个学生单独做一对实验。把 `TRAIN` 设为已在布局边界暂停的原联合训练目录，里面须有完整可信的 `latest.pt` 和 `frozen_teacher.pt`。若使用机身遮挡，下面两条命令均追加原 `--robot-mesh-dir "$MESH"`。
 
 ```bash
-python tools/fork_risk_map.py "$TRAIN/latest.pt" --out "${TRAIN}-anchored"
+SRC="${TRAIN:?请先设置原训练目录}/latest.pt"
+SHA=$(sha256sum "$SRC" | cut -d' ' -f1)
+python tools/fork_risk_map.py "$SRC" --source-sha256 "$SHA" --map-mode legacy   --extra-iters 600 --out "${TRAIN}-legacy" &&
+python tools/fork_risk_map.py "$SRC" --source-sha256 "$SHA" --map-mode anchored --extra-iters 600 --out "${TRAIN}-anchored"
 ```
 
-如有机身遮挡，同样追加原 `--robot-mesh-dir "$MESH"`。脚本验证机器人、冻结教师、模型和优化器，在新目录生成续训存档及来源记录。只改变地图版本和模式，保留原参数、Adam 状态、课程进度、预算和随机域。执行脚本打印的 resume 命令，沿用原 GPU 可见性设置。短测可在命令末尾加 `--stop-after` 和下一个布局边界的绝对轮次。检查新日志 `risk_map_mode=anchored`，并使用新版 checkout 加载新导出。
+两条命令只准备存档并打印续训命令。两组均成功后，核对各自 `provenance.json` 中的 `source_sha256`、起始轮次和 `stop_after` 相同，再在对应工作目录为每条打印命令指定一张空闲卡运行。若源文件在两次准备之间更新，摘要校验会拒绝第二次分叉。换用同一份暂停快照和新的输出目录重新准备两组。
+
+`legacy` 逐字节复制原存档，`anchored` 只改地图版本和模式。两组沿用原教师、机器人、参数、Adam 状态、课程进度、物理与视觉随机域。省略 `--map-mode` 默认选择 `anchored`。从第 1800 轮追加 600 轮会生成 `--stop-after 2400`，`--until` 保持原总预算。增量必须为正、按布局对齐且在剩余预算内。省略 `--extra-iters` 将续训至原预算结束。完成后用相同布局和全强度随机域分别评估两组各自存档的原生配置。
 
 原目录不变。新目录日志从分叉后开始，不要替换原六卡计划中的目录，也不要用需要完整第 1 轮起日志的 `check_run` 判断分叉任务。普通自适应学生、仅部署的 student.pt 或已经跑完整个预算的存档不能通过本工具原进度续训。
