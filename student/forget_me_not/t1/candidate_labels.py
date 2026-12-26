@@ -98,6 +98,9 @@ def candidate_weights(batch, samples):
     else:
         observed = observed_legs(batch["foot_read"])
         planned &= observed & batch["candidate_clear"].any(-1)
+    if "ppo_lane" in batch:
+        # Preserve the support/visibility gate on difficult lift decisions.
+        planned = planned.float() * (1. + batch["precontact"] + batch["prehard"])[..., None]
     return dict(query_observed=observed, query_weight=query.float() * (samples / query.sum().clamp_min(1)),
                 launch_weight=planned.float() * (samples / planned.sum().clamp_min(1)))
 

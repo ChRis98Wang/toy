@@ -82,7 +82,7 @@ def prepare(model, batch, count, config):
                            ("bootstrap", shape[1:])):
         if name not in batch or batch[name].shape != expected:
             raise ValueError(f"Expected PPO {name} with shape {tuple(expected)}")
-    mask = batch["valid"] & ~batch["takeover"]
+    mask = policy_mask(batch)
     old = value(model, batch["proprio"], batch["command"])
     adv, returns = gae(batch["reward"], old, batch["bootstrap"], batch["done"], mask,
                        config.gamma, config.lam)
@@ -93,11 +93,25 @@ def prepare(model, batch, count, config):
     return dict(ppo_mask=mask, ppo_adv=adv, ppo_returns=returns)
 
 
-def loss_sums(model, mean, batch, config):
+def policy_mask(batch):
+    mask = batch["valid"] & ~batch["takeover"]
+    if "ppo_lane" in batch:
+        lanes = batch["ppo_lane"]
+        if lanes.dtype != torch.bool or lanes.shape != mask.shape:
+            raise ValueError("Expected boolean PPO roles per tick and lane")
+        mask &= lanes
+    return mask
+
+
+def loss_sums(model, mean, batch, config, point_logp=None):
     """Sum over this lane slice. The caller normalizes over all autonomous ticks."""
     mask = batch["ppo_mask"]
     action = torch.where(mask[..., None], batch["action"], 0.)
     new = _log_prob(torch.where(mask[..., None], mean, 0.), action, config.std)
+    if "ppo_lane" in batch:
+        if point_logp is None or point_logp.shape != mask.shape:
+            raise ValueError("Mix I requires the replayed categorical likelihood")
+        new = new + point_logp
     log_ratio = torch.where(mask, new - batch["logp"], 0.)
     ratio = log_ratio.exp()
     adv = batch["ppo_adv"]
