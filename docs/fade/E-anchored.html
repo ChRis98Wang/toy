@@ -78,7 +78,7 @@ article{break-before:page}figure,.pair,.proof,.timeline,details{break-inside:avo
 details>*,details:not([open])>*{display:block}*,header small,.timeline b{color:#132b3c!important}
 pre{border:1px solid #777}footer,.jump,.js .zoom,dialog{display:none!important}.panel .canvas svg{min-width:0!important}.canvas{overflow:visible}.js .panel figcaption:before{display:none}}
 </style></head>
-<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 2,400 轮　·　待验证</small>
+<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 6,000 轮　·　待验证</small>
 <h1>E-anchored</h1><p>GPU 1 独立实验　·　同一 E 学生 · 分叉前 为参照</p></header>
 <main><article id="gpu1">
 <div class="tag"><b>GPU 1 · E-anchored</b><span>参照组　同一 E 学生 · 分叉前</span></div>
@@ -154,9 +154,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 E-anchored · GPU 1 · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 E 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 1</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 1</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -171,12 +171,12 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/E-anchored/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p></article></main>
+<p>结果在 <code>$OUT/E-anchored/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p></article></main>
 <dialog aria-labelledby="graph-title"><div class="fighead"><b id="graph-title"></b><div>
 <button data-action="fit">适应屏幕</button><button data-action="minus">−</button>
 <button data-action="plus">＋</button><button data-action="close">关闭 ×</button>

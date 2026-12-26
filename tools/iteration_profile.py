@@ -63,6 +63,16 @@ def report(rows):
               last.get("odometry_dense_ms", "-"), last.get("odometry_packed_ms", "-"))
     if any("torch_cache_trim" in r for r in rows):
         print("Cache trims", sum(bool(r.get("torch_cache_trim")) for r in rows))
+    # The KL value can belong to a rejected replay. Count actual stops and
+    # committed epochs independently, excluding iterations without PPO samples.
+    ppo = [r for r in rows if r.get("ppo_samples", 0) > 0]
+    stops = [r["ppo_kl_stop"] for r in ppo if isinstance(r.get("ppo_kl_stop"), bool)]
+    if stops:
+        print(f"PPO KL stops {sum(stops)}/{len(stops)} ({statistics.mean(stops):.1%})")
+    for field, label in (("ppo_epochs", "applied epochs"), ("ppo_approx_kl", "last replay KL")):
+        values = [r[field] for r in ppo if r.get(field) is not None]
+        if values:
+            print(f"PPO {label} median {statistics.median(values):.5g} (n={len(values)})")
     print(f"{'seconds':<25} {'n':>5} {'median':>9} {'p95':>9} {'mean':>9}")
     derived = {"wall": wall, "post_update_s": post_update,
                "without_layout_s": [dt for dt, row in zip(wall, rows) if row.get("layout_build_s") == 0.]}

@@ -41,6 +41,16 @@ class TestIterationProfile(unittest.TestCase):
                               + line(11) + b'{"iteration":12,"message":"\xe4')
         self.assertEqual([r["iteration"] for r in recent(self.path, 100)], [10, 11])
 
+    def test_only_logged_kl_stops_in_active_ppo_iterations(self):
+        self.path.write_bytes(line(10, ppo_samples=0, ppo_kl_stop=False, ppo_epochs=0)
+                              + line(11, ppo_samples=4, ppo_kl_stop=True, ppo_epochs=1, ppo_approx_kl=.16)
+                              + line(12, ppo_samples=4, ppo_kl_stop=False, ppo_epochs=3, ppo_approx_kl=.01)
+                              + line(13, ppo_samples=4))
+        result = self.run_cli(self.path)
+        self.assertIn("PPO KL stops 1/2 (50.0%)", result)
+        self.assertIn("PPO applied epochs median 2 (n=2)", result)
+        self.assertIn("PPO last replay KL median 0.085 (n=2)", result)
+
     def test_legacy_log_without_profiles_and_iteration_gap(self):
         self.path.write_bytes(line(10) + line(31, device_update_used_mib=20))
         result = self.run_cli(self.path)

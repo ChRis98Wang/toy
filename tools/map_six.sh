@@ -6,6 +6,11 @@ if [[ "${1:-}" == --fade ]]; then
     suite=(--suite fade)
     shift
 fi
+if [[ "${1:-}" == --continuous ]]; then
+    suite+=(--continuous)
+    shift
+    : "${3:?continuous mode needs an explicit target iteration}"
+fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 previous="$(realpath -e -- "${1:?expected previous E/I experiment directory}")"
 out="$(realpath -m -- "${2:?expected separate output directory}")"

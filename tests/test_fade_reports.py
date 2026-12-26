@@ -18,7 +18,7 @@ def test_fade_book_and_individual_pages_are_current():
         assert exp.anchored == (ARMS[arm].map_mode == "anchored")
         path = root / "docs" / "fade" / f"{exp.name}.html"
         assert path.read_text() == page([exp])
-        assert f'2400 {exp.gpu}</pre>' in path.read_text()
+        assert f'--continuous "$OLD" "$OUT" 6000 {exp.gpu}</pre>' in path.read_text()
         assert book.count(f'<article id="gpu{exp.gpu}">') == 1
 
 

@@ -92,8 +92,9 @@ def validate(records, iteration, seed, fingerprint):
     return summaries
 
 
-def inputs(trial, out, seed, policy="screened", *, arm="legacy", gpu=None, suite="map"):
+def inputs(trial, out, seed, policy="screened", *, arm="legacy", gpu=None, suite="map", continuous=False):
     """Bind the study to the original baseline, 1800 checkpoint and audited checkout."""
+    require(not continuous or policy == "fixed-budget", "--continuous requires --policy fixed-budget")
     require(suite in design.SUITES and (trial.name, arm) in design.SUITES[suite].values()
             and policy in ("screened", "fixed-budget"), "Unknown study")
     require(trial.name in ("E", "I") and not out.is_relative_to(trial) and not trial.is_relative_to(out),
@@ -116,6 +117,8 @@ def inputs(trial, out, seed, policy="screened", *, arm="legacy", gpu=None, suite
         require(item["iteration"] == 1800 and item["sha256"] == student, "Wrong original evaluation")
     # Keep historical map manifests byte-for-byte compatible.
     study = {} if suite == "map" else {"suite": suite}
+    if continuous:
+        study["continuous"] = True
     return dict(**study, trial=trial.name, arm=arm, gpu=gpu, seed=seed, policy=policy, layouts=LAYOUTS, num_envs=LANES, source=info["source"],
                 source_iteration=info["iteration"], teacher=info["teacher"], robot=info["robot"],
                 mesh=info["mesh"], original_verdict=prior["verdict"], original_student=student,
@@ -269,6 +272,20 @@ def stage(trial, out, identity, uid, step, previous):
     return folder, folder / "student.pt"
 
 
+def continuous_targets(out, through):
+    """Revalidate explicitly completed targets, then train in one span. Never fork past a partial run."""
+    require(through in STOPS[1:], "Choose a continuous target above 1800")
+    prior = []
+    for step in STOPS[1:]:
+        if (out / f"timeline-{step}.json").exists():
+            require(step <= through, f"Study already reached {step}, refusing to rewind")
+            if step < through:
+                prior.append(step)
+        elif (out / f"train-{step}").exists():
+            require(step == through, f"Finish the interrupted target {step} before changing --through")
+    return (*prior, through)
+
+
 def study(trial, out, identity, uid, through, *, registry=False):
     """Recompute decisions from validated measurements. Never accept a hand-edited pass."""
     manifest = out / "timeline.json"
@@ -279,10 +296,17 @@ def study(trial, out, identity, uid, through, *, registry=False):
     event(out, "start", **identity, requested=through, gpu_uuid=uid)
     mesh = ["--robot-mesh-dir", identity["mesh"]] if identity["mesh"] else []
     protocol = dict(checkout=ROOT, seed=identity["seed"], layouts=LAYOUTS, vision_seed_mode="layout")
-    base = batch.assess(out, uid, trial / "source.pt", "source", mesh, **protocol)
-    baseline = validate(base, identity["source_iteration"], identity["seed"], identity["source"])
+    base = None
     previous, reports = None, []
-    for step in STOPS:
+    steps = STOPS
+    if identity.get("continuous"):
+        require(identity["policy"] == "fixed-budget", "Screened runs require intermediate evaluations")
+        steps = continuous_targets(out, through)
+        # inputs() and verify_training() already audited the original joint checkpoint.
+        # This is a fork parent only. Do not manufacture a passing 1800 evaluation.
+        previous = dict(through=1800, may_continue=True, checkpoint=identity["original_checkpoint"],
+                        metrics_sha256=batch.digest(trial / "train/metrics.jsonl"))
+    for step in steps:
         target = out / f"timeline-{step}.json"
         folder, export = stage(trial, out, identity, uid, step, previous)
         health = verify_training(folder, step, identity)
@@ -291,6 +315,10 @@ def study(trial, out, identity, uid, through, *, registry=False):
             require(student == identity["original_student"]
                     and batch.digest(folder / "latest.pt") == identity["original_checkpoint"],
                     "Original 1800 checkpoint has changed")
+        # Defer even the matched source evaluation until the first requested checkpoint.
+        if base is None:
+            base = batch.assess(out, uid, trial / "source.pt", "source", mesh, **protocol)
+            baseline = validate(base, identity["source_iteration"], identity["seed"], identity["source"])
         records = batch.assess(out, uid, export, step, mesh, **protocol)
         now = validate(records, step, identity["seed"], student)
         active = design.treatment(identity["arm"], step)
@@ -351,6 +379,8 @@ def main(argv=None):
     parser.add_argument("--arm", choices=tuple(design.ARMS), default="legacy")
     parser.add_argument("--suite", choices=tuple(design.SUITES), default="map")
     parser.add_argument("--registry", action="store_true", help="Maintain the paired six-card comparison")
+    parser.add_argument("--continuous", action="store_true",
+                        help="Fixed budget only. Train straight to --through before evaluating.")
     parser.add_argument("--expected-checkpoint", help="Pin the joint 1800 checkpoint across GPUs")
     parser.add_argument("--policy", choices=("screened", "fixed-budget"), default="screened",
                         help="fixed-budget records failed performance screens without promoting or stopping")
@@ -359,7 +389,9 @@ def main(argv=None):
     require(not a.registry or out.name == f"{trial.name}-{a.arm}", "Wrong comparison directory")
     if a.registry:
         require(design.SUITES[a.suite].get(a.gpu) == (trial.name, a.arm), "Wrong registered GPU or arm")
-    identity = inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu, suite=a.suite)
+    if a.continuous:
+        continuous_targets(out, a.through)
+    identity = inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu, suite=a.suite, continuous=a.continuous)
     require(not a.expected_checkpoint or a.expected_checkpoint == identity["original_checkpoint"],
             "Starting checkpoint changed since preflight")
     if (out / "timeline.json").exists():
@@ -385,7 +417,8 @@ def main(argv=None):
             access = fcntl.LOCK_SH if path == trial / "run.lock" else fcntl.LOCK_EX
             fcntl.flock(handle, access | fcntl.LOCK_NB)
         require(batch.gpu_uuid(a.gpu) == uid, "GPU assignment changed")
-        require(inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu, suite=a.suite) == identity,
+        require(inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu, suite=a.suite,
+                       continuous=a.continuous) == identity,
                 "Trial changed while acquiring locks")
         out.mkdir(exist_ok=True)
         try:

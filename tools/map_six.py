@@ -15,6 +15,7 @@ def jobs(args):
     """Pin a generation of each source. A pending E report need not delay I."""
     planned, pinned, pending = {}, {}, set()
     suite = getattr(args, "suite", "map")
+    continuous = getattr(args, "continuous", False)
     batch.require(len(set(args.gpus)) == len(args.gpus), "GPU list contains duplicates")
     batch.require(not args.out.is_relative_to(args.previous) and not args.previous.is_relative_to(args.out),
                   "Use a separate sibling output, outside the source experiment")
@@ -25,7 +26,10 @@ def jobs(args):
             pending.add(trial)
             continue
         batch.require(not dst.is_symlink(), f"Use a dedicated output at {dst}")
-        identity = timeline.inputs(src, dst, args.seed, args.policy, arm=arm, gpu=gpu, suite=suite)
+        identity = timeline.inputs(src, dst, args.seed, args.policy, arm=arm, gpu=gpu, suite=suite,
+                                   continuous=continuous)
+        if continuous:
+            timeline.continuous_targets(dst, args.through)
         checkpoint = identity["original_checkpoint"]
         if trial not in pinned:
             timeline.verify_training(src / "train", 1800, identity)
@@ -42,6 +46,8 @@ def jobs(args):
                         "--trial", str(src), "--out", str(dst), "--arm", arm, "--gpu", str(gpu),
                         "--expected-checkpoint", checkpoint, "--seed", str(args.seed),
                         "--through", str(args.through), "--policy", args.policy, "--suite", suite]
+        if continuous:
+            planned[gpu].append("--continuous")
     for trial in sorted(pending):
         print(f"{trial}: missing {args.previous / trial / 'report-1800.json'}, group deferred. "
               "Run its GPUs separately when the original evaluation finishes.", file=sys.stderr)
@@ -79,6 +85,8 @@ def main(argv=None):
     parser.add_argument("--gpus", nargs="+", type=int, choices=tuple(SLOTS), default=list(SLOTS))
     parser.add_argument("--through", type=int, choices=timeline.STOPS, default=2400)
     parser.add_argument("--policy", choices=("fixed-budget", "screened"), default="screened")
+    parser.add_argument("--continuous", action="store_true",
+                        help="Fixed budget only. Train straight to --through before evaluating.")
     parser.add_argument("--seed", type=int, default=990101)
     args = parser.parse_args(argv)
     args.out = args.out.expanduser().resolve()

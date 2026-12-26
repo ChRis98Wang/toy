@@ -113,3 +113,33 @@ def test_shell_contract(tmp_path):
     assert default.splitlines() == ["-m", "tools.map_six", "run", "--suite", "fade",
                                     "--previous", str(trial), "--out", str(tmp_path / "new out"),
                                     "--policy", "fixed-budget", "--through", "2400"]
+    cmd = ["bash", fade, "--continuous", trial, tmp_path / "direct"]
+    env = dict(os.environ, PY=str(py))
+    assert subprocess.run(cmd, env=env, capture_output=True).returncode != 0
+    direct = subprocess.check_output([*cmd, "6000", "1", "7"], env=env, text=True)
+    assert direct.splitlines() == ["-m", "tools.map_six", "run", "--suite", "fade", "--continuous",
+                                   "--previous", str(trial), "--out", str(tmp_path / "direct"),
+                                   "--policy", "fixed-budget", "--through", "6000", "--gpus", "1", "7"]
+
+
+def test_continuous_six_targets(prepared):
+    prepared.suite, prepared.continuous, prepared.through = "fade", True, 6000
+    jobs, pending = six.jobs(prepared)
+    assert set(jobs) == {1, 3, 4, 5, 6, 7} and not pending
+    for argv in jobs.values():
+        assert "--continuous" in argv and argv[argv.index("--through") + 1] == "6000"
+
+    dst = prepared.out / "I-single-lock"
+    (dst / "train-6000").mkdir(parents=True)
+    prepared.through = 50000
+    with pytest.raises(ValueError, match="interrupted target 6000"):
+        six.jobs(prepared)
+    (dst / "timeline-6000.json").touch()
+    assert six.timeline.continuous_targets(dst, 50000) == (6000, 50000)
+    with pytest.raises(ValueError, match="rewind"):
+        six.timeline.continuous_targets(dst, 3000)
+
+
+def test_continuous_refuses_screened_study(tmp_path):
+    with pytest.raises(ValueError, match="fixed-budget"):
+        six.timeline.inputs(tmp_path / "I", tmp_path / "out", 990101, "screened", continuous=True)

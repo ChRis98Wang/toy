@@ -48,6 +48,8 @@ def _map_study(report):
     name, experiment = _ARMS[arm]
     gpu = f" · GPU {escape(str(report['gpu']))}" if report.get("gpu") is not None else ""
     step = int(report["through"])
+    schedule = ("连续训练只在指定目标轮次评估。"
+                if report.get("continuous") else "第 2,400 轮首次比较分叉后 600 轮的结果。")
     if report.get("suite") == "fade":
         if report["trial"] == "E":
             experiment = "保留 E 的摆腿计划头与原监督，使用锚定地图和扫掠评分。E 有独立训练起点，仅与自身历史比较。"
@@ -61,12 +63,12 @@ def _map_study(report):
             scale = report["health"]["imitation_scale"]
             current = f"分叉后训练 {step - 1800:,} 轮，地图为 {mode}，扫掠评分开启。教师目标损失倍率为 {scale:.2%}，教师实控为 0%。"
         return (f"<p><strong>本路方案　{name}（{arm}）{gpu}</strong><br>第 {step:,} 轮　{current}</p>"
-                f"<p>{experiment}第 2,400 轮首次比较分叉后 600 轮的结果。</p>")
+                f"<p>{experiment}{schedule}</p>")
     current = ("分叉前的共同起点，三路均为旧版地图、开启扫掠评分。此处不能判断新地图效果。"
                if step == 1800 else f"分叉后已训练 {step - 1800:,} 轮，地图为 {mode}，扫掠评分{'开启' if rank else '关闭'}。")
     return f"""<p><strong>本路方案　{name}（{arm}）{gpu}</strong><br>第 {step:,} 轮　{current}</p>
 <p>六卡并行方案为 E、I 各三路，每路一张 GPU。各组内三路共享第 1,800 轮的同一份旧版快照，从第 1,801 轮起按方案分叉。
-第 2,400 轮首次检查分叉后 600 轮的表现。{experiment}</p>"""
+{schedule}{experiment}</p>"""
 
 
 def _landing_study(report):
@@ -265,6 +267,8 @@ def _index(latest, rows):
     _, result, advice = _status(latest)
     policy = ("固定预算研究仅用于仿真诊断。未通过时仍可记录后续表现，不用于晋级。"
               if latest.get("policy") == "fixed-budget" else "逐站筛选，未通过即停训复核。")
+    schedule = ("连续训练只在指定目标轮次评估。" if latest.get("continuous") else
+                "计划检查第 1,800、2,400、3,000、6,000、12,000、24,000、36,000、50,000 轮。")
     headings = "".join(f"<th>{name}</th>" for name, *_ in _METRICS)
     body = "".join(_entry(row) for row in rows)
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -283,7 +287,7 @@ small{{display:block;color:#496273}}.focus{{background:#fff2d5;font-weight:600}}
 {_map_study(latest)}
 {_landing_study(latest)}
 {'<a href="landing.csv" download>landing.csv</a>　每站一行，按起摆次数统计比例。' if latest.get("health", {}).get("landing") else ''}
-<p>计划检查第 1,800、2,400、3,000、6,000、12,000、24,000、36,000、50,000 轮，表中仅列已完成的检查。{policy}</p>
+<p>{schedule}表中仅列已完成的检查。{policy}</p>
 <p>各站使用同组迁移前权重作对照。判断分叉收益须另看同组、同轮次的配对结果。纯学生评估，物理与 V25 视觉均为全强度，保留 Mix I 附加扰动。
 种子从 {int(latest['seed'])} 起，每档 {int(latest['layouts'])} 张图，每图 {int(latest['num_envs'])} 个环境。</p>
 <p>点击轮次查看独立报告。上行为当前值，下行为当前减迁移前，率差用百分点。浅黄标出 24 玩具跌倒率及 80 玩具碰撞和轻碰达标率。

@@ -108,7 +108,7 @@ EXPERIMENTS = (
         "保留这处张力，给另外四个 I 实验提供同起点、同预算的标尺。",
         "反复重采样可能抹掉旧观测。多个动作分支也可能给同一条腿不同方向的修正。"
         "这一组保留两种因素，单看它无法区分原因。",
-        "先复测 1,800 轮，再对齐 2,400 轮。盯住 24 玩具的跌倒分子和分母，以及 48、80 玩具的每净米碰撞和平均峰力。"
+        "从 1,800 轮存档直跑，按 6,000 轮对齐。盯住 24 玩具的跌倒分子和分母，以及 48、80 玩具的每净米碰撞和平均峰力。"
         "逐布局核对速度，防止停步或提前出界造成事件数下降。",
         "若高密度档到达率继续上升，碰撞和峰力却没有同步改善，就缺乏只延长训练的依据。"
         "先对照 3 号的动作路径和 6 号的历史地图。",
@@ -308,8 +308,8 @@ def objective(exp):
 每腿扣 0.04 × min（距离 / 5 cm，2）。即使学生踩中了另一个安全点，也可能因此扣分。该组保留原目标，便于比较。</p>'''
     return intro + '''<p><b>分叉即刻更换落地参照，模仿权重按累计轮次线性渐退。</b>
 原存档此前使用原目标。下列数值代表监督损失的倍率。基于本次分叉，首个更新约为 0.42。</p>
-<div class="timeline"><span>第 1,801 轮<b>≈ 0.42</b>切换落地目标</span><span>第 2,400 轮<b>0.26</b>第一次复核</span>
-<span>第 3,000 轮<b>0.10</b>低权重复核</span><span>第 6,000 轮起<b>0.00</b>退出教师模仿</span></div>
+<div class="timeline"><span>第 1,801 轮<b>≈ 0.42</b>切换落地目标</span><span>第 2,400 轮<b>0.26</b>模仿权重下降</span>
+<span>第 3,000 轮<b>0.10</b>保留少量模仿</span><span>第 6,000 轮起<b>0.00</b>退出教师模仿</span></div>
 <p>完整曲线在 500、1,500、3,000、6,000 轮分别取 1、0.5、0.1、0，区间线性插值。降低关节、增量、教师足端轨迹、
 计划与候选排序的模仿损失。保留几何安全、地形、里程计、风险和 PPO 的原权重。渐退让学生先保留已学会的步态，再扩大自主空间。
 日志中 <code>imitation_scale</code> 是实际倍率，<code>landing_target_source</code> 记录落地参照。原始分项继续记录。教师目标退出后，仍会计算教师诊断。节点是待验证的实验设定。</p>
@@ -347,9 +347,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 {exp.name} · GPU {exp.gpu} · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 {exp.family} 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 {exp.gpu}</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 {exp.gpu}</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -364,11 +364,11 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/{exp.name}/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>'''
+<p>结果在 <code>$OUT/{exp.name}/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>'''
 
 
 LINKS = (("actor", "A　学生网络"), ("memory", "B　记忆读写"), ("risk", "C　风险与锁点"),
@@ -389,7 +389,7 @@ def chapter(exp, *, book):
 {pair("怎样读结果", exp.verify, "什么会推翻判断", exp.reject)}
 <div class="proof"><b>代价与限制　</b>{exp.tradeoff}</div>
 {controls(exp)}
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p>{end}</article>'''
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p>{end}</article>'''
 
 
 def page(experiments):
@@ -403,11 +403,11 @@ def page(experiments):
             for x in experiments
         )
         contents = f'''<nav id="index" aria-label="按实验阅读">{cards}</nav>
-<details><summary>启动整套六卡 · 第 2,400 轮停下复核</summary>
+<details><summary>启动整套六卡 · 第 6,000 轮再评估</summary>
 <p>在训练仓库根目录激活原 Isaac Lab 环境，OLD 指向原 E、I 所在父目录，OUT 使用新的独立输出目录。
 确认资源与存档齐备后执行。每卡实验的单独启动方法见各章。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400</pre>
-<p>读取 <code>$OUT/index.html</code> 查看实际进度。用 <code>comparisons.csv</code> 对齐同轮结果。</p></details>'''
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000</pre>
+<p>只在终点评估。中途从各组 <code>train-6000/metrics.jsonl</code> 查看实时进度，结束后读取 <code>$OUT/index.html</code>。用 <code>comparisons.csv</code> 对齐同轮结果。</p></details>'''
     else:
         title = experiments[0].name
         sub = f'GPU {experiments[0].gpu} 独立实验　·　{experiments[0].compare} 为参照'
@@ -416,7 +416,7 @@ def page(experiments):
     return f'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Toy · {escape(title)}</title><style>{STYLE}</style></head>
-<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 2,400 轮　·　待验证</small>
+<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 6,000 轮　·　待验证</small>
 <h1>{escape(title)}</h1><p>{sub}</p></header>
 {contents}<main>{chapters}</main>{VIEWER}</body></html>
 '''

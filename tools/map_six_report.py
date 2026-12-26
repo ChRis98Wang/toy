@@ -135,7 +135,7 @@ def _trial(out, trial, records, suite):
             if not a or not b:
                 continue
             keys = ("original_checkpoint", "original_student", "code", "source", "source_iteration",
-                    "teacher", "robot", "mesh", "seed", "layouts", "num_envs", "policy")
+                    "teacher", "robot", "mesh", "seed", "layouts", "num_envs", "policy", "continuous")
             mismatched = [k for k in keys if a.get(k) != b.get(k)]
             if mismatched:
                 warnings.append(f"{step:,} 轮 {label} 未比较，{', '.join(mismatched)} 不一致")
@@ -205,7 +205,7 @@ td,th{{text-align:right;padding:.4em .75em;border-bottom:1px solid #dbe5e8}}
 thead th{{position:sticky;top:0;background:#173949;color:white}}tbody tr:nth-child(even){{background:#edf5f4}}
 [role=status]{{color:#903b18}}small{{color:#426175}}</style>
 <main><h1>{title} · E 与 I</h1>
-<p>{intro}该站只登记起点，第 2,400 轮起比较。
+<p>{intro}连续模式只在指定目标轮次评估，跳过的轮次没有测量值。分段模式从第 2,400 轮开始比较。
 点击各路结果查看独立报告。通过与否按各路对迁移前学生的筛选记录，固定预算下未通过仍可采集仿真数据。</p>
 <p>{pairs}率差用百分点，
 同图双降统计前者的每局碰撞与平均峰力均低于后者的布局数。缺测用 — 表示。减速和提前跌倒都可能减少接触。

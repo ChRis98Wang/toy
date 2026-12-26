@@ -78,14 +78,14 @@ article{break-before:page}figure,.pair,.proof,.timeline,details{break-inside:avo
 details>*,details:not([open])>*{display:block}*,header small,.timeline b{color:#132b3c!important}
 pre{border:1px solid #777}footer,.jump,.js .zoom,dialog{display:none!important}.panel .canvas svg{min-width:0!important}.canvas{overflow:visible}.js .panel figcaption:before{display:none}}
 </style></head>
-<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 2,400 轮　·　待验证</small>
+<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 6,000 轮　·　待验证</small>
 <h1>Toy 精准落足 · 六组学生网络与训练图</h1><p>点选实验看网络。GPU 4 与 3、7 与 6 各自共用推理结构，训练差异见图 E。五组 I 同起点，GPU 1 单独从 E 续训。</p></header>
 <nav id="index" aria-label="按实验阅读"><a title="换一个安全落点后，还该把脚拉回教师点吗？" href="#gpu4"><small>GPU 4</small><b>I-single-lock-fade</b></a><a title="更持久的地图能否支持学生独立挑点？" href="#gpu7"><small>GPU 7</small><b>I-anchored-fade</b></a><a title="让落点修正只走一条路径，脚能踩得更准吗？" href="#gpu3"><small>GPU 3</small><b>I-single-lock</b></a><a title="保留原始观测，后轮还能读到走过的地面吗？" href="#gpu6"><small>GPU 6</small><b>I-anchored</b></a><a title="只延长训练，学生能自己学会轻落吗？" href="#gpu5"><small>GPU 5</small><b>I-legacy</b></a><a title="摆腿计划和地图同时修正动作，能否减轻冲击？" href="#gpu1"><small>GPU 1</small><b>E-anchored</b></a></nav>
-<details><summary>启动整套六卡 · 第 2,400 轮停下复核</summary>
+<details><summary>启动整套六卡 · 第 6,000 轮再评估</summary>
 <p>在训练仓库根目录激活原 Isaac Lab 环境，OLD 指向原 E、I 所在父目录，OUT 使用新的独立输出目录。
 确认资源与存档齐备后执行。每卡实验的单独启动方法见各章。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400</pre>
-<p>读取 <code>$OUT/index.html</code> 查看实际进度。用 <code>comparisons.csv</code> 对齐同轮结果。</p></details><main><article id="gpu4">
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000</pre>
+<p>只在终点评估。中途从各组 <code>train-6000/metrics.jsonl</code> 查看实时进度，结束后读取 <code>$OUT/index.html</code>。用 <code>comparisons.csv</code> 对齐同轮结果。</p></details><main><article id="gpu4">
 <div class="tag"><b>GPU 4 · I-single-lock-fade</b><span>参照组　GPU 3 · I-single-lock</span></div>
 <h2>换一个安全落点后，还该把脚拉回教师点吗？</h2>
 <div class="jump"><a href="#g4-actor">A　学生网络</a><a href="#g4-memory">B　记忆读写</a><a href="#g4-risk">C　风险与锁点</a><a href="#g4-teacher">D　教师网络</a><a href="#g4-train">E　训练与梯度</a><a href="#index">切换实验 ↑</a></div>
@@ -128,8 +128,8 @@ pre{border:1px solid #777}footer,.jump,.js .zoom,dialog{display:none!important}.
 几何足迹分类、风险场、时序预测、地形、支持、里程计和 PPO 权重不随教师倍率降低。里程计用真实位移监督，位姿变换截断梯度。</p>
 </div><p><b>分叉即刻更换落地参照，模仿权重按累计轮次线性渐退。</b>
 原存档此前使用原目标。下列数值代表监督损失的倍率。基于本次分叉，首个更新约为 0.42。</p>
-<div class="timeline"><span>第 1,801 轮<b>≈ 0.42</b>切换落地目标</span><span>第 2,400 轮<b>0.26</b>第一次复核</span>
-<span>第 3,000 轮<b>0.10</b>低权重复核</span><span>第 6,000 轮起<b>0.00</b>退出教师模仿</span></div>
+<div class="timeline"><span>第 1,801 轮<b>≈ 0.42</b>切换落地目标</span><span>第 2,400 轮<b>0.26</b>模仿权重下降</span>
+<span>第 3,000 轮<b>0.10</b>保留少量模仿</span><span>第 6,000 轮起<b>0.00</b>退出教师模仿</span></div>
 <p>完整曲线在 500、1,500、3,000、6,000 轮分别取 1、0.5、0.1、0，区间线性插值。降低关节、增量、教师足端轨迹、
 计划与候选排序的模仿损失。保留几何安全、地形、里程计、风险和 PPO 的原权重。渐退让学生先保留已学会的步态，再扩大自主空间。
 日志中 <code>imitation_scale</code> 是实际倍率，<code>landing_target_source</code> 记录落地参照。原始分项继续记录。教师目标退出后，仍会计算教师诊断。节点是待验证的实验设定。</p>
@@ -169,9 +169,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 I-single-lock-fade · GPU 4 · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 I 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 4</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 4</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -186,12 +186,12 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/I-single-lock-fade/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu7">
+<p>结果在 <code>$OUT/I-single-lock-fade/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu7">
 <div class="tag"><b>GPU 7 · I-anchored-fade</b><span>参照组　GPU 6 · I-anchored</span></div>
 <h2>更持久的地图能否支持学生独立挑点？</h2>
 <div class="jump"><a href="#g7-actor">A　学生网络</a><a href="#g7-memory">B　记忆读写</a><a href="#g7-risk">C　风险与锁点</a><a href="#g7-teacher">D　教师网络</a><a href="#g7-train">E　训练与梯度</a><a href="#index">切换实验 ↑</a></div>
@@ -234,8 +234,8 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 几何足迹分类、风险场、时序预测、地形、支持、里程计和 PPO 权重不随教师倍率降低。里程计用真实位移监督，位姿变换截断梯度。</p>
 </div><p><b>分叉即刻更换落地参照，模仿权重按累计轮次线性渐退。</b>
 原存档此前使用原目标。下列数值代表监督损失的倍率。基于本次分叉，首个更新约为 0.42。</p>
-<div class="timeline"><span>第 1,801 轮<b>≈ 0.42</b>切换落地目标</span><span>第 2,400 轮<b>0.26</b>第一次复核</span>
-<span>第 3,000 轮<b>0.10</b>低权重复核</span><span>第 6,000 轮起<b>0.00</b>退出教师模仿</span></div>
+<div class="timeline"><span>第 1,801 轮<b>≈ 0.42</b>切换落地目标</span><span>第 2,400 轮<b>0.26</b>模仿权重下降</span>
+<span>第 3,000 轮<b>0.10</b>保留少量模仿</span><span>第 6,000 轮起<b>0.00</b>退出教师模仿</span></div>
 <p>完整曲线在 500、1,500、3,000、6,000 轮分别取 1、0.5、0.1、0，区间线性插值。降低关节、增量、教师足端轨迹、
 计划与候选排序的模仿损失。保留几何安全、地形、里程计、风险和 PPO 的原权重。渐退让学生先保留已学会的步态，再扩大自主空间。
 日志中 <code>imitation_scale</code> 是实际倍率，<code>landing_target_source</code> 记录落地参照。原始分项继续记录。教师目标退出后，仍会计算教师诊断。节点是待验证的实验设定。</p>
@@ -275,9 +275,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 I-anchored-fade · GPU 7 · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 I 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 7</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 7</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -292,12 +292,12 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/I-anchored-fade/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu3">
+<p>结果在 <code>$OUT/I-anchored-fade/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu3">
 <div class="tag"><b>GPU 3 · I-single-lock</b><span>参照组　GPU 5 · I-legacy</span></div>
 <h2>让落点修正只走一条路径，脚能踩得更准吗？</h2>
 <div class="jump"><a href="#g3-actor">A　学生网络</a><a href="#g3-memory">B　记忆读写</a><a href="#g3-risk">C　风险与锁点</a><a href="#g3-teacher">D　教师网络</a><a href="#g3-train">E　训练与梯度</a><a href="#index">切换实验 ↑</a></div>
@@ -371,9 +371,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 I-single-lock · GPU 3 · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 I 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 3</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 3</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -388,12 +388,12 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/I-single-lock/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu6">
+<p>结果在 <code>$OUT/I-single-lock/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu6">
 <div class="tag"><b>GPU 6 · I-anchored</b><span>参照组　GPU 5 · I-legacy</span></div>
 <h2>保留原始观测，后轮还能读到走过的地面吗？</h2>
 <div class="jump"><a href="#g6-actor">A　学生网络</a><a href="#g6-memory">B　记忆读写</a><a href="#g6-risk">C　风险与锁点</a><a href="#g6-teacher">D　教师网络</a><a href="#g6-train">E　训练与梯度</a><a href="#index">切换实验 ↑</a></div>
@@ -467,9 +467,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 I-anchored · GPU 6 · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 I 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 6</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 6</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -484,12 +484,12 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/I-anchored/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu5">
+<p>结果在 <code>$OUT/I-anchored/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu5">
 <div class="tag"><b>GPU 5 · I-legacy</b><span>参照组　同一 I 学生 · 分叉前</span></div>
 <h2>只延长训练，学生能自己学会轻落吗？</h2>
 <div class="jump"><a href="#g5-actor">A　学生网络</a><a href="#g5-memory">B　记忆读写</a><a href="#g5-risk">C　风险与锁点</a><a href="#g5-teacher">D　教师网络</a><a href="#g5-train">E　训练与梯度</a><a href="#index">切换实验 ↑</a></div>
@@ -535,7 +535,7 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <h3 class="subhead">怎样验证 I-legacy</h3>
 <p class="note"><b>已有证据　</b>原 I 训练到 1,800 轮，80 玩具的到达率比迁移前提高 8.07 个百分点，轻碰达标仍为 0%。24 玩具跌倒从 11/384 局升到 20/384 局，已越过原有退步线。</p>
 <div class="pair"><div><h3>要验证的判断</h3>先量出多训练两轮完整布局周期的收益。若原策略仍在进步，其他分支必须在同轮次超过它，才能把收益归给改动。</div><div><h3>这张卡怎样训练</h3>沿用原图、扫掠扣分和全部关节修正路径。起摆选出的点决定条件动作，但训练仍要求贴近教师计划。保留这处张力，给另外四个 I 实验提供同起点、同预算的标尺。</div></div>
-<div class="pair"><div><h3>怎样读结果</h3>先复测 1,800 轮，再对齐 2,400 轮。盯住 24 玩具的跌倒分子和分母，以及 48、80 玩具的每净米碰撞和平均峰力。逐布局核对速度，防止停步或提前出界造成事件数下降。</div><div><h3>什么会推翻判断</h3>若高密度档到达率继续上升，碰撞和峰力却没有同步改善，就缺乏只延长训练的依据。先对照 3 号的动作路径和 6 号的历史地图。</div></div>
+<div class="pair"><div><h3>怎样读结果</h3>从 1,800 轮存档直跑，按 6,000 轮对齐。盯住 24 玩具的跌倒分子和分母，以及 48、80 玩具的每净米碰撞和平均峰力。逐布局核对速度，防止停步或提前出界造成事件数下降。</div><div><h3>什么会推翻判断</h3>若高密度档到达率继续上升，碰撞和峰力却没有同步改善，就缺乏只延长训练的依据。先对照 3 号的动作路径和 6 号的历史地图。</div></div>
 <div class="proof"><b>代价与限制　</b>反复重采样可能抹掉旧观测。多个动作分支也可能给同一条腿不同方向的修正。这一组保留两种因素，单看它无法区分原因。</div>
 <details><summary>核对自主落足的样本与分母 · 六组同口径</summary>
 <p>六组续训都记录这套诊断，只有 4、7 号把自选目标用于训练。记实际首次触地为 A、学生起摆锁点为 S、教师计划为 T。前足按圆形足迹、后轮按有方向的矩形验证选点。要求 ToF 支持和锁点置信度有效。
@@ -563,9 +563,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 I-legacy · GPU 5 · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 I 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 5</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 5</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -580,12 +580,12 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/I-legacy/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu1">
+<p>结果在 <code>$OUT/I-legacy/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article><article id="gpu1">
 <div class="tag"><b>GPU 1 · E-anchored</b><span>参照组　同一 E 学生 · 分叉前</span></div>
 <h2>摆腿计划和地图同时修正动作，能否减轻冲击？</h2>
 <div class="jump"><a href="#g1-actor">A　学生网络</a><a href="#g1-memory">B　记忆读写</a><a href="#g1-risk">C　风险与锁点</a><a href="#g1-teacher">D　教师网络</a><a href="#g1-train">E　训练与梯度</a><a href="#index">切换实验 ↑</a></div>
@@ -659,9 +659,9 @@ FPM 用 56 维状态预测各腿扫描中心，教师读取各足 9×9 局部高
 <details><summary>复现 E-anchored · GPU 1 · 保持物理与视觉随机域</summary>
 <p>使用 Isaac Lab 3.1、原机器人资源、冻结教师及 E 组完整 1,800 轮存档和评估。
 在仓库根目录设置 OLD 为原 E、I 实验的父目录，OUT 为本套独立新目录。下行只启动这一张卡，已启动整套时勿重复执行。</p>
-<pre>bash tools/fade_six.sh "$OLD" "$OUT" 2400 1</pre>
+<pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000 1</pre>
 <p>1024 环境 × 128 步，微批 32 个环境，种子 31517。保留优化器和累计 50,000 轮排程。
-第 1,800 轮先复测原模型，1,801–2,400 轮才运行本实验。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
+核验第 1,800 轮存档后，连续训练 4,200 轮。每 25 轮滚动存档，期间不做独立评估。到第 6,000 轮再评估迁移前基线与目标学生。每 25 轮换图，12 图一周期，含 4、8、12、16、24、32、48、64、80 玩具，
 另加 48、64、80 各一次。600 轮恰好覆盖两种随机域配比。</p>
 <p><b>物理与视觉。</b>全物理和强视觉环境占比在 75% / 70% 与 100% / 100% 两个周期之间交替。保留摩擦 0.1–4.5、载荷变化 −0.5 到 +3 kg、
 质心各轴 ±5 cm、电机倍率 0.8–1.2、推力扰动、最长 20 ms 执行延迟及 IMU 与编码器独立延迟。
@@ -676,12 +676,12 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 <p>若有配对对照，按同轮分支差评价改动。程序的退步筛查另与本组迁移前学生比较。
 任一档跌倒增加超过 2 个百分点、到达或轻碰下降超过 5 个百分点、前速损失超过 0.05 m/s，均为退步。
 每局碰撞或峰力增幅超过 10% 且绝对增幅分别超过 0.1 次或 5 N 也记退步，零基线仅看绝对增量。</p>
-<p>第 2,400 轮只做方向复核。若继续，先看 3,000 轮。第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
+<p>第 6,000 轮起，24、48、80 玩具中至少两档需同时满足
 碰撞减少至少 10%、峰力下降至少 5%、后轮重碰率不升和至少 6/10 图碰撞与峰力双降。
 固定预算模式会记录性能失败，仍可训练至所请求站点，跑完不等于达标。</p>
-<p>结果在 <code>$OUT/E-anchored/index.html</code> 与本组 <code>timeline-2400.json</code>。
-用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
-<p class="note" style="margin-top:14px"><b>结论待定。</b>本实验尚无第 2,400 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article></main>
+<p>结果在 <code>$OUT/E-anchored/index.html</code> 与本组 <code>timeline-6000.json</code>。
+用 <code>eval-6000-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>
+<p class="note" style="margin-top:14px"><b>结论待定。</b>本页尚未录入第 6,000 轮实测。以同一批布局的纯学生评估更新结论。</p><footer><a href="#index">返回实验目录 ↑</a></footer></article></main>
 <dialog aria-labelledby="graph-title"><div class="fighead"><b id="graph-title"></b><div>
 <button data-action="fit">适应屏幕</button><button data-action="minus">−</button>
 <button data-action="plus">＋</button><button data-action="close">关闭 ×</button>

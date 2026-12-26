@@ -223,6 +223,23 @@ def test_duration_study_rechecks_then_preserves_map(tmp_path, monkeypatch, suite
             emit(opts.resume.parent, opts.stop_after)
 
     monkeypatch.setattr(study.batch, "command", command)
+    if suite == "fade" and arm in ("single-lock-fade", "anchored-fade"):
+        direct = tmp_path / "direct"
+        direct.mkdir()
+        direct_id = study.inputs(trial, direct, 990101, "fixed-budget", arm=arm, gpu=gpu, suite=suite,
+                                 continuous=True)
+        assert direct_id["continuous"]
+        # Exercise a real CPU checkpoint migration and report before the original staged test.
+        out, original_out = direct, out
+        assert study.study(trial, direct, direct_id, "GPU-test", 6000)
+        assert calls == [6000]
+        assert not (direct / "timeline-1800.json").exists()
+        assert "连续训练" in (direct / "timeline-6000.html").read_text()
+        assert "连续训练" in (direct / "index.html").read_text()
+        assert study.study(trial, direct, direct_id, "GPU-test", 50000)
+        assert calls == [6000, 50000]
+        out, ck = original_out, torch.load(frozen, weights_only=True)
+        calls.clear()
     assert study.study(trial, out, identity, "GPU-test", 3000)
     assert study.study(trial, out, identity, "GPU-test", 3000)  # repeat never trains twice
     assert calls == [2400, 3000]
