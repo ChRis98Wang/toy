@@ -60,8 +60,21 @@ def configuration(opts, ck):
 
     cfg = ck["config"]
     a = argparse.Namespace(**vars(opts), num_envs=1, out=None, eval=True, eval_teacher=False)
+    a.mix_i = bool(cfg.get("mix_i"))
     mixed = None
-    if a.toys is None and "mixed_schedule" in cfg:
+    if a.mix_i:
+        from .mix_i import MixI, VERSION
+        # Mix I saves the completed iteration, not the last MixedLayout. Rebuild
+        # that iteration (not the next one) even when overriding the toy count,
+        # so the saved physical and visual DR shares still apply.
+        iteration = ck["iteration"]
+        end = cfg["mixed_schedule"]["end"]
+        state = ck["mix_g"]
+        if cfg["mix_i"] != VERSION or state["iteration"] != iteration or not 1 <= iteration <= end:
+            raise ValueError("Mix I checkpoint and playback schedule disagree")
+        previous = dict(state, iteration=iteration - 1)
+        mixed = MixI(cfg["seed"], cfg["layout_iters"], end, previous).current(iteration)
+    elif a.toys is None and "mixed_schedule" in cfg:
         from .distill_mix import schedule
         spec = cfg["mixed_schedule"]
         if cfg.get("adaptive_distill"):
@@ -69,7 +82,9 @@ def configuration(opts, ck):
             mixed = MixedLayout(**ck["mix_g"]["last"])
         else:
             mixed = schedule(spec, cfg["seed"], cfg["layout_iters"], max(spec["start"]+1, ck["iteration"]))
-        a.toys = mixed.toys
+    if mixed is not None:
+        if a.toys is None:
+            a.toys = mixed.toys
         if a.seed is None:
             a.seed = cfg["seed"] + mixed.layout
     if a.toys is None:
