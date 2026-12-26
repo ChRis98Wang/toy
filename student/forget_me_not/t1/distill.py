@@ -133,6 +133,8 @@ def options(argv=None):
                         help="Forecast evaluation only. Remove only the risk-conditioned joint correction")
     parser.add_argument("--ablate-plan", action="store_true",
                         help="Evaluate a plan student with only its swing correction removed")
+    parser.add_argument("--eval-mix-i-dr", action="store_true",
+                        help="Apply the same Mix I sensors and dynamics to a pre-transfer student baseline")
     parser.add_argument("--eval-full-dr", action="store_true",
                         help="Stress-test --eval-student using full deploy physics and heavy V25 on every lane")
     mode.add_argument("--eval-teacher", action="store_true", help="Score teachers on equal first-episode budgets")
@@ -183,7 +185,7 @@ def options(argv=None):
     parser.add_argument("--resize-mixed-from", type=int,
                         help="Confirm the previous lane count when shrinking a mixed student on resume")
     parser.add_argument("--until", type=int, help="Total student iterations")
-    parser.add_argument("--stop-after", type=int, help="Stop a fresh mixed run at this iteration without shortening its schedule")
+    parser.add_argument("--stop-after", type=int, help="Pause a new mixed run or a Mix I resume at an absolute iteration, keeping its schedule")
     parser.add_argument("--steps", type=int, help="Rollout length (32 normally, 128 for the Trot preset)")
     parser.add_argument("--batch-envs", type=int, help="Replay lanes per chunk (32 normally, 8 at Trot 128, 64 with --fast-distill)")
     parser.add_argument("--lr", type=float, default=None)
@@ -308,6 +310,8 @@ def options(argv=None):
     if args.robot_mesh_dir is not None and (args.eval_teacher or not (
             args.preset == SYNC_PRESET or args.eval_student or args.ppo_from or args.init_student or args.resume)):
         parser.error("--robot-mesh-dir requires a sync student")
+    if args.eval_mix_i_dr and not (args.eval_student and args.eval_full_dr):
+        parser.error("--eval-mix-i-dr requires --eval-student and --eval-full-dr")
     if args.eval_full_dr:
         if (not (args.eval_student or args.eval_teacher) or args.select_teacher
                 or args.vision_dr != "v25"):
@@ -389,8 +393,11 @@ def options(argv=None):
         args.out = Path(tempfile.mkdtemp(prefix="t1-toys-distill-"))
     if args.device == "cpu":
         args.lab_graph = False
-    if args.stop_after is not None and (not (args.fresh_mix or args.adaptive_mix) or not 1 <= args.stop_after <= args.until):
-        parser.error("--stop-after needs a fresh mix and an iteration between 1 and --until")
+    if args.stop_after is not None:
+        if not (args.fresh_mix or args.adaptive_mix or args.resume) or args.stop_after < 1:
+            parser.error("--stop-after needs a mixed run and a positive iteration")
+        if not (args.resume and args.default_until) and args.stop_after > args.until:
+            parser.error("--stop-after exceeds the run horizon")
     if (not 1 <= args.toys <= 128 or args.seed < 0 or args.teacher_only_iters < 0 or
             min(args.num_envs, args.steps, args.batch_envs, args.until, args.save_every,
                 args.anneal_iters, args.layout_iters, args.layouts) < 1 or not math.isfinite(args.lr)
@@ -715,6 +722,19 @@ def evaluate(args):
     from .distill_rollout import Stream, report
     from .distill_course import domain_mix, episode_seconds, gait_name
 
+    def add_first_traversals(metrics, rows):
+        if all("first_seconds" in row for row in rows):
+            seconds = sum(row["first_seconds"] for row in rows)
+            distance = sum(row["first_dx_m"] for row in rows)
+            metrics.update(first_dx_m=distance, first_seconds=seconds,
+                           first_forward_mps=distance / seconds if seconds else None)
+        for group in ("rear", "wheel"):
+            key = f"{group}_hard_episodes"
+            if all(key in row for row in rows):
+                metrics[key] = sum(row[key] for row in rows)
+                episodes = metrics["episodes"]
+                metrics[f"{group}_hard_rate"] = metrics[key] / episodes if episodes else None
+
     results = []
     vision_seed_mode = None
     requested_shapes = args.toy_shapes
@@ -743,7 +763,7 @@ def evaluate(args):
                 model.plan_action = None
             args.sync_read = ck["config"].get("sync_read", False)
             args.packet_dr = bool(ck["config"].get("candidate_lock"))
-            args.mix_i = bool(ck["config"].get("mix_i"))
+            args.mix_i = bool(ck["config"].get("mix_i")) or getattr(args, "eval_mix_i_dr", False)
             _vision_geometry(args, ck["config"])
             args.contact_cone = _student_cone(args.sync_read)
             args.teacher_speed = ck["config"].get("teacher_speed", .2)
@@ -772,6 +792,8 @@ def evaluate(args):
                 _verify_graph(env, args.lab_graph)
                 total = totals if total is None else total + totals
                 row = dict(seed=seed, start_mode=args.start_mode, **report(totals), **env.fault_stats())
+                add_first_traversals(row, [{**getattr(stream, "first_speed", {}),
+                                            **getattr(stream, "hard_contacts", {})}])
                 if getattr(stream, "landing", None) is not None:
                     row.update(stream.landing)
                 if getattr(stream, "forecast", None) is not None:
@@ -784,6 +806,8 @@ def evaluate(args):
             finally:
                 stream = None
                 _close(env)
+        aggregate = dict(report(total), **_landing_summary(rows))
+        add_first_traversals(aggregate, rows)
         results.append(dict(checkpoint=str(path), sha256=sha, iteration=iteration,
                             trained_toy_shapes=trained_shapes,
                             gait=teacher.settings["gait"] if teacher else args.student_gait,
@@ -791,7 +815,7 @@ def evaluate(args):
                             teacher_speed=teacher.settings["speed"] if teacher else args.teacher_speed,
                             frequency=teacher.frequency if teacher else ck["frequency"],
                             teacher_toys=teacher.toys if teacher else ck["config"].get("teacher_toys"),
-                            summary=dict(report(total), **_landing_summary(rows)), layouts=rows))
+                            summary=aggregate, layouts=rows))
     # Never promote a run with invalid physics ahead of a fault-free run.
     def rank(entry):
         s = entry["summary"]
@@ -803,7 +827,7 @@ def evaluate(args):
                    episode_seconds=episode_seconds(args.toys, args.progressive_timeout), start_mode=args.start_mode,
                    finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg,
                    physics_full_probability=full, contact_cone=args.contact_cone, eval_full_dr=args.eval_full_dr,
-                   results=results)
+                   mix_i_dr=bool(getattr(args, "mix_i", False)), results=results)
     if not args.eval_teacher:
         summary["plan_action"] = model.plan_action is not None
         summary["ablate_plan"] = args.ablate_plan
@@ -1163,9 +1187,12 @@ def _objectives(args, saved):
             raise ValueError("PPO requires positive actor weight and no fixed demo pool")
         args.demo_fraction = 0.
         args.teacher_only_iters = 0
-        reward = saved.get("ppo_reward", "traversal_v1") if args.resume else (
-            "impact_v2" if args.adaptive_mix else "traversal_v1")
-        if reward not in ("traversal_v1", "impact_v2"):
+        reward = "impact_v2" if args.adaptive_mix else "traversal_v1"
+        if getattr(args, "mix_i", False):
+            reward = "impact_v3"
+        if args.resume:
+            reward = saved.get("ppo_reward", "traversal_v1")
+        if reward not in ("traversal_v1", "impact_v2", "impact_v3"):
             raise ValueError("Unknown PPO reward")
         config.update(ppo=asdict(ppo), ppo_reward=reward)
     if "initial_student" in saved:
@@ -1275,7 +1302,7 @@ def _adaptive_schedule(args, ck, model):
         if args.resume and (cfg.get("mixed_schedule") != spec or not state
                             or state.get("iteration") != ck["iteration"] or not ck.get("precision_distill")
                             or cfg.get("mix_i") != VERSION or not cfg.get("ppo")
-                            or cfg.get("field_rank") != "swept_v1" or cfg.get("ppo_reward") != "impact_v2"):
+                            or cfg.get("field_rank") != "swept_v1" or cfg.get("ppo_reward") not in ("impact_v2", "impact_v3")):
             raise ValueError("Mix I resume requires the original checkpoint, horizon and objectives")
         return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state)
     # An upgrade from an old PPO checkpoint is a new distillation run.
@@ -1491,6 +1518,11 @@ def train(args, root):
         if course:
             if course.layout_steps >= args.layout_iters or course.promoted_at > start:
                 raise ValueError("Invalid saved course timing")
+        if args.stop_after is not None:
+            if not args.mix_i or not start < args.stop_after <= args.until:
+                raise ValueError("Bounded resume requires Mix I and a future iteration within the saved horizon")
+            if args.stop_after % args.layout_iters and args.stop_after != args.until:
+                raise ValueError("Pause on a layout boundary to avoid replaying a partial layout")
         if start >= args.until:
             raise ValueError("Set --until above the saved iteration")
         model.to(args.device)
@@ -1590,6 +1622,7 @@ def train(args, root):
                     stream.student_led = getattr(adaptive, "student_led", False)
                     stream.impact_penalty = config.get("ppo_reward") == "impact_v2"
                 if args.mix_i:
+                    stream.wheel_impact = config["ppo_reward"] == "impact_v3"
                     stream.set_mix_i(active, seed)
                 layout_build_s = time.perf_counter() - build_start
 
@@ -1726,6 +1759,8 @@ def train(args, root):
                           steps_per_second=round(args.num_envs * args.steps / (t2 - t0)),
                           steps=collected,
                           **env.fault_stats(), **metrics)
+            if args.mix_i:
+                record["impact_version"] = config["ppo_reward"]
             if "future_risk" in config:
                 for key in ("future_risk", "future_risk_steps", "future_risk_weight"):
                     record[key] = config[key]
