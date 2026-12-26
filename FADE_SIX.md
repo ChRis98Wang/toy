@@ -1,6 +1,6 @@
 # Toy 六卡实验 · 渐退蒸馏与自主落足
 
-下载 [逐个实验的技术报告](Toy_Fade_Technical_Report.html)，用浏览器离线打开。每个实验都有独立的网络图、训练图、依据、复现步骤和否证条件。执行 `python tools/fade_technical_report.py --standalone-dir /tmp/toy-fade-reports` 可另外导出六个独立 HTML。
+下载 [逐个实验的技术报告](Toy_Fade_Technical_Report.html)，用浏览器离线打开。每个实验开头有五张可放大的图，依次讲学生网络、记忆读写、风险选点、教师网络和训练梯度。每章附有实验依据、复现步骤和否证条件。执行 `python tools/fade_technical_report.py --standalone-dir /tmp/toy-fade-reports` 可另外导出六个独立 HTML。
 
 ## 六张卡各自回答什么问题
 

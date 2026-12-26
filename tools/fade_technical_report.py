@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
+if __package__:
+    from . import fade_diagrams as diagrams
+else:
+    import fade_diagrams as diagrams
+
 
 @dataclass(frozen=True)
 class Experiment:
@@ -38,18 +43,33 @@ class Experiment:
 
 EXPERIMENTS = (
     Experiment(
-        5, "I-legacy", "只延长训练，学生能自己学会轻落吗？", "同一 I 学生 · 分叉前",
-        "原 I 训练到 1,800 轮，80 玩具的到达率比迁移前提高 8.07 个百分点，轻碰达标仍为 0%。"
-        "24 玩具跌倒从 11/384 局升到 20/384 局，已越过原有退步线。",
-        "先量出多训练两轮完整布局周期的收益。若原策略仍在进步，其他分支必须在同轮次超过它，才能把收益归给改动。",
-        "沿用原图、扫掠扣分和全部关节修正路径。起摆选出的点决定条件动作，但训练仍要求贴近教师计划。"
-        "保留这处张力，给另外四个 I 实验提供同起点、同预算的标尺。",
-        "反复重采样可能抹掉旧观测。多个动作分支也可能给同一条腿不同方向的修正。"
-        "这一组保留两种因素，单看它无法区分原因。",
-        "先复测 1,800 轮，再对齐 2,400 轮。盯住 24 玩具的跌倒分子和分母，以及 48、80 玩具的每净米碰撞和平均峰力。"
-        "逐布局核对速度，防止停步或提前出界造成事件数下降。",
-        "若高密度档到达率继续上升，碰撞和峰力却没有同步改善，就缺乏只延长训练的依据。"
-        "先对照 3 号的动作路径和 6 号的历史地图。",
+        4, "I-single-lock-fade", "换一个安全落点后，还该把脚拉回教师点吗？", "GPU 3 · I-single-lock",
+        "旧目标按实际触地与教师点的距离扣分。举例说，学生选中另一个安全点，恰好踩中，但与教师点相距 6 cm，"
+        "单腿仍扣 0.04 × 6/5 = 0.048。这个算例只说明目标可能冲突，实际发生频次待测。",
+        "保留单一锁点，逐步减弱对教师动作的追随，同时让学生承担选点和执行的后果。"
+        "只要自选点可行，偏离教师就不单独构成新的落地扣分。",
+        "3 号的旧图、扫掠评分和单路条件动作全部保留。分叉后立即切换落地参照，模仿系数另按累计轮次递减。"
+        "在同一批首次触地中同时记录学生点、教师点与实际点，检验是否真的学会另一种落足。",
+        "关节模仿减弱也可能损失步态稳定性。若支持点稀少，学生即使跟住唯一候选也没有学到选择能力。"
+        "与 3 号的差值包含目标切换和渐退两项共同作用。",
+        "先确认有效自选落地覆盖率。对同一批样本比较执行误差、教师偏差和两计划间距。"
+        "若学生偏离教师却能踩准自己的点，还要看到重碰和每米碰撞同步下降。",
+        "若学生只把脚落得更准，却选了更危险的点，或只是可配对样本大量流失，不能判定自主落足有效。"
+        "将只改奖惩和只改模仿拆开验证。",
+    ),
+    Experiment(
+        7, "I-anchored-fade", "更持久的地图能否支持学生独立挑点？", "GPU 6 · I-anchored",
+        "此前 I 的冻结快照在 80 玩具下启用锚定图与关闭扫掠评分分别为 22.69 和 22.90 次碰撞/局，"
+        "两种模式轻碰达标率均为 0%。这只能提示评分差距小，未回答改变学习目标后是否有用。",
+        "地图给出几种可行选择时，教师的单点偏好可能限制探索。保留几何风险监督，让真实冲击决定哪些选择值得重复。",
+        "保留 6 号的锚定图、记忆与时序两条关节修正、扫掠评分。"
+        "渐退教师目标，按学生锁定点核对首次触地。若锁点在机身下方已不可见，训练仍需按起摆时的同一点结算。",
+        "准确执行坏点也会发生碰撞。几何可行性不足以覆盖摆动擦碰和后轮拖扫，必须保留实际碰撞代价。"
+        "与 4 号相比同时换了地图和动作分支，无法单独归因。",
+        "先与 6 号逐图配对。再比较 7 对 6 和 4 对 3 的改善方向是否一致。"
+        "特别检查安全点覆盖率、未观测比例、执行偏差与后轮重碰，防止只在容易的点上表现好。",
+        "若两计划明显分离但后轮重碰、跌倒或冲击上升，自主选点尚未转化成安全收益。"
+        "先排查陈旧证据与实测冲击的对应关系。",
     ),
     Experiment(
         3, "I-single-lock", "让落点修正只走一条路径，脚能踩得更准吗？", "GPU 5 · I-legacy",
@@ -66,21 +86,6 @@ EXPERIMENTS = (
         "再逐路恢复记忆和时序残差，查清哪一路有用。",
     ),
     Experiment(
-        4, "I-single-lock-fade", "换一个安全落点后，还该把脚拉回教师点吗？", "GPU 3 · I-single-lock",
-        "旧目标按实际触地与教师点的距离扣分。举例说，学生选中另一个安全点，恰好踩中，但与教师点相距 6 cm，"
-        "单腿仍扣 0.04 × 6/5 = 0.048。这个算例只说明目标可能冲突，实际发生频次待测。",
-        "保留单一锁点，逐步减弱对教师动作的追随，同时让学生承担选点和执行的后果。"
-        "只要自选点可行，偏离教师就不单独构成新的落地扣分。",
-        "3 号的旧图、扫掠评分和单路条件动作全部保留。分叉后立即切换落地参照，模仿系数另按累计轮次递减。"
-        "在同一批首次触地中同时记录学生点、教师点与实际点，检验是否真的学会另一种落足。",
-        "关节模仿减弱也可能损失步态稳定性。若支持点稀少，学生即使跟住唯一候选也没有学到选择能力。"
-        "与 3 号的差值包含目标切换和渐退两项共同作用。",
-        "先确认有效自选落地覆盖率。对同一批样本比较执行误差、教师偏差和两计划间距。"
-        "若学生偏离教师却能踩准自己的点，还要看到重碰和每米碰撞同步下降。",
-        "若学生只把脚落得更准，却选了更危险的点，或只是可配对样本大量流失，不能判定自主落足有效。"
-        "将只改奖惩和只改模仿拆开验证。",
-    ),
-    Experiment(
         6, "I-anchored", "保留原始观测，后轮还能读到走过的地面吗？", "GPU 5 · I-legacy",
         "此前 I 同权重切图，80 玩具每局碰撞从 23.15 降到 22.69，平均峰力从 449.98 降到 444.08 N。"
         "锚定图后轮重碰回合率仍达 98.18%，轻碰达标为 0%。每种模式 384 局，只测了冻结快照。",
@@ -95,18 +100,18 @@ EXPERIMENTS = (
         "暂缓扩大地图或记忆库。",
     ),
     Experiment(
-        7, "I-anchored-fade", "更持久的地图能否支持学生独立挑点？", "GPU 6 · I-anchored",
-        "此前 I 的冻结快照在 80 玩具下启用锚定图与关闭扫掠评分分别为 22.69 和 22.90 次碰撞/局，"
-        "两种模式轻碰达标率均为 0%。这只能提示评分差距小，未回答改变学习目标后是否有用。",
-        "地图给出几种可行选择时，教师的单点偏好可能限制探索。保留几何风险监督，让真实冲击决定哪些选择值得重复。",
-        "保留 6 号的锚定图、记忆与时序两条关节修正、扫掠评分。"
-        "渐退教师目标，按学生锁定点核对首次触地。若锁点在机身下方已不可见，训练仍需按起摆时的同一点结算。",
-        "准确执行坏点也会发生碰撞。几何可行性不足以覆盖摆动擦碰和后轮拖扫，必须保留实际碰撞代价。"
-        "与 4 号相比同时换了地图和动作分支，无法单独归因。",
-        "先与 6 号逐图配对。再比较 7 对 6 和 4 对 3 的改善方向是否一致。"
-        "特别检查安全点覆盖率、未观测比例、执行偏差与后轮重碰，防止只在容易的点上表现好。",
-        "若两计划明显分离但后轮重碰、跌倒或冲击上升，自主选点尚未转化成安全收益。"
-        "先排查陈旧证据与实测冲击的对应关系。",
+        5, "I-legacy", "只延长训练，学生能自己学会轻落吗？", "同一 I 学生 · 分叉前",
+        "原 I 训练到 1,800 轮，80 玩具的到达率比迁移前提高 8.07 个百分点，轻碰达标仍为 0%。"
+        "24 玩具跌倒从 11/384 局升到 20/384 局，已越过原有退步线。",
+        "先量出多训练两轮完整布局周期的收益。若原策略仍在进步，其他分支必须在同轮次超过它，才能把收益归给改动。",
+        "沿用原图、扫掠扣分和全部关节修正路径。起摆选出的点决定条件动作，但训练仍要求贴近教师计划。"
+        "保留这处张力，给另外四个 I 实验提供同起点、同预算的标尺。",
+        "反复重采样可能抹掉旧观测。多个动作分支也可能给同一条腿不同方向的修正。"
+        "这一组保留两种因素，单看它无法区分原因。",
+        "先复测 1,800 轮，再对齐 2,400 轮。盯住 24 玩具的跌倒分子和分母，以及 48、80 玩具的每净米碰撞和平均峰力。"
+        "逐布局核对速度，防止停步或提前出界造成事件数下降。",
+        "若高密度档到达率继续上升，碰撞和峰力却没有同步改善，就缺乏只延长训练的依据。"
+        "先对照 3 号的动作路径和 6 号的历史地图。",
     ),
     Experiment(
         1, "E-anchored", "摆腿计划和地图同时修正动作，能否减轻冲击？", "同一 E 学生 · 分叉前",
@@ -127,33 +132,31 @@ EXPERIMENTS = (
 STYLE = """
 *{box-sizing:border-box}html{scroll-padding-top:12px;background:#edf2f2;color:#132b3c;
 font:16px/1.76 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
-body{max-width:1130px;margin:auto;padding:20px}a{color:inherit;text-decoration:none}
+body{max-width:1260px;margin:auto;padding:20px}a{color:inherit;text-decoration:none}
 a:hover,summary:hover{color:#17776c}a:focus-visible,summary:focus-visible{outline:3px solid #ca7100}
 p,figure,h1,h2,h3{margin:0}p+p{margin-top:9px}
 header,article,nav a{border:1px solid #d5e0e0;border-radius:16px;background:white}
-header{background:#102e42;color:#fff;padding:34px 40px;position:relative;overflow:hidden}
+header{background:#102e42;color:#fff;padding:15px 24px;position:relative;overflow:hidden}
 header:after{content:"";position:absolute;right:-110px;top:-160px;width:460px;height:460px;
 border-radius:100%;background:repeating-radial-gradient(circle,#91edcc27 0 1px,transparent 2px 27px)}
-header>*{position:relative;z-index:1}header p{max-width:780px;color:#d9ebef}
+header>*{position:relative;z-index:1}header p{max-width:1050px;color:#d9ebef}
 small,.stat{display:block;color:#12695c;font-size:13px;font-weight:700;letter-spacing:.04em}
-header small{color:#98ebce}h1{font-size:clamp(26px,4vw,40px);margin:7px 0;line-height:1.35}
-nav,.pair,.route,.timeline{display:grid;gap:12px;margin:17px 0;grid-template-columns:repeat(3,1fr)}
-nav a{padding:16px;box-shadow:0 3px 4px #16334206}
+header small{color:#98ebce}h1{font-size:clamp(23px,3vw,32px);margin:2px 0;line-height:1.35}
+nav,.pair,.timeline{display:grid;gap:12px;margin:17px 0;grid-template-columns:repeat(3,1fr)}
+nav{grid-template-columns:repeat(6,minmax(0,1fr));gap:7px;margin:12px 0}
+nav a{padding:8px 11px;border-radius:10px}nav a:nth-child(-n+2){border-color:#77b7a4;background:#f1fff8}
+nav a b{font-size:clamp(14px,1.31vw,16px);overflow-wrap:anywhere}
+nav a:hover,.jump a:hover{background:#e5f4ed}
 nav a:hover{border-color:#17776c}nav b,h2{display:block;font:700 21px/1.5 system-ui,sans-serif}
-nav span,figcaption,.note,footer{font-size:14px;color:#4a6270}
-article{padding:28px 36px;margin-top:22px}
-article:target{border-color:#0f8271}article h2{font-size:clamp(22px,3vw,29px);margin:8px 0 14px}
+figcaption,.note,footer{font-size:14px;color:#4a6270}
+article{padding:18px 26px;margin-top:14px}
+article:target{border-color:#0f8271}article h2{font-size:clamp(22px,3vw,29px);margin:5px 0 8px}
 .tag{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 .tag b,.tag span{font-size:14px;color:#136a60;background:#e5f4ed;padding:4px 11px;border-radius:7px}
 .tag span{background:#edf1f7;color:#364d6c}
 .pair{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
 .pair>div{border-top:1px solid #d6e0e4;padding-top:10px}
 h3{font-size:17px;margin:0 0 5px}figure{padding:17px 19px;background:#f2f6f7;border-radius:10px;margin:15px 0}
-.route{grid-template-columns:repeat(4,1fr);gap:20px;margin:10px 0}
-.route div{border-top:3px solid #65869b;padding-top:6px;position:relative;font-size:14px}
-.route div:not(:last-child):after{content:"→";position:absolute;right:-17px;top:3px;color:#557183}
-.route div b{font-size:16px;display:block}.route .active{border-color:#07826f;color:#08584f}
-.trainer{grid-template-columns:repeat(3,1fr)}.trainer div{border-color:#b57830}
 .proof{background:#fff6e8;color:#643f16;border-radius:10px;padding:12px 16px;font-size:15px}
 .timeline{grid-template-columns:repeat(4,1fr);background:#12354c;color:white;border-radius:10px;padding:13px 17px}
 .timeline span{font-size:13px;min-width:0}.timeline b{display:block;color:#9be3ce;font-size:23px}
@@ -162,16 +165,86 @@ details p,details li{font-size:15px}details[open]{padding-bottom:13px}
 summary{padding:10px 0;font-weight:700;cursor:pointer}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#132f43;color:#ecfffa;border-radius:8px;padding:13px;font-size:14px}
 code{overflow-wrap:anywhere;font-size:14px;color:#125b54}footer{margin-top:16px}
-@media(max-width:850px){nav{grid-template-columns:1fr 1fr}.route,.timeline{grid-template-columns:1fr 1fr}
-.route div:nth-child(2):after{display:none}article,header{padding:21px}}
-@media(max-width:620px){body{padding:9px}.pair,nav,.route{grid-template-columns:1fr;gap:9px}
-.route div:after{display:none}article,header{padding:16px}figure{padding:12px}
-h2,nav b{overflow-wrap:anywhere}.tag b,.tag span{font-size:13px}nav a{padding:10px 14px}}
+@media(max-width:1070px){nav{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:850px){.timeline{grid-template-columns:1fr 1fr}
+article,header{padding:21px}}
+@media(max-width:620px){body{padding:9px}.pair{grid-template-columns:1fr;gap:9px}nav{grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+article,header{padding:16px}figure{padding:12px}
+h2,nav b{overflow-wrap:anywhere}.tag b,.tag span{font-size:13px}nav a{padding:5px 7px}nav a b{font-size:13px}header p{font-size:14px}}
+.jump{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+.jump a{border:1px solid #cfe0e5;padding:6px 12px;border-radius:7px;color:#234661;font-size:14px}
+.summary{border-left:4px solid #047565;background:#ecf8f3;padding:10px 15px;color:#144c46}
+.summary p{font-size:15px}
+.panel{padding:0 0 12px;border:1px solid #d4dfe3;background:white;margin:20px 0 14px;overflow:hidden}
+.panel:target{border-color:#087a65}
+.fighead{padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:6px;
+background:#f4f8fa;border-bottom:1px solid #dae7ed}
+.fighead span{background:#153953;color:white;padding:2px 8px;border-radius:5px;margin-right:6px}
+.fighead h3{margin:0;line-height:1.55}
+button{color:#13544d;border:1px solid #a6cac0;background:white;cursor:pointer;padding:6px 12px;
+font:600 14px system-ui,sans-serif;white-space:nowrap;border-radius:6px}
+button:hover{background:#e7f6ec}button:focus-visible{outline:2px solid #c8591a}
+.zoom{display:none}.js .zoom{display:inline-block}
+.canvas{overflow:auto;overscroll-behavior-x:contain}
+.canvas svg{display:block;width:100%;height:auto;font-family:"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+.panel figcaption{padding:9px 16px 0;border-top:1px solid #ebeff2}
+.under{margin-bottom:26px;font-size:15px}
+.under b{color:#185479}
+.subhead{font-size:21px;margin:23px 0 12px}
+dialog{max-width:none;max-height:none;width:100vw;height:100dvh;border:0;padding:0;background:#f1f5f7;color:#12354c}
+dialog[open]{display:flex;flex-direction:column}
+dialog .canvas{flex:1;min-height:0}
+dialog .fighead{position:sticky;top:0;flex-wrap:wrap;background:#112f46;color:#fff}
+dialog .fighead b{overflow-wrap:anywhere}
+dialog button{margin-left:4px}body:has(dialog[open]){overflow:hidden}
+@media(max-width:850px){.panel{margin:14px 0}.fighead{padding:10px;flex-wrap:wrap}
+html:not(.js) .panel .canvas svg{min-width:930px}
+.js .panel figcaption:before{content:"点放大后可缩放、滑动。";font-weight:700;color:#086c5b}
+.jump a{font-size:13px;padding:4px 8px}.fighead h3{font-size:15px}header{padding:15px}
+.tag span{overflow-wrap:anywhere}.panel figcaption{padding:8px 10px 0}}
 @media print{html{background:white;font-size:10pt}body,article{padding:0}header,article,nav a{border:0}
 article{break-before:page}figure,.pair,.proof,.timeline,details{break-inside:avoid}
 details>*,details:not([open])>*{display:block}*,header small,.timeline b{color:#132b3c!important}
-pre{border:1px solid #777}footer{display:none}}
+pre{border:1px solid #777}footer,.jump,.js .zoom,dialog{display:none!important}.panel .canvas svg{min-width:0!important}.canvas{overflow:visible}.js .panel figcaption:before{display:none}}
 """
+
+
+VIEWER = """
+<dialog aria-labelledby="graph-title"><div class="fighead"><b id="graph-title"></b><div>
+<button data-action="fit">适应屏幕</button><button data-action="minus">−</button>
+<button data-action="plus">＋</button><button data-action="close">关闭 ×</button>
+</div></div><div class="canvas"></div></dialog>
+<script>
+(() => {
+ const dialog = document.querySelector("dialog"), canvas = dialog.querySelector(".canvas");
+ if (!dialog.showModal) return;
+ document.documentElement.classList.add("js");
+ document.querySelectorAll(".zoom").forEach(button => button.onclick = () => {
+   const figure = button.closest("figure"), svg = figure.querySelector("svg");
+   document.getElementById("graph-title").textContent = svg.querySelector("title").textContent;
+   const picture = new Image();
+   picture.alt = svg.querySelector("title").textContent;
+   picture.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+   picture.style.cssText = "display:block;height:auto;margin:auto";
+   canvas.replaceChildren(picture);
+   dialog.showModal();
+   picture.style.width = Math.max(1120,canvas.clientWidth) + "px";
+   canvas.scrollTo(0,0);
+   dialog.querySelector("[data-action=fit]").onclick = () => {
+     const box = svg.viewBox.baseVal;
+     picture.style.width = Math.min(canvas.clientWidth,canvas.clientHeight * box.width/box.height) + "px";
+   };
+ });
+ dialog.querySelector("[data-action=close]").onclick = () => dialog.close();
+ for (const [name, scale] of [["plus",1.25],["minus",.8]]) {
+   dialog.querySelector("[data-action="+name+"]").onclick = () => {
+     const picture = canvas.firstElementChild;
+     picture.style.width = Math.min(3900,Math.max(300,picture.width*scale)) + "px";
+   };
+ }
+ dialog.onclose = () => canvas.replaceChildren();
+})();
+</script>"""
 
 
 def pair(a, text_a, b, text_b):
@@ -179,64 +252,57 @@ def pair(a, text_a, b, text_b):
             f'<div><h3>{b}</h3>{text_b}</div></div>')
 
 
-def route(items, *, training=False):
-    mode = "route trainer" if training else "route"
-    boxes = "".join(
-        f'<div class="{style}"><b>{label}</b>{copy}</div>' for label, copy, style in items
-    )
-    return f'<div class="{mode}">{boxes}</div>'
-
-
 def network(exp):
-    if exp.single:
-        final = "基础动作 + 锁点修正"
-        decoder = ("四腿共用 48→32→3 解码器。每腿输入 32 维特征、9 维关节历史、2 维相位与 5 维锁点信息。"
-                   "每关节修正上限 0.12 rad，再乘置信度和相位门。旁路不直接干预关节。")
-    elif exp.family == "I":
-        final = "基础动作 + 锁点、记忆与时序修正"
-        decoder = ("每腿用 32 维特征、9 维关节历史、2 维相位和 5 维锁点信息，"
-                   "共用 48→32→3 网络，修正上限 0.12 rad，再乘置信度和相位门。记忆和时序分支也能修正关节。")
-    else:
-        final = "基础动作 + 方向、计划、记忆与时序修正"
-        decoder = ("E 用锁点相对名义点的偏移方向映射出三关节修正，上限 0.05 rad。"
-                   "额外的摆腿计划头保存自身目标，另行生成修正。两路都叠加在基础控制上。")
-    grid = ("42×42 锚定缓存，整格移动，按需读出 32×24 风险图" if exp.anchored
-            else "32×24 旧图，按每次估计位移和转角重采样历史观测")
-    graph = route((
-        ("① 同步感知", "ToF 图像、关节、IMU、UWB 相对航点与时间戳", ""),
-        ("② 两类记忆", "FMN 行为历史与逐腿 ToF 证据并行更新。" + grid, "active" if exp.anchored else ""),
-        ("③ 起摆选点", "每腿 7×7 候选，筛除无支持点，再按风险与偏好锁定一个点", ""),
-        ("④ 关节控制", final + "。限位后输出 12 个绝对关节目标", "active"),
-    ))
-    return f'''<figure><h3>{exp.name} · 学生闭环</h3>{graph}
-<figcaption>{decoder}</figcaption></figure>
-<details><summary>展开本实验的传感器、记忆库与逐腿评分</summary>
-<p><b>时间对齐。</b>10 Hz ToF 为 288×190 光轴深度，视场 112°×82°，量程 0.25–6 m。
-50 Hz 控制器读入角速度、重力方向、关节角与角速度、机身水平系相对航点和航向信息。
-相位、上一指令及记忆由学生维护。0.5 m/s 下 80 ms 延迟对应 4 cm 前移，超过一格候选间距，
-所以需要估计从曝光到控制时刻的位移。</p>
-<p><b>记忆分工。</b>卷积编码深度图，GRU 里程计估计平移与偏航增量，FMN 的 Transformer-XL 读取 40 个近期与
-160 个长期记忆位。逐腿空间记忆保留 24 帧、每帧至多 16 条点证据，有效期 2.4 s。
-各足独立从四个象限读支持与禁落信息。风险图利用地面起伏、支持、年龄和观测掩码估计空间风险。</p>
-<p><b>49 选 1。</b>以名义落点为中心，纵横间距 3 和 2.5 cm。仅在可见支持集合内比较偏好、足迹风险、观测支持和扫掠代价。
-候选分数为偏好加支持度的对数，减去 2 倍足迹风险 logit 的 softplus 和 1.5 倍地图代价。前足检查落点附近，后轮从当前轮心到候选沿平面取 21 点，按 65% 最大风险和 35% 平均风险合并，兼顾局部尖峰与持续危险。
-这条线段近似无法覆盖真实三维摆动。没有可靠支持时，锁点修正为零，其余动作通道仍工作。</p>
-<p><b>两类风险。</b>空间风险参与候选排序。时序预测按腿估计 40、80、120、200 ms 窗口内的接触与重碰概率。
-判断预测是否有用，要同时看真实重碰和碰撞频率，不能由实测率与预测率接近直接推断。</p>
-</details>'''
+    family = ("单一锁点" if exp.single else "多路条件动作" if exp.family == "I" else "独立计划与候选点双锁")
+    geo = "锚定图" if exp.anchored else "旧图"
+    label = "自选点 S" if exp.fade else "教师点 T"
+    key = {5: "保留所有关节修正路径，测量单纯延长训练的收益。",
+           3: "沿用 5 号的地图，关闭记忆与时序两路直接关节修正。",
+           4: "与 3 号使用完全相同的前向网络。改变的是图 E 的落地目标与模仿系数。",
+           6: "与 5 号的动作头一致。图 C 改用锚定缓存，避免每步把插值图写回。",
+           7: "与 6 号使用完全相同的前向网络。改变的是图 E 的落地目标与模仿系数。",
+           1: "计划头持有一段位移，候选头持有一个位置。两者各自生成关节修正。"}
+    return f'''<div class="summary"><b>{geo}　/　{family}　/　落地参照用{label}</b>
+<p>{key[exp.gpu]}</p></div>
+{diagrams.actor(exp)}
+<div class="under">
+<p><b>学生接收什么</b>　10 Hz ToF 为光轴深度，视场 112°×82°，量程 0.25–6 m。50 Hz 本体向量包括角速度 3、重力方向 3、
+关节角 12、关节速度 12、上一次下发的目标 12 和相位正余弦 2。另有相对航点 XY、方向正余弦、剩余时间 5 个量。
+真机侧由 UWB 和自身姿态估计提供相对航点，计时器提供剩余时间。训练、回放、评估使用同一动作结构。</p>
+<p><b>控制边界</b>　12 个输出是四条腿各三个关节的绝对目标角。后轮自由转动。学生策略不能读取教师选择的点、真值高程图、世界坐标或未来接触。</p>
+</div>
+{diagrams.memory(exp)}
+<div class="under">
+<p><b>帧到达时</b>　深度编码器用三层 3×3 卷积，步幅依次为 2、2、1。两个编码器接收相同的 113 维输入，参数独立。
+新帧在曝光位姿下写入记忆。第一层注意力分数帮助近期条目竞争长期槽。相对位姿同时影响注意力打分和读出。</p>
+<p><b>没有新帧时</b>　SyncReader 用本体、航点和帧龄查询最近八个有效槽中的内容与相对位置，将读数叠加在保持的记忆特征上。
+按 0.5 m/s 算，80 ms 内机身移动 4 cm，超过候选网格的一格。因此旧点须变换到当前机身系。里程计偏差仍可能让落点移位。</p>
+<p class="note">图中参数取代码默认的 paper 配置，未读取 4004 的权重。若原存档为 small，编码宽度为 96，Transformer-XL 为 2 层 4 头、宽 64，前馈宽 128，GRU 宽 64，基础动作为 169 → 128 → 64 → 12。记忆槽数不变。</p>
+</div>
+{diagrams.spatial(exp)}
+<div class="under">
+<p><b>点记忆</b>　每个点保存 XY、有符号置信度和年龄，有效期 2.4 s。四腿分别从名义落点周围的四个象限查找支持点和禁落点，
+每次读出 4 腿 × 4 象限 × 2 类 × 4 个值，共 128 维。逐腿候选间距为前后 3 cm、左右 2.5 cm。</p>
+<p><b>风险与选点</b>　前足用圆形足迹，后轮用更长的轮廓。未知格或被否决的格不能赢得选择。
+地图覆盖前后 1.28 m、左右 0.96 m。后轮的 21 点线段只近似水平扫掠，不能代表实际三维摆动。
+选点偏好由教师排序和探索回报训练。足迹危险度由几何标签训练，排序对它截断直接梯度。</p>
+<p><b>时间风险</b>　以当前动作执行后的观测为第一步。每腿预测接触超过 0.5 N 和重碰超过 60 N 的概率。
+120 ms 为主窗口，其余三窗由嵌套概率构造。需同时比较重碰召回率、误报率与实际峰力。</p></div>'''
 
 
 def objective(exp):
-    imitation = "渐退教师标签" if exp.fade else "保留教师标签"
-    reference = "安全自选点" if exp.fade else "教师计划点"
-    graph = route((
-        ("生成训练样本", "学生在自己的状态上执行。冻结教师在相同状态下计算参考动作与计划。", ""),
-        (imitation, "监督关节、动作变化、正运动学轨迹和计划。地形、风险与里程计单独学习。", ""),
-        ("探索回合更新 PPO", f"按进度、终止、碰撞和首次触地结算。落地参照取{reference}。", "active" if exp.fade else ""),
-    ), training=True)
-    intro = f'''<figure><h3>{exp.name} · 一轮怎样训练</h3>{graph}
-<figcaption>冻结教师为 Trot Precision 第 22,408 轮。续训阶段教师实控为 0%，约 40% 环境由确定性学生执行，
-60% 由探索学生执行。只有探索组参与 PPO。分组按整回合保持。</figcaption></figure>'''
+    intro = f'''{diagrams.teacher(exp)}
+<div class="under">
+<p>冻结教师为 Trot Precision 第 22,408 轮。56 维教师输入含机身线速度、角速度和重力方向各 3 维，
+关节相对角正弦与速度各 14 维、上步动作 12 维、相位 2 维及任务指令 5 维。世界系规划器独立锁点，四块高程图只在教师中使用。</p>
+</div>
+{diagrams.training(exp)}
+<div class="under">
+<p><b>控制权与训练权重分开</b>　续训时教师实控为 0%，仍在同一状态上生成训练参考。按整回合分配，约 40% 环境由确定性学生执行，60% 由探索学生执行。只有探索组参与 PPO。评估和 Play 只允许学生发出动作。</p>
+<p><b>持续学习的分支</b>　地形 64 → 324、支持 64 → 196 两个辅助头只在训练时解码。计划头 108 → 64 → 8 受模仿系数影响。
+{"E 的在线计划预测器和这个计划头共享参数。" if exp.family == "E" else "本组不把计划辅助头直接连接到关节动作。"}
+几何足迹分类、风险场、时序预测、地形、支持、里程计和 PPO 权重不随教师倍率降低。里程计用真实位移监督，位姿变换截断梯度。</p>
+</div>'''
     if not exp.fade:
         return intro + '''<p><b>本组保持教师模仿系数 1。</b>学生自己选点，首次有效支撑仍以实际触地与教师计划的距离计费。
 每腿扣 0.04 × min（距离 / 5 cm，2）。即使学生踩中了另一个安全点，也可能因此扣分。该组保留原目标，便于比较。</p>'''
@@ -305,15 +371,21 @@ V25 相机保留 40–120 ms 基础延迟、抖动、低反射、缺失、冻结
 用 <code>eval-2400-80/evaluation.json</code> 复核布局明细。技术方案页不自动读取训练结果。</p></details>'''
 
 
+LINKS = (("actor", "A　学生网络"), ("memory", "B　记忆读写"), ("risk", "C　风险与锁点"),
+         ("teacher", "D　教师网络"), ("train", "E　训练与梯度"))
+
+
 def chapter(exp, *, book):
     end = '<footer><a href="#index">返回实验目录 ↑</a></footer>' if book else ""
     return f'''<article id="gpu{exp.gpu}">
 <div class="tag"><b>GPU {exp.gpu} · {exp.name}</b><span>参照组　{exp.compare}</span></div>
 <h2>{exp.question}</h2>
-<p class="note"><b>已有证据　</b>{exp.history}</p>
-{pair("要验证的判断", exp.hypothesis, "这张卡怎样训练", exp.treatment)}
+<div class="jump">{"".join(f'<a href="#g{exp.gpu}-{part}">{name}</a>' for part, name in LINKS)}{'<a href="#index">切换实验 ↑</a>' if book else ""}</div>
 {network(exp)}
 {objective(exp)}
+<h3 class="subhead">怎样验证 {exp.name}</h3>
+<p class="note"><b>已有证据　</b>{exp.history}</p>
+{pair("要验证的判断", exp.hypothesis, "这张卡怎样训练", exp.treatment)}
 {pair("怎样读结果", exp.verify, "什么会推翻判断", exp.reject)}
 <div class="proof"><b>代价与限制　</b>{exp.tradeoff}</div>
 {controls(exp)}
@@ -323,11 +395,11 @@ def chapter(exp, *, book):
 def page(experiments):
     book = len(experiments) > 1
     if book:
-        title = "学生能否选对点，也踩准点？"
-        sub = ("六个实验逐项说明。先看 5 号原配置，再分别比较 4 与 3、7 与 6。五个 I 实验从同一份第 1,800 轮权重出发。"
-               "1 号从 E 自己的存档续训，独立解释。")
+        title = "Toy 精准落足 · 六组学生网络与训练图"
+        sub = ("点选实验看网络。GPU 4 与 3、7 与 6 各自共用推理结构，训练差异见图 E。五组 I 同起点，"
+               "GPU 1 单独从 E 续训。")
         cards = "".join(
-            f'<a href="#gpu{x.gpu}"><small>GPU {x.gpu}</small><b>{x.name}</b><span>{x.question}</span></a>'
+            f'<a title="{x.question}" href="#gpu{x.gpu}"><small>GPU {x.gpu}</small><b>{x.name}</b></a>'
             for x in experiments
         )
         contents = f'''<nav id="index" aria-label="按实验阅读">{cards}</nav>
@@ -344,9 +416,9 @@ def page(experiments):
     return f'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Toy · {escape(title)}</title><style>{STYLE}</style></head>
-<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 2,400 轮</small>
-<h1>{escape(title)}</h1><p>{sub}</p><p>方案待验证。文中已有数字来自前序实验或明示算例。</p></header>
-{contents}<main>{chapters}</main></body></html>
+<body><header><small>TOY　/　精准落足　·　仿真技术报告　·　1,800 → 2,400 轮　·　待验证</small>
+<h1>{escape(title)}</h1><p>{sub}</p></header>
+{contents}<main>{chapters}</main>{VIEWER}</body></html>
 '''
 
 

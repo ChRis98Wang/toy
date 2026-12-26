@@ -20,3 +20,33 @@ def test_fade_book_and_individual_pages_are_current():
         assert path.read_text() == page([exp])
         assert f'2400 {exp.gpu}</pre>' in path.read_text()
         assert book.count(f'<article id="gpu{exp.gpu}">') == 1
+
+
+def test_each_experiment_has_five_visible_self_contained_diagrams():
+    import re
+    from xml.etree import ElementTree
+
+    ids = set()
+    for exp in EXPERIMENTS:
+        html = page([exp])
+        diagrams = re.findall(r"<svg .*?</svg>", html, flags=re.DOTALL)
+        assert len(diagrams) == 5
+        assert html.index("</svg>", html.rindex("<svg ")) < html.index("<details>")
+        for code, markup in zip(("actor", "memory", "risk", "teacher", "train"), diagrams):
+            uid = f"g{exp.gpu}-{code}"
+            assert f'href="#{uid}"' in html and f'id="{uid}"' in html
+            svg = ElementTree.fromstring(markup)
+            assert exp.name in svg.find("{*}title").text
+            local = {el.get("id") for el in svg.iter() if el.get("id")}
+            assert ids.isdisjoint(local)
+            ids.update(local)
+            assert set(re.findall(r"url\(#([^)]+)\)", markup)) <= local
+        actor, memory, risk, teacher, train = diagrams
+        assert ("记忆直连关闭" in actor) == exp.single
+        assert ("时序风险修正 Δr" in actor) == (not exp.single)
+        assert ("计划修正 Δp" in actor) == (exp.family == "E")
+        assert "Memory Bank" in memory and "SyncReader" in memory
+        assert ("锚定缓存" in risk) == exp.anchored
+        assert "FPM" in teacher and "关节参考" in teacher
+        assert ("落地对照 A − S" in train) == exp.fade
+        assert "实控 0%" in train and "联合 PPO" in train
