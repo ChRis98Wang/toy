@@ -259,9 +259,16 @@ class JointStudent(T1Policy):
         elif "risk_map_mode" in cfg:
             raise ValueError("Risk map mode requires a risk field")
         if "field_rank" in cfg:
-            if cfg["field_rank"] != "swept_v1":
+            if cfg["field_rank"] == "swept_v1":
+                model.enable_sweep(restore=True)
+            elif cfg["field_rank"] == "off":
+                from .mix_i import VERSION as MIX_I_VERSION
+                if (cfg.get("mix_i") != MIX_I_VERSION or cfg.get("risk_map_mode") != "anchored"
+                        or cfg.get("risk_field_mode") != "future" or not contract
+                        or not cfg.get("candidate_use_risk") or not cfg.get("risk_windows")):
+                    raise ValueError("Disabled field ranking requires an anchored Mix I future field")
+            else:
                 raise ValueError("Unknown field ranking version")
-            model.enable_sweep(restore=True)
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():

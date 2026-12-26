@@ -22,7 +22,7 @@ DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05, foothold_weight=0.)
 VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
-TB_STATES = dict(field_rank=("swept_v1",), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
+TB_STATES = dict(field_rank=("swept_v1", "off"), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
                  mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late"),
                  student_phase=("distill", "ppo", "joint"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
                  start_mode=("mixed", "standard", "approach"),
@@ -1356,7 +1356,8 @@ def _adaptive_schedule(args, ck, model):
         if args.resume and (cfg.get("mixed_schedule") != spec or not state
                             or state.get("iteration") != ck["iteration"] or not ck.get("precision_distill")
                             or cfg.get("mix_i") != VERSION or not cfg.get("ppo")
-                            or cfg.get("field_rank") != "swept_v1" or cfg.get("ppo_reward") not in ("impact_v2", "impact_v3")):
+                            or cfg.get("field_rank") not in TB_STATES["field_rank"]
+                            or cfg.get("ppo_reward") not in ("impact_v2", "impact_v3")):
             raise ValueError("Mix I resume requires the original checkpoint, horizon and objectives")
         return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state)
     # An upgrade from an old PPO checkpoint is a new distillation run.
@@ -1536,6 +1537,8 @@ def train(args, root):
                 if ((new_field and args.risk_field_mode == "future")
                         or getattr(getattr(model, "risk_field", None), "sweep", None) is not None):
                     config["field_rank"] = "swept_v1"
+                elif args.resume and saved.get("field_rank") == "off":
+                    config["field_rank"] = "off"
                 config["risk_field_mode"] = (
                     model.risk_field.control_mode
                     if model is not None and getattr(model, "risk_field", None) is not None
@@ -1661,7 +1664,7 @@ def train(args, root):
                         model.enable_risk_windows()
                     if "risk_field" in config and getattr(model, "risk_field", None) is None:
                         model.enable_risk_field(control_mode=config.get("risk_field_mode", "observe"))
-                        if "field_rank" in config:
+                        if config.get("field_rank") == "swept_v1":
                             model.enable_sweep()
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):

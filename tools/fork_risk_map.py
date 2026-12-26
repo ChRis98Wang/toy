@@ -1,4 +1,4 @@
-"""Prepare a matched legacy or anchored Risk Map resume from a paused joint student."""
+"""Prepare a matched Risk Map resume from a paused joint student."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -12,6 +12,8 @@ if __package__:
 else:
     from mix_i_batch import ROOT, digest, pin, require, write
 
+MODES = ("legacy", "anchored", "anchored-no-rank")
+
 
 def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_iters=None, source_sha256=None):
     """Keep Adam, schedules and both randomization profiles. Change map semantics only."""
@@ -22,7 +24,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
 
     source = source.expanduser().resolve(strict=True)
     out = out.expanduser().resolve()
-    require(map_mode in ("legacy", "anchored"), "Unknown map mode")
+    require(map_mode in MODES, "Unknown map mode")
     require(source.name == "latest.pt" and not out.is_relative_to(source.parent),
             "Use the run's latest.pt and a new directory outside that run")
     require(not out.exists() and batch_envs > 0, "Choose a new directory and positive replay batch")
@@ -30,16 +32,24 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
     with source.open("rb") as f:
         fingerprint = hashlib.file_digest(f, "sha256").hexdigest()
         require(source_sha256 is None or source_sha256.lower() == fingerprint,
-                "Source SHA256 mismatch. Use the same paused latest.pt for both forks")
+                "Source SHA256 mismatch. Use the expected paused latest.pt")
         f.seek(0)
         ck = torch.load(f, map_location="cpu", weights_only=True)
     cfg = ck["config"]
-    require(cfg.get("mix_i") == VERSION and cfg.get("field_rank") == "swept_v1"
+    source_map = cfg.get("risk_map_mode", "legacy")
+    rank = cfg.get("field_rank")
+    require(source_map in ("legacy", "anchored") and
+            (rank == "swept_v1" or (source_map == "anchored" and rank == "off")),
+            "Expected a swept legacy or a recognized anchored map")
+    source_mode = "anchored-no-rank" if rank == "off" else source_map
+    require(source_mode == "legacy" or (source_mode == map_mode and source_sha256 is not None),
+            "Start from a legacy checkpoint or pin the matching continuation with --source-sha256")
+    require(cfg.get("mix_i") == VERSION
             and cfg.get("risk_field_mode") == "future" and cfg.get("mixed_variant") in ("E", "F")
-            and cfg.get("risk_map_mode", "legacy") == "legacy" and cfg.get("preset") == distill.SYNC_PRESET
+            and cfg.get("preset") == distill.SYNC_PRESET
             and cfg.get("dr_profile") == "deploy" and cfg.get("vision_dr") == "v25" and cfg.get("ppo")
             and ck.get("precision_distill") and ck.get("optimizer") and ck.get("auxiliary")
-            and ck.get("steps_collected") and ck.get("mix_g"), "Need a complete legacy E/I joint latest.pt")
+            and ck.get("steps_collected") and ck.get("mix_g"), "Need a complete E/I joint latest.pt")
     end = cfg["mixed_schedule"]["end"]
     schedule = MixI(cfg["seed"], cfg["layout_iters"], end, ck["mix_g"])
     require(0 < ck["iteration"] == schedule.iteration < end and not schedule.iteration % schedule.layout_iters,
@@ -55,8 +65,14 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
     mesh = mesh.expanduser().resolve(strict=True) if mesh else None
     distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh), cfg)
     JointStudent.from_payload(ck)
-    if map_mode == "anchored":
-        ck["config"] = dict(cfg, risk_field=risk_field.VERSION, risk_map_mode=map_mode)
+    target_map = "legacy" if map_mode == "legacy" else "anchored"
+    target_rank = "off" if map_mode == "anchored-no-rank" else "swept_v1"
+    if source_mode != map_mode:
+        ck["config"] = dict(cfg, risk_field=risk_field.VERSION, risk_map_mode=target_map, field_rank=target_rank)
+        if target_rank == "off":
+            # SweptRisk has no learned weights. Only its fixed wheel geometry
+            # buffer belongs to the removed module. Keep every field projection.
+            del ck["student"]["risk_field.sweep.offsets"]
 
     flags = ["--preset", cfg["preset"], "--fast-distill", "--batch-envs", str(batch_envs),
              "--until", str(end), "--vision-dr", cfg["vision_dr"], "--teacher-sha256", cfg["teacher_sha256"]]
@@ -74,13 +90,15 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
         pin(source.with_name(teacher.name), teacher)
         require(digest(teacher) == cfg["teacher_sha256"], "Frozen teacher differs from training")
         latest = stage / "latest.pt"
-        if map_mode == "legacy":
+        if source_mode == map_mode:
             pin(source, latest)
-            require(digest(latest) == fingerprint, "Source changed while preparing the legacy fork")
+            require(digest(latest) == fingerprint, "Source changed while preparing the continuation")
         else:
             torch.save(ck, latest)
         model, saved = distill.read_student(latest)
-        require(model.risk_field.map_mode == map_mode, "Forked map mode differs from the request")
+        require(model.risk_field.map_mode == target_map
+                and (model.risk_field.sweep is not None) == (target_rank == "swept_v1"),
+                "Forked map or scoring mode differs from the request")
         opts = distill.options(["--toy-root", str(ROOT), "--resume", str(latest), *flags])
         distill._adaptive_schedule(opts, saved, model)
         distill._objectives(opts, saved["config"])
@@ -90,7 +108,8 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
         distill._training_modules(model, opts, SimpleNamespace(risk_mix=0.), saved)
         write(stage / "provenance.json", dict(iteration=schedule.iteration, source_sha256=fingerprint,
               fork_sha256=saved["sha256"], teacher_sha256=cfg["teacher_sha256"], robot_sha256=cfg["robot_sha256"],
-              risk_map_mode=map_mode, until=end, layout_iters=schedule.layout_iters,
+              source_mode=source_mode, risk_map_mode=map_mode, field_rank=target_rank,
+              until=end, layout_iters=schedule.layout_iters,
               extra_iters=extra_iters, stop_after=stop_after, resume=shlex.join(cmd)))
         out.mkdir(exist_ok=False)
         for name in ("frozen_teacher.pt", "provenance.json", "latest.pt"):
@@ -104,9 +123,9 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--batch-envs", type=int, default=32)
-    parser.add_argument("--map-mode", choices=("legacy", "anchored"), default="anchored")
+    parser.add_argument("--map-mode", choices=MODES, default="anchored")
     parser.add_argument("--extra-iters", type=int, help="Pause after this many additional iterations, in whole layouts")
-    parser.add_argument("--source-sha256", help="Require the exact same source latest.pt for both arms")
+    parser.add_argument("--source-sha256", help="Pin the exact source latest.pt. Required for anchored continuations")
     args = parser.parse_args()
     sys.path[:0] = [str(ROOT / "student"), str(ROOT)]
     print(shlex.join(fork(args.source, args.out, args.robot_mesh_dir, args.batch_envs,
