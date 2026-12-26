@@ -1,6 +1,7 @@
 """Offline E/I checkpoint fork. No simulator or real policy files."""
 import json
 import shlex
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -39,10 +40,11 @@ def _source(root, variant):
                         risk_windows=risk_windows.VERSION, risk_field=risk_field.LEGACY_VERSION,
                         risk_field_mode="future", field_rank="swept_v1", mix_i=mix_i.VERSION,
                         contact_cone="elliptic", vision_geometry={"renderer": "warp_toy_mesh"},
-                        vision_dr="v25", dr_profile="deploy",
+                        vision_dr="v25", dr_profile="deploy", progressive_dr=True,
                         teacher_sha256=distill.digest(teacher), robot_sha256=distill.digest(root / "assets/t1.xml"),
-                        mixed_schedule={"end": 50000}, seed=31517, layout_iters=25, steps=128, num_envs=1024,
-                        ppo={"weight": 1.}, lr=opts.lr, terrain_weight=.02, foothold_weight=.01,
+                        mixed_schedule=dict(start=0, end=50000, warmup=0, anneal=0, adaptive=mix_i.VERSION),
+                        seed=31517, layout_iters=25, steps=128, num_envs=1024,
+                        ppo={"weight": 1.}, ppo_reward="impact_v3", lr=opts.lr, terrain_weight=.02, foothold_weight=.01,
                         **protocol_config(variant, {"action_profile": "full" if is_e else "conditioned"}, False))
     ck.update(iteration=300, steps_collected=300 * 128 * 1024, mix_g=schedule.state_dict(),
               optimizer=optimizer.state_dict(), auxiliary=heads.state_dict(), precision_distill=True)
@@ -65,6 +67,7 @@ def test_fork_preserves_training_state(monkeypatch, tmp_path, variant):
     assert shlex.split(record["resume"]) == cmd
     args = distill.options(["--toy-root", str(tmp_path), *cmd[3:]])
     assert args.resume == out / "latest.pt" and args.num_envs == 1024 and args.fast_distill
+    assert args.until == 50000 and args.stop_after is None
     after = torch.load(args.resume, weights_only=True)
     assert after["config"].pop("risk_map_mode") == "anchored" and after["optimizer"]["state"]
     before = torch.load(src, weights_only=True)
@@ -89,3 +92,48 @@ def test_fork_preserves_training_state(monkeypatch, tmp_path, variant):
     torch.save(after, src)
     with pytest.raises(ValueError, match="layout boundary"):
         fork.fork(src, tmp_path / "partial")
+
+
+def test_paired_forks_use_the_same_source_budget_and_dr(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fork, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    src = _source(tmp_path, "E")
+    original = distill.digest(src)
+    for mode in ("legacy", "anchored"):
+        out = tmp_path / mode
+        monkeypatch.setattr(sys, "argv", ["fork_risk_map.py", str(src), "--out", str(out),
+                                         "--source-sha256", original, "--map-mode", mode, "--extra-iters", "600"])
+        fork.main()
+        cmd = shlex.split(capsys.readouterr().out)
+        record = json.loads((out / "provenance.json").read_text())
+        assert shlex.split(record["resume"]) == cmd
+        assert record["source_sha256"] == original and record["risk_map_mode"] == mode
+        args = distill.options(["--toy-root", str(tmp_path), *cmd[3:]])
+        assert args.stop_after == record["stop_after"] == 900
+        assert args.until == record["until"] == 50000
+        assert args.teacher == [out / "frozen_teacher.pt"]
+        assert args.teacher_sha256 == distill.digest(args.teacher[0])
+        model, saved = distill.read_student(args.resume)
+        assert model.risk_field.map_mode == mode
+        if mode == "legacy":
+            assert saved["sha256"] == original
+        _, _, _, scheduler = distill._adaptive_schedule(args, saved, model)
+        assert args.progressive_dr and args.vision_dr == "v25"
+        assert scheduler.state_dict() == torch.load(src, weights_only=True)["mix_g"]
+
+
+def test_reject_mismatched_source_and_unattainable_budget(monkeypatch, tmp_path):
+    monkeypatch.setattr(fork, "ROOT", tmp_path)
+    src = _source(tmp_path, "F")
+    original = distill.digest(src)
+    out = tmp_path / "bad"
+    for extra, error in [(0, "positive"), (-25, "positive"), (601, "layout boundary"), (50000, "budget")]:
+        with pytest.raises(ValueError, match=error):
+            fork.fork(src, out, extra_iters=extra)
+        assert not out.exists()
+    changed = torch.load(src, weights_only=True)
+    changed["iteration"] = changed["mix_g"]["iteration"] = 325
+    torch.save(changed, src)
+    with pytest.raises(ValueError, match="Source SHA256"):
+        fork.fork(src, out, source_sha256=original)
+    assert not out.exists()

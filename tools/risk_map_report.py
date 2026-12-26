@@ -56,6 +56,9 @@ def _page(data, mode):
                 "同一学生快照，标准起点，物理与 V25 视觉全强度随机化，保留 Mix I 附加扰动。"
                 "仅统计各环境第一次自主穿越。策略分岔后，传感器读数会随轨迹改变。")
     content = [f"<p>{protocol}</p><code>SHA-256 · {escape(str(data.get('sha256', '—')))}</code>"]
+    status = ("已逐布局核对学生控制步数，教师指令为 0。三种地图模式均为显式评估设置。"
+              if data.get("student_only_verified") is True else "历史结果没有逐指令核验记录。")
+    content.append(f"<p>{status}</p>")
     content.extend(f"<p><b>{ARMS[m][0]}</b>　{ARMS[m][1]}</p>" for m in modes)
     levels = data.get("levels", {})
     labels = {"48": "48 玩具", "80": "80 玩具"}

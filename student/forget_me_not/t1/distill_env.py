@@ -16,7 +16,6 @@ from t1 import leg_ik, waypoints, world_reference
 from t1.course import FINISH
 from t1.sim import SUBSTEPS
 
-from .distill_teacher import encode_command, supervision_targets
 from .distill_course import domain_mix, episode_seconds, gait_name
 
 
@@ -101,6 +100,8 @@ class JointControl(LegControl):
     rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
     foot_observer = None
+    student_only = False
+    student_commands = None
 
     def __init__(self, wired, labels, *, terrain=False, contact=False, foothold=False):
         # LabEnv has already wired the device buffers and contact callback.
@@ -184,6 +185,10 @@ class JointControl(LegControl):
         return self._observed, before
 
     def process_actions(self, angles):
+        if self.student_only:
+            if self.labels or self.pending_plan is not None or self.student_commands is None:
+                raise RuntimeError("Student-only scene cannot accept teacher plans or unverified actions")
+            self.student_commands.consume(angles)
         self.did_reset = False
         self.last_reset_ids = None
         pending, self.pending_plan = self.pending_plan, None
@@ -191,8 +196,10 @@ class JointControl(LegControl):
         if pending is None:
             self.policy_state()
         self._observed = None
-        self.target = angles.clamp(self.lo, self.hi)
+        # The student decoder already applies the verified actuator bounds.
+        self.target = angles if self.student_only else angles.clamp(self.lo, self.hi)
         if self.labels:
+            from .distill_teacher import encode_command
             # Only the frozen teacher reads these buffers. Carry its plan
             # from the true pre-step pose, as in the original Task.reward.
             self.held = (world_reference.prepare(self.task, self.before, self.phase, self.held, route=self.route)
@@ -235,6 +242,7 @@ class JointControl(LegControl):
                 if getattr(self, "spatial_v2", False):
                     targets["candidate_world"] = held[..., :2].clone()
         if self.terrain_labels or self.contact_labels:
+            from .distill_teacher import supervision_targets
             targets.update(supervision_targets(
                 self.task, before, after, {"toy_contact_s": contact_s}, terrain=self.terrain_labels,
                 contact=self.contact_labels, risk=self.risk, fast=self.fast_distill,
@@ -284,6 +292,8 @@ class JointControl(LegControl):
 
 
 def scene(args, seed, toys, teacher, *, resident=None):
+    if args.eval and args.eval_teacher != (teacher is not None):
+        raise ValueError("Evaluation scene controller mismatch")
     # Toy's standalone teacher evaluator can override the shared deadline for
     # paired runs. Construct Lab with the budget before drawing any DR pulses.
     schedule = getattr(args, "progressive_timeout", False)
@@ -355,6 +365,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
                                              and not getattr(args, "spatial_v2", False)),
                                     contact=not args.eval and args.risk_weight > 0,
                                     foothold=not args.eval and getattr(args, "foothold_weight", 0.) > 0)
+            env.legs.student_only = args.eval and not args.eval_teacher
             if teacher is not None:
                 teacher.bind(env.legs)
         # Physical motion and new ToF frames consume the original episode budget.

@@ -25,7 +25,15 @@ def summarize(report, mode, fingerprint, toys, count, seeds):
     require(entry["sha256"] == fingerprint, "Different student weights")
     require(report["eval_risk_map"] == mode and report["map_mode"] == mode.split("-")[0]
             and report["field_rank"] is (mode != "anchored-no-rank"), "Wrong risk-map intervention")
+    require(report.get("student_only") is True and report.get("policy_overrides") == {"eval_risk_map": mode},
+            "Missing pure student audit or unexpected policy override")
     rows = entry["layouts"]
+    for row in rows:
+        audit = row.get("control_audit", {})
+        ticks = audit.get("control_ticks")
+        require(audit.get("source") == "student.act" and audit.get("checked_at") == "before_actuator_delay"
+                and type(ticks) is int and ticks > 0 and audit.get("teacher_commands") == 0
+                and audit.get("student_commands") == ticks * count, "Missing or invalid student action counts")
     require(report["toys"] == toys and report["num_envs"] == count and report["sync_read"]
             and [r["seed"] for r in rows] == list(seeds), "Unexpected evaluation protocol")
     summary = dict(entry["summary"])
@@ -77,6 +85,7 @@ def run(args):
             summary=summary, anchored_minus_legacy=compare(records["legacy"], records["anchored"]),
             rank_on_minus_off=compare(records["anchored-no-rank"], records["anchored"]),
         )
+    result["student_only_verified"] = True
     write(out / "paired.json", result)
     write_reports(out, result)
     print(out / "paired.json", out / "paired.html", flush=True)

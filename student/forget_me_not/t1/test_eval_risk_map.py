@@ -79,7 +79,10 @@ def test_eval_driver_pins_weights_and_rejects_mismatches(tmp_path, monkeypatch):
                         risk_field_report=dict(observed_cells=i + 1, brier=.1 * i, rear_cells=10, rear_observed=7,
                                                rear_near_cells=i, rear_near_observed=i // 2, rear_brier=.1 * i)) for i in range(3)]
         entry = dict(sha256=paired.digest(args.eval_student), summary=summary, layouts=layouts)
-        report = dict(eval_risk_map=mode, map_mode=mode.split("-")[0], field_rank=mode != "anchored-no-rank",
+        for row in layouts:
+            row["control_audit"] = dict(source="student.act", checked_at="before_actuator_delay",
+                                        control_ticks=100, teacher_commands=0, student_commands=12800)
+        report = dict(student_only=True, policy_overrides={"eval_risk_map": mode}, eval_risk_map=mode, map_mode=mode.split("-")[0], field_rank=mode != "anchored-no-rank",
                       mode="student", sync_read=True, dr="deploy", vision_dr="v25", toys=args.toys,
                       num_envs=128, mix_i_dr=True, eval_full_dr=True, physics_full_probability=1.,
                       vision_heavy_probability=1., results=[entry])
@@ -110,6 +113,13 @@ def test_eval_driver_pins_weights_and_rejects_mismatches(tmp_path, monkeypatch):
         assert "后方全格 Brier" in page and "全图有证据格 Brier" in page
         assert ("-3.000" in page) == (arm == "paired")
     base = json.loads((out / "48-legacy/evaluation.json").read_text())
+    assert result["student_only_verified"]
+    for key, value in (("teacher_commands", 1), ("student_commands", 0), ("control_ticks", 0)):
+        audit = base["results"][0]["layouts"][1]["control_audit"]
+        original, audit[key] = audit[key], value
+        with pytest.raises(ValueError, match="student action counts"):
+            paired.summarize(base, "legacy", result["sha256"], 48, 128, result["seeds"])
+        audit[key] = original
     for sha, mode, seeds in (("other", "legacy", result["seeds"]),
                              (result["sha256"], "anchored", result["seeds"]),
                              (result["sha256"], "legacy", [1, 2, 3])):

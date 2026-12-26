@@ -39,8 +39,17 @@ def test_eval_first_traversal_impacts_and_dr(monkeypatch, tmp_path, joint, overr
             self.reset = torch.ones(4, dtype=torch.bool)
             self.first_layout = seed == args.seed
             self.tick = 0
+            self.student_only = False
+
+        def require_student_only(self):
+            assert self.teacher is None and self.model is model
+            self.student_only = True
+
+        def control_audit(self):
+            return {"ticks": self.tick}
 
         def _step(self, *_):
+            assert self.student_only
             t, legs = self.tick, self.env.legs
             self.tick += 1
             self.reset = torch.tensor([t == 0, t == 5, t == 7, t == 7])
@@ -69,8 +78,11 @@ def test_eval_first_traversal_impacts_and_dr(monkeypatch, tmp_path, joint, overr
     result = distill.evaluate(args)
     assert result == json.loads((tmp_path / "evaluation.json").read_text())
     assert result["mix_i_dr"] is (joint or override)
+    assert result["student_only"] and result["landing_reference"] is None
+    assert result["policy_mode"] == "checkpoint" and result["policy_overrides"] == {}
     entry = result["results"][0]
     first, second = entry["layouts"]
+    assert first["control_audit"] == second["control_audit"] == {"ticks": 8}
     total = entry["summary"]
     assert first["rear_hard_episodes"] == 2 and first["rear_hard_rate"] == .5
     assert second["rear_hard_episodes"] == 0 and second["rear_hard_rate"] == 0.

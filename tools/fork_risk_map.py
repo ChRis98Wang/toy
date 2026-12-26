@@ -1,4 +1,4 @@
-"""Fork a trusted, paused joint student into a new anchored-map resume directory."""
+"""Prepare a matched legacy or anchored Risk Map resume from a paused joint student."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -13,7 +13,7 @@ else:
     from mix_i_batch import ROOT, digest, pin, require, write
 
 
-def fork(source, out, mesh=None, batch_envs=32):
+def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_iters=None, source_sha256=None):
     """Keep Adam, schedules and both randomization profiles. Change map semantics only."""
     import torch
     from forget_me_not.t1 import distill, risk_field
@@ -22,12 +22,15 @@ def fork(source, out, mesh=None, batch_envs=32):
 
     source = source.expanduser().resolve(strict=True)
     out = out.expanduser().resolve()
+    require(map_mode in ("legacy", "anchored"), "Unknown map mode")
     require(source.name == "latest.pt" and not out.is_relative_to(source.parent),
             "Use the run's latest.pt and a new directory outside that run")
     require(not out.exists() and batch_envs > 0, "Choose a new directory and positive replay batch")
     # Pin one open inode even if a trainer atomically replaces the file.
     with source.open("rb") as f:
         fingerprint = hashlib.file_digest(f, "sha256").hexdigest()
+        require(source_sha256 is None or source_sha256.lower() == fingerprint,
+                "Source SHA256 mismatch. Use the same paused latest.pt for both forks")
         f.seek(0)
         ck = torch.load(f, map_location="cpu", weights_only=True)
     cfg = ck["config"]
@@ -41,34 +44,54 @@ def fork(source, out, mesh=None, batch_envs=32):
     schedule = MixI(cfg["seed"], cfg["layout_iters"], end, ck["mix_g"])
     require(0 < ck["iteration"] == schedule.iteration < end and not schedule.iteration % schedule.layout_iters,
             "Pause at a layout boundary with training budget left")
+    stop_after = None
+    if extra_iters is not None:
+        require(type(extra_iters) is int and extra_iters > 0, "Expected positive --extra-iters")
+        stop_after = schedule.iteration + extra_iters
+        require(stop_after <= end, "Requested extension exceeds the original training budget")
+        require(stop_after % schedule.layout_iters == 0,
+                f"Stop at a layout boundary. Use a multiple of {schedule.layout_iters} for --extra-iters")
     require(digest(ROOT / "assets/t1.xml") == cfg["robot_sha256"], "Robot XML differs from training")
     mesh = mesh.expanduser().resolve(strict=True) if mesh else None
     distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh), cfg)
     JointStudent.from_payload(ck)
-    ck["config"] = dict(cfg, risk_field=risk_field.VERSION, risk_map_mode="anchored")
+    if map_mode == "anchored":
+        ck["config"] = dict(cfg, risk_field=risk_field.VERSION, risk_map_mode=map_mode)
 
-    cmd = ["bash", "distill.sh", "resume", "--resume", str(out / "latest.pt"),
-           "--preset", cfg["preset"], "--fast-distill", "--batch-envs", str(batch_envs)]
+    flags = ["--preset", cfg["preset"], "--fast-distill", "--batch-envs", str(batch_envs),
+             "--until", str(end), "--vision-dr", cfg["vision_dr"], "--teacher-sha256", cfg["teacher_sha256"]]
     for key in ("num_envs", "steps", "seed", "layout_iters"):
-        cmd.extend(["--" + key.replace("_", "-"), str(cfg[key])])
+        flags.extend(["--" + key.replace("_", "-"), str(cfg[key])])
+    if stop_after is not None:
+        flags.extend(["--stop-after", str(stop_after)])
     if mesh:
-        cmd.extend(["--robot-mesh-dir", str(mesh)])
+        flags.extend(["--robot-mesh-dir", str(mesh)])
+    cmd = ["bash", "distill.sh", "resume", "--resume", str(out / "latest.pt"), *flags]
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".map-fork-", dir=out.parent) as d:
         stage = Path(d)
         teacher = stage / "frozen_teacher.pt"
         pin(source.with_name(teacher.name), teacher)
         require(digest(teacher) == cfg["teacher_sha256"], "Frozen teacher differs from training")
-        torch.save(ck, stage / "latest.pt")
-        model, saved = distill.read_student(stage / "latest.pt")
-        require(model.risk_field.map_mode == "anchored", "Use a checkout with the anchored map")
+        latest = stage / "latest.pt"
+        if map_mode == "legacy":
+            pin(source, latest)
+            require(digest(latest) == fingerprint, "Source changed while preparing the legacy fork")
+        else:
+            torch.save(ck, latest)
+        model, saved = distill.read_student(latest)
+        require(model.risk_field.map_mode == map_mode, "Forked map mode differs from the request")
+        opts = distill.options(["--toy-root", str(ROOT), "--resume", str(latest), *flags])
+        distill._adaptive_schedule(opts, saved, model)
+        distill._objectives(opts, saved["config"])
+        distill._aux_config(opts, saved["config"])
         # Strictly reload the saved auxiliary and Adam groups on CPU, without a simulator.
-        opts = SimpleNamespace(device="cpu", lr=cfg["lr"],
-                               **{k: cfg.get(k, 0.) for k in distill.DEFAULT_AUX})
+        opts.device = "cpu"
         distill._training_modules(model, opts, SimpleNamespace(risk_mix=0.), saved)
         write(stage / "provenance.json", dict(iteration=schedule.iteration, source_sha256=fingerprint,
               fork_sha256=saved["sha256"], teacher_sha256=cfg["teacher_sha256"], robot_sha256=cfg["robot_sha256"],
-              risk_map_mode="anchored", resume=shlex.join(cmd)))
+              risk_map_mode=map_mode, until=end, layout_iters=schedule.layout_iters,
+              extra_iters=extra_iters, stop_after=stop_after, resume=shlex.join(cmd)))
         out.mkdir(exist_ok=False)
         for name in ("frozen_teacher.pt", "provenance.json", "latest.pt"):
             (stage / name).rename(out / name)
@@ -81,9 +104,13 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--batch-envs", type=int, default=32)
+    parser.add_argument("--map-mode", choices=("legacy", "anchored"), default="anchored")
+    parser.add_argument("--extra-iters", type=int, help="Pause after this many additional iterations, in whole layouts")
+    parser.add_argument("--source-sha256", help="Require the exact same source latest.pt for both arms")
     args = parser.parse_args()
     sys.path[:0] = [str(ROOT / "student"), str(ROOT)]
-    print(shlex.join(fork(args.source, args.out, args.robot_mesh_dir, args.batch_envs)))
+    print(shlex.join(fork(args.source, args.out, args.robot_mesh_dir, args.batch_envs,
+                         map_mode=args.map_mode, extra_iters=args.extra_iters, source_sha256=args.source_sha256)))
 
 
 if __name__ == "__main__":
