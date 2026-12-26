@@ -24,7 +24,7 @@ TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(field_rank=("swept_v1",), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
                  mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late"),
-                 student_phase=("distill", "ppo"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
+                 student_phase=("distill", "ppo", "joint"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
                  start_mode=("mixed", "standard", "approach"),
                  mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
                                  "hold", "pass", "promote", "autonomous"),
@@ -90,6 +90,7 @@ def _spatial_options(parser, *, play=False):
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
     parser.add_argument("--legacy-mix", action="store_true", help="Reproduce the original mixed experiment")
+    parser.add_argument("--mix-i", action="store_true", help="Joint DAgger and PPO from H/E/F")
     parser.add_argument("--adaptive-mix", action="store_true",
                         help="Gate teacher exit, density and DR on student episodes. Use with --fresh-mix, --init-student or --ppo-from")
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
@@ -197,6 +198,9 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if args.legacy_mix and (not args.fresh_mix or args.adaptive_mix):
         parser.error("--legacy-mix only applies to a new baseline, without --adaptive-mix")
+    if args.mix_i and not (args.wide_risk and args.risk_field and args.risk_field_mode == "future"
+                           and args.fast_distill and args.init_student):
+        parser.error("Use distill.sh mix-i STUDENT with swept future risk and packed replay")
     if args.wide_risk and not (args.adaptive_mix and args.init_student):
         parser.error("--wide-risk requires --adaptive-mix and --init-student")
     if args.risk_field and not (args.adaptive_mix and (args.init_student or args.fresh_mix)):
@@ -269,14 +273,14 @@ def options(argv=None):
         args.adaptive_course = False
     args.contact_cone = _student_cone(args.preset == SYNC_PRESET)
     if args.lr is None:
-        args.lr = 1e-5 if args.ppo_from else 1e-4
+        args.lr = 1e-5 if args.ppo_from or args.mix_i else 1e-4
         args.default_lr = True
     else:
         args.default_lr = False
     if args.ppo_from and args.demo_fraction:
         parser.error("PPO forbids teacher demonstrations")
-    if not args.ppo_from and any(x is not None for x in (args.ppo_std, args.ppo_epochs, args.ppo_weight)):
-        parser.error("Set PPO hyperparameters only at the start of --ppo-from")
+    if not (args.ppo_from or args.mix_i) and any(x is not None for x in (args.ppo_std, args.ppo_epochs, args.ppo_weight)):
+        parser.error("Set PPO hyperparameters only at the start of --ppo-from or Mix I")
     if args.delta_weight is not None and (args.delta_weight < 0 or not math.isfinite(args.delta_weight)):
         parser.error("Invalid action delta weight")
     if args.select_teacher:
@@ -739,6 +743,7 @@ def evaluate(args):
                 model.plan_action = None
             args.sync_read = ck["config"].get("sync_read", False)
             args.packet_dr = bool(ck["config"].get("candidate_lock"))
+            args.mix_i = bool(ck["config"].get("mix_i"))
             _vision_geometry(args, ck["config"])
             args.contact_cone = _student_cone(args.sync_read)
             args.teacher_speed = ck["config"].get("teacher_speed", .2)
@@ -1145,12 +1150,17 @@ def _objectives(args, saved):
             raise ValueError("Action differences require at least two control steps")
         config["delta_weight"] = args.delta_weight
     ppo = None
-    if args.ppo_from or "ppo" in saved:
+    if args.ppo_from or getattr(args, "mix_i", False) or "ppo" in saved:
         settings = {k: getattr(args, "ppo_" + k) for k in ("std", "weight", "epochs")
                     if getattr(args, "ppo_" + k) is not None}
+        if getattr(args, "mix_i", False):
+            from .mix_i import VERSION
+            config["mix_i"] = VERSION
+            settings.setdefault("std", .02)
+            settings.setdefault("epochs", 2)
         ppo = PPOConfig(**saved.get("ppo", settings))
         if not ppo.weight or args.demo_fraction:
-            raise ValueError("PPO requires positive actor weight and no teacher controls")
+            raise ValueError("PPO requires positive actor weight and no fixed demo pool")
         args.demo_fraction = 0.
         args.teacher_only_iters = 0
         reward = saved.get("ppo_reward", "traversal_v1") if args.resume else (
@@ -1201,6 +1211,7 @@ def _adaptive_schedule(args, ck, model):
     from .vision_dr import V25_RAMP_STEPS
 
     cfg = ck.get("config", {})
+    args.mix_i = bool(cfg.get("mix_i")) if args.resume else getattr(args, "mix_i", False)
     if args.resume and cfg.get("adaptive_distill") not in TB_STATES["adaptive_distill"]:
         raise ValueError("Use --init-student in a new directory to change distillation mechanism")
     if args.resume and args.default_until:
@@ -1225,6 +1236,8 @@ def _adaptive_schedule(args, ck, model):
             raise ValueError("Fresh risk-field training requires Mix E or F")
     if getattr(args, "wide_risk", False):
         from .distill_variant import VARIANT
+        if args.mix_i and variant == "E":
+            VARIANT = "E"  # preserve the separate locked plan head
         if (VARIANT not in ("E", "F") or variant not in (VARIANT, "H")
                 or cfg.get("adaptive_distill") != "adaptive_v2" or "ppo" in cfg
                 or cfg.get("action_profile") not in ("full", "conditioned")
@@ -1250,6 +1263,21 @@ def _adaptive_schedule(args, ck, model):
             model.enable_sweep()
     args.adaptive_course = args.calibrate_course = False
     args.demo_fraction = 0.
+    if args.mix_i:
+        from .mix_i import MixI, VERSION
+        if not args.fast_distill or args.num_envs < 3 or args.precision_distill is False:
+            raise ValueError("Mix I needs --fast-distill, precision supervision and at least three lanes")
+        args.precision_distill = True
+        args.vision_ramp_offset = V25_RAMP_STEPS
+        args.teacher_only_iters = args.anneal_iters = 0
+        spec = dict(start=0, end=args.until, warmup=0, anneal=0, adaptive=VERSION)
+        state = ck.get("mix_g") if args.resume else None
+        if args.resume and (cfg.get("mixed_schedule") != spec or not state
+                            or state.get("iteration") != ck["iteration"] or not ck.get("precision_distill")
+                            or cfg.get("mix_i") != VERSION or not cfg.get("ppo")
+                            or cfg.get("field_rank") != "swept_v1" or cfg.get("ppo_reward") != "impact_v2"):
+            raise ValueError("Mix I resume requires the original checkpoint, horizon and objectives")
+        return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state)
     # An upgrade from an old PPO checkpoint is a new distillation run.
     autonomous = bool(args.ppo_from or (args.resume and "ppo" in cfg))
     args.teacher_only_iters = 0 if autonomous else WARM_LAYOUTS * args.layout_iters
@@ -1322,7 +1350,7 @@ def train(args, root):
     objective, ppo = _objectives(args, saved)
     if args.precision_distill is None:
         args.precision_distill = bool(args.resume and ck.get("precision_distill", False))
-    if args.precision_distill and ppo is not None:
+    if args.precision_distill and ppo is not None and not args.mix_i:
         raise ValueError("--precision-distill cannot resume a PPO run")
     if model is not None:
         args.profile = ck["profile"]
@@ -1561,6 +1589,8 @@ def train(args, root):
                                     dagger_mse=dagger_mse)
                     stream.student_led = getattr(adaptive, "student_led", False)
                     stream.impact_penalty = config.get("ppo_reward") == "impact_v2"
+                if args.mix_i:
+                    stream.set_mix_i(active, seed)
                 layout_build_s = time.perf_counter() - build_start
 
             stage = "collect"
@@ -1670,7 +1700,8 @@ def train(args, root):
                           max_episode_length=env.max_episode_length,
                           next_episode_seconds=episode_seconds(next_toys, args.progressive_timeout),
                           task=TASK, curriculum="mixed" if mix else ("progressive" if course else "fixed"), **window,
-                          student_phase="ppo" if ppo is not None else "distill", start_mode=args.start_mode,
+                          student_phase="joint" if args.mix_i else "ppo" if ppo is not None else "distill",
+                          start_mode=args.start_mode,
                           delta_weight=args.delta_weight, adaptive_course=args.adaptive_course,
                           precision_distill=args.precision_distill, plan_action=model.plan_action is not None,
                           progressive_dr=args.progressive_dr, dr_physics_full_target=full,
