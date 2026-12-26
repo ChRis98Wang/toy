@@ -183,6 +183,10 @@ def foot_loss(command, target, valid, swing, focus, *, precontact=None, trajecto
     loss = loss * imitation_scale if imitation_scale else loss.new_zeros(())
     if trajectory is not None and landing is not None:
         plan, diagnostics = landing_loss(predicted, landing)
-        loss = loss + .5 * plan
+        # Only a student's own locked target outlives imitation. K retains
+        # teacher touchdown error as telemetry after the final fade knot.
+        scale = 1. if "student_landing_valid" in landing else imitation_scale
+        if scale:
+            loss = loss + (.5 * scale) * plan
         stats.update(diagnostics)
     return loss, stats

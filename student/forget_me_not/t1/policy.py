@@ -95,6 +95,7 @@ class T1Policy(nn.Module):
         self.future_risk = None
         self.candidates = None
         self.risk_field = None
+        self.spatial_actor = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -188,6 +189,24 @@ class T1Policy(nn.Module):
         return self._actor_tick(proprio, command, depth, fresh, state, replay_choice=replay_choice,
                                 fresh_ids=fresh_ids, depth_age_s=depth_age_s)
 
+    def _risk_action(self, mean, head, memory, sensors, evidence, field):
+        """One inference/replay contract for the forecast and its action path."""
+        # K forecasts before acting. Reuse the normalized previous command
+        # (part of real proprioception) in the old proposal input columns.
+        context = sensors[..., 30:42] if self.spatial_actor is not None else mean
+        result = self.future_risk(memory, sensors, evidence, context, field_features=field)
+        if self.spatial_actor is None:
+            return mean + result[1] / self.joint_scale, result
+        # Gradients through the probability values would let PPO reshape
+        # their semantics. Keep the per-leg encoder trainable independently.
+        windows = result[2].detach().flatten(-3)
+        local = self.spatial_actor(evidence, field)
+        if self.spatial_actor.mask_input == "time":
+            windows = torch.zeros_like(windows)
+        elif self.spatial_actor.mask_input == "space":
+            local = torch.zeros_like(local)
+        return self.actor.module(torch.cat((head, windows, local), -1)), result
+
     def _actor_tick(self, proprio, command, depth, fresh, state, *, fresh_ids, depth_age_s,
                     replay_choice=None, rollout_odometer=None, selection=None):
         """JointStudent.sample_inplace owns mutable state and only needs mean and choice."""
@@ -279,21 +298,27 @@ class T1Policy(nn.Module):
         if self.sync_reader is not None:
             readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim], depth_age_s)
         # All online heads read the same normalized memory for this tick.
-        memory_features = None
-        if inplace or self.plan_action is not None or self.foot_memory is not None:
-            memory_features = a._memory_features(readout)
         if inplace:
+            memory_features = a._memory_features(readout)
             # Auxiliary labels are trained in packed replay. The T1 policy
             # masks integrated odometry at the action head in both paths.
             head = a._combine_memory(memory_features, residual)
-            masked = head.new_zeros((len(head), a.odometer_width))
-            mean = a.module(torch.cat((head, masked), -1))
+            if self.spatial_actor is None:
+                head = torch.cat((head, head.new_zeros((len(head), a.odometer_width))), -1)
             aux = {"choice": choice}
         else:
-            head = a._with_estimate(a._head_input(readout, residual), increments)
-            mean = a.module(head)
+            head = a._head_input(readout, residual)
+            if self.spatial_actor is not None:
+                # The K contract verifies [encoded sensors, normalized FMN].
+                memory_features = head[..., -a.memory_dim:]
+            else:
+                if self.plan_action is not None or self.foot_memory is not None:
+                    memory_features = a._memory_features(readout)
+                head = a._with_estimate(head, increments)
             aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
                        stationary=a.aux_stationary_logit, step=step, choice=choice)
+        # K defers its only call to the motor MLP until risk is available.
+        mean = a.module(head) if self.spatial_actor is None else None
         if self.plan_action is not None:
             inputs = (memory_features, p, features[..., 44:49])
             if lock is not None:
@@ -318,12 +343,14 @@ class T1Policy(nn.Module):
             rf_state = self._risk_field_state(storage)
             previous = self._candidate_state(storage)
             centres = None
-            if previous is not None and not self.candidates.ablate:
+            if self.spatial_actor is not None or (previous is not None and not self.candidates.ablate):
                 from .foot_memory import touchdown_centres
-                centres = touchdown_centres(proprio, step, self.candidates.frequency)
+                frequency = self.foot_memory.frequency if self.spatial_actor is not None else self.candidates.frequency
+                centres = touchdown_centres(proprio, step, frequency)
             evidence = self.foot_memory.read(self.foot_memory.points(bank), proprio, step, centres=centres)
-            delta = self.foot_memory(evidence, features[..., :49])
-            mean = mean + delta / self.joint_scale
+            if self.spatial_actor is None:
+                delta = self.foot_memory(evidence, features[..., :49])
+                mean = mean + delta / self.joint_scale
             field_features = field_cost = None
             if self.risk_field is not None:
                 rf_grid, rf_history = self.risk_field.update_grid(
@@ -369,17 +396,15 @@ class T1Policy(nn.Module):
                     updated = torch.cat((updated, current), -1)
             if self.future_risk is not None:
                 from .future_risk import probabilities
-                result = self.future_risk(
-                    memory_features, features[..., :49], evidence, mean,
-                    field_features=field_features,
-                )
-                logits, correction = result[:2]
-                mean = mean + correction / self.joint_scale
-                aux["future_prob"] = probabilities(logits)
-                telemetry = aux["future_prob"].detach().flatten(-2)
+                mean, result = self._risk_action(
+                    mean, head, memory_features, features[..., :49], evidence, field_features)
                 if len(result) == 3:
                     aux["risk_windows"] = result[2]
+                    aux["future_prob"] = result[2][..., 2, :, :]  # 120 ms reference
                     telemetry = result[2].detach().flatten(-3)
+                else:
+                    aux["future_prob"] = probabilities(result[0])
+                    telemetry = aux["future_prob"].detach().flatten(-2)
                 evidence = torch.cat((telemetry, evidence), -1)
             if inplace:
                 storage[:, -self.foot_memory.state_size:].copy_(torch.cat((evidence, bank), -1))

@@ -23,7 +23,7 @@ VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(field_rank=("swept_v1", "off"), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
-                 mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late"),
+                 mixed_variant=("A", "B", "C", "D", "E", "F", "K"), mixed_phase=("early", "middle", "late"),
                  student_phase=("distill", "ppo", "joint"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
                  start_mode=("mixed", "standard", "approach"),
                  mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
@@ -129,6 +129,8 @@ def options(argv=None):
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     _spatial_options(parser)
+    parser.add_argument("--mask-k-input", choices=("time", "space"),
+                        help="Full-DR K eval only. Mask one direct motor input, preserving all predictions")
     parser.add_argument("--ablate-foot-action", action="store_true",
                         help="Eval only. Suppress the foot-memory joint residual but keep spatial evidence")
     parser.add_argument("--ablate-risk", action="store_true",
@@ -275,6 +277,12 @@ def options(argv=None):
         parser.error("--foot-read is only for --eval-student")
     if args.ablate_candidate and not args.eval_student:
         parser.error("--ablate-candidate is only for --eval-student")
+    if args.mask_k_input and (
+        not args.eval_student or not args.eval_full_dr or not args.eval_mix_i_dr
+        or args.foot_read or args.ablate_candidate or args.ablate_plan or args.eval_risk_map
+        or args.ablate_foot_action or args.ablate_risk
+    ):
+        parser.error("--mask-k-input requires isolated full Mix I DR student evaluation")
     if args.ablate_foot_action and (
         not args.eval_student or not args.eval_full_dr or not args.eval_mix_i_dr
         or args.foot_read or args.ablate_candidate or args.ablate_plan or args.eval_risk_map
@@ -701,6 +709,10 @@ def _evaluate_full_dr(stream, env, count):
 def _apply_spatial_options(model, args):
     """Use identical memory and candidate ablations in evaluation and play."""
     memory = model.foot_memory
+    if getattr(args, "mask_k_input", None):
+        if getattr(model, "spatial_actor", None) is None:
+            raise ValueError("--mask-k-input requires a K spatial actor")
+        model.spatial_actor.mask_input = args.mask_k_input
     if getattr(args, "ablate_foot_action", False):
         head = getattr(model, "candidates", None)
         if (memory is None or memory.read_mode != "all" or not memory.local_read or head is None
@@ -821,7 +833,8 @@ def evaluate(args):
                     raise ValueError("--ablate-plan requires a plan-conditioned checkpoint")
                 model.plan_action = None
             args.sync_read = ck["config"].get("sync_read", False)
-            args.packet_dr = bool(ck["config"].get("candidate_lock"))
+            from .distill_protocol import packet_history
+            args.packet_dr = packet_history(ck["config"])
             args.mix_i = bool(ck["config"].get("mix_i")) or getattr(args, "eval_mix_i_dr", False)
             _vision_geometry(args, ck["config"])
             args.contact_cone = _student_cone(args.sync_read)
@@ -893,7 +906,7 @@ def evaluate(args):
                    mix_i_dr=bool(getattr(args, "mix_i", False)), results=results)
     if not args.eval_teacher:
         overrides = {name: getattr(args, name) for name in (
-            "ablate_candidate", "ablate_plan", "ablate_risk", "ablate_foot_action", "foot_read", "eval_risk_map"
+            "ablate_candidate", "ablate_plan", "ablate_risk", "ablate_foot_action", "foot_read", "eval_risk_map", "mask_k_input"
         ) if getattr(args, name, None)}
         summary.update(student_only=True, policy_overrides=overrides,
                        policy_mode="override" if overrides else "checkpoint",
@@ -917,7 +930,7 @@ def evaluate(args):
         summary["vision_geometry"] = args.vision_geometry
         if args.sync_read:
             from .distill_navigation import describe
-            summary["student_navigation_dr"] = describe(bool(ck["config"].get("candidate_lock")))
+            summary["student_navigation_dr"] = describe(args.packet_dr)
         summary["preset"] = ck["config"].get("preset")
     tmp = args.out / "evaluation.json.tmp"
     tmp.write_text(json.dumps(summary, indent=2, allow_nan=False))
@@ -1272,7 +1285,7 @@ def _objectives(args, saved):
     if args.resume and "fade_distill" in saved:
         from . import distill_fade
         distill_fade.validate(saved)
-        config["fade_distill"] = distill_fade.VERSION
+        config["fade_distill"] = saved["fade_distill"]
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1456,9 +1469,9 @@ def train(args, root):
         from .distill_memory import MixedMemory
         memory = MixedMemory(torch.cuda, args.device)
     objective, ppo = _objectives(args, saved)
+    from .distill_fade import VERSION as LOCK_FADE, teacher_scale
     fade = "fade_distill" in objective
-    if fade:
-        from .distill_fade import teacher_scale
+    lock_fade = objective.get("fade_distill") == LOCK_FADE
     if args.precision_distill is None:
         args.precision_distill = bool(args.resume and ck.get("precision_distill", False))
     if args.precision_distill and ppo is not None and not args.mix_i:
@@ -1533,15 +1546,16 @@ def train(args, root):
                           support_weight=SUPPORT_WEIGHT)
             if args.spatial_v2:
                 from .candidate_labels import BCE_WEIGHT, RANK_WEIGHT
-                from .distill_protocol import prepare_actions, protocol_config
+                from .distill_protocol import packet_history, prepare_actions, protocol_config
                 config.update(protocol_config(variant, ck.get("config", {}), args.resume))
-                args.packet_dr = bool(config.get("candidate_lock"))
+                args.packet_dr = packet_history(config)
                 if args.packet_dr:
                     config["student_navigation_dr"] = describe(True)
                     config["initial_depth_history"] = "stationary_timestamped"
                 config.update(dr_floor_stage=adaptive.dr_floor_stage, vision_ramp_offset=args.vision_ramp_offset,
-                              supervision="touchdown_footprint_v2", candidate_bce_weight=BCE_WEIGHT,
-                              candidate_rank_weight=RANK_WEIGHT)
+                              supervision="touchdown_footprint_v2")
+                if variant != "K":
+                    config.update(candidate_bce_weight=BCE_WEIGHT, candidate_rank_weight=RANK_WEIGHT)
             first_toys = saved["toys"] if args.resume else adaptive.current(1).toys
         else:
             variant = args.variant if args.fresh_mix else saved["mixed_variant"]
@@ -1713,7 +1727,7 @@ def train(args, root):
                     stream.student_led = getattr(adaptive, "student_led", False)
                     stream.impact_penalty = config.get("ppo_reward") == "impact_v2"
                 if args.mix_i:
-                    stream.fade_distill = fade
+                    stream.fade_distill = lock_fade
                     stream.wheel_impact = config["ppo_reward"] == "impact_v3"
                     stream.set_mix_i(active, seed)
                 layout_build_s = time.perf_counter() - build_start
@@ -1869,7 +1883,10 @@ def train(args, root):
             if args.mix_i:
                 record["impact_version"] = config["ppo_reward"]
                 record["imitation_scale"] = scale
-                record["landing_target_source"] = "student_lock" if fade else "teacher_plan"
+                record["landing_target_source"] = "student_lock" if lock_fade else "teacher_plan"
+                if variant == "K":
+                    record["landing_target_source"] = "teacher_aux_only" if scale else "diagnostic_only"
+                    record["ppo_action"] = "joint_only"
                 if fade:
                     record["fade_distill"] = config["fade_distill"]
             if "action_profile" in config:

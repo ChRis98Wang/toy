@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Toy K · 空间风险进入动作头</title>
+<style>
+:root{--ink:#172e36;--ink2:#4c636b;--green:#00695d;--paper:#f5f6f1;--line:#cdd8d3;--orange:#9d4d0e;--blue:#245698;--violet:#664891;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.76 "Inter","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+a{color:inherit;text-underline-offset:4px}p{margin:.5em 0 1em}h1,h2,h3{line-height:1.35;letter-spacing:-.02em;margin:0;text-wrap:pretty}h1{font-size:clamp(28px,4.2vw,52px)}h2{font-size:clamp(23px,3vw,32px)}h3{font-size:19px}
+.wrap{width:min(1200px,93%);margin:auto}header{color:#f9fff9;background:#123339;border-top:5px solid #35c9ab;padding:24px 0 34px}
+.top{display:flex;justify-content:space-between;font:600 13px/1.4 var(--mono);letter-spacing:.08em;color:#a6e5d7;gap:12px;flex-wrap:wrap}
+header h1{margin-top:24px}header h1 b{color:#91f0ca}header p{max-width:62em;font-size:17px;color:#dcf2eb;margin-bottom:0}
+nav{display:flex;flex-wrap:wrap;gap:8px 26px;padding:14px 0;border-bottom:1px solid var(--line);font-size:14px;font-weight:650}
+nav a{text-decoration:none}nav a:hover,summary:hover{color:var(--green);text-decoration:underline}
+section{padding:38px 0 42px;border-bottom:1px solid var(--line);scroll-margin-top:12px}
+h2 span,.over{font:650 13px var(--mono);color:var(--green);letter-spacing:.1em;display:block;margin-bottom:9px}
+.sub{color:var(--ink2);margin:7px 0 20px}
+figure{margin:19px 0 16px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:white;break-inside:avoid}
+.scroll{overflow-x:auto;scrollbar-color:#9bb9ad #ecf0ed}.plot{display:block;width:100%;min-width:925px;height:auto;font-family:inherit}
+.plot text{fill:var(--ink);font-size:15px}.plot .t{font-size:18px;font-weight:700}.plot .s{font-family:var(--mono);fill:#47616b;font-size:13px;font-weight:700;letter-spacing:.06em}
+.plot .b{fill:#fff;stroke:var(--line);stroke-width:1.25}.plot .g{fill:#e2f5ee;stroke:#9bcec0}.plot .v{fill:#f4effb;stroke:#c8b7dd}.plot .u{fill:#eaf1ff;stroke:#b7cdea}.plot .a{fill:#fff3dc;stroke:#e4c5a1}
+.plot .dark{fill:#16353d}.plot .white{fill:white}.plot .wire{stroke:#5f7478;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}.plot .light{fill:#9eead9}
+figcaption{padding:12px 20px;font-size:14px;color:var(--ink2);border-top:1px solid #e6ebe7}
+.cols,.trio{display:grid;grid-template-columns:repeat(2,1fr);gap:20px;margin-top:22px}.trio{grid-template-columns:repeat(3,1fr)}
+.cols>div,.trio>div{min-width:0}article{padding:17px 19px;background:white;border-radius:12px;border:1px solid var(--line)}
+article p:last-child,.cols p:last-child,.trio p:last-child{margin-bottom:0}article p,.cols p,.trio p{font-size:15px}
+table{width:100%;border-spacing:0;border-collapse:collapse;line-height:1.6;font-size:15px}th,td{text-align:left;vertical-align:top;padding:12px 16px;border-bottom:1px solid #e2e8e4}tr:last-child td{border-bottom:0}th{font-size:14px;background:#e6eeea}th:first-child,td:first-child{white-space:nowrap}td:first-child{font-weight:600}.data{min-width:700px}.data :is(th,td):not(:first-child){text-align:right}.data td{font-family:var(--mono)}
+.box{margin:18px 0;background:white;overflow-x:auto;border:1px solid var(--line);border-radius:12px}
+aside{background:#e2f3ed;color:#144d46;border-left:4px solid var(--green);padding:14px 20px;margin:18px 0 0}
+.note{background:#fff1d8;color:#6b3913;border-left-color:#d9893c}.small{font-size:14px;color:var(--ink2)}
+details{margin-top:14px;border:1px solid var(--line);border-radius:10px;padding:13px 17px;background:#fff}summary{cursor:pointer;font-size:15px;font-weight:650}
+code,pre{font:14px/1.65 var(--mono)}code{overflow-wrap:anywhere}pre{background:#142f38;color:#e3f7ef;padding:18px;margin:12px 0;white-space:pre;overflow:auto;border-radius:10px}
+.dial{padding:20px 24px;margin-top:22px;border:1px solid var(--line);border-radius:12px;background:white}.dial strong{color:var(--green)}.dial input{margin:22px 0 9px;width:100%;accent-color:var(--green)}.dial label{font-weight:600}.dial output{font:700 19px var(--mono);color:var(--green)}.row{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.chip{padding:4px 11px;background:#edf3f0;color:#315b55;border:1px solid #c6d9cd;border-radius:5px;cursor:pointer;font:inherit;font-weight:550;font-size:14px}.chip:hover{background:#d1ede1}
+footer{padding:22px 0 40px;font-size:13px;color:var(--ink2);overflow-wrap:anywhere}
+@media(max-width:850px){.cols,.trio{grid-template-columns:1fr;gap:15px}.wrap{width:92%}section{padding:24px 0}body{font-size:15px}th,td{font-size:14px;padding:10px 12px}.matrix{min-width:670px}nav{gap:4px 14px}.scroll:before{content:"横向滑动查看完整网络";display:block;color:var(--ink2);font-size:12px;padding:8px 15px 0}.dial{padding:14px}header{padding-top:18px}.top{font-size:12px}}
+@media print{body{background:white;color:#111;font-size:11pt}nav,.dial input,.chip,.scroll:before{display:none!important}.wrap{width:100%}.plot{min-width:0}.box,.scroll,pre{overflow:visible}.data,.matrix{min-width:0}table{font-size:10pt}section{padding:18px 0}figure,article,.box,aside,.dial,pre,details{break-inside:avoid}h2,h3{break-after:avoid}.plot,header,pre,th,.dial,aside{print-color-adjust:exact;-webkit-print-color-adjust:exact}pre{font-size:9pt;white-space:pre-wrap;overflow-wrap:anywhere}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="top"><span>TOY / T1　·　K　/　SPATIAL RISK ACTOR</span><span>研究方案　·　训练与硬件验证待完成</span></div>
+<h1>让风险预测进入 <b>同一个动作头</b></h1>
+<p>四条腿分别读取脚边的空间线索和未来 40–200 ms 的碰撞概率。学生每 20 ms 直接给出 12 个关节目标。K 要检验，去掉强制选点和锁点之后，遇到错误的地图或过期的深度帧，学生能否一边保持步态，一边减少重碰。</p>
+</div></header>
+<main class="wrap">
+<nav aria-label="报告章节"><a href="#actor">01 学生网络</a><a href="#risk">02 两类风险</a><a href="#train">03 教师与训练</a><a href="#test">04 证据与判定</a><a href="#run">05 复现步骤</a></nav>
+<section id="actor">
+<h2><span>01　/　STUDENT</span>四组特征合并，一次输出四腿动作</h2>
+<p class="sub">图 1 画出 paper 配置下的一次确定性前向。每个模块只能使用当前已送达的传感器数据和学生自身历史。</p>
+<figure><div class="scroll">
+<svg class="plot" viewBox="0 0 1180 570" role="img" aria-labelledby="a-title a-desc">
+<title id="a-title">K 学生网络及 480 维动作头输入</title><desc id="a-desc">传感器经融合编码和历史记忆得到 256 与 64 维特征。点记忆和锚定图提供 128 维空间特征，时序风险提供 32 维概率。四路拼接进入一个 12 维动作头。</desc>
+<defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#5f7478"/></marker></defs>
+<g class="s"><text class="s" x="24" y="33">A　/　INPUT</text><text class="s" x="290" y="33">B　/　FEATURES</text><text class="s" x="700" y="33">C　/　CONCAT</text><text class="s" x="920" y="33">D　/　ACTOR</text></g>
+<rect class="b" x="22" y="51" width="222" height="148" rx="10"/><text x="40" y="81" class="t">ToF 深度 · 10 Hz</text><text x="40" y="109">光轴 Z　0.25–6 m</text><text x="40" y="136">190 × 288 → 42 × 72</text><text x="40" y="164">CNN → 64 维深度编码</text><text x="40" y="186">附曝光时间与帧龄</text>
+<rect class="b" x="22" y="228" width="222" height="148" rx="10"/><text x="40" y="259" class="t">本体与命令 · 50 Hz</text><text x="40" y="288">IMU 6 + 关节 24</text><text x="40" y="314">上次指令 12 + 相位 2</text><text x="40" y="340">相对航点与计时 5</text><text x="40" y="363" class="s">44 + 5 = 49</text>
+<rect class="b" x="22" y="407" width="222" height="125" rx="10"/><text x="40" y="438" class="t">本体里程计 · GRU</text><text x="40" y="466">估算平移和偏航增量</text><text x="40" y="492">对齐曝光时刻与当前帧</text><text x="40" y="516">位姿标签截断梯度</text>
+<rect class="u" x="290" y="51" width="360" height="84" rx="10"/><text class="t" x="310" y="82">当前观测编码</text><text x="310" y="111">深度 64 + 本体与命令 49 → 256</text>
+<rect class="u" x="290" y="152" width="360" height="120" rx="10"/><text class="t" x="310" y="181">FMN · Transformer-XL</text><text x="310" y="206">独立编码 → 6 层 × 8 头 · 宽 256</text><rect x="310" y="220" width="250" height="15" rx="2" fill="#4376b6"/><rect x="563" y="220" width="64" height="15" rx="2" fill="#8eb2e3"/><text x="310" y="257">长期 160　+　近期 40　→　同步读出</text>
+<rect class="g" x="290" y="290" width="360" height="113" rx="10"/><text class="t" x="310" y="319">逐腿局部编码 · 共享参数</text><text x="310" y="346">点记忆 32 + 锚定场 3 → 32</text><text x="310" y="375">　FL　　　FR　　　RL　　　RR</text>
+<g fill="#22937e"><rect x="310" y="383" width="67" height="7" rx="2"/><rect x="388" y="383" width="67" height="7" rx="2"/><rect x="466" y="383" width="67" height="7" rx="2"/><rect x="544" y="383" width="67" height="7" rx="2"/></g>
+<rect class="v" x="290" y="423" width="360" height="109" rx="10"/><text class="t" x="310" y="453">时序风险 · 动作下发前预测</text><text x="310" y="480">记忆、本体、上一指令与局部证据</text><text x="310" y="509">4 个时间窗 × 4 腿 × 接触与重碰</text>
+<g class="wire" marker-end="url(#arrow)"><path d="M244 105H266V93H290"/><path d="M244 270H266V93H290"/><path d="M266 208H290"/><path d="M133 376V407"/><path d="M266 270V349H290"/><path d="M244 462H266V349H290"/><path d="M266 462V477H290"/></g>
+<g fill="#5f7478"><circle cx="266" cy="208" r="3.5"/><circle cx="266" cy="349" r="3.5"/><circle cx="266" cy="462" r="3.5"/></g>
+<g class="wire" marker-end="url(#arrow)"><path d="M650 93H700"/><path d="M650 210H700"/><path d="M650 346H700"/><path stroke-dasharray="4 4" d="M650 477H700"/></g>
+<rect class="u" x="700" y="51" width="163" height="84" rx="10"/><rect class="u" x="700" y="152" width="163" height="120" rx="10"/><rect class="g" x="700" y="290" width="163" height="113" rx="10"/><rect class="v" x="700" y="423" width="163" height="109" rx="10"/>
+<g text-anchor="middle"><text class="t" x="781" y="89">256 维</text><text x="781" y="115">当前特征</text><text class="t" x="781" y="209">64 维</text><text x="781" y="237">历史读出</text><text class="t" x="781" y="341">128 维</text><text x="781" y="369">4 × 32</text><text class="t" x="781" y="471">32 维</text><text x="781" y="499">概率截断梯度</text></g>
+<g class="wire"><path d="M863 93H891V477H863M863 210H891M863 346H891"/><path d="M891 289H920" marker-end="url(#arrow)"/></g>
+<rect class="dark" x="920" y="51" width="238" height="481" rx="12"/><g text-anchor="middle">
+<text class="t white" x="1039" y="86">统一动作头 · 50 Hz</text><text class="light" x="1039" y="114">合计 480 维</text>
+<g fill="#86ccbd"><rect x="947" y="134" width="184" height="31" rx="4"/><rect x="959" y="176" width="160" height="31" rx="4"/><rect x="973" y="218" width="132" height="31" rx="4"/></g>
+<text class="t" x="1039" y="156">512</text><text class="t" x="1039" y="198">256</text><text class="t" x="1039" y="240">128</text>
+<text class="light" x="1039" y="279">↓</text><text class="t white" x="1039" y="312">12 维动作均值 μ</text>
+<path d="M944 336H1134" stroke="#48737b"/>
+<text class="white" x="1039" y="368">还原角度并限位</text><text class="white" x="1039" y="396">每条腿 3 个目标</text><text class="white" x="1039" y="421">后轮自由转动</text>
+<g fill="#9eead9"><circle cx="959" cy="459" r="5"/><circle cx="971" cy="459" r="5"/><circle cx="983" cy="459" r="5"/><circle cx="1004" cy="459" r="5"/><circle cx="1016" cy="459" r="5"/><circle cx="1028" cy="459" r="5"/><circle cx="1049" cy="459" r="5"/><circle cx="1061" cy="459" r="5"/><circle cx="1073" cy="459" r="5"/><circle cx="1094" cy="459" r="5"/><circle cx="1106" cy="459" r="5"/><circle cx="1118" cy="459" r="5"/></g>
+<text x="1039" y="492" class="white">FL　 FR　 RL　 RR</text></g>
+</svg></div>
+<figcaption>图 1　按信息来源分组。<code>policy.py</code> 实际按当前特征 256、历史读出 64、概率 32、局部编码 128 的顺序拼接。虚线表示动作损失在概率输入处停止回传。动作解码为 <code>clamp(home + scale × μ, lo, hi)</code>，不经过学生 IK。</figcaption></figure>
+<div class="cols"><div><h3>保留本体和视觉的快速通道</h3><p>IMU 提供机身角速度与投影重力。编码器提供 12 个关节角与 12 个角速度。上一次下发的目标经过归一化，相位用正弦和余弦表示。UWB 与姿态估计给出相对航点 XY、方向差的正弦和余弦，计时器提供剩余时间。当前编码器把这 49 个量和最近一帧深度编码送入动作头，即使没有新帧也能响应姿态变化。</p></div>
+<div><h3>保留跨步态周期的记忆</h3><p>有效新帧到达时写入 Transformer-XL，第一层注意力分数参与长期记忆筛选，相对位姿影响注意力打分与读出。两个曝光之间，SyncReader 用本体、命令和帧龄查询最近 8 个有效槽，更新 64 维读出。GRU 只用本体历史估计位姿增量，曝光对齐与空间记忆共用这份估计。</p></div></div>
+<aside><strong>迁移的第一步。</strong> 复用原 I 动作头中当前观测和 FMN 对应的权重，去掉 9 个被屏蔽的输入。新增 160 列从零开始。首轮更新可改变新列，随后动作梯度才能经新列传入局部编码器。原有多路关节修正退出后，K 初始动作可能与完整 I 有差异，应在迁移后用固定场景确认步态。</aside>
+<p class="small">图示仅对应 paper。若源模型是 small，当前编码宽 96，Transformer-XL 为 2 层、4 头、宽 64，动作头为 320 → 128 → 64 → 12。两个配置保留相同数量的记忆槽。</p>
+</section>
+<section id="risk">
+<h2><span>02　/　SPATIAL × TEMPORAL</span>哪边有障碍，什么时候可能碰到</h2>
+<p class="sub">左后轮前方有玩具时，局部线索提供方位，预测概率提示碰撞的紧迫程度。动作头结合整机姿态决定怎样调节支撑与摆动。模型仍有可能忽略这些特征。</p>
+<div class="trio">
+<article><span class="over">A / 384 个点槽</span><h3>稀疏落足记忆</h3><p>每次有效写入最多 16 点，保留 24 帧容量，2.4 s 后失效。每点保存相对 XY、有符号置信度和年龄。新凸起能清除附近旧支持证据，缺失区域保留未知状态。</p><p>每腿在名义触地中心附近读取 4 个象限，各取一条支持和一条禁落信息。<strong>4 × 2 × 4 = 32</strong> 个值保留了障碍在哪一侧的信息。这个中心只用来查询。</p></article>
+<article><span class="over">B / 4 cm 一格</span><h3>锚定空间风险场</h3><p>用估计位移移动 42 × 42 历史格，整数格重定位。每步从历史格读出 32 × 24 视图，避免把插值后的视图反复写回。凸起、支持、年龄和观测掩码经卷积及 FMN 条件调制生成风险场。</p><p>前足用 3 × 3、后轮用 5 × 3 最大池化近似轮廓。逐腿读取风险及两个方向的差分。<strong>32 + 3 → 32</strong> 共享线性层与 ELU，将四腿特征拼接为 128 维。</p></article>
+<article><span class="over">C / 2、4、6、10 步</span><h3>嵌套时间窗</h3><p>风险头用当前记忆、本体、上一关节指令及局部观测估计每腿的接触与重碰概率。120 ms 主窗先预测接触概率，再乘以接触条件下重碰的概率。</p><p>其余三窗按嵌套关系构造。相同事件的累计概率随时间窗增大保持不减，重碰概率不超过接触概率。全部 32 个值送入 Actor。原 I 用于读取候选动作的输入列，迁移后读取上次已下发的归一化指令。切换后须复查预测校准。</p></article>
+</div>
+<aside><strong>空间风险与冲击概率的区别。</strong> 空间标签按到玩具边界的距离生成，1.5 cm 内为 1，向外以 3.5 cm 为尺度高斯衰减。时间标签来自执行动作后分腿测得的峰力，接触阈值为 0.5 N，重碰阈值为 60 N。风险场表示几何邻近度，无法单独回答轮子会以多大力碰到玩具。</aside>
+<details open><summary>为什么锚点和时序仍值得检查</summary>
+<p>以 0.5 m/s 前进，80 ms 内机身移动 4 cm，恰好跨过一格。当前时刻只使用已到达的帧，按曝光时间还原相对姿态。历史无法覆盖、帧过旧或复位前的观测不得当成新证据。锚定图和点记忆共用本体里程计，一次偏航估计偏差仍可能同时污染两条路径。</p>
+<p>四个时间窗从当前动作执行后的那一步开始计数。终止步可计入，标签不跨重置，采样段末尾无法确定的非终止窗口跳过。120 ms 窗口的平均概率即使接近实测率，也可能只在已经碰到时才升高。应另看事件首次发生前整整 80 ms 的召回和误报。</p>
+</details>
+</section>
+<section id="train">
+<h2><span>03　/　TRAINING</span>教师保留早期监督，学生独立执行</h2>
+<p class="sub">从 I 的第 1,800 轮完整训练存档迁移。每个布局的控制权分配固定，模仿权重按累计轮次独立变化。</p>
+<figure><div class="scroll">
+<svg class="plot" viewBox="0 0 1180 516" role="img" aria-labelledby="tr-title tr-desc">
+<title id="tr-title">训练数据、监督和梯度流向</title><desc id="tr-desc">学生独自驱动物理环境，探索轨迹更新 PPO，实际碰撞监督时序预测，虚拟环境的空间标签监督感知。冻结教师只在训练端提供逐渐淡出的标签。</desc>
+<defs><marker id="ta" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#5f7478"/></marker></defs>
+<text class="s" x="24" y="34">01　/　同一批学生轨迹</text><text class="s" x="351" y="34">02　/　训练侧信号</text><text class="s" x="663" y="34">03　/　损失</text><text class="s" x="948" y="34">04　/　更新位置</text>
+<rect class="dark" x="22" y="53" width="259" height="153" rx="10"/><text class="t white" x="42" y="84">K 学生 · 执行 100%</text><text class="white" x="42" y="111">确定性环境取动作均值</text><text class="white" x="42" y="136">探索环境采样 12 维高斯</text>
+<rect x="42" y="152" width="86" height="34" fill="#b9d1f6" rx="4"/><rect x="131" y="152" width="129" height="34" fill="#99e0cd" rx="4"/><text x="85" y="175" text-anchor="middle">约 40%</text><text x="195" y="175" text-anchor="middle">约 60%</text>
+<rect class="b" x="22" y="251" width="259" height="155" rx="10"/><text class="t" x="42" y="283">Isaac Lab 3.1</text><text x="42" y="311">每步 20 ms，5 个物理子步</text><text x="42" y="339">记录推进、跌倒和玩具冲击</text><text x="42" y="367">训练端另存世界位姿和几何</text><text x="42" y="390">依回合边界切断跨局信号</text>
+<g class="wire" marker-end="url(#ta)"><path d="M150 206V251"/><path d="M281 315H317V100H351"/><path d="M317 211H351"/><path d="M317 323H351"/><path d="M317 315V436H351"/></g>
+<rect class="g" x="351" y="53" width="265" height="94" rx="10"/><text class="t" x="369" y="81">探索环境的实际回报</text><text x="369" y="107">连续动作与旧策略对数概率</text><text x="369" y="130">屏蔽无效步与非探索环境</text>
+<rect class="v" x="351" y="165" width="265" height="94" rx="10"/><text class="t" x="369" y="193">每腿每步玩具接触峰力</text><text x="369" y="219">按已执行轨迹向后构造标签</text><text x="369" y="242">40 / 80 / 120 / 200 ms</text>
+<rect class="u" x="351" y="277" width="265" height="94" rx="10"/><text class="t" x="369" y="305">仿真标签 · 仅训练</text><text x="369" y="331">局部距离、足迹净空、高程</text><text x="369" y="354">实际位姿增量与累计运动</text>
+<rect class="a" x="351" y="389" width="265" height="94" rx="10"/><text class="t" x="369" y="417">冻结教师 · 实控 0%</text><text x="369" y="443">在学生访问的状态打标签</text><text x="369" y="466">关节指令与计划落点</text>
+<rect class="g" x="663" y="53" width="235" height="94" rx="10"/><text class="t" x="681" y="81">连续关节 PPO</text><text x="681" y="107">GAE + 裁剪策略损失</text><text x="681" y="130">含独立价值回归</text>
+<rect class="v" x="663" y="165" width="235" height="94" rx="10"/><text class="t" x="681" y="193">时序风险监督</text><text x="681" y="219">主窗条件似然</text><text x="681" y="242">其他三窗二元交叉熵</text>
+<rect class="u" x="663" y="277" width="235" height="94" rx="10"/><text class="t" x="681" y="305">空间与运动监督</text><text x="681" y="331">风险场、地形与支持</text><text x="681" y="354">里程计损失</text>
+<rect class="a" x="663" y="389" width="235" height="94" rx="10"/><text class="t" x="681" y="417">α × 模仿损失</text><text x="681" y="443">角度、增量、轨迹、落地</text><text x="681" y="466">教师计划辅助预测</text>
+<g class="wire" marker-end="url(#ta)"><path d="M616 100H663"/><path d="M616 212H663"/><path d="M616 324H663"/><path d="M616 436H663"/><path d="M898 100H948"/><path d="M898 212H948"/><path d="M898 324H948"/><path d="M898 436H948"/></g>
+<rect class="b" x="948" y="53" width="209" height="94" rx="10"/><text class="t" x="966" y="81">学生与价值网络</text><text x="966" y="107">动作头、局部编码</text><text x="966" y="130">共享主干及 Critic</text>
+<rect class="b" x="948" y="165" width="209" height="94" rx="10"/><text class="t" x="966" y="193">风险预测网络</text><text x="966" y="219">预测头与共享记忆</text><text x="966" y="242">概率输入处截断梯度</text>
+<rect class="b" x="948" y="277" width="209" height="94" rx="10"/><text class="t" x="966" y="305">对应感知模块</text><text x="966" y="331">场网络、辅助解码器</text><text x="966" y="354">记忆与里程计</text>
+<rect class="b" x="948" y="389" width="209" height="94" rx="10"/><text class="t" x="966" y="417">模仿逐步退出</text><text x="966" y="443">学生策略和计划头</text><text x="966" y="466">第 6,000 轮 α = 0</text>
+</svg></div>
+<figcaption>图 2　箭头表示训练数据如何形成损失以及损失更新哪些模块。教师和仿真器均不接收策略反向梯度。部署只保留图 1 的前向计算与必要的传感器预处理。</figcaption></figure>
+<div class="cols"><div><h3>教师用什么教</h3><p>冻结 Trot Precision 教师在学生访问的状态上给出参考。FPM 用 56 维状态预测四腿扫描中心，采四块 9 × 9 高程。世界系规划器检查足迹净空与可达性，锁定教师的摆动目标，生成足端轨迹与 IK 参考。教师策略读取 56 维状态与 340 维扫描和偏移信息，输出 12 维关节补偿。两者合成的角度与教师计划仅用于训练。</p><p>教师训练时的世界模型不参与本轮学生控制。教师动作和高程图均不进入学生 Actor。</p></div>
+<div><h3>学生怎样学会偏离教师</h3><p>K 在 PPO 中取消对指定落点的距离扣分，也不再抽取离散落点。连续动作靠执行后的净前进、跌倒、玩具接触及峰力取得回报。学生如果能踩中另一片安全区域，也有可能获得高回报。</p><p>早期关节模仿、足端 FK 与教师计划仍会限制偏离。随着 α 下降，这部分约束逐步消失。起摆后再调整的自由度更大，同时失去了锁点对跨步一致性的约束，必须监控摆动抖动与实际落地。</p></div></div>
+<div class="dial">
+<div class="row"><label for="it">拖动查看累计轮次对应的模仿倍率</label><output id="alpha" for="it">#1,801　α ≈ 0.420</output></div>
+<input type="range" min="1801" max="6000" value="1801" id="it" aria-label="累计训练轮次">
+<div class="row"><button class="chip" data-n="1801">1,801　≈ 0.42</button><button class="chip" data-n="2400">2,400　0.26</button><button class="chip" data-n="3000">3,000　0.10</button><button class="chip" data-n="6000">6,000　0.00</button></div>
+<p class="small">仅展示排程。第 1,500 → 3,000 → 6,000 轮的 α 为 0.5 → 0.1 → 0，区间线性插值。K 段教师控制始终为 0%。6,000 轮后仍有辅助监督，日志仍可记录教师误差。</p>
+</div>
+<details open><summary>训练损失与两处梯度边界</summary>
+<div class="box"><table class="matrix">
+<thead><tr><th>信号</th><th>默认设置与目标</th><th>影响与限制</th></tr></thead>
+<tbody>
+<tr><td>教师模仿</td><td>关节 Smooth L1，摆腿相对权重 2，动作增量 0.3，计划头 0.01。轨迹损失覆盖摆动 XYZ、计划触地 XY、垂速和落地误差。</td><td>共同乘 α。教师轨迹提供步态先验，落地误差可反映实际执行偏差。指令 FK 误差无法代替真实触地测量。</td></tr>
+<tr><td>时序风险</td><td>120 ms 主窗 0.01，另外三窗的平均损失 0.01。有效学生轨迹均可打标。</td><td>Actor 的概率输入截断梯度，避免直接操纵预测值。共享的 FMN 主干仍会受到动作损失影响。</td></tr>
+<tr><td>空间与位姿</td><td>风险场、地形、落足支持各 0.02。四腿分别学习 7 × 7 支持标签，仅用于训练。风险场只对有效新帧中有观测的格子计算损失。里程计拟合平移与偏航增量及累计误差。</td><td>局部编码器允许动作梯度回传。它读取的空间场采样值与点坐标已截断梯度。地图误差仍须靠专门的标签和对齐验证发现。</td></tr>
+<tr><td>连续 PPO</td><td>只计算 12 维关节高斯对数概率。Mix I 默认探索标准差 0.02，裁剪 0.2，γ 为 0.99，GAE λ 为 0.95，最多 2 遍更新。</td><td>只用有效探索样本计算策略与价值损失。目标 KL 为 0.02，若触发提前停止，查看实际更新次数。实际超参以原存档为准。</td></tr>
+</tbody></table></div>
+</details>
+<details><summary>展开探索环境的每项奖励与代价</summary>
+<p><strong>推进及终止。</strong> 世界 X 每前进 1 m 加 5，每控制步扣 0.005。到达加 4，轻碰达标额外加 2。跌倒扣 4，越界扣 3，超时扣 2。推进奖励让原地等待难以取得高分。</p>
+<p><strong>接触。</strong> 新增碰撞事件每次扣 0.25，事件严重度增量乘 0.20 扣分，接触时间每秒扣 0.5。三项分别限制频次、严重程度和持续时间。</p>
+<p><strong>重碰。</strong> 当步全身对玩具峰力超过 60 N 扣 0.10。超额每 120 N 加扣 0.05，额外最多扣 0.10。两后轮中的较大峰力超过 0.5 N 加扣 0.04，超过 60 N 再扣 0.06。后轮可能在前足已避开玩具后发生冲击，需单独考核。</p>
+</details>
+</section>
+<section id="test">
+<h2><span>04　/　EVIDENCE</span>在密集玩具中，能走到和能轻柔地走到相差很远</h2>
+<p class="sub">本机 I 锚定地图第 2,400 轮固定评估，每档 1,280 局。结果用于说明问题。K 的独立评估尚未完成。</p>
+<div class="box"><table class="data">
+<thead><tr><th>实验与玩具数</th><th>到达率</th><th>轻碰达标率</th><th>碰撞 / 局</th><th>平均峰力</th><th>后轮重碰率</th></tr></thead>
+<tbody><tr><td>I　48</td><td>87.03%</td><td>0%</td><td>13.32</td><td>342.26 N</td><td>96.02%</td></tr>
+<tr><td>I　80</td><td>83.59%</td><td>0%</td><td>24.17</td><td>427.82 N</td><td>98.52%</td></tr>
+</tbody></table></div>
+<p>同轮 I 锚定图关闭扫掠后，80 玩具也有 24.11 次碰撞 / 局和 424.92 N 平均峰力。两组在不同机器上运行。这些结果足以支持另测一条动作路径，无法证明锁点导致了重碰。每局后轮重碰率已接近上限，还要查看重复冲击次数与强度。</p>
+<div class="cols"><article><h3>主对照　K ↔ I-Anchored-Fade</h3><p>从完全相同的 I #1,800 源文件出发，固定冻结教师、初始传感器配置、种子、轮次、并行环境和随机域。在同一累计轮次做纯学生配对评估。比较整套动作结构变化带来的收益。</p><p>两组都使用锚定图和渐退监督。K 同时取消候选排序、摆动锁点、扫掠评分、多路修正和锁点奖励。即使获胜，也无法单独归因于概率输入。</p></article>
+<article><h3>可证伪的改进判据</h3><p>建议将 48 和 80 玩具作为主判据。两档碰撞 / 局相对同轮对照至少下降 10%，平均峰力至少下降 5%，后轮重碰率没有升高，且每净前进米碰撞下降。另报按布局配对的差值及不确定性。</p><p>任何档跌倒率升幅超过 2 个百分点、到达率或轻碰率降幅超过 5 个百分点、前速损失超过 0.05 m/s，均须复查。以上是研究判断建议，不会自动中断训练。</p></article></div>
+<aside class="note"><strong>判断失败的信号。</strong> 若风险曲线更准，实际冲击却没有下降，须检验策略是否利用概率。建议同一个 K 权重在隔离评估中分别遮蔽时序输入和空间输入，比较动作变化与碰撞结果。两种遮蔽入口已提供，尚无任务评估结果。部署前还应独立检查失帧、时钟漂移、启动盲区和关节限位。</aside>
+<details><summary>量化风险提前量，防止只学到已经发生的接触</summary>
+<p>采用 <code>risk_windows.py</code> 的定义，对 120、200 ms 两个重碰预测分别用 0.10 阈值报警。先要求同腿当前起连续 4 步无玩具接触。若第 5 步峰力超过 60 N，则以首次重碰前 80 ms 的报警作为命中。召回率为命中数除以符合条件的重碰起点数。</p>
+<p>误报率的分母为上述无接触前缀且对应预测窗口完整、全窗没有重碰的腿时刻。按 FL、FR、RL、RR 分别看正负样本、召回和误报。无有效分母时报告缺失。概率质量同时看 Brier 分数，任务表现仍以实际碰撞与到达为准。</p>
+</details>
+</section>
+<section id="run">
+<h2><span>05　/　REPRODUCTION</span>从 I #1,800 连续训练到 K #6,000</h2>
+<p class="sub">在独立工作树中使用原 Isaac Lab 3.1 环境、同一份机器人模型和已停止写入的原 I 完整训练目录。以下第 6 卡只作示例，实际请选择空闲卡。</p>
+<div class="box"><table class="matrix">
+<thead><tr><th>配置</th><th>固定项与核查方式</th></tr></thead>
+<tbody>
+<tr><td>源权重</td><td>原 I 的 <code>latest.pt</code> 及同目录 <code>frozen_teacher.pt</code>。研究使用 Trot Precision #22,408，80 玩具，3.2 Hz，支撑相 60%，自适应指令上限 1.0 m/s。核对教师摘要、机器人摘要和源存档轮次。</td></tr>
+<tr><td>权重迁移</td><td>同名且未改变的参数保留 Adam 状态。动作头首层的共享列沿用原矩，新增列的矩清零，逐腿编码器使用新优化状态。删除旧修正与候选分支的状态。</td></tr>
+<tr><td>采样预算</td><td>标准 I 配置为种子 31517，1,024 个环境 × 128 步，微批 32 个环境。累计总排程 50,000 轮。追加 4,200 轮覆盖 14 个完整布局周期，途中不插入独立评估。</td></tr>
+<tr><td>地图与扰动</td><td>每 25 轮一个布局，每周期 12 图，4、8、12、16、24、32、48、64、80 玩具各一次，额外重复 48、64、80。周期交替使用 75% 全物理和 70% 强视觉、100% 全物理和 100% 强视觉。抽样比例与扰动幅度分开核对。</td></tr>
+<tr><td>物理与传感器</td><td>保留 deploy，摩擦 0.1–4.5、载荷变化 −0.5 至 +3 kg、质心各轴 ±5 cm、电机倍率 0.8–1.2、外力扰动和 0–20 ms 指令延迟。保留 IMU、编码器独立延迟与噪声，以及 UWB 包延迟、丢包和跳变。</td></tr>
+<tr><td>视觉</td><td>V25 叠加时间抖动、低反射、缺失、帧冻结和外参偏差。强档安装偏移上限 1 cm，俯仰偏差 −4.5° 至 +4°。强档中额外抽取约 25% 施加深度偏置、距离噪声、边缘失效与相关空洞。</td></tr>
+</tbody></table></div>
+<h3>从原六卡实验目录启动</h3>
+<p>在 K 工作树中运行下列命令。OLD 指向包含 I 子目录的旧实验根目录。脚本校验原始报告中的检查点摘要，自动读取视觉配置并创建全新目录。若已启动，跳过下方的手工迁移。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=6 bash tools/mix_k.sh "$OLD" "$OUT" 6000</code></pre>
+<h3>只有原 I 训练目录时使用手工入口</h3>
+<p>进入 <code>experiment/toy-distill-mix-k</code> 工作树根目录。将 <code>I</code> 指向包含原始第 1,800 轮 <code>latest.pt</code> 的训练目录，<code>OUT</code> 必须是全新目录。如源实验需要 <code>--robot-mesh-dir</code>，沿用同一参数。</p>
+<pre><code>set -euo pipefail
+export PY="${PY:-python3}"
+export CUDA_VISIBLE_DEVICES=6
+I="${I:?请设置原 I 第 1800 轮的训练目录}"
+OUT="$PWD/runs/mix-k-6000"
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+bash distill.sh spatial-actor "$I/latest.pt" --out "$OUT" \
+  --extra-iters 4200 "${geom[@]}"</code></pre>
+<p class="small">若只做迁移预检，可用 <code>"$PY" tools/fork_risk_map.py "$I/latest.pt" --out "$PWD/runs/mix-k-check" --spatial-actor --extra-iters 4200 "${geom[@]}"</code>。预检同样创建目录，不加 <code>--run</code> 时不启动仿真。核对 <code>provenance.json</code> 与 <code>metrics.jsonl</code>，确认 <code>action_profile=spatial_actor</code>、<code>fade_distill=spatial_joint_v1</code>、教师实控为 0，PPO 有有效样本。</p>
+<h3>目标轮次后进行一次固定评估</h3>
+<p>评估使用同一个 K 工作树。沿用训练的 OUT、CUDA_VISIBLE_DEVICES 和 geom 参数，使用六卡目录入口时从 I/manifest.json 中读取原视觉资源路径。确认 <code>latest.pt</code> 已到目标轮次并停止写入，再执行下列独立评估。每档 10 张图 × 每图 128 个环境首局，共 1,280 局。全物理和强视觉开启，保留 Mix I 额外扰动。评估与 Play 只允许学生的确定性前向发出控制。</p>
+<pre><code>for toys in 16 24 48 80; do
+  bash distill.sh eval "$OUT/latest.pt" --eval-full-dr --eval-mix-i-dr \
+    --toys "$toys" --layouts 10 --seed 990101 --num-envs 128 --vision-seed-mode layout \
+    --start-mode standard --out "$OUT/eval-$toys" "${geom[@]}"
+done</code></pre>
+<p class="small">逐档保存 <code>evaluation.json</code>，核对学生控制审计、存档摘要和每图结果。轻碰达标要求到达、玩具碰撞不超过 2 次、全程玩具接触峰力不超过 60 N。平均峰力为各局玩具接触峰值的算术平均。失效回合、缺失指标与有效的零值分别报告。</p>
+<details><summary>同权重验证 Actor 是否使用了风险信息</summary>
+<p>原生评估后，保留所有参数和随机种子，另选独立输出目录。加 <code>--mask-k-input time</code> 仅将进入动作头的 32 个时序概率清零。加 <code>--mask-k-input space</code> 仅将进入动作头的 128 维逐腿编码清零。两者互斥，均要求全强度随机域。原始概率、记忆、地图仍更新，空间信息也可能通过预测头间接影响动作。两次诊断只评估对应直接输入的作用，不能据此认定整张地图无用。结果标记为 <code>policy_mode=override</code>，与原生评估分开记录。</p>
+</details>
+<h3>已验证的范围</h3>
+<p>用合成 I 存档和 CPU 模拟样本走通了连续 25 轮训练更新、保存、训练存档与学生导出的重新加载。另用模拟传感器流检查部署接口的 12 个关节输出、过期深度拒绝和复位一致性。对同一批次扰动教师动作与落点标签，模仿系数为零时更新后的模型参数一致。以上测试只验证程序行为，尚未用 4004 实际存档在 Isaac Lab 中验证步态、显存、吞吐和避碰收益。</p>
+<aside class="note"><strong>硬件验证尚未完成。</strong> 传感器接口与动作形式具备部署所需的基础。实际机器还需核对 ToF 曝光时间、安装参数、IMU 轴向、UWB 航向变换、关节顺序、控制延迟和保护逻辑。仿真评估不能证明直接上机的可靠性。</aside>
+</section>
+<footer>TOY　/　K　·　experiment/toy-distill-mix-k　·　基于 4703960　·　实验设计与复现记录　/　K 结果待补</footer>
+</main>
+<script>
+const slider=document.getElementById('it');
+function showAlpha(){
+  const n=Number(slider.value);
+  const a=n<=3000 ? .5-.4*(n-1500)/1500 : .1*(6000-n)/3000;
+  document.getElementById('alpha').textContent='#'+n.toLocaleString('en-US')+'　α ≈ '+a.toFixed(3);
+}
+slider.addEventListener('input',showAlpha);
+document.querySelectorAll('.chip').forEach(button=>button.addEventListener('click',()=>{slider.value=button.dataset.n;showAlpha()}));
+addEventListener('beforeprint',()=>document.querySelectorAll('details').forEach(d=>{d.dataset.expanded=d.open?'yes':'no';d.open=true}));
+addEventListener('afterprint',()=>document.querySelectorAll('details').forEach(d=>{d.open=d.dataset.expanded==='yes'}));
+</script>
+</body>
+</html>

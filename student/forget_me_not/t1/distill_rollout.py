@@ -7,6 +7,7 @@ import torch
 from .distill_frames import DepthFrames
 from .distill_navigation import NavigationBias, NavigationPackets
 from .distill_policy import student_observation
+from .distill_protocol import SPATIAL_ACTOR
 from .distill_speed import SampleClock, StaticGraph
 from .train import _local_step, _sample_action
 
@@ -146,6 +147,9 @@ class Stream:
         if self.collect_leg_peaks:
             env.legs.collect_leg_peaks = True
         self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
+        self.spatial_actor = getattr(model, "action_profile", None) == SPATIAL_ACTOR
+        if self.spatial_actor and getattr(model, "candidates", None) is not None:
+            raise ValueError("Spatial Actor requires continuous joint actions only")
         if self.adaptive:
             env.legs.adaptive_labels = True
             env.legs.spatial_v2 = getattr(model, "candidates", None) is not None
@@ -222,8 +226,11 @@ class Stream:
             # Packed collection snapshots every new image before the next tick.
             self.camera.reuse_image = self.fast and self.teacher is not None
             if getattr(model, "sync_read", False):
-                self.camera.stationary_history = self.locked_candidates
-                navigation = NavigationPackets if self.locked_candidates else NavigationBias
+                # The packet model and cold-start history also apply to K,
+                # even though its actor never selects or locks a candidate.
+                packets = self.locked_candidates or self.spatial_actor
+                self.camera.stationary_history = packets
+                navigation = NavigationPackets if packets else NavigationBias
                 self.navigation = navigation(seed, env.legs.dynamics.intensity)
             if getattr(env.legs, "sensor_history", None) is not None and self.camera.visual is not None:
                 from .mix_i_dr import OpticalStress
@@ -248,10 +255,11 @@ class Stream:
 
     def set_mix_i(self, active, seed):
         from .mix_i import roles
-        if not (self.ppo and self.fast and self.locked_candidates and self.precision_distill):
-            raise ValueError("Mix I requires locked candidates, packed collection, precision and PPO")
+        if not (self.ppo and self.fast and self.precision_distill
+                and (self.locked_candidates or self.spatial_actor)):
+            raise ValueError("Mix I requires a locked or spatial actor, packed collection, precision and PPO")
         self.takeover, self.ppo_lanes = roles(self.env.num_envs, active.phase, seed, self.env.device)
-        self.env.legs.student_landing_labels = True
+        self.env.legs.student_landing_labels = self.locked_candidates
         self.demo_count = round(active.beta * self.env.num_envs)
 
     def graph_replays(self):
@@ -295,9 +303,10 @@ class Stream:
             # This exit also excludes true motion and all other training labels.
             return self._student_commands.predict(self, obs, self.camera.fresh_ids)
         selection = None
-        if getattr(self, "ppo_lanes", None) is not None:
+        lanes = getattr(self, "ppo_lanes", None)
+        if lanes is not None and self.locked_candidates:
             from .mix_i import PointPolicy
-            selection = PointPolicy(lanes=self.ppo_lanes, rng=self.rng)
+            selection = PointPolicy(lanes=lanes, rng=self.rng)
             mean, self.state, obs["choice"] = self.model.sample_inplace(
                 obs, self.state, self.camera.fresh_device_ids, selection=selection)
             selection.record(obs)
@@ -309,7 +318,7 @@ class Stream:
         if getattr(self.model, "foot_memory", None) is not None and self.teacher is not None:
             # Own the read before the next in-place tick or lane reset.
             obs["foot_read"] = self.model.foot_memory.cached(self.state).clone()
-            if getattr(self.model, "candidates", None) is not None:
+            if self.spatial_actor or getattr(self.model, "candidates", None) is not None:
                 # Snapshot the last synchronized odometry increment before reset.
                 # The true pose is consumed only by the offline label builder.
                 if selection is None:
@@ -342,7 +351,9 @@ class Stream:
             obs["action"], obs["logp"] = sample_action(mean, self.ppo.std, self.rng)
             if selection is not None:
                 obs["logp"] += selection.logp
-                obs["action"] = torch.where(self.ppo_lanes[:, None], obs["action"], mean)
+            if lanes is not None:
+                obs["ppo_lane"] = lanes
+                obs["action"] = torch.where(lanes[:, None], obs["action"], mean)
             return self.model.decode(obs["action"]), obs
         return self.model.decode(mean), obs
 
@@ -372,7 +383,7 @@ class Stream:
                     expert, lock, swing, agreement = self.teacher_graph.run(
                         lambda *args: self.teacher.plan_step(legs, *args), *inputs)
                 legs.pending_plan = (before, lock)
-                if self.locked_candidates:
+                if self.locked_candidates or self.spatial_actor:
                     row["plan_consistent"] = agreement
             else:
                 expert = self.teacher.angles(legs, measured)
@@ -552,8 +563,8 @@ class Stream:
             if self.clock:
                 self.clock.end("other")
             label_rows = label_rollout(batch, self.env.legs.task, self.model.foot_memory.frequency,
-                                       locked=self.locked_candidates)
-            if "plan_consistent" in batch:
+                                       locked=self.locked_candidates, support_only=self.spatial_actor)
+            if "plan_consistent" in batch and not self.spatial_actor:
                 planned = batch["liftoff"] & batch["foothold_valid"]
                 physical["plan_lock_count"] = planned.float().sum()
                 physical["plan_conflict_count"] = (planned & ~batch["plan_consistent"]).float().sum()
@@ -583,10 +594,11 @@ class Stream:
             from .mix_i import impact_costs
             eligible = batch["valid"] & batch["ppo_lane"] & ~batch["takeover"]
             denom = eligible.sum().clamp_min(1)
-            for name, cost in impact_costs(batch).items():
+            for name, cost in impact_costs(batch, track_landing=not self.spatial_actor).items():
                 batch["reward"] -= cost
                 physical["mix_i_cost_" + name] = torch.where(eligible, cost, 0.).sum() / denom
-            physical["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
+            if self.locked_candidates:
+                physical["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
             physical["mix_i_ppo_fraction"] = batch["ppo_lane"].float().mean()
         if self.ppo is not None:
             from .distill_ppo import value

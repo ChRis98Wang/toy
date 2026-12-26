@@ -8,6 +8,8 @@ import math
 
 import torch
 
+from .distill_protocol import SPATIAL_ACTOR
+
 
 @dataclass(frozen=True)
 class PPOConfig:
@@ -108,7 +110,10 @@ def loss_sums(model, mean, batch, config, point_logp=None):
     mask = batch["ppo_mask"]
     action = torch.where(mask[..., None], batch["action"], 0.)
     new = _log_prob(torch.where(mask[..., None], mean, 0.), action, config.std)
-    if "ppo_lane" in batch:
+    if getattr(model, "action_profile", None) == SPATIAL_ACTOR:
+        if "ppo_lane" not in batch or point_logp is not None:
+            raise ValueError("Spatial Actor PPO requires role masks and a joint-only likelihood")
+    elif "ppo_lane" in batch:
         if point_logp is None or point_logp.shape != mask.shape:
             raise ValueError("Mix I requires the replayed categorical likelihood")
         new = new + point_logp

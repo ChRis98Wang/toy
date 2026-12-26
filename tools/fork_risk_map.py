@@ -17,7 +17,7 @@ MODES = ("legacy", "anchored", "anchored-no-rank")
 
 
 def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=None, source_sha256=None,
-         single_lock=False, fade_distill=False):
+         single_lock=False, fade_distill=False, spatial_actor=False):
     """Keep Adam, schedules and both randomization profiles. Explicitly pin the training treatment."""
     import torch
     from forget_me_not.t1 import distill, distill_fade, risk_field
@@ -45,6 +45,10 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
             (rank == "swept_v1" or (source_map == "anchored" and rank == "off")),
             "Expected a swept legacy or a recognized anchored map")
     source_mode = "anchored-no-rank" if rank == "off" else source_map
+    if spatial_actor:
+        require(not (single_lock or fade_distill or map_mode) and source_mode == "legacy",
+                "Mix K starts from original Mix I. Its map, action and fade are fixed")
+        map_mode = "anchored-no-rank"
     if map_mode is None:
         map_mode = source_mode if single_lock else "anchored"
     locked = cfg.get("action_profile") == SINGLE_LOCK
@@ -81,10 +85,13 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
     require(digest(ROOT / "assets/t1.xml") == cfg["robot_sha256"], "Robot XML differs from training")
     mesh = mesh.expanduser().resolve(strict=True) if mesh else None
     distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh), cfg)
-    JointStudent.from_payload(ck)
+    source_model = JointStudent.from_payload(ck)
     target_map = "legacy" if map_mode == "legacy" else "anchored"
     target_rank = "off" if map_mode == "anchored-no-rank" else "swept_v1"
-    if single_lock and not locked:
+    if spatial_actor:
+        from tools.spatial_fork import migrate
+        migrate(ck, source_model)
+    elif single_lock and not locked:
         migrate_single_lock(ck)
     elif source_mode != map_mode:
         ck["config"] = dict(cfg, risk_field=risk_field.VERSION, risk_map_mode=target_map, field_rank=target_rank)
@@ -93,6 +100,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
             # buffer belongs to the removed module. Keep every field projection.
             del ck["student"]["risk_field.sweep.offsets"]
 
+    del source_model
     if fade_distill:
         ck["config"]["fade_distill"] = distill_fade.VERSION
         distill_fade.validate(ck["config"])
@@ -126,10 +134,15 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
             require(model.action_profile == SINGLE_LOCK and not model.foot_memory.action_enabled
                     and not model.future_risk.enabled and model.candidates.use_risk and not model.candidates.ablate,
                     "Forked single-lock policy did not restore its action contract")
+        if spatial_actor:
+            require(model.spatial_actor is not None and model.candidates is None
+                    and not model.foot_memory.action_enabled and not model.future_risk.enabled,
+                    "Unexpected correction or point path in K")
         opts = distill.options(["--toy-root", str(ROOT), "--resume", str(latest), *flags])
         distill._adaptive_schedule(opts, saved, model)
         objective, _ = distill._objectives(opts, saved["config"])
-        require(objective.get("fade_distill") == (distill_fade.VERSION if fade_distill else None),
+        expected = distill_fade.SPATIAL_VERSION if spatial_actor else distill_fade.VERSION if fade_distill else None
+        require(objective.get("fade_distill") == expected,
                 "Forked training objective differs from the request")
         distill._aux_config(opts, saved["config"])
         # Strictly reload the saved auxiliary and Adam groups on CPU, without a simulator.
@@ -139,7 +152,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
               fork_sha256=saved["sha256"], teacher_sha256=cfg["teacher_sha256"], robot_sha256=cfg["robot_sha256"],
               source_mode=source_mode, risk_map_mode=map_mode, field_rank=target_rank,
               source_action_profile=cfg.get("action_profile"), action_profile=saved["config"].get("action_profile"),
-              **({"fade_distill": distill_fade.VERSION} if fade_distill else {}),
+              **({"fade_distill": expected} if expected else {}),
               until=end, layout_iters=schedule.layout_iters,
               extra_iters=extra_iters, stop_after=stop_after, resume=shlex.join(cmd)))
         out.mkdir(exist_ok=False)
@@ -155,19 +168,21 @@ def main():
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--batch-envs", type=int, default=32)
     parser.add_argument("--map-mode", choices=MODES, help="Defaults to anchored, or the source map for --single-lock")
+    parser.add_argument("--spatial-actor", action="store_true",
+                        help="Fork the original #1800 I into K with a single risk-conditioned motor head")
     parser.add_argument("--single-lock", action="store_true", help="Fork conditioned Mix I with one locked point per swing")
     parser.add_argument("--fade-distill", action="store_true",
                         help="Use student landing targets and taper teacher losses on Single-Lock or I-Anchored")
     parser.add_argument("--extra-iters", type=int, help="Pause after this many additional iterations, in whole layouts")
     parser.add_argument("--source-sha256", help="Pin the exact source latest.pt. Required for anchored continuations")
-    parser.add_argument("--run", action="store_true", help="Execute a bounded single-lock or fade trial after verification")
+    parser.add_argument("--run", action="store_true", help="Execute a bounded single-lock, fade or spatial-actor trial after verification")
     args = parser.parse_args()
-    if args.run and not ((args.single_lock or args.fade_distill) and args.extra_iters):
-        parser.error("--run requires --single-lock or --fade-distill and a positive --extra-iters")
+    if args.run and not ((args.single_lock or args.fade_distill or args.spatial_actor) and args.extra_iters):
+        parser.error("--run requires --single-lock, --fade-distill or --spatial-actor and a positive --extra-iters")
     sys.path[:0] = [str(ROOT / "student"), str(ROOT)]
     cmd = fork(args.source, args.out, args.robot_mesh_dir, args.batch_envs, map_mode=args.map_mode,
                extra_iters=args.extra_iters, source_sha256=args.source_sha256, single_lock=args.single_lock,
-               fade_distill=args.fade_distill)
+               fade_distill=args.fade_distill, spatial_actor=args.spatial_actor)
     print(shlex.join(cmd), flush=True)
     if args.run:
         cmd[1] = str(ROOT / "distill.sh")

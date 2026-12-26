@@ -59,11 +59,13 @@ def options(argv=None):
 
 def configuration(opts, ck):
     from .distill import _vision_geometry
+    from .distill_protocol import packet_history
     from .distill_course import Course, domain_mix, gait_name
 
     cfg = ck["config"]
     a = argparse.Namespace(**vars(opts), num_envs=1, out=None, eval=True, eval_teacher=False)
     a.mix_i = bool(cfg.get("mix_i"))
+    a.packet_dr = packet_history(cfg)
     mixed = None
     if a.mix_i:
         from .mix_i import MixI, VERSION

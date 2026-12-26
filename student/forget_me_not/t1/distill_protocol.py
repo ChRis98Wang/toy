@@ -11,6 +11,7 @@ class Actions:
 
 # The FMN trunk, memory dimensions, auxiliary losses and DR are shared.
 # B and E also retain their existing separate plan heads.
+SPATIAL_ACTOR = "spatial_actor"
 SINGLE_LOCK = "single_lock"
 MARKER = "_single_lock_v1"
 CONDITIONED = ("conditioned", SINGLE_LOCK)
@@ -30,6 +31,10 @@ def protocol_config(variant, source, resume):
     """Never silently disable learned corrections on an existing policy."""
     from .candidate_risk import LOCK_VERSION
 
+    if variant == "K" or source.get("action_profile") == SPATIAL_ACTOR:
+        if not resume or variant != "K" or source.get("action_profile") != SPATIAL_ACTOR:
+            raise ValueError("Mix K requires its own spatial-actor checkpoint")
+        return dict(action_profile=SPATIAL_ACTOR)
     if variant == "H":
         if (resume or source) and source.get("action_profile") != "conditioned":
             raise ValueError("Mix H needs fresh training or a conditioned checkpoint")
@@ -45,6 +50,11 @@ def protocol_config(variant, source, resume):
     if name not in PROFILES or (name == "conditioned" and variant not in ("E", "F")):
         raise ValueError("Unknown spatial action profile")
     return dict(action_profile=name, candidate_lock=LOCK_VERSION, candidate_use_risk=PROFILES[name].risk)
+
+
+def packet_history(cfg):
+    """Timestamped sensor history does not require a discrete foot planner."""
+    return bool(cfg.get("candidate_lock")) or cfg.get("action_profile") == SPATIAL_ACTOR
 
 
 def check_conditioned_mix_i(cfg):

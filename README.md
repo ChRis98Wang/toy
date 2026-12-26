@@ -1,12 +1,44 @@
 # QYRO T1 在密集玩具间精准落足
 
+## Mix K · 风险直接进入关节动作头
+
+[独立技术报告与网络图](reports/Toy_K_Spatial_Risk_Actor.html) · [学生前向](student/forget_me_not/t1/policy.py) · [训练迁移](tools/spatial_fork.py)
+
+K 让一个学生动作头同时读取当前传感器编码、FMN 记忆、四腿的 32 个多时距风险概率和 128 维局部特征，直接输出 12 个关节目标。时间窗为 40、80、120、200 ms，分别预测接触与重碰。每条腿查询附近的可落足和禁落证据，以及锚定地图的概率和空间梯度。查询中心只用于取特征，学生控制链取消 49 选 1、锁点、扫掠排序和多路关节修正。推理不调用教师或 IK。空间估计和帧时序依然可能出错，收益须用固定布局验证。
+
+### 一张空闲卡连续训练
+
+在原 Toy 仓库根目录激活 Isaac Lab 3.1 环境。下面用 6 号卡举例。OLD 应包含原始 I 组的 manifest.json、report-1800.json、train/latest.pt 和 train/frozen_teacher.pt。核实原 I 已停止写入。脚本读取原记录的校验值与视觉参数，在独立工作树缺少本地模型时尝试链接原 I 目录的同版文件。
+
+```bash
+set -euo pipefail
+OLD="${OLD:-$PWD/runs/mix-i-1226}"
+OUT="$PWD/runs/mix-k-6000"
+CODE="$(dirname "$PWD")/toy-k"
+git fetch origin experiment/toy-distill-mix-k
+git worktree add --detach "$CODE" FETCH_HEAD
+CUDA_VISIBLE_DEVICES=6 bash "$CODE/tools/mix_k.sh" "$OLD" "$OUT" 6000
+```
+
+如只做预检，使用 `bash "$CODE/tools/mix_k.sh" --prepare-only "$OLD" "$PWD/runs/mix-k-check" 6000`。它会准备一份独立存档并打印恢复命令。第一次正式运行需要全新 OUT。中断后在 K 工作树根目录使用该次 OUT 的 provenance.json 中记录的 resume 命令，不要重新执行迁移。已备好原始 I 存档但没有批量实验目录时，见报告中的直接入口。
+
+- 从原版 I 的第 1,800 轮完整存档分叉，继承共享参数和对应 Adam 状态。新增的动作头输入列初始化为零，保留原始基础动作。旧修正已移除，初始输出可能有变化。
+- 目标 6,000 表示追加 4,200 轮。默认不插入独立评估。最后一个参数可改为 50,000，绝对排程和随机域不变。每 25 轮切换布局，75% 全物理和 70% 强视觉周期与双 100% 周期交替。
+- 教师实控始终为零。约 40% 环境由学生确定性控制，其余约 60% 供关节 PPO 探索。教师动作和落足监督在第 6,000 轮归零，此后仍可记录教师诊断。风险和地形监督、真实碰撞代价保留。
+- 回放、独立评估及部署只允许学生输出动作，输入为前向 ToF、IMU、关节反馈和 UWB 相对航点，历史命令和相位由控制器维护。硬件部署尚未验证。
+- 报告列出了固定评估命令。原生结果必须保留控制审计。可在相同完整随机域下额外使用 `--mask-k-input time` 或 `--mask-k-input space`，单独衡量风险和局部证据对动作头的作用。干预结果带 override 标记。
+
+---
+
+## 继承的实验入口
+
 **渐退蒸馏与自主落足**　[六卡启动和恢复](FADE_SIX.md) · [逐个实验的技术报告](Toy_Fade_Technical_Report.html)
 
 4 号 Single-Lock 和 7 号 I-Anchored 使用新目标，3 号与 6 号保留各自的原目标。默认入口仍按原协议运行。
 
-## 实验分支 · 单锁点学生
+### 单锁点学生
 
-**入口为 `bash distill.sh single-lock`。** 此分支从既有 Mix I 学生分叉，只在仿真中验证动作结构。原训练入口与原检查点保持原有行为。技术方案见 [单锁点实验报告](Toy_Single_Lock.html)，下载后离线打开。
+**入口为 `bash distill.sh single-lock`。** 此入口从既有 Mix I 学生分叉，只在仿真中验证动作结构。原训练入口与原检查点保持原有行为。技术方案见 [单锁点实验报告](Toy_Single_Lock.html)，下载后离线打开。
 
 | 路径 | 原 Mix I | 单锁点 |
 | --- | --- | --- |

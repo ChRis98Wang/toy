@@ -6,6 +6,7 @@ import torch
 from torch.nn import functional as F
 
 from . import distill_ppo
+from .distill_protocol import SPATIAL_ACTOR
 from .packed import integrated_steps, make_replay_plan, packed_replay
 
 
@@ -64,7 +65,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             inputs["field_cost"] = batch["field_cost"]
         if "field_features" in batch:
             inputs["field_features"] = batch["field_features"]
-    if "ppo_lane" in batch:
+    if "ppo_lane" in batch and getattr(model, "action_profile", None) != SPATIAL_ACTOR:
         from .mix_i import REPLAY
         inputs.update((key, batch[key]) for key in REPLAY)
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
@@ -259,10 +260,15 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("delta_weight must be non-negative and finite")
     if not 0. <= imitation_scale <= 1.:
         raise ValueError("Expected imitation scale in [0, 1]")
-    if imitation_scale < 1. and (ppo is None or not precision_distill or "ppo_lane" not in batch
-                                 or "adaptive_distill" not in batch or "student_landing_valid" not in batch
-                                 or "student_landing_error_world" not in batch):
-        raise ValueError("Fading imitation requires autonomous landing labels and joint PPO")
+    spatial = getattr(model, "action_profile", None) == SPATIAL_ACTOR
+    if spatial and any(key.startswith(("point_", "student_landing_")) for key in batch):
+        raise ValueError("Spatial actor cannot replay discrete actions or locked landing targets")
+    if imitation_scale < 1.:
+        joint_ppo = (ppo is not None and ppo.weight and precision_distill and "ppo_lane" in batch
+                     and "adaptive_distill" in batch)
+        own = "student_landing_valid" in batch and "student_landing_error_world" in batch
+        if not joint_ppo or not (spatial or own):
+            raise ValueError("Fading imitation requires joint PPO and the matching landing objective")
     adaptive = "adaptive_distill" in batch
     if adaptive and (batch["adaptive_distill"].shape != shape or batch["adaptive_distill"].dtype != torch.bool):
         raise ValueError("Expected a boolean adaptive_distill mask per time and lane")

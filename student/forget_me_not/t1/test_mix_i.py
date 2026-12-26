@@ -91,20 +91,29 @@ class JointRollout(_Rollout):
         rng = torch.Generator().manual_seed(8)
         for t, done in enumerate(b["done"]):
             obs = {k: b[k][t] for k in ("proprio", "command", "fresh", "depth", "depth_age_s")}
-            select = PointPolicy(lanes=self.explore, rng=rng)
+            select = PointPolicy(lanes=self.explore, rng=rng) if self.model.candidates is not None else None
             mean, state, choice = self.model.sample_inplace(
                 obs, state, obs["fresh"].nonzero().flatten(), selection=select)
             action, logp = distill_ppo.sample_action(mean, self.ppo.std, rng)
-            row = dict(choice=choice, action=action, logp=logp + select.logp,
+            row = dict(choice=choice, action=action, logp=logp,
                        foot_read=self.model.foot_memory.cached(state).clone(), takeover=self.teacher)
-            select.record(row)
+            if select is None:
+                row["ppo_lane"] = self.explore
+            else:
+                row["logp"] = logp + select.logp
+                select.record(row)
             field = getattr(self.model, "risk_field", None)
             if field is not None:
-                row.update(field_cost=field._last_cost.clone(), field_features=field._last_features.clone())
+                row["field_features"] = field._last_features.clone()
+                if field.sweep is not None:
+                    row["field_cost"] = field._last_cost.clone()
             rows.append(row)
             state[done] = 0.
         b.update({name: torch.stack([row[name] for row in rows]) for name in rows[0]})
         b.update(reward=torch.rand(9, 3), bootstrap=torch.zeros(3))
+        if self.model.spatial_actor is not None:
+            b.update(candidate_clear=torch.ones(9, 3, 4, 49, dtype=torch.bool),
+                     wheel_peak_n=torch.zeros(9, 3, 2), body_peak_n=torch.zeros(9, 3))
         if getattr(self, "fade_distill", False):
             b.update(student_landing_valid=torch.ones_like(b["swing"]),
                      student_landing_error_world=torch.full_like(b["landing_error_world"], .02))
@@ -194,6 +203,7 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
             # Exercise absolute scheduling, log persistence, resume and native
             # export on either side of the final imitation update.
             _resume_fading_arms(tmp_path, legacy, saved)
+            _resume_spatial_actor(tmp_path, legacy, saved)
             return
         target = tmp_path / "anchored"
         cmd = fork_risk_map.fork(legacy / "latest.pt", target, batch_envs=2)
@@ -231,3 +241,28 @@ def _resume_fading_arms(root, legacy, saved):
             assert policy.action_profile == ("single_lock" if single else "conditioned")
             assert policy.risk_field.map_mode == ("legacy" if single else "anchored")
             src = out / "latest.pt"
+
+
+def _resume_spatial_actor(root, legacy, saved):
+    from tools import fork_risk_map
+    from .deploy_check import check
+    from .distill_fade import teacher_scale
+
+    saved["iteration"] = saved["mix_g"]["iteration"] = 1800
+    saved["config"]["layout_iters"] = saved["mix_g"]["layout_iters"] = 25
+    saved["steps_collected"] = 1800 * saved["config"]["num_envs"] * saved["config"]["steps"]
+    torch.save(saved, legacy / "latest.pt")
+    out = root / "k"
+    cmd = fork_risk_map.fork(legacy / "latest.pt", out, batch_envs=2, spatial_actor=True, extra_iters=25)
+    args = distill.options(["--toy-root", str(root), "--device", "cpu", "--no-tensorboard", *cmd[3:]])
+    distill.train(args, root)
+    rows = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
+    assert [r["iteration"] for r in rows] == list(range(1801, 1826))
+    for row in rows:
+        assert row["teacher_fraction"] == 0. and row["ppo_action"] == "joint_only"
+        assert row["imitation_scale"] == teacher_scale(row["iteration"])
+        assert row["ppo_samples"] == 18 and row["student_updates"] > 0
+    for name in ("latest.pt", "student.pt"):
+        control = JointController.from_checkpoint(out / name)
+        assert control.policy.action_profile == "spatial_actor"
+        assert check(control, 10)["outputs"] == 12

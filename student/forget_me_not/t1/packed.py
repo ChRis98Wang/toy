@@ -242,12 +242,17 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
                                 optical, valid, frame_ep, index, episode, motion)
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
-    head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
-    out = dict(mean=a.module(head), height=a.aux_terrain_prediction,
+    mean = None
+    if model.spatial_actor is None:
+        head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
+        mean = a.module(head)
+    out = dict(mean=mean, height=a.aux_terrain_prediction,
                velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
                step=increment, choice=batch["choice"])
-    if return_memory or model.plan_action is not None:
-        memory_features = a._memory_features(readout)
+    if return_memory or model.plan_action is not None or model.future_risk is not None:
+        # K's validated concat suffix already contains normalized FMN.
+        memory_features = (hidden[..., -a.memory_dim:] if model.spatial_actor is not None
+                           else a._memory_features(readout))
         if return_memory:
             out["memory"] = memory_features
         if model.plan_action is not None:
@@ -262,9 +267,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     if foot is not None:
         # The spatial cache is analytic and the odometer detached. Replay
         # only the trainable fusion from the sensor-only snapshot at tick t.
-        delta = foot(batch["foot_read"].detach(), features[..., :49])
-        out["mean"] = out["mean"] + delta / model.joint_scale
-        out["foot_delta"] = delta.detach()
+        if model.spatial_actor is None:
+            delta = foot(batch["foot_read"].detach(), features[..., :49])
+            out["mean"] = out["mean"] + delta / model.joint_scale
+            out["foot_delta"] = delta.detach()
         if getattr(model, "candidates", None) is not None:
             inputs = (a._memory_features(readout), features[..., :49], batch["foot_read"], increment)
             if candidate_lock is not None:
@@ -289,18 +295,19 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         if getattr(model, "risk_field", None) is not None:
             if "field_grid_frames" not in batch:
                 raise ValueError("Risk field replay requires cached fresh field_grid_frames")
-            mem_all = a._memory_features(readout)
-            mem_frames = mem_all[frame_t, b[:, None]]
+            mem_frames = memory_features[frame_t, b[:, None]]
             grid_frames = batch["field_grid_frames"][:frames].transpose(0, 1)
             out["field_logits"] = model.risk_field(grid_frames, mem_frames).transpose(0, 1)
         if model.future_risk is not None:
-            result = model.future_risk(a._memory_features(readout), features[..., :49],
-                                       batch["foot_read"], out["mean"],
-                                       field_features=batch.get("field_features"))
+            out["mean"], result = model._risk_action(
+                out["mean"], hidden, memory_features, features[..., :49],
+                batch["foot_read"], batch.get("field_features"))
             logits, correction = result[:2]
             if len(result) == 3:
                 out["risk_windows"] = result[2]
             out["future_logits"] = logits
             out["risk_delta"] = correction.detach()
-            out["mean"] = out["mean"] + correction / model.joint_scale
+            if model.spatial_actor is not None:
+                # The shared support diagnostic also reports correction size.
+                out["foot_delta"] = out["risk_delta"]
     return out

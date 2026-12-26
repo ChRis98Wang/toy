@@ -31,7 +31,7 @@ def _rotation(heading):
 
 
 @torch.no_grad()
-def label_rollout(batch, task, frequency, *, locked=False):
+def label_rollout(batch, task, frequency, *, locked=False, support_only=False):
     """Build labels on camera ticks and lift-off, before changing layout.
 
     True pose only transforms queries to world coordinates for the simulator.
@@ -40,10 +40,18 @@ def label_rollout(batch, task, frequency, *, locked=False):
     from t1.foothold_safety import footprint_safe
 
     pose = batch.pop("query_pose")
-    held = batch.pop("candidate_world")
     valid = batch["valid"]
-    lift = _liftoff(batch["proprio"], batch["swing"], frequency) & valid[..., None]
-    selected = valid & (batch["fresh"] | lift.any(-1))
+    selected = valid & batch["fresh"]
+    if support_only:
+        # K retains exact per-foot support targets on camera ticks. No teacher
+        # point, ranking, visibility veto or lift target is defined for K.
+        if locked:
+            raise ValueError("Support-only labels cannot train a locked selection")
+    else:
+        held = batch.pop("candidate_world")
+        lift = _liftoff(batch["proprio"], batch["swing"], frequency) & valid[..., None]
+        selected |= lift.any(-1)
+        goal = pose.new_zeros(valid.numel(), 4, 2)
     rows = selected.flatten().nonzero().flatten()
     clear = valid.new_zeros(valid.numel(), 4, CELLS)
     if locked:
@@ -52,7 +60,6 @@ def label_rollout(batch, task, frequency, *, locked=False):
         visible = torch.zeros_like(clear, dtype=torch.int8)
         near_goal = valid.new_zeros(valid.numel(), 4)
     terrain = pose.new_zeros(valid.numel(), 324)
-    goal = pose.new_zeros(valid.numel(), 4, 2)
     # Compact before the expensive geometry. One index list per rollout,
     # no host transfers for individual legs, examples or control ticks.
     for start in range(0, rows.numel(), QUERY_CHUNK):
@@ -66,7 +73,8 @@ def label_rollout(batch, task, frequency, *, locked=False):
         clear[ids] = footprint_safe(task, points, rotation)
         patch = world[:, :, None] + (task.patch @ yaw.mT)[:, None]
         terrain[ids] = task.hm.query(patch).flatten(-2)
-        goal[ids] = (held.flatten(0, 1)[ids] - world) @ yaw
+        if not support_only:
+            goal[ids] = (held.flatten(0, 1)[ids] - world) @ yaw
         if locked:
             coverage = cell_evidence(batch["foot_read"].flatten(0, 1)[ids], local, task.candidates)
             visible[ids] = coverage.sign().to(torch.int8)
@@ -77,8 +85,9 @@ def label_rollout(batch, task, frequency, *, locked=False):
     if locked:
         batch.update(candidate_visible=visible.view(*valid.shape, 4, CELLS),
                      candidate_near_goal=near_goal.view(*valid.shape, 4))
-    batch.update(liftoff=lift, candidate_clear=clear.view(*valid.shape, 4, CELLS),
-                 candidate_goal=goal.view(*valid.shape, 4, 2), terrain_target=terrain.view(*valid.shape, 324))
+    if not support_only:
+        batch.update(liftoff=lift, candidate_goal=goal.view(*valid.shape, 4, 2))
+    batch.update(candidate_clear=clear.view(*valid.shape, 4, CELLS), terrain_target=terrain.view(*valid.shape, 324))
     return rows.numel()
 
 

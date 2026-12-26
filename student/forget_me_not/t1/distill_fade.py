@@ -1,7 +1,8 @@
 """Opt-in joint-training objective. No actor state or simulator inputs."""
-from .distill_protocol import SINGLE_LOCK, check_conditioned_mix_i
+from .distill_protocol import SINGLE_LOCK, SPATIAL_ACTOR, check_conditioned_mix_i
 
 VERSION = "student_lock_v1"
+SPATIAL_VERSION = "spatial_joint_v1"
 # Absolute Mix I iterations. A fork, pause, map change or resume never resets the ramp.
 KNOTS = ((500, 1.), (1500, .5), (3000, .1), (6000, 0.))
 
@@ -19,7 +20,22 @@ def teacher_scale(iteration):
 
 
 def validate(cfg):
-    """Only tagged, swept I-Anchored or Single-Lock joint checkpoints may opt in."""
+    """Guard each treatment against reactivating a different policy or teacher objective."""
+    if cfg.get("action_profile") == SPATIAL_ACTOR:
+        from .mix_i import VERSION as MIX_I
+        from .risk_field import VERSION as ANCHORED
+        if (cfg.get("fade_distill") != SPATIAL_VERSION or cfg.get("mixed_variant") != "K"
+                or cfg.get("mix_i") != MIX_I or cfg.get("adaptive_distill") != "adaptive_v2"
+                or not cfg.get("ppo") or cfg.get("ppo_reward") != "impact_v3"
+                or cfg.get("dr_profile") != "deploy" or cfg.get("vision_dr") != "v25"
+                or not cfg.get("progressive_dr") or not cfg.get("risk_windows")
+                or cfg.get("risk_map_mode") != "anchored" or cfg.get("risk_field") != ANCHORED
+                or cfg.get("risk_field_mode") != "future" or cfg.get("field_rank") != "off"
+                or cfg.get("plan_action") or cfg.get("risk_weight", 0.) != 0.
+                or any(k in cfg for k in ("candidate_lock", "candidate_use_risk",
+                                           "candidate_rank_weight", "candidate_bce_weight"))):
+            raise ValueError("Mix K requires anchored joint-only PPO with deployment randomization")
+        return
     check_conditioned_mix_i(cfg)
     profile = cfg.get("action_profile")
     if (cfg.get("fade_distill") != VERSION or not cfg.get("candidate_lock")

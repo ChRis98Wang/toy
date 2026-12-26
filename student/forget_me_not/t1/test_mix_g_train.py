@@ -62,7 +62,8 @@ class _Rollout:
                 alarms.append(self.model.window_probabilities(state)[:, 2:, :, 1] >= .1)
             if self.model.risk_field is not None:
                 fields.append(self.model.risk_field_grid(state).clone())
-                costs.append(aux["field_cost"])
+                if "field_cost" in aux:
+                    costs.append(aux["field_cost"])
                 features.append(aux["field_features"])
             reads.append(self.model.foot_memory.cached(state).clone())
             state[done] = 0.
@@ -73,7 +74,9 @@ class _Rollout:
             times = torch.arange(9)[:, None]
             ids = torch.where(b["fresh"], times, 9).T.sort(1).values[:, :3].T
             grids = torch.stack(fields)[ids.clamp_max(8), torch.arange(3)]
-            b.update(field_grid_frames=grids.half(), field_cost=torch.stack(costs),
+            if costs:
+                b["field_cost"] = torch.stack(costs)
+            b.update(field_grid_frames=grids.half(),
                      field_features=torch.stack(features), field_valid_frames=ids < 9,
                      field_target_frames=torch.zeros_like(grids[:, :, 0]))
         valid = torch.ones_like(b["done"])

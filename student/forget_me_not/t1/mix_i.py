@@ -94,12 +94,15 @@ class PointPolicy:
 
 
 @torch.no_grad()
-def impact_costs(batch):
-    """Additional measured costs. Charge first support once, never an unknown target."""
+def impact_costs(batch, *, track_landing=True):
+    """Charge actual impacts. Only point-based policies track a landing target."""
     costs = {}
+    if not track_landing and not {"wheel_peak_n", "body_peak_n"} <= batch.keys():
+        raise ValueError("Joint-only PPO requires measured body and wheel peaks")
     if "wheel_peak_n" in batch:
         peak, wheels = batch["body_peak_n"], batch["wheel_peak_n"]
-        if wheels.shape != (*peak.shape, 2) or peak.shape != batch["landing_observed"].shape[:-1]:
+        shape = batch["landing_observed"].shape[:-1] if track_landing else batch["valid"].shape
+        if wheels.shape != (*peak.shape, 2) or peak.shape != shape:
             raise ValueError("Expected one all-body peak and two rear wheel peaks per tick and lane")
         rear = wheels.amax(-1)
         costs["impact_hard"] = .10 * (peak > 60.)
@@ -108,6 +111,11 @@ def impact_costs(batch):
         legs = batch["leg_toy_peak_n"]
         peak, rear = legs.amax(-1), legs[..., 2:].amax(-1)
     excess = ((peak - 60.) / 120.).clamp(0., 2.)
+    measured = dict(impact_excess=.05 * excess, rear_contact=.04 * (rear > .5) + .06 * (rear > 60.))
+    if not track_landing:
+        # K has no target cell. Keep all measured costs even after the
+        # teacher's motion labels have fully faded.
+        return dict(**costs, **measured)
     if "student_landing_error_world" in batch:
         miss = batch["student_landing_error_world"].norm(dim=-1)
         observed = batch["student_landing_observed"]
@@ -118,5 +126,4 @@ def impact_costs(batch):
         miss = batch["landing_error_world"].norm(dim=-1)
         observed = batch["landing_observed"]
     landing = torch.where(observed, (miss / .05).clamp_max(2.), 0.).sum(-1)
-    return dict(**costs, impact_excess=.05 * excess, rear_contact=.04 * (rear > .5) + .06 * (rear > 60.),
-                touchdown=.04 * landing)
+    return dict(**costs, **measured, touchdown=.04 * landing)

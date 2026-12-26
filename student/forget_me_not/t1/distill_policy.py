@@ -201,13 +201,19 @@ class JointStudent(T1Policy):
         variant = cfg.get("mixed_variant")
         adaptive = cfg.get("adaptive_distill") is not None
         plan = cfg.get("plan_action", False)
-        from .distill_protocol import CONDITIONED, MARKER, SINGLE_LOCK, restore_actions
+        from .distill_protocol import CONDITIONED, MARKER, SINGLE_LOCK, SPATIAL_ACTOR, restore_actions
+        spatial = cfg.get("action_profile") == SPATIAL_ACTOR
+        if spatial != (variant == "K"):
+            raise ValueError("Mix K requires the spatial actor")
+        if spatial:
+            from .distill_fade import validate
+            validate(cfg)
         conditioned = cfg.get("action_profile") in CONDITIONED
         if (variant == "H" and not conditioned) or (conditioned and (
                 variant not in ("H", "E", "F") or cfg.get("adaptive_distill") != ADAPTIVE_V2)):
             raise ValueError("Unknown conditioned student contract")
         if adaptive and (cfg["adaptive_distill"] not in (ADAPTIVE_VERSION, ADAPTIVE_V2)
-                         or variant not in ("A", "B", "C", "D", "E", "F", "H")
+                         or variant not in ("A", "B", "C", "D", "E", "F", "H", "K")
                          or not cfg.get("sync_read") or cfg.get("dagger_mse", False) is not False
                          or plan != (variant in ("B", "E"))):
             raise ValueError("Unknown or inconsistent adaptive distillation contract")
@@ -234,13 +240,13 @@ class JointStudent(T1Policy):
         contract = cfg.get("candidate_lock")
         if contract is not None and (contract != CANDIDATE_LOCK or cfg.get("adaptive_distill") != ADAPTIVE_V2):
             raise ValueError("Unknown or inconsistent candidate swing lock")
-        if cfg.get("adaptive_distill") == ADAPTIVE_V2:
+        if cfg.get("adaptive_distill") == ADAPTIVE_V2 and not spatial:
             model.enable_candidates(ck["frequency"], locked=contract is not None,
                                     use_risk=cfg.get("candidate_use_risk", True), conditioned=conditioned)
         if "risk_windows" in cfg:
             from .risk_windows import VERSION as WINDOWS_VERSION
-            if (cfg["risk_windows"] != WINDOWS_VERSION or variant not in ("E", "F")
-                    or cfg.get("action_profile") not in (*CONDITIONED, "full")
+            if (cfg["risk_windows"] != WINDOWS_VERSION or variant not in ("E", "F", "K")
+                    or cfg.get("action_profile") not in (*CONDITIONED, "full", SPATIAL_ACTOR)
                     or cfg.get("adaptive_distill") != ADAPTIVE_V2):
                 raise ValueError("Unknown risk windows contract")
             model.enable_risk_windows()
@@ -258,7 +264,10 @@ class JointStudent(T1Policy):
             model.risk_field.map_mode = map_mode
         elif "risk_map_mode" in cfg:
             raise ValueError("Risk map mode requires a risk field")
-        if "field_rank" in cfg:
+        if spatial:
+            from . import spatial_actor
+            spatial_actor.install(model, ck["frequency"])
+        elif "field_rank" in cfg:
             if cfg["field_rank"] == "swept_v1":
                 model.enable_sweep(restore=True)
             elif cfg["field_rank"] == "off":
@@ -269,12 +278,13 @@ class JointStudent(T1Policy):
                     raise ValueError("Disabled field ranking requires an anchored Mix I future field")
             else:
                 raise ValueError("Unknown field ranking version")
-        restore_actions(model, cfg)
-        if cfg.get("action_profile") == SINGLE_LOCK:
-            marker = ck["student"].get(MARKER)
+        if not spatial:
+            restore_actions(model, cfg)
+        if spatial or cfg.get("action_profile") == SINGLE_LOCK:
+            marker = ck["student"].get(spatial_actor.MARKER if spatial else MARKER)
             if (not torch.is_tensor(marker) or marker.ndim or marker.dtype != torch.uint8
                     or marker.item() != 1):
-                raise ValueError("Invalid single-lock checkpoint marker")
+                raise ValueError("Invalid spatial actor checkpoint marker" if spatial else "Invalid single-lock checkpoint marker")
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
