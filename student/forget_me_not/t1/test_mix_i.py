@@ -152,5 +152,31 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
     # No expert, labels, simulation, grid or privileged state at inference.
     controller = JointController.from_checkpoint(new/"student.pt")
     assert controller.policy.profile == profile
+    if field:
+        assert controller.policy.risk_field.map_mode == "anchored"
+        assert all(row["risk_map_mode"] == "anchored" for row in rows)
     from .deploy_check import check
     assert check(controller, 10)["outputs"] == 12
+
+    # The training state has no stored rollout grid. Recreate an unmarked v1
+    # checkpoint and verify both paths through the actual resume entry point.
+    if field:
+        from tools import fork_risk_map
+        from .risk_field import LEGACY_VERSION
+        monkeypatch.setattr(fork_risk_map, "ROOT", tmp_path)
+        legacy = tmp_path / "legacy"
+        legacy.mkdir()
+        saved["config"].pop("risk_map_mode")
+        saved["config"]["risk_field"] = LEGACY_VERSION
+        torch.save(saved, legacy / "latest.pt")
+        (legacy / "frozen_teacher.pt").write_bytes(source.read_bytes())
+        target = tmp_path / "anchored"
+        cmd = fork_risk_map.fork(legacy / "latest.pt", target, batch_envs=2)
+        distill.train(distill.options(["--toy-root", str(tmp_path), "--device", "cpu",
+                                       "--no-tensorboard", *cmd[3:]]), tmp_path)
+        distill.train(distill.options(base + ["--resume", str(legacy / "latest.pt"),
+                                              "--preset", distill.SYNC_PRESET]), tmp_path)
+        for out in (target, legacy):
+            row = json.loads((out / "metrics.jsonl").read_text())
+            assert row["iteration"] == 4 and row["risk_map_mode"] == out.name
+            assert JointController.from_checkpoint(out / "student.pt").policy.risk_field.map_mode == out.name

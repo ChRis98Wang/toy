@@ -15,7 +15,9 @@ from .footprint_tof import ToFFootprints
 from .gait import DT
 from .sync_read import exposure_offset
 
-VERSION = "toy_field_32x24_v1"
+LEGACY_VERSION = "toy_field_32x24_v1"
+VERSION = "toy_field_32x24_v2"
+MAP_VERSIONS = {"legacy": LEGACY_VERSION, "anchored": VERSION}
 MODES = ("observe", "future")
 
 X_MIN, X_MAX = -0.36, 0.92
@@ -83,71 +85,142 @@ def advance_grid(grid, step, centres=None):
     return torch.cat((relief, support, age, mask), dim=1).to(grid.dtype)
 
 
-@torch.no_grad()
-def insert_grid(grid, sensor, depth, gravity_history, window, age_s, ids):
-    """Scatter dense ToF relief and support returns into [N, 4, H, W] on fresh frames."""
-    if not len(ids):
-        return grid
-    full = len(ids) == len(grid)
+def _fresh_rows(x, ids):
+    return x if len(ids) == len(x) else x.index_select(0, ids)
 
-    def fresh(x):
-        return x if full else x.index_select(0, ids)
 
-    age = fresh(age_s).float()
+def _returns(sensor, depth, gravity_history, window, age_s, ids):
+    """Align only newly arrived pixels with the current robot heading."""
+    age = _fresh_rows(age_s, ids).float()
     usable = (age >= 0.0) & (age <= GRAVITY_TICKS * DT)
     safe = torch.where(usable, age, 0.0)
-    tilt = _gravity_at_exposure(fresh(gravity_history), safe)
-    x, y, relief, support, valid = sensor.dense_projection(fresh(depth), tilt)
-    offset = exposure_offset(fresh(window), safe).float()
+    tilt = _gravity_at_exposure(_fresh_rows(gravity_history, ids), safe)
+    x, y, relief, support, valid = sensor.dense_projection(_fresh_rows(depth, ids), tilt)
+    offset = exposure_offset(_fresh_rows(window, ids), safe).float()
     dx, dy, yaw = offset.unbind(-1)
     c, s = yaw.cos()[:, None, None], yaw.sin()[:, None, None]
     x_cur = dx[:, None, None] + c * x - s * y
     y_cur = dy[:, None, None] + s * x + c * y
+    return x_cur, y_cur, relief, support, usable[:, None, None] & valid, safe
 
-    ix = ((x_cur - X_MIN) / RES).floor().long()
-    iy = ((y_cur - Y_MIN) / RES).floor().long()
-    in_bounds = (
-        usable[:, None, None]
-        & valid
-        & (ix >= 0)
-        & (ix < H)
-        & (iy >= 0)
-        & (iy < W)
-    )
-    cell = (ix.clamp(0, H - 1) * W + iy.clamp(0, W - 1)).flatten(1)
-    m = len(cell)
-    in_flat = in_bounds.flatten(1)
-    rel_flat = torch.where(in_flat, relief.flatten(1), 0.0)
-    sup_flat = torch.where(in_flat, support.flatten(1), 0.0)
-    obs_flat = in_flat.float()
 
-    new_rel = rel_flat.new_zeros((m, CELLS))
-    new_sup = sup_flat.new_zeros((m, CELLS))
-    new_obs = obs_flat.new_zeros((m, CELLS))
-    new_rel.scatter_reduce_(1, cell, rel_flat, reduce="amax", include_self=True)
-    new_sup.scatter_reduce_(1, cell, sup_flat, reduce="amax", include_self=True)
-    new_obs.scatter_reduce_(1, cell, obs_flat, reduce="amax", include_self=True)
+def _raster(ix, iy, relief, support, valid, h, w):
+    """Strongest obstacle evidence wins over support in the same exposure."""
+    valid = (valid & (ix >= 0) & (ix < h) & (iy >= 0) & (iy < w)).flatten(1)
+    cell = (ix.clamp(0, h - 1) * w + iy.clamp(0, w - 1)).flatten(1)
 
-    new_rel = new_rel.view(m, 1, H, W)
-    new_sup = torch.where(new_rel > 0.0, 0.0, new_sup.view(m, 1, H, W))
-    has_obs = new_obs.view(m, 1, H, W) > 0.5
-    age_val = (safe / TTL).clamp(0.0, 1.0)[:, None, None, None].expand_as(new_rel)
+    def maximum(data):
+        values = torch.where(valid, data.flatten(1), 0.)
+        result = values.new_zeros((len(cell), h * w))
+        result.scatter_reduce_(1, cell, values, reduce="amax", include_self=True)
+        return result.view(-1, 1, h, w)
 
-    old = fresh(grid).float()
-    updated = torch.cat(
-        (
-            torch.where(has_obs, new_rel, old[:, 0:1]),
-            torch.where(has_obs, new_sup, old[:, 1:2]),
-            torch.where(has_obs, age_val, old[:, 2:3]),
-            torch.where(has_obs, 1.0, old[:, 3:4]),
-        ),
-        dim=1,
-    ).to(grid.dtype)
-    if full:
-        return updated
-    out = grid.clone()
-    out.index_copy_(0, ids, updated)
-    return out
+    raised = maximum(relief)
+    return raised, torch.where(raised > 0., 0., maximum(support)), maximum(valid.float()) > .5
+
+
+@torch.no_grad()
+def insert_grid(grid, sensor, depth, gravity_history, window, age_s, ids):
+    """Original exposure update for unmarked checkpoints and paired evaluation."""
+    if not len(ids):
+        return grid
+    x, y, relief, support, valid, safe = _returns(sensor, depth, gravity_history, window, age_s, ids)
+    ix = ((x - X_MIN) / RES).floor().long()
+    iy = ((y - Y_MIN) / RES).floor().long()
+    raised, floor, seen = _raster(ix, iy, relief, support, valid, H, W)
+    age = (safe / TTL).clamp(0., 1.)[:, None, None, None].expand_as(raised)
+    new = torch.cat((raised, floor, age, seen.float()), 1)
+    updated = torch.where(seen, new, _fresh_rows(grid, ids).float()).to(grid.dtype)
+    return updated if len(ids) == len(grid) else grid.index_copy(0, ids, updated)
+
+
+# An odometric lattice fixed to the initial heading encloses the rotating
+# 32x24 crop (40 cells diagonal) plus one guard cell on each side. The
+# origin follows the crop centre in integer cells. No global pose is used.
+CENTRE_X = (X_MIN + X_MAX) * .5
+SIDE = math.ceil(math.hypot(H, W)) + 2
+HALF = SIDE * RES * .5
+ANCHOR_SIZE = 2 * SIDE * SIDE + 3  # signed evidence, remaining lifetime, SE(2)
+
+
+def _anchor_uv():
+    t = (torch.arange(SIDE, dtype=torch.float32) + .5) * (2. / SIDE) - 1.
+    v, u = torch.meshgrid(t, t, indexing="ij")
+    return torch.stack((u, v), -1)
+
+
+def _move_anchor(pose, step):
+    """Compose incoming body displacement in the OLD heading, then recenter."""
+    x, y, heading = pose.unbind(-1)
+    dx, dy, turn = step.float().unbind(-1)
+    angle = heading + turn
+    # The middle of the forward-biased viewport moves during pure yaw too.
+    c, s = heading.cos(), heading.sin()
+    tx = x + c * (dx - CENTRE_X) - s * dy + angle.cos() * CENTRE_X
+    ty = y + s * (dx - CENTRE_X) + c * dy + angle.sin() * CENTRE_X
+    centre = torch.stack((tx, ty), -1)
+    shift = torch.round(centre / RES)
+    return torch.cat((centre - shift * RES, angle[:, None]), -1), shift
+
+
+def _to_anchor(x, y, pose):
+    """Current heading-frame metres -> lattice metres about its centre."""
+    dx, dy, yaw = pose[:, :, None, None].unbind(1)
+    c, s = yaw.cos(), yaw.sin()
+    x = x - CENTRE_X
+    return dx + c*x - s*y, dy + s*x + c*y
+
+
+def _render_anchor(reference, pose, centres):
+    """Sample the reference once. Unknown pixels do not supply height or age."""
+    x, y = _to_anchor(centres[..., 0], centres[..., 1], pose)
+    query = torch.stack((y, x), -1) / HALF
+    # Support and relief are exclusive in one source cell. Split their signs
+    # before interpolation so adjacent floor cannot cancel a small obstacle.
+    evidence, life = reference.split(1, 1)
+    planes = torch.cat((evidence.clamp_min(0.), (-evidence).clamp_min(0.), life, (life > 0.).float()), 1)
+    weighted = F.grid_sample(planes, query, mode="bilinear", align_corners=False)
+    mass = weighted[:, 3:4]
+    # At a half-cell shift in both axes an isolated return has 1/4 weight.
+    # Do not extend evidence of free floor into poorly observed space.
+    relief, support, life = (weighted[:, :3] / mass.clamp_min(.25)).clamp(0., 1.).split(1, 1)
+    # A one-ULP misalignment can otherwise veto an adjacent flat cell.
+    relief = relief.masked_fill(relief <= 1e-5, 0.)
+    seen = (mass >= .5 - 1e-5) | ((mass >= .25 - 1e-5) & (relief > 0.))
+    return torch.cat((torch.where(seen, relief, 0.),
+                      torch.where(seen & (relief == 0.), support, 0.),
+                      torch.where(seen, 1. - life, 1.), seen.float()), 1)
+
+
+@torch.no_grad()
+def anchored_grid(history, step, sensor, depth, gravity_history, window, age_s, ids, centres, uv):
+    """Advance fixed evidence, then render a disposable CNN input at 50 Hz."""
+    old = history[:, :-3].reshape(-1, 2, SIDE, SIDE).float()
+    pose, shift = _move_anchor(history[:, -3:].float(), step)
+    # Only integer copies, with zero fill (no wrap-around on large steps).
+    source = uv + shift.flip(-1)[:, None, None] * (2. / SIDE)
+    reference = F.grid_sample(old, source, mode="nearest", align_corners=False)
+    life = reference[:, 1:2]
+    life.sub_(DT / TTL)
+    reference.masked_fill_(life <= 1e-5, 0.)
+    if len(ids):
+        x, y, relief, support, valid, age = _returns(sensor, depth, gravity_history, window, age_s, ids)
+        # Keep the original sensor extent even when the backing array is larger.
+        valid = valid & (x >= X_MIN) & (x < X_MAX) & (y >= Y_MIN) & (y < Y_MAX)
+        ax, ay = _to_anchor(x, y, _fresh_rows(pose, ids))
+        ix = ((ax + HALF) / RES).floor().long()
+        iy = ((ay + HALF) / RES).floor().long()
+        raised, floor, seen = _raster(ix, iy, relief, support, valid, SIDE, SIDE)
+        prev = _fresh_rows(reference, ids)
+        ttl = (1. - age / TTL)[:, None, None, None].expand_as(raised)
+        replace = seen & (ttl >= prev[:, 1:2])
+        updated = torch.where(replace, torch.cat((raised - floor, ttl), 1), prev)
+        if len(ids) == len(reference):
+            reference = updated
+        else:
+            reference.index_copy_(0, ids, updated)
+    view = _render_anchor(reference, pose, centres)
+    return view, torch.cat((reference.flatten(1), pose), 1)
 
 
 def dilate_foot_wheel(prob):
@@ -206,7 +279,8 @@ class RiskFieldHead(nn.Module):
         self.control_mode = control_mode
         self.sweep = None
         self.detach_memory = detach_memory
-        self.state_size = STATE_SIZE
+        self.map_mode = "anchored"
+        self.register_buffer("_uv", _anchor_uv(), persistent=False)
         self.sensor = ToFFootprints()
         self.register_buffer("_centres", grid_centres(torch.device("cpu")), persistent=False)
         self.conv1 = nn.Conv2d(GRID_CHANNELS, 32, kernel_size=3, padding=1)
@@ -219,20 +293,39 @@ class RiskFieldHead(nn.Module):
             nn.init.zeros_(self.film.bias)
             nn.init.constant_(self.out.bias, -2.5)
 
+    @property
+    def state_size(self):
+        if self.map_mode not in MAP_VERSIONS:
+            raise ValueError("Unknown risk map propagation mode")
+        return STATE_SIZE + (ANCHOR_SIZE if self.map_mode == "anchored" else 0)
+
     @staticmethod
     def split_state(state):
-        """Return (prob [N, H, W], grid [N, 4, H, W]) from packed slice [N, STATE_SIZE]."""
-        prob, grid = state.split((FIELD_SIZE, GRID_SIZE), dim=-1)
+        """Return (prob [N, H, W], grid [N, 4, H, W]) from the telemetry prefix."""
+        prob, grid = state[:, :STATE_SIZE].split((FIELD_SIZE, GRID_SIZE), dim=-1)
         return prob.view(-1, H, W), grid.view(-1, GRID_CHANNELS, H, W)
 
     @staticmethod
-    def pack_state(prob, grid):
-        return torch.cat((prob.flatten(1), grid.flatten(1)), dim=-1)
+    def pack_state(prob, grid, history, out=None):
+        # Sampling owns a strided slice in the recurrent state. Avoid
+        # materialising a full temporary before copying it back every tick.
+        if out is not None:
+            out[:, :FIELD_SIZE].copy_(prob.flatten(1))
+            out[:, FIELD_SIZE:STATE_SIZE].copy_(grid.flatten(1))
+            if history.shape[1]:
+                out[:, STATE_SIZE:].copy_(history)
+            return out
+        return torch.cat((prob.flatten(1), grid.flatten(1), history), dim=-1)
 
     @torch.no_grad()
-    def update_grid(self, grid, step, depth, gravity_history, window, age_s, ids):
+    def update_grid(self, state, step, depth, gravity_history, window, age_s, ids):
+        history = state[:, STATE_SIZE:]
+        if self.map_mode == "anchored":
+            return anchored_grid(history, step, self.sensor, depth, gravity_history, window,
+                                 age_s, ids, self._centres, self._uv)
+        _, grid = self.split_state(state)
         grid = advance_grid(grid, step, centres=self._centres)
-        return insert_grid(grid, self.sensor, depth, gravity_history, window, age_s, ids)
+        return insert_grid(grid, self.sensor, depth, gravity_history, window, age_s, ids), history
 
     def forward(self, grid, memory):
         """Predict toy risk logits [..., H, W] from [..., 4, H, W] grid and [..., D] memory."""
@@ -369,14 +462,25 @@ def field_report(probs, obs_masks, poses, valid, task):
     p_flat = probs.flatten(0, 1)[rows].float()
     o_flat = (obs_masks.flatten(0, 1)[rows] > 0.5)
     y_flat = field_labels_for_poses(poses.flatten(0, 1)[rows], task)
+    # Evaluate the same rear half-plane even if a propagator loses all
+    # evidence. Unknown cells use the scorer's neutral pre-dilation prior.
+    rear = slice(0, round(-X_MIN / RES))
+    seen = o_flat[:, rear]
+    target = y_flat[:, rear]
+    prior = torch.where(seen, p_flat[:, rear], .5)
+    near = target > .7
+    rear_stats = dict(rear_cells=seen.numel(), rear_observed=int(seen.sum()),
+                      rear_near_cells=int(near.sum()), rear_near_observed=int((near & seen).sum()),
+                      rear_brier=float((prior - target).square().mean()))
     p = p_flat[o_flat]
     y = y_flat[o_flat]
     n = int(p.numel())
     if not n:
-        return {"observed_cells": 0}
+        return {"observed_cells": 0, **rear_stats}
     mean_y = float(y.mean().item())
     const_brier = float(((y - mean_y).square().mean()).item())
     report = {
+        **rear_stats,
         "observed_cells": n,
         "predicted": float(p.mean().item()),
         "actual": mean_y,

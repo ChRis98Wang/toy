@@ -318,16 +318,13 @@ class T1Policy(nn.Module):
             mean = mean + delta / self.joint_scale
             field_features = field_cost = None
             if self.risk_field is not None:
-                _, prev_grid = self.risk_field.split_state(rf_state)
-                rf_grid = self.risk_field.update_grid(
-                    prev_grid, step.detach(), depth, g_hist, window, depth_age_s, ids
+                rf_grid, rf_history = self.risk_field.update_grid(
+                    rf_state, step.detach(), depth, g_hist, window, depth_age_s, ids
                 )
                 rf_logits = self.risk_field(rf_grid, a._memory_features(readout))
                 rf_prob = rf_logits.detach().sigmoid()
-                rf_next = self.risk_field.pack_state(rf_prob, rf_grid)
-                if inplace:
-                    rf_state.copy_(rf_next)
-                else:
+                rf_next = self.risk_field.pack_state(rf_prob, rf_grid, rf_history, out=rf_state if inplace else None)
+                if not inplace:
                     updated = torch.cat((updated, rf_next), -1)
                 aux["risk_field_prob"] = rf_prob
                 if self.risk_field.control_mode == "future":

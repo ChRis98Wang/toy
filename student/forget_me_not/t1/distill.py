@@ -133,6 +133,8 @@ def options(argv=None):
                         help="Forecast evaluation only. Remove only the risk-conditioned joint correction")
     parser.add_argument("--ablate-plan", action="store_true",
                         help="Evaluate a plan student with only its swing correction removed")
+    parser.add_argument("--eval-risk-map", choices=("legacy", "anchored", "anchored-no-rank"),
+                        help="Evaluate the same swept-field student under a specified map propagation mode")
     parser.add_argument("--eval-mix-i-dr", action="store_true",
                         help="Apply the same Mix I sensors and dynamics to a pre-transfer student baseline")
     parser.add_argument("--eval-full-dr", action="store_true",
@@ -310,6 +312,9 @@ def options(argv=None):
     if args.robot_mesh_dir is not None and (args.eval_teacher or not (
             args.preset == SYNC_PRESET or args.eval_student or args.ppo_from or args.init_student or args.resume)):
         parser.error("--robot-mesh-dir requires a sync student")
+    if args.eval_risk_map and (not args.eval_student or not args.eval_mix_i_dr or args.foot_read
+                                or args.ablate_candidate or args.ablate_risk or args.ablate_plan):
+        parser.error("--eval-risk-map needs --eval-student --eval-mix-i-dr --eval-full-dr without other ablations")
     if args.eval_mix_i_dr and not (args.eval_student and args.eval_full_dr):
         parser.error("--eval-mix-i-dr requires --eval-student and --eval-full-dr")
     if args.eval_full_dr:
@@ -696,6 +701,21 @@ def _apply_spatial_options(model, args):
         model.candidates.ablate = True
 
 
+def _eval_risk_map(model, mode):
+    """Override inference only after loading the complete, unmodified checkpoint."""
+    field = getattr(model, "risk_field", None)
+    candidates = getattr(model, "candidates", None)
+    if (getattr(field, "map_mode", None) not in ("legacy", "anchored")
+            or field.sweep is None or field.control_mode != "future"
+            or candidates is None or not candidates.state_size or not candidates.use_risk
+            or candidates.ablate or not model.future_risk.enabled or not model.sync_read):
+        raise ValueError("Risk-map evaluation needs an active swept-field checkpoint with locked candidates")
+    field.map_mode = "legacy" if mode == "legacy" else "anchored"
+    if mode == "anchored-no-rank":
+        # Keep learned candidate risk, support vetoes, plan lock and forecast inputs.
+        field.sweep = None
+
+
 def _landing_summary(rows):
     """Use measured support edges as the denominator across all layouts."""
     if not any("landing_observed_count" in row for row in rows):
@@ -753,6 +773,10 @@ def evaluate(args):
         else:
             model, ck = read_student(path)
             _apply_spatial_options(model, args)
+            if getattr(args, "eval_risk_map", None):
+                _eval_risk_map(model, args.eval_risk_map)
+                if ck["config"].get("robot_sha256") != digest(args.toy_root / "assets/t1.xml"):
+                    raise ValueError("Risk-map evaluation needs the original robot XML")
             if args.ablate_risk:
                 if model.future_risk is None:
                     raise ValueError("--ablate-risk requires a Mix F checkpoint")
@@ -829,6 +853,10 @@ def evaluate(args):
                    physics_full_probability=full, contact_cone=args.contact_cone, eval_full_dr=args.eval_full_dr,
                    mix_i_dr=bool(getattr(args, "mix_i", False)), results=results)
     if not args.eval_teacher:
+        if getattr(model, "risk_field", None) is not None:
+            summary.update(map_mode=model.risk_field.map_mode, field_rank=model.risk_field.sweep is not None)
+        if getattr(args, "eval_risk_map", None):
+            summary["eval_risk_map"] = args.eval_risk_map
         summary["plan_action"] = model.plan_action is not None
         summary["ablate_plan"] = args.ablate_plan
         summary["ablate_risk"] = args.ablate_risk
@@ -1284,6 +1312,8 @@ def _adaptive_schedule(args, ck, model):
     if getattr(args, "risk_field", False) and model is not None:
         if getattr(model, "risk_field", None) is None:
             model.enable_risk_field(control_mode=args.risk_field_mode)
+        # New transfers use anchored evidence. Resume inherits its exact contract.
+        model.risk_field.map_mode = "anchored"
         if model.risk_field.control_mode != args.risk_field_mode:
             raise ValueError("Keep the source field mode during transfer")
         if args.risk_field_mode == "future":
@@ -1474,8 +1504,11 @@ def train(args, root):
                 from .risk_windows import VERSION as WINDOWS_VERSION
                 config["risk_windows"] = WINDOWS_VERSION
             if getattr(args, "risk_field", False) or (model is not None and getattr(model, "risk_field", None) is not None):
-                from .risk_field import VERSION as FIELD_VERSION
-                config["risk_field"] = FIELD_VERSION
+                from .risk_field import MAP_VERSIONS
+                map_mode = "anchored" if new_field else model.risk_field.map_mode
+                config["risk_field"] = MAP_VERSIONS[map_mode]
+                if not args.resume or "risk_map_mode" in saved:
+                    config["risk_map_mode"] = map_mode
                 if ((new_field and args.risk_field_mode == "future")
                         or getattr(getattr(model, "risk_field", None), "sweep", None) is not None):
                     config["field_rank"] = "swept_v1"
@@ -1768,6 +1801,7 @@ def train(args, root):
                 record["risk_windows"] = config["risk_windows"]
             if "risk_field" in config:
                 record["risk_field"] = config["risk_field"]
+                record["risk_map_mode"] = model.risk_field.map_mode
                 if "field_rank" in config:
                     record["field_rank"] = config["field_rank"]
                 record["risk_field_mode"] = config.get("risk_field_mode", "observe")
