@@ -139,7 +139,12 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
     distill.train(distill.options(base + flags + ["--adaptive-mix", "--mix-i", "--init-student",
                                                  str(old/"latest.pt"), "--until", "4", "--stop-after", "2",
                                                  "--out", str(new)]), tmp_path)
-    distill.train(distill.options(base + ["--resume", str(new/"latest.pt"), "--preset", distill.SYNC_PRESET]), tmp_path)
+    bounded_resume = base + ["--resume", str(new/"latest.pt"), "--preset", distill.SYNC_PRESET]
+    distill.train(distill.options(bounded_resume + ["--stop-after", "3"]), tmp_path)
+    saved = torch.load(new/"latest.pt", map_location="cpu", weights_only=True)
+    assert saved["iteration"] == 3 and saved["config"]["ppo_reward"] == "impact_v3"
+    assert saved["config"]["mixed_schedule"]["end"] == 4
+    distill.train(distill.options(bounded_resume), tmp_path)
     rows = [json.loads(line) for line in (new/"metrics.jsonl").read_text().splitlines()]
     assert [r["teacher_probability"] for r in rows] == [.3, .1, .1, 0.]
     assert [r["ppo_samples"] for r in rows] == [9, 9, 9, 18]

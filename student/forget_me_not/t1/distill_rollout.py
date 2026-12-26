@@ -385,7 +385,12 @@ class Stream:
             self.clock.end("env")
         self.reset = row["done"] = legs.transition["done"]
         if self.ppo is not None:
-            row["reward"] = traversal_reward(legs.info, impact=getattr(self, "impact_penalty", False))
+            wheel_impact = getattr(self, "wheel_impact", False)
+            if wheel_impact:
+                # impact_costs applies the all-body threshold once, after stacking.
+                row.update(wheel_peak_n=legs.wheel_peak_n, body_peak_n=legs.body_peak_n)
+            row["reward"] = traversal_reward(
+                legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False))
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
@@ -580,6 +585,9 @@ class Stream:
 
         pending = torch.ones_like(self.reset)
         results = []
+        impact_peaks = {"rear": [], "wheel": []}
+        impact_valid = []
+        motion = []
         self.measure_forecast = getattr(self.model, "future_risk", None) is not None
         self.measure_field = getattr(self.model, "risk_field", None) is not None
         self.forecast = None
@@ -590,14 +598,26 @@ class Stream:
             self.env.legs.collect_leg_peaks = True
         for tick in range(self.env.max_episode_length):
             row = self._step(V25_RAMP_STEPS + tick, None)
+            info = self.env.legs.info
+            if "step_dx_m" in info:
+                valid = pending & ~info["numeric_reset"]
+                motion.append((torch.where(valid, info["step_dx_m"], 0.), valid))
+            # Rear leg peaks include the wheel, shank and upper limb. Keep
+            # separate wheel measurements even when the policy has no forecast.
+            rear = info.get("leg_toy_peak_n")
+            wheels = getattr(self.env.legs, "wheel_peak_n", None)
+            if rear is not None or wheels is not None:
+                impact_valid.append(pending & ~info["numeric_reset"])
+            if rear is not None:
+                impact_peaks["rear"].append(rear[:, 2:].amax(-1))
+            if wheels is not None:
+                impact_peaks["wheel"].append(wheels.amax(-1))
             if observer is not None:
-                observer.record(self.env.legs.info, pending)
+                observer.record(info, pending)
             if self.measure_forecast:
-                info = self.env.legs.info
                 observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),
                                      self.reset.clone(), info["numeric_reset"]))
             if self.measure_field and row["fresh"].any():
-                info = self.env.legs.info
                 field_obs.append((
                     row["issued_field_prob"], row["issued_field_obs"], row["issued_field_pose"],
                     row["fresh"] & pending & ~info["numeric_reset"],
@@ -610,6 +630,18 @@ class Stream:
                 break
         if pending.any():
             raise RuntimeError("Missing terminal records at the traversal time limit")
+        self.first_speed = {}
+        if motion and len(motion) == len(results):
+            dx, ticks = (torch.stack(items).sum() for items in zip(*motion))
+            self.first_speed = dict(first_dx_m=dx.item(), first_seconds=ticks.item() * self.env.step_dt)
+        # Count each lane once. Omit a metric if even one tick lacks its signal.
+        self.hard_contacts = {}
+        if impact_valid and len(impact_valid) == len(results):
+            valid = torch.stack(impact_valid)
+            counts = {f"{name}_hard_episodes": ((torch.stack(values) > 60.) & valid).any(0).sum()
+                      for name, values in impact_peaks.items() if len(values) == len(results)}
+            if counts:
+                self.hard_contacts = dict(zip(counts, torch.stack(list(counts.values())).tolist()))
         if self.measure_forecast:
             from .future_risk import forecast_report
             prob, *actual = (torch.stack(items) for items in zip(*observations))
