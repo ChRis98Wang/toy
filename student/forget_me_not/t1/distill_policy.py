@@ -245,14 +245,19 @@ class JointStudent(T1Policy):
                 raise ValueError("Unknown risk windows contract")
             model.enable_risk_windows()
         if "risk_field" in cfg:
-            from .risk_field import MODES as FIELD_MODES, VERSION as FIELD_VERSION
+            from .risk_field import MAP_VERSIONS, MODES as FIELD_MODES
             mode = cfg.get("risk_field_mode", "observe")
-            if cfg["risk_field"] != FIELD_VERSION or mode not in FIELD_MODES:
+            map_mode = cfg.get("risk_map_mode", "legacy")
+            if (map_mode not in MAP_VERSIONS or cfg["risk_field"] != MAP_VERSIONS[map_mode]
+                    or mode not in FIELD_MODES):
                 raise ValueError("Unknown risk field contract")
             model.enable_risk_field(
                 control_mode=mode,
                 detach_memory=bool(cfg.get("risk_field_detach_memory", False)),
             )
+            model.risk_field.map_mode = map_mode
+        elif "risk_map_mode" in cfg:
+            raise ValueError("Risk map mode requires a risk field")
         if "field_rank" in cfg:
             if cfg["field_rank"] != "swept_v1":
                 raise ValueError("Unknown field ranking version")
