@@ -142,6 +142,7 @@ class ToyCamera:
         self.device = torch.device(device)
         self._external_streams = {}
         self.visual = lab_tof.ActiveToF(count, seed, device, enhanced=True) if vision_dr == "v25" else None
+        self.stress = None
         self.fused_tof = bool(fused_tof and self.visual is not None)
         self.ticks = np.full(count, -1, np.int64)
         self.track_exposure = mesh
@@ -274,6 +275,8 @@ class ToyCamera:
             if self.track_exposure and self.visual is not None:
                 self._speeds[ids] = speed[ids]
             dr = self.visual.reset(reset, control_steps, packed=self.fused_tof) if self.visual else None
+            if self.stress is not None:
+                self.stress.reset(reset, dr)
             optical = depth.rotation(np, dr["roll"] if dr else 0.,
                                      self.pitch + (dr["pitch"] if dr else 0.), dr["yaw"] if dr else 0.)
             mount = self.mount + dr["mount"] if dr else self.mount
@@ -292,7 +295,7 @@ class ToyCamera:
             # The fused path only retains a single full-sized noisy depth
             # tensor besides the renderer outputs. At 256 frames that is ~54 MiB.
             chunk = 256 if self.fused_tof else lab_tof._RAW_CHUNK
-            for ix in self.fresh_device_ids.split(chunk):
+            for i, ix in enumerate(self.fresh_device_ids.split(chunk)):
                 delay = age[ix] if self.track_exposure else (self.visual.latency(ix) if self.visual else 0)
                 pose = self.poses[ix, delay]
                 rotation = pose[:, 3:12].view(-1, 3, 3)
@@ -302,6 +305,8 @@ class ToyCamera:
                 if self.robot_mesh is not None:
                     self.robot_mesh.render(pose[:, 12:].contiguous(), offset, optical, z, normals, rho, self._stream())
                 if self.visual:
+                    if self.stress is not None:
+                        self.stress.apply(z, fresh_ids[i * chunk:(i + 1) * chunk], ix)
                     motion = self._speeds[ix, delay] if self.track_exposure else v[ix, :2].norm(dim=-1)
                     if self.fused_tof:
                         from .distill_tof import deliver

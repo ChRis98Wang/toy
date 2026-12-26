@@ -189,7 +189,7 @@ class T1Policy(nn.Module):
                                 fresh_ids=fresh_ids, depth_age_s=depth_age_s)
 
     def _actor_tick(self, proprio, command, depth, fresh, state, *, fresh_ids, depth_age_s,
-                    replay_choice=None, rollout_odometer=None):
+                    replay_choice=None, rollout_odometer=None, selection=None):
         """JointStudent.sample_inplace owns mutable state and only needs mean and choice."""
         inplace = rollout_odometer is not None
         if inplace and (torch.is_grad_enabled() or state.requires_grad or replay_choice is not None):
@@ -351,7 +351,7 @@ class T1Policy(nn.Module):
                 inputs = (a._memory_features(readout), features[..., :49], evidence, step)
                 if previous is not None:
                     _, _, _, correction, current = self.candidates.locked(
-                        *inputs, previous, centres=centres, field_cost=field_cost)
+                        *inputs, previous, centres=centres, field_cost=field_cost, selection=selection)
                 else:
                     _, _, _, correction = self.candidates(*inputs)
                 mean = mean + correction / self.joint_scale
