@@ -93,6 +93,7 @@ class StudentLabEnv(LabEnv):
 class JointControl(LegControl):
     """Reuse the Lab-initialized model views, contact buffers and DR machinery."""
 
+    sensor_history = None
     collect_leg_peaks = False
     start_mode = "standard"
     rear_limit = -.30
@@ -140,6 +141,8 @@ class JointControl(LegControl):
             ids = torch.arange(self.n, device=self.device)
             env_ids = ids if env_ids is None else ids[env_ids]
         self.last_reset_ids = env_ids
+        if self.sensor_history is not None:
+            self.sensor_history.reset(env_ids, self.feedback)
         self.did_reset = True
         if self.start_mode == "standard":
             return super().reset(env_ids)
@@ -201,6 +204,8 @@ class JointControl(LegControl):
         self.accum = 0.
 
     def sample_forces(self):
+        if self.sensor_history is not None and self.substep in (3, 4):
+            self.sensor_history.record(self)
         # Both replay and ordinary stepping populate the same Warp buffers.
         # Keep per-leg supervision independent of per-toy event debouncing.
         self.episodes.observe_peaks(self.fast_contacts.toy_peaks)
@@ -347,6 +352,13 @@ def scene(args, seed, toys, teacher, *, resident=None):
                 teacher.bind(env.legs)
         # Physical motion and new ToF frames consume the original episode budget.
         env.legs.configure_starts(cfg.start_mode, seed)
+        if getattr(args, "mix_i", False):
+            from . import mix_i_dr
+            dynamics = env.legs.dynamics
+            dynamics.base_com_m = mix_i_dr.BASE_COM_M
+            dynamics.payload_kg = mix_i_dr.PAYLOAD_KG
+            dynamics.motor_scale = mix_i_dr.MOTOR_SCALE
+            env.legs.sensor_history = mix_i_dr.SensorHistory(env.legs, seed)
         env.reset()
         if args.out:
             from t1.domain import manifest
@@ -383,6 +395,8 @@ def scene(args, seed, toys, teacher, *, resident=None):
                     dr["vision"].update(light_probability=1. - heavy, heavy_probability=heavy)
                     if args.eval and not args.eval_teacher:
                         dr["vision"]["heavy_strength_at_reset"] = 1.
+                if getattr(args, "mix_i", False):
+                    mix_i_dr.describe(dr)
                 path.write_text(json.dumps(dr, indent=2, allow_nan=False))
             if mixed is not None or progressive or schedule:
                 (args.out / "dr_resolved.json").write_text(path.read_text())

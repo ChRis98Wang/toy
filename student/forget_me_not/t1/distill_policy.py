@@ -223,7 +223,7 @@ class JointStudent(T1Policy):
         return step, torch.cat((*both.chunk(2), total, torch.ones_like(started)), -1)[None]
 
     @torch.no_grad()
-    def sample_inplace(self, obs, state, fresh_ids):
+    def sample_inplace(self, obs, state, fresh_ids, *, selection=None):
         """Consume one tick on private rollout storage. Snapshot once before collecting.
 
         Each choice owns its storage for subsequent imitation or PPO replay.
@@ -237,7 +237,7 @@ class JointStudent(T1Policy):
         mean, updated, aux = self._actor_tick(
             obs["proprio"], obs["command"], obs["depth"], obs["fresh"], state,
             fresh_ids=fresh_ids, depth_age_s=obs.get("depth_age_s"),
-            rollout_odometer=self._sample_odometer,
+            rollout_odometer=self._sample_odometer, selection=selection,
         )
         return mean, updated, aux["choice"]
 

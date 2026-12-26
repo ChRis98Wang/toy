@@ -1,0 +1,151 @@
+"""Joint policy tests use real controller, packed replay and optimizer, no GPU simulator."""
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from . import distill, distill_ppo, distill_teacher, gait
+from .distill_policy import JointController, JointStudent
+from .mix_i import LEVELS, MixI, PointPolicy, impact_costs, roles
+from .test_mix_g_train import _Rollout
+
+
+def test_exit_even_after_failures_and_resume():
+    course = MixI(31517, 25, 50_000)
+    counts, betas = [], []
+    for i in range(1, 1801):
+        a = course.current(i)
+        assert a.full >= .75 and a.heavy >= .7
+        if not a.layout_steps:
+            counts.append(a.toys)
+            betas.append(a.beta)
+            teacher, ppo = roles(100, a.phase, 31517 + a.layout, "cpu")
+            assert not (teacher & ppo).any() and teacher.sum() == a.beta * 100
+            assert ppo.sum() == {0.: 60, .1: 40, .3: 20}[a.beta]
+        course.advance(i, {}, {})
+        if i == 509:
+            state = course.state_dict()
+            with pytest.raises(ValueError):
+                MixI(123, 25, 50_000, state)
+            course = MixI(31517, 25, 50_000, state)
+    assert betas == [.3] * 20 + [.1] * 40 + [0.] * 12
+    assert all(set(counts[k:k+12]) == set(LEVELS) for k in range(0, 72, 12))
+
+
+def test_candidate_credit_only_at_eligible_lifts():
+    scores = torch.zeros(3, 4, 49, requires_grad=True)
+    support = torch.zeros_like(scores)
+    support[:, :2, 1:4] = 1.
+    lift = torch.ones(3, 4, dtype=torch.bool)
+    lift[:, 1] = False
+    lanes = torch.tensor([False, False, True])
+    draw = PointPolicy(lanes=lanes, rng=torch.Generator().manual_seed(7))
+    index = draw.choose(scores.detach(), support, lift, torch.zeros(3, 3))
+    assert 1 <= int(index[2, 0]) <= 3 and draw.active.sum() == 1
+    assert torch.isfinite(draw.logp).all() and not draw.logp[:2].any()
+    replay = PointPolicy(replay=dict(point_index=draw.index, point_active=draw.active))
+    assert torch.equal(replay.choose(scores, support, lift, None), index)
+    torch.testing.assert_close(draw.logp, replay.logp)
+    batch = dict(ppo_mask=lanes, logp=draw.logp, action=torch.zeros(3, 12),
+                 ppo_adv=lanes.float(), ppo_returns=torch.zeros(3), reward=torch.zeros(3),
+                 proprio=torch.zeros(3, 44), command=torch.zeros(3, 5), ppo_lane=lanes)
+    model = SimpleNamespace(value=lambda *args: torch.zeros(3))
+    cfg = distill_ppo.PPOConfig()
+    batch["logp"] = batch["logp"] + distill_ppo._log_prob(batch["action"], batch["action"], cfg.std)
+    loss, stats = distill_ppo.loss_sums(model, batch["action"], batch, cfg, replay.logp)
+    assert stats["ppo_approx_kl"] == 0.
+    loss.backward()
+    assert scores.grad.nonzero().shape[0] == 3 and scores.grad[2, 0, index[2, 0]] < 0
+
+
+def test_measured_cost_and_disjoint_masks():
+    peak = torch.tensor([[[100., 0., 0., 0.], [0., 0., 100., 0.], [0., 0., 0., 0.]]])
+    b = dict(leg_toy_peak_n=peak, landing_error_world=torch.full((1, 3, 4, 2), .03),
+             landing_observed=peak > 0, valid=torch.ones(1, 3, dtype=torch.bool),
+             takeover=torch.tensor([[True, False, False]]), ppo_lane=torch.tensor([[True, False, True]]))
+    assert distill_ppo.policy_mask(b).tolist() == [[False, False, True]]
+    cost = sum(impact_costs(b).values())[0]
+    assert cost[1] > cost[0] > cost[2] == 0.
+
+
+class JointRollout(_Rollout):
+    """Reuse the synthetic physical labels, but collect real stochastic actor draws."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ppo = kwargs.get("ppo")
+
+    def set_mix_i(self, active, seed):
+        self.teacher, self.explore = roles(3, active.phase, seed, "cpu")
+        self.demo_count = int(self.teacher.sum())
+
+    @torch.no_grad()
+    def collect(self, *args):
+        initial, b, scores = super().collect(*args)
+        if self.ppo is None:
+            return initial, b, scores
+        state = initial.clone()
+        rows = []
+        rng = torch.Generator().manual_seed(8)
+        for t, done in enumerate(b["done"]):
+            obs = {k: b[k][t] for k in ("proprio", "command", "fresh", "depth", "depth_age_s")}
+            select = PointPolicy(lanes=self.explore, rng=rng)
+            mean, state, choice = self.model.sample_inplace(
+                obs, state, obs["fresh"].nonzero().flatten(), selection=select)
+            action, logp = distill_ppo.sample_action(mean, self.ppo.std, rng)
+            row = dict(choice=choice, action=action, logp=logp + select.logp,
+                       foot_read=self.model.foot_memory.cached(state).clone(), takeover=self.teacher)
+            select.record(row)
+            field = getattr(self.model, "risk_field", None)
+            if field is not None:
+                row.update(field_cost=field._last_cost.clone(), field_features=field._last_features.clone())
+            rows.append(row)
+            state[done] = 0.
+        b.update({name: torch.stack([row[name] for row in rows]) for name in rows[0]})
+        b.update(reward=torch.rand(9, 3), bootstrap=torch.zeros(3))
+        return initial, b, scores
+
+
+def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
+    from . import distill_variant
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets/t1.xml").write_text("model fixture")
+    source = tmp_path / "teacher.pt"
+    source.write_text("teacher fixture")
+    teacher = SimpleNamespace(sha256=distill.digest(source), settings=dict(gait="trot-precision", duty=.6, speed=1.),
+                              teacher_speed=1., frequency=3.2, risk_mix=0., toys=80, adaptive_speed=True,
+                              iteration=22408, fan_fov_deg=112, finish_lead_m=.15, toy_shapes="rich")
+    env = SimpleNamespace(legs=SimpleNamespace(lo=torch.tensor(gait.LIMITS.T[0]).flatten().float(),
+                                              hi=torch.tensor(gait.LIMITS.T[1]).flatten().float()),
+                          sim=SimpleNamespace(ticks=0, replays=0), step_dt=.02, max_episode_length=900,
+                          resident_mix=True, begin_rollout=lambda iteration: None, fault_stats=lambda: {})
+    monkeypatch.setitem(sys.modules, __package__+".distill_env", SimpleNamespace(scene=lambda *a, **k: env))
+    monkeypatch.setattr(distill_teacher, "load_teacher", lambda *a, **k: teacher)
+    monkeypatch.setitem(sys.modules, __package__+".distill_rollout", SimpleNamespace(Stream=JointRollout))
+    monkeypatch.setattr(distill, "_close", lambda env: None)
+    old, new = tmp_path / "base", tmp_path / "joint"
+    old.mkdir()
+    new.mkdir()
+    base = ["--toy-root", str(tmp_path), "--device", "cpu", "--no-tensorboard", "--layout-iters", "1",
+            "--fast-distill", "--num-envs", "3", "--batch-envs", "2"]
+    field = hasattr(JointStudent, "enable_sweep")
+    profile = "m" if hasattr(JointStudent, "near_probabilities") else "small"
+    variant = distill_variant.VARIANT
+    distill.train(distill.options(base + ["--fresh-mix", "--profile", profile, "--variant", variant,
+                                          "--out", str(old), "--teacher", str(source), "--until", "1"]), tmp_path)
+    flags = ["--risk-field", "--wide-risk"] if field else []
+    distill.train(distill.options(base + flags + ["--adaptive-mix", "--mix-i", "--init-student",
+                                                 str(old/"latest.pt"), "--until", "4", "--stop-after", "2",
+                                                 "--out", str(new)]), tmp_path)
+    distill.train(distill.options(base + ["--resume", str(new/"latest.pt"), "--preset", distill.SYNC_PRESET]), tmp_path)
+    rows = [json.loads(line) for line in (new/"metrics.jsonl").read_text().splitlines()]
+    assert [r["teacher_probability"] for r in rows] == [.3, .1, .1, 0.]
+    assert [r["ppo_samples"] for r in rows] == [9, 9, 9, 18]
+    assert all(r["student_updates"] and r["student_phase"] == "joint" for r in rows)
+    # No expert, labels, simulation, grid or privileged state at inference.
+    controller = JointController.from_checkpoint(new/"student.pt")
+    assert controller.policy.profile == profile
+    from .deploy_check import check
+    assert check(controller, 10)["outputs"] == 12
