@@ -10,6 +10,20 @@ import torch
 from tools import impact_six as six, mix_i_batch as batch
 
 
+def _checkpoint(trial, step):
+    meta = batch.read(trial / "manifest.json")
+    cfg = dict(ppo_reward="impact_v3", teacher_sha256=meta["teacher"], robot_sha256=meta["robot"],
+               initial_student=dict(sha256=meta["source"]))
+    if meta.get("impact_terms"):
+        cfg.update(impact_terms=meta["impact_terms"], impact_revision="per_leg_v1")
+    train = trial / "train"
+    state = dict(version="mix_i_v1", seed=31517, layout_iters=25, until=50000, iteration=step)
+    torch.save(dict(iteration=step, config=cfg, mix_g=state, student={}, optimizer={"step": step}, auxiliary={},
+                    format="fixture", profile="paper", frequency=3.2),
+               train / "latest.pt")
+    (train / "metrics.jsonl").write_text("".join('{"iteration":%d}\n' % i for i in range(1, step + 1)))
+
+
 @pytest.fixture
 def inputs(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
@@ -45,9 +59,12 @@ def inputs(tmp_path, monkeypatch):
         train = trial / "train"
         train.mkdir()
         latest = train / "latest.pt"
-        torch.save(dict(iteration=300, config=dict(ppo_reward="impact_v3",
-                   initial_student=dict(sha256=batch.digest(trial / "source.pt")))), latest)
+        (train / "frozen_teacher.pt").write_bytes(teacher.read_bytes())
+        _checkpoint(trial, 300)
+        delta = dict(goal_rate=0., fall_rate=0., gentle_goal_rate=0., first_forward_mps=0.,
+                     mean_peak_n=0., events_per_episode=0.)
         batch.write(trial / "report-300.json", dict(health=dict(through=300), verdict="pass",
+                                                    delta=dict.fromkeys(batch.LEVELS, delta),
                                                     checkpoint=batch.digest(latest)))
     return prev, out
 
@@ -139,9 +156,120 @@ def test_holdout_never_trains_or_changes_eligibility(inputs, monkeypatch):
             results=[dict(sha256=batch.digest(cmd[1]), layouts=[dict(seed=i) for i in range(890101, 890107)])]))
     monkeypatch.setattr(batch, "command", evaluate)
     monkeypatch.setattr(batch, "compare", lambda *a: dict(goal_rate=0., fall_rate=0., gentle_goal_rate=0.,
-                                                         first_forward_mps=0.))
+                                                         first_forward_mps=0., events_per_episode=0., mean_peak_n=0.))
     assert batch.recheck(trial, "GPU-test") and len(calls) == 8
     assert batch.read(trial / "report-300.json") == review
     assert batch.read(trial / "recheck-300.json")["holdout_screen"] == "pass"
     with pytest.raises(ValueError, match="regression"):
         batch.run_trial(trial, "GPU-test", 1800)
+
+
+def test_legacy_pass_with_regression_cannot_handoff(inputs):
+    prev, out = inputs
+    path = prev / "E/report-300.json"
+    report = batch.read(path)
+    report["delta"]["80"].update(mean_peak_n=100., mean_peak_n_reduction=-1.)
+    batch.write(path, report)
+    with pytest.raises(ValueError, match="regression"):
+        six.preflight(prev, out)
+    assert not out.exists()
+
+
+def test_interrupted_handoff_preserves_state_and_repairs_tail(inputs, monkeypatch):
+    prev, _ = inputs
+    trial = prev / "E"
+    train = trial / "train"
+    original = batch.digest(train / "latest.pt")
+    archive = trial / "resume-300"
+    metrics = train / "metrics.jsonl"
+    calls = []
+
+    def interrupt(trial, uid, name, cmd):
+        assert cmd[:3] == ["resume", "--resume", train / "latest.pt"]
+        assert cmd[cmd.index("--stop-after")+1] == 1800
+        assert batch.digest(archive / "latest.pt") == original
+        step = torch.load(train / "latest.pt", weights_only=True)["iteration"]
+        assert len(metrics.read_text().splitlines()) == step
+        calls.append(step)
+        raise RuntimeError("test interruption")
+
+    monkeypatch.setattr(batch, "command", interrupt)
+    for step in (300, 300, 900):
+        if step == 900:
+            _checkpoint(trial, step)
+            tail = b'{"iteration":901}\n{"iteration":902'
+            with metrics.open("ab") as f:
+                f.write(tail)
+        with pytest.raises(RuntimeError, match="test interruption"):
+            batch.run_trial(trial, "GPU-test", 1800)
+    assert calls == [300, 300, 900]
+    assert next(trial.glob("metrics-after-900-*.jsonl")).read_bytes() == tail
+    assert len((archive / "metrics.jsonl").read_text().splitlines()) == 300
+    assert torch.load(archive / "latest.pt", weights_only=True)["optimizer"]["step"] == 300
+    assert batch.digest(archive / "frozen_teacher.pt") == batch.digest(trial / "teacher.pt")
+
+
+def test_resume_rejects_gap_wrong_schedule_or_live_writer(inputs, monkeypatch):
+    from tools.mix_i_recovery import _training_lock
+    prev, _ = inputs
+    trial = prev / "I"
+    train = trial / "train"
+    monkeypatch.setattr(batch, "command", lambda *args: pytest.fail("unsafe launch"))
+    _checkpoint(trial, 900)
+    with _training_lock(train), pytest.raises(RuntimeError, match="already owns|lock exists"):
+        batch.run_trial(trial, "GPU-test", 1800)
+    path = train / "metrics.jsonl"
+    data = path.read_bytes().replace(b'{"iteration":612}\n', b'')
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match="612"):
+        batch.run_trial(trial, "GPU-test", 1800)
+    assert path.read_bytes() == data
+    state = torch.load(train / "latest.pt", weights_only=True)
+    state["mix_g"]["seed"] += 1
+    torch.save(state, train / "latest.pt")
+    with pytest.raises(ValueError, match="schedule"):
+        batch.run_trial(trial, "GPU-test", 1800)
+
+
+def test_six_resume_skips_finished_jobs_and_recovers_pilot(inputs, monkeypatch):
+    prev, out = inputs
+    args = six.preflight(prev, out)
+    args.action = "pilot"
+    batch.prepare(args, six.PILOT.values())
+    for gpu, key in {**six.PILOT, **six.CONTINUE}.items():
+        trial = (out if gpu in six.PILOT else prev) / key
+        if key == "S":
+            (trial / "train").mkdir()
+            (trial / "train/frozen_teacher.pt").write_bytes((trial / "teacher.pt").read_bytes())
+            _checkpoint(trial, 125)
+        else:
+            n = 300 if gpu in six.PILOT else 1800
+            batch.write(trial / f"report-{n}.json", dict(health=dict(through=n), verdict="pass"))
+    calls = []
+
+    def interrupt(trial, uid, name, cmd):
+        calls.append((trial.name, uid, cmd[0], cmd[cmd.index("--stop-after")+1]))
+        assert "--impact-terms" not in cmd
+        raise RuntimeError("test interruption")
+
+    monkeypatch.setattr(batch, "command", interrupt)
+    monkeypatch.setattr(batch, "gpu_uuid", lambda gpu: {3: "GPU-3"}[gpu])
+    args.action = "resume"
+    assert not six.run(args, prev)
+    assert calls == [("S", "GPU-3", "resume", 300)]
+    (out / "S/train/latest.pt").unlink()
+    with pytest.raises(ValueError, match="missing checkpoint"):
+        six.run(args, prev)
+
+def test_completion_recovers_only_student_after_interrupted_export(inputs):
+    prev, _ = inputs
+    trial = prev / "E"
+    student = trial / "train/student.pt"
+    torch.save({"iteration": 1775}, student)
+    _checkpoint(trial, 1800)
+    report = batch.read(trial / "report-300.json")
+    step = batch.prepare_checkpoint(trial, batch.read(trial / "manifest.json"), 1800, 300, report["checkpoint"])
+    export = torch.load(student, weights_only=True)
+    assert step == export["iteration"] == 1800
+    assert "optimizer" not in export and "auxiliary" not in export
+    assert torch.load(next(trial.glob("previous-student-*.pt")), weights_only=True)["iteration"] == 1775

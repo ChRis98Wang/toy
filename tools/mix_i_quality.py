@@ -76,11 +76,50 @@ def _training_row(row, i):
             raise ValueError("Heavy vision below full strength")
 
 
-def check_run(path: Path, through: int, *, impact_terms=None) -> dict:
+def _count(row, key, high=math.inf):
+    value = _number(row, key, 0, high)
+    if int(value) != value:
+        raise ValueError(f"Noninteger {key}")
+    return int(value)
+
+
+def _impact_activity(row, term, totals):
+    key = "mix_i_cost_" + term
+    cost, samples = _number(row, key), _count(row, "ppo_samples")
+    if cost and not samples:
+        raise ValueError(f"{key} without PPO samples")
+    # Rollout logs the mean over the exact policy mask used by PPO.
+    totals["cost_sum"] += cost * samples
+    totals["ppo_samples"] += samples
+    totals["active_iterations"] += int(cost > 0)
+    if key + "_ticks" not in row:
+        # Legacy per_leg_v1 snapshots have means only. Never report partial counts.
+        totals["active_ticks"] = None
+        if term == "precision":
+            totals.update(observed=None, expected=None)
+        return
+    ticks = _count(row, key + "_ticks", samples)
+    if bool(ticks) != bool(cost):
+        raise ValueError(f"Inconsistent {key} and activation count")
+    if totals["active_ticks"] is not None:
+        totals["active_ticks"] += ticks
+    if term == "precision":
+        expected = _count(row, "mix_i_precision_expected")
+        observed = _count(row, "mix_i_precision_observed", expected)
+        if ticks > observed:
+            raise ValueError("More precision activations than observed landings")
+        if totals["active_ticks"] is not None:
+            totals["observed"] = totals.get("observed", 0) + observed
+            totals["expected"] = totals.get("expected", 0) + expected
+
+
+def check_run(path: Path, through: int, *, impact_terms=None, require_active=True) -> dict:
     """Validate an exact training prefix. Count completed episodes over whole layouts."""
     if type(through) is not int or not 1 <= through <= 50_000:
         raise ValueError("Expected through in 1..50000")
     totals = dict.fromkeys(_COUNTS, 0)
+    activity = {term: dict(active_iterations=0, active_ticks=0, cost_sum=0., ppo_samples=0)
+                for term in impact_terms or ()}
     margin, i = math.inf, 0
     try:
         with (path / "metrics.jsonl").open(encoding="utf-8") as lines:
@@ -94,16 +133,14 @@ def check_run(path: Path, through: int, *, impact_terms=None) -> dict:
                     for term in ("precision", "swing", "wheel"):
                         key = "mix_i_cost_" + term
                         if term in impact_terms:
-                            _number(row, key)
-                        elif key in row:
+                            _impact_activity(row, term, activity[term])
+                        elif key in row or key + "_ticks" in row:
                             raise ValueError(f"Unexpected {key} at iteration {i}")
                 if i % 25 == 1:
                     layout = dict.fromkeys((*_COUNTS, "ppo_samples", "tof_stress"), 0)
                 for key in _COUNTS:
-                    value = _number(row, "mix_i_" + key)
-                    if int(value) != value:
-                        raise ValueError(f"Noninteger {key}")
-                    totals[key] += int(value)
+                    value = _count(row, "mix_i_" + key)
+                    totals[key] += value
                     layout[key] += value
                 layout["ppo_samples"] += _number(row, "ppo_samples")
                 if i % 25 != 1 or "dr_tof_stress_share" in row:
@@ -122,10 +159,20 @@ def check_run(path: Path, through: int, *, impact_terms=None) -> dict:
         raise ValueError(f"{path}/metrics.jsonl line {i}: {exc}") from exc
     if i != through:
         raise ValueError(f"Expected {through} iterations, read {i}")
+    if "precision" in activity:
+        p = activity["precision"]
+        p["coverage"] = p["observed"] / p["expected"] if p["expected"] else None
+    inactive = [name for name, data in activity.items() if not data["active_iterations"]]
     warnings = []
+    if inactive:
+        message = f"No positive PPO cost across {through} iterations for {inactive}"
+        if require_active:
+            raise ValueError(message)
+        warnings.append(message)
     if margin < 1536:
         warnings.append(f"Low GPU margin ({margin:.1f} MiB)")
     return dict(through=i, layouts=i // 25, **totals, warnings=warnings,
+                inactive_terms=inactive, impact_activity=activity,
                 min_gpu_margin_mib=round(margin, 1) if math.isfinite(margin) else None)
 
 

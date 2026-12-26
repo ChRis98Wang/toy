@@ -115,3 +115,50 @@ def test_impact_cost_logs_are_exclusive_and_required(tmp_path):
     path.write_text(json.dumps(dict(s, mix_i_cost_swing=0.03, mix_i_cost_wheel=.01)))
     with pytest.raises(ValueError, match="Unexpected"):
         check_run(tmp_path, 1, impact_terms=["swing"])
+
+
+def test_inactive_impact_preserves_diagnostics_but_cannot_pass(tmp_path):
+    import pytest
+    for term in ("precision", "swing", "wheel"):
+        with (tmp_path / "metrics.jsonl").open("w") as f:
+            for i in range(1, 301):
+                row = dict(training(i), impact_terms=[term], impact_revision="per_leg_v1")
+                row["mix_i_cost_" + term] = 0.
+                print(json.dumps(row), file=f)
+        with pytest.raises(ValueError, match=f"No positive PPO cost.*{term}"):
+            check_run(tmp_path, 300, impact_terms=[term])
+        result = check_run(tmp_path, 300, impact_terms=[term], require_active=False)
+        assert result["inactive_terms"] == [term]
+        assert result["impact_activity"][term]["active_ticks"] is None
+        assert result["warnings"]
+
+
+def test_impact_totals_weight_by_ppo_mask_and_track_coverage(tmp_path):
+    import pytest
+    rows = [dict(training(i), impact_terms=["precision"], impact_revision="per_leg_v1",
+                 mix_i_cost_precision=0., mix_i_cost_precision_ticks=0.,
+                 mix_i_precision_observed=4., mix_i_precision_expected=5.) for i in (1, 2)]
+    rows[1].update(ppo_samples=8, mix_i_cost_precision=.005, mix_i_cost_precision_ticks=2.)
+    path = tmp_path / "metrics.jsonl"
+
+    def check():
+        path.write_text("\n".join(map(json.dumps, rows)))
+        return check_run(tmp_path, 2, impact_terms=["precision"])
+
+    result = check()
+    assert result["inactive_terms"] == []
+    assert result["impact_activity"]["precision"] == dict(
+        active_iterations=1, active_ticks=2, ppo_samples=32, cost_sum=.04,
+        observed=8, expected=10, coverage=.8)
+    for key, value in (("mix_i_cost_precision_ticks", 0), ("mix_i_cost_precision_ticks", 9),
+                       ("mix_i_precision_observed", 1), ("mix_i_precision_expected", 2)):
+        saved = rows[1][key]
+        rows[1][key] = value
+        with pytest.raises(ValueError):
+            check()
+        rows[1][key] = saved
+    for key in ("mix_i_cost_precision_ticks", "mix_i_precision_observed", "mix_i_precision_expected"):
+        del rows[0][key]
+    partial = check()["impact_activity"]["precision"]
+    assert partial["coverage"] is None and partial["active_ticks"] is None
+    assert partial["cost_sum"] == .04

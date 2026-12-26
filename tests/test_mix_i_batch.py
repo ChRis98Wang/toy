@@ -83,17 +83,25 @@ def test_seven_frozen_sources_and_handoff(tmp_path, monkeypatch):
         if args[0] == "eval":
             out = Path(args[args.index("--out")+1])
             out.mkdir()
-            batch.write(out/"evaluation.json", dict(results=[dict(sha256=batch.digest(args[1]))]))
+            layouts = [dict(seed=i) for i in range(890001, 890004)]
+            batch.write(out/"evaluation.json", dict(toys=args[args.index("--toys")+1], num_envs=128,
+                        start_mode="standard", results=[dict(sha256=batch.digest(args[1]), layouts=layouts)]))
             return
         assert args[args.index("--until")+1] == "50000"
         out = trial / "train"
         out.mkdir(exist_ok=True)
         ck = dict(config=dict(initial_student=dict(sha256=batch.digest(trial/"source.pt")), ppo_reward="impact_v3"),
                   iteration=args[args.index("--stop-after")+1])
+        step = ck["iteration"]
+        ck["config"].update(teacher_sha256=batch.digest(trial / "teacher.pt"), robot_sha256=batch.digest(xml))
+        ck.update(optimizer={}, student={}, auxiliary={},
+                  mix_g=dict(version="mix_i_v1", seed=31517, layout_iters=25, until=50000, iteration=step))
+        (out / "frozen_teacher.pt").write_bytes((trial / "teacher.pt").read_bytes())
+        (out / "metrics.jsonl").write_text("".join('{"iteration":%d}\n' % i for i in range(1, step + 1)))
         for file in ("latest.pt", "student.pt"):
             torch.save(ck, out / file)
     monkeypatch.setattr(batch, "command", stub)
-    monkeypatch.setattr(batch, "check_run", lambda *a: dict(min_gpu_margin_mib=5000))
+    monkeypatch.setattr(batch, "check_run", lambda path, n: dict(through=n, min_gpu_margin_mib=5000))
     monkeypatch.setattr(batch, "compare", lambda *a: dict(goal_rate=0., gentle_goal_rate=0., fall_rate=0.,
                                                          events_per_episode=0., mean_peak_n=0., first_forward_mps=0.))
     assert batch.run_trial(trial, "GPU-test", 300)

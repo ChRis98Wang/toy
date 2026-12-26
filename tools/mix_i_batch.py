@@ -12,8 +12,10 @@ import sys
 import tempfile
 
 if __package__:
+    from .mix_i_recovery import prepare_checkpoint
     from .mix_i_quality import IMPACT_ARMS, LEVELS, check_run, compare
 else:
+    from mix_i_recovery import prepare_checkpoint
     from mix_i_quality import IMPACT_ARMS, LEVELS, check_run, compare
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -206,6 +208,8 @@ def command(trial, uid, name, args):
 
 def assess(trial, uid, ck, tag, mesh, *, seed=890001, layouts=3):
     summary = {}
+    expected_seeds = list(range(seed, seed + layouts))
+    expected_sha = digest(ck)
     for n in LEVELS:
         folder = trial / f"eval-{tag}-{n}"
         result = folder / "evaluation.json"
@@ -216,11 +220,19 @@ def assess(trial, uid, ck, tag, mesh, *, seed=890001, layouts=3):
                     "--toys", n, "--layouts", layouts, "--seed", seed, "--num-envs", 128,
                     "--start-mode", "standard", "--out", folder, *mesh])
         record = read(result)
-        require(record["results"][0]["sha256"] == digest(ck), f"Stale result at {folder}")
-        if seed != 890001 or layouts != 3:
-            require(record["toys"] == n and record["num_envs"] == 128 and record["start_mode"] == "standard"
-                    and [x["seed"] for x in record["results"][0]["layouts"]] == list(range(seed, seed + layouts)),
-                    f"Unexpected recheck protocol at {folder}")
+        results = record.get("results", [])
+        require(len(results) == 1 and results[0].get("sha256") == expected_sha, f"Stale result at {folder}")
+        # compare() checks full DR and pair consistency. Two cached evaluations
+        # can agree with each other while both violating the requested protocol.
+        rows = results[0].get("layouts", [])
+        require(record.get("toys") == n and record.get("num_envs") == 128
+                and record.get("start_mode") == "standard"
+                and [row.get("seed") for row in rows] == expected_seeds
+                and all(row.get("start_mode", "standard") == "standard" for row in rows)
+                and not any(record.get(k) for k in ("ablate_plan", "ablate_risk", "ablate_candidate"))
+                and record.get("depth_probe", "normal") == "normal"
+                and record.get("memory_probe", "full") == "full",
+                f"Unexpected evaluation protocol at {folder}")
         summary[n] = record
     return summary
 
@@ -228,8 +240,17 @@ def assess(trial, uid, ck, tag, mesh, *, seed=890001, layouts=3):
 def verdict(deltas, through):
     # Screening thresholds for this experiment, never a deployment criterion.
     require(set(deltas) == set(LEVELS), "Missing one or more evaluation levels")
+    # Require both a material absolute increase and a >10% relative increase.
+    # compare() reports zero reduction for a zero baseline, even on a new hit.
+    def worse(d, key, floor):
+        if d[key] <= floor:
+            return False
+        reduction = d[key + "_reduction"]
+        return reduction == 0 or reduction < -.10 - 1e-12
+
     regressed = [n for n, d in deltas.items() if d["goal_rate"] < -.05 or d["fall_rate"] > .02
-                 or d["gentle_goal_rate"] < -.05 or d["first_forward_mps"] < -.05]
+                 or d["gentle_goal_rate"] < -.05 or d["first_forward_mps"] < -.05
+                 or worse(d, "events_per_episode", .1) or worse(d, "mean_peak_n", 5.)]
     improved = [n for n, d in deltas.items() if n >= 24 and d.get("paired_wins", 0) >= 2
                 and d["events_per_episode_reduction"] >= .10 and d["mean_peak_n_reduction"] >= .05
                 and d.get("wheel_hard_rate", 1) <= 0]
@@ -274,6 +295,18 @@ def recheck(trial, uid):
     return True
 
 
+def passed_report(trial, through):
+    """Reapply the current regression screen to a previously approved handoff."""
+    report = read(trial / f"report-{through}.json")
+    require(report["verdict"] == "pass", f"{trial.name}: {report['verdict']}")
+    require(report["health"]["through"] == through and not report["health"].get("inactive_terms"),
+            f"{trial.name}: invalid health report")
+    delta = {int(n): row for n, row in report["delta"].items()}
+    decision = verdict(delta, through)
+    require(decision == "pass", f"{trial.name}: updated {through} screen: {decision}")
+    return report
+
+
 def run_trial(trial, uid, through, *, audit=False):
     info = read(trial / "manifest.json")
     terms = IMPACT_ARMS.get(trial.name)
@@ -287,8 +320,7 @@ def run_trial(trial, uid, through, *, audit=False):
     require(not result.exists(), f"Already checked {result}")
     previous = {1800: 300, 50000: 1800}.get(through)
     if previous:
-        checked = read(trial / f"report-{previous}.json")
-        require(checked["verdict"] == "pass", f"{trial.name}: {checked['verdict']}")
+        checked = passed_report(trial, previous)
     if not (train / "latest.pt").exists():
         require(through == 300 and not train.exists(), "Use a new empty run directory")
         launch = ["mix-i", src, "--teacher", teacher, "--teacher-iteration", 22408, "--teacher-toys", 80,
@@ -296,23 +328,22 @@ def run_trial(trial, uid, through, *, audit=False):
         if terms:
             launch.extend(["--impact-terms", *terms])
     else:
-        import torch
         last = train / "latest.pt"
-        checkpoint = torch.load(last, weights_only=True, map_location="cpu")
-        step = checkpoint["iteration"]
-        require(step in (through, previous) and checkpoint["config"]["initial_student"]["sha256"] == info["source"]
-                and checkpoint["config"].get("impact_terms", []) == (terms or [])
-                and (not terms or checkpoint["config"].get("impact_revision") == "per_leg_v1")
-                and checkpoint["config"]["ppo_reward"] == "impact_v3", f"Unexpected checkpoint at {last}")
-        if step == previous:
-            require(digest(last) == checked["checkpoint"], f"Checkpoint changed after the last evaluation: {last}")
-        del checkpoint
+        step = prepare_checkpoint(trial, info, through, previous,
+                                  checked["checkpoint"] if previous else None, audit=audit)
+        if terms and step == previous:
+            # Recheck legacy per_leg_v1 runs that had no activation gate.
+            check_run(train, step, impact_terms=terms)
         launch = [] if step == through else ["resume", "--resume", last,
                                              "--preset", "trot-precision-sync", "--fast-distill"]
     require(not (audit and launch), "audit requires a completed pilot checkpoint")
     if launch:
         command(trial, uid, f"train-{through}", [*launch, *COMMON, "--stop-after", through, *mesh])
-    health = (check_run(train, through) if terms is None else check_run(train, through, impact_terms=terms))
+    health = (check_run(train, through) if terms is None else
+              check_run(train, through, impact_terms=terms, require_active=False))
+    import torch
+    if torch.load(train / "student.pt", weights_only=True, map_location="cpu")["iteration"] != through:
+        raise ValueError(f"Stale student export at {train}, expected iteration {through}")
     export = trial / f"student-{through}.pt"
     if not export.exists():
         pin(train / "student.pt", export)
@@ -325,6 +356,8 @@ def run_trial(trial, uid, through, *, audit=False):
         decision = "review: missing GPU usage"
     elif health["min_gpu_margin_mib"] < 1536:
         decision = "review: less than 1536 MiB observed GPU margin"
+    if health.get("inactive_terms"):
+        decision = f"review: no PPO activations for {health['inactive_terms']}"
     write(result, dict(health=health, delta=delta, verdict=decision, student=digest(export),
                        checkpoint=digest(train / "latest.pt")))
     print(trial.name, decision, result, flush=True)
@@ -357,7 +390,7 @@ def run_group(gpu, keys, out, through, audit, *, holdout=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "pilot", "audit", "recheck", "handoff", "train"))
+    parser.add_argument("action", choices=("plan", "pilot", "recover", "audit", "recheck", "handoff", "train"))
     parser.add_argument("--jobs", required=True, help="1:HW,3:F,4:E,5:H,7:RF,6:I or 0:M or 1:P,3:S,5:C0,7:W. Reuse an index to queue.")
     parser.add_argument("--runs", type=Path, default=ROOT / "runs")
     parser.add_argument("--out", type=Path, required=True)
@@ -375,7 +408,11 @@ def main():
         prepare(args, [key for group in groups.values() for key in group])
         if args.action == "plan":
             return
-    through = dict(pilot=300, audit=300, recheck=300, handoff=1800, train=50000)[args.action]
+    if args.action == "recover":
+        for group in groups.values():
+            for key in group:
+                require((args.out / key / "train/latest.pt").is_file(), f"{key}: no pilot checkpoint to recover")
+    through = dict(pilot=300, recover=300, audit=300, recheck=300, handoff=1800, train=50000)[args.action]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = {pool.submit(run_group, gpu, keys, args.out, through, args.action == "audit",
                                holdout=args.action == "recheck"): gpu

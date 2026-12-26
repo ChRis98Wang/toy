@@ -16,9 +16,10 @@ PILOT = {1: "P", 3: "S", 5: "C0", 7: "W"}
 
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "run"), help="plan only reads inputs, run uses six idle GPUs")
+    parser.add_argument("action", choices=("plan", "run", "resume"),
+                        help="plan is read-only, run is fresh, resume only continues unfinished jobs")
     parser.add_argument("--previous", type=Path, required=True, help="Existing experiment with E, I and H directories")
-    parser.add_argument("--out", type=Path, required=True, help="Fresh directory for C0/P/S/W")
+    parser.add_argument("--out", type=Path, required=True, help="C0/P/S/W directory, existing only for resume")
     args = parser.parse_args(argv)
     args.previous = args.previous.expanduser().resolve(strict=True)
     args.out = args.out.expanduser().resolve()
@@ -34,10 +35,9 @@ def preflight(previous, out):
         batch.require(batch.digest(h / name) == original[key], f"H snapshot changed: {name}")
     for gpu, key in CONTINUE.items():
         trial = previous / key
-        report = batch.read(trial / "report-300.json")
+        report = batch.passed_report(trial, 300)
         saved = batch.read(trial / "manifest.json")
-        batch.require(report["verdict"] == "pass" and report["health"]["through"] == 300
-                      and saved["branch"] == "experiment/toy-distill-" + batch.TRIALS[key][1]
+        batch.require(saved["branch"] == "experiment/toy-distill-" + batch.TRIALS[key][1]
                       and not (trial / "report-1800.json").exists()
                       and report["checkpoint"] == batch.digest(trial / "train/latest.pt"),
                       f"{key}: expected the passing, unchanged 300-iteration checkpoint")
@@ -53,19 +53,63 @@ def preflight(previous, out):
     return args
 
 
+def _unfinished(previous, out):
+    """Never fall back to fresh training or relaunch an already reported job."""
+    slots, ok = {}, True
+    reference = batch.read(previous / "H/manifest.json")
+    control = batch.read(out / "C0/manifest.json")
+    for gpu, key in {**CONTINUE, **PILOT}.items():
+        pilot = gpu in PILOT
+        trial = (out if pilot else previous) / key
+        info = batch.read(trial / "manifest.json")
+        if pilot:
+            batch.require(info["ref"] == control["ref"] and info["branch"] == batch.IMPACT_BRANCH
+                          and info["impact_terms"] == batch.IMPACT_ARMS[key]
+                          and all(info[k] == reference[k] for k in ("source", "robot", "teacher")),
+                          f"{key}: mismatched experiment")
+        else:
+            batch.require(info["branch"] == "experiment/toy-distill-" + batch.TRIALS[key][1],
+                          f"{key}: mismatched branch")
+        target = 300 if pilot else 1800
+        result = trial / f"report-{target}.json"
+        if result.exists():
+            report = batch.read(result)
+            batch.require(report["health"]["through"] == target, f"Invalid report at {result}")
+            print(f"{key}: skipping completed {target} ({report['verdict']})", flush=True)
+            ok = ok and report["verdict"] == "pass"
+            continue
+        batch.require((trial / "train/latest.pt").is_file(), f"{key}: missing checkpoint, refusing fresh run")
+        batch.check_snapshot(trial, info)
+        slots[gpu] = key
+    return slots, ok
+
+
+def _publish(out):
+    table = out / "impact-300.csv"
+    if not table.exists() and all((out / k / "report-300.json").exists() for k in PILOT.values()):
+        impact_report.main(["--out", str(out), "--csv", str(table)])
+        sys.stdout.flush()
+
+
 def run(args, previous):
     # No reassignment, eviction, retry or promotion of a failed arm.
-    slots = {**CONTINUE, **PILOT}
+    resume = args.action == "resume"
+    slots, ok = _unfinished(previous, args.out) if resume else ({**CONTINUE, **PILOT}, True)
     devices = {batch.gpu_uuid(gpu) for gpu in slots}
     batch.require(len(devices) == len(slots), "Each job requires a distinct physical GPU")
-    args.out.mkdir(parents=True, exist_ok=False)
-    args.action = "pilot"
-    batch.prepare(args, PILOT.values())
-    ok = True
+    if not resume:
+        args.out.mkdir(parents=True, exist_ok=False)
+        args.action = "pilot"
+        batch.prepare(args, PILOT.values())
+    if not slots:
+        _publish(args.out)
+        return ok
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(slots)) as pool:
         pending = {pool.submit(batch.run_group, gpu, [key], previous if gpu in CONTINUE else args.out,
                                1800 if gpu in CONTINUE else 300, False): key for gpu, key in slots.items()}
-        remaining = set(PILOT.values())
+        remaining = set(PILOT.values()).intersection(slots.values())
+        if not remaining:
+            _publish(args.out)
         for future in concurrent.futures.as_completed(pending):
             key = pending[future]
             try:
@@ -75,18 +119,15 @@ def run(args, previous):
                 ok = False
             if key in remaining:
                 remaining.remove(key)
-                if not remaining and all((args.out / k / "report-300.json").exists() for k in PILOT.values()):
-                    # A reviewed arm still provides evidence. Publish the comparison
-                    # locally as soon as all pilots finish, even if E/I are running.
-                    impact_report.main(["--out", str(args.out), "--csv", str(args.out / "impact-300.csv")])
-                    sys.stdout.flush()
+                if not remaining:
+                    _publish(args.out)
     return ok
 
 
 def main(argv=None):
     options_ = options(argv)
-    prepared = preflight(options_.previous, options_.out)
-    if options_.action == "run" and not run(prepared, options_.previous):
+    prepared = options_ if options_.action == "resume" else preflight(options_.previous, options_.out)
+    if options_.action != "plan" and not run(prepared, options_.previous):
         raise SystemExit("Review the per-arm verdicts and logs. No further stages were started.")
 
 

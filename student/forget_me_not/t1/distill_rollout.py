@@ -87,6 +87,29 @@ def report(totals):
                 mean_peak_n=peak / n if n else None, **failures)
 
 
+def _apply_impact(batch, terms):
+    """Charge before GAE. Keep PPO diagnostics on device until the rollout snapshot."""
+    from .distill_ppo import policy_mask
+    from .mix_i import impact_costs
+
+    eligible = policy_mask(batch)
+    denom = eligible.sum().clamp_min(1)
+    stats = {}
+    for name, cost in impact_costs(batch, **dict.fromkeys(terms, True)).items():
+        batch["reward"] -= cost
+        selected = torch.where(eligible, cost, 0.)
+        stats["mix_i_cost_" + name] = selected.sum() / denom
+        if name in terms:
+            # One tick per affected PPO lane, even when two limbs collide together.
+            stats[f"mix_i_cost_{name}_ticks"] = (selected > 0).sum()
+    if "precision" in terms:
+        stats["mix_i_precision_observed"] = (eligible[..., None] & batch["landing_observed"]).sum()
+        stats["mix_i_precision_expected"] = (eligible[..., None] * batch["landing_expected"]).sum()
+    stats["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
+    stats["mix_i_ppo_fraction"] = batch["ppo_lane"].float().mean()
+    return stats
+
+
 def _physical_dr(legs):
     """Sample the live solver and delay line before the first step can reset any lane."""
     dynamics, feedback = legs.dynamics, legs.feedback
@@ -474,15 +497,7 @@ class Stream:
         else:
             self.landing_air = None
         if "ppo_lane" in batch:
-            from .mix_i import impact_costs
-            eligible = batch["valid"] & batch["ppo_lane"] & ~batch["takeover"]
-            denom = eligible.sum().clamp_min(1)
-            terms = {name: True for name in getattr(self, "impact_terms", ())}
-            for name, cost in impact_costs(batch, **terms).items():
-                batch["reward"] -= cost
-                physical["mix_i_cost_" + name] = torch.where(eligible, cost, 0.).sum() / denom
-            physical["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
-            physical["mix_i_ppo_fraction"] = batch["ppo_lane"].float().mean()
+            physical.update(_apply_impact(batch, getattr(self, "impact_terms", ())))
         label_rows = None
         if "query_pose" in batch:
             from .candidate_labels import label_rollout
