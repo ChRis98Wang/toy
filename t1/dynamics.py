@@ -280,7 +280,10 @@ class DeployDynamics(EpisodeDynamics):
         wheel = self._wheel_mass
         mass[:, wheel] = inertia[:, wheel]
         com[:, wheel] = 0  # Do not introduce an eccentric spinning mass.
-        payload = strength * uniform(BASE_PAYLOAD_KG)
+        base_com = getattr(self, "base_com_m", DEPLOY_COM_M)
+        if base_com != DEPLOY_COM_M:
+            com[:, self.base - 1] *= base_com / DEPLOY_COM_M
+        payload = strength * uniform(getattr(self, "payload_kg", BASE_PAYLOAD_KG))
         self.payload[ids] = payload
         link_mass = default("body_mass")[1:] * mass
         link_mass[:, self.base - 1] += payload
@@ -290,7 +293,7 @@ class DeployDynamics(EpisodeDynamics):
 
         # Position servo effort = motor * (kp * (ctrl - q + offset) - kd * qdot).
         # The bias goes inside the PD error, separate from sensor zero offsets.
-        motor = 1 + scale * (uniform(MOTOR_SCALE, 12) - 1)
+        motor = 1 + scale * (uniform(getattr(self, "motor_scale", MOTOR_SCALE), 12) - 1)
         kp, kd = (1 + scale[:, None] * (uniform(GAIN_SCALE, 2, 12) - 1)).unbind(1)
         offset = scale * uniform((-PD_OFFSET_RAD, PD_OFFSET_RAD), 12)
         self.motor[ids], self.offset[ids] = motor, offset

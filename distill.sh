@@ -8,10 +8,12 @@ export PYTHONPATH="$root/student:$root${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 case "${1:-}" in
+    check-deploy) shift; exec "$py" -m forget_me_not.t1.deploy_check "$@" ;;
     memory-m) shift; module=distill_m ;;
     pair) shift; module=distill_pair ;;
     recover) shift; module=distill_pair; set -- --recover "$@" ;;
     fresh) shift; module=distill; set -- --adaptive-mix --fresh-mix --fast-distill "$@" ;;
+    mix-i) shift; module=distill; set -- --mix-i --adaptive-mix --fast-distill --init-student "$@" ;;
     upgrade) shift; module=distill; set -- --adaptive-mix --fast-distill --init-student "$@" ;;
     finetune) shift; module=distill; set -- --adaptive-mix --fast-distill --ppo-from "$@" ;;
     legacy) shift; module=distill; set -- --legacy-mix --fresh-mix --fast-distill "$@" ;;

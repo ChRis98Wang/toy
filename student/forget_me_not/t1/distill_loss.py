@@ -43,7 +43,8 @@ def _precision_batch(batch, samples):
     # No bonus on the actual impact, persistent contact or teacher demos.
     # Overlaps take the highest severity. Normalize once before chunking.
     severity = torch.where(student & (batch["toy_contact_s"] == 0), upcoming, 0.)
-    weight = (1. + severity) * valid
+    # In joint training double the extra imitation weight before impacts.
+    weight = (1. + (2. if "ppo_lane" in batch else 1.) * severity) * valid
     focus = weight * (samples / weight.sum().clamp_min(1.))
     return dict(batch, precision_focus=focus, precontact=severity > 0., prehard=severity > 1.)
 
@@ -80,6 +81,9 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         inputs["depth_age_s"] = batch["depth_age_s"]
     if getattr(model, "foot_memory", None) is not None:
         inputs["foot_read"] = batch["foot_read"]
+    if "ppo_lane" in batch:
+        from .mix_i import REPLAY
+        inputs.update((key, batch[key]) for key in REPLAY)
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     perception = h_phase == "perception"
@@ -192,7 +196,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         total = total + cost
         stats.update(metrics)
     if ppo is not None:
-        cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo)
+        cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo, out.get("point_logp"))
         total = total + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
     if "candidate_logits" in out:
@@ -257,7 +261,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if dagger_mse and (adaptive or heads is not None or ppo is not None or delta_weight or swing_weight != 1.
                        or precision_distill or "precision_focus" in batch or getattr(model, "plan_action", None) is not None):
         raise ValueError("Student-only Mix requires uniform action MSE without extra actor objectives or plan correction")
-    if precision_distill and ppo is not None:
+    if precision_distill and ppo is not None and "ppo_lane" not in batch:
         raise ValueError("Precision distillation is supervised only")
     if "swing" in batch or swing_weight != 1. or precision_distill or adaptive:
         if ("swing" not in batch or batch["swing"].dtype != torch.bool
@@ -286,7 +290,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if ppo is not None or predict:
         student = batch["valid"] & ~batch["takeover"]
         if ppo is not None:
-            flags["autonomous"] = student
+            flags["autonomous"] = distill_ppo.policy_mask(batch)
     if predict and not perception:
         from .future_risk import future_labels
         if "leg_toy_peak_n" not in batch:

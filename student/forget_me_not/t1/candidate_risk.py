@@ -97,7 +97,7 @@ class CandidateRisk(nn.Module):
         delta = torch.where(authority > 0., action * authority, 0.).flatten(-2)
         return torch.zeros_like(delta) if self.ablate else delta
 
-    def locked(self, memory, sensors, evidence, increment, initial, *, motion=None, done=None, centres=None):
+    def locked(self, memory, sensors, evidence, increment, initial, *, motion=None, done=None, centres=None, selection=None):
         """Issue one student-selected point. Only the leg's own clock can replace it."""
         hidden, risk, scores = self._features(memory, sensors, evidence, increment)
         if centres is None:
@@ -106,17 +106,26 @@ class CandidateRisk(nn.Module):
         # Lower-quality or older evidence should rank below stronger returns
         # at equal preference. Unknown and vetoed cells cannot win at all.
         scores = scores + support.clamp_min(1.e-6).log()
-        with torch.no_grad():
-            index = scores.masked_fill(support <= 0., -torch.inf).argmax(-1)
-            confidence = support.gather(-1, index[..., None]).clamp_min(0.)
-            if self.use_risk:
-                confidence *= (-risk.gather(-1, index[..., None])).sigmoid()
-            proposal = torch.cat((centres + self.xy[index], confidence), -1)
-            lift, active, gate = candidate_lock.timing(sensors, self.phase, self.frequency)
-            if motion is None:
-                lock = candidate_lock.advance(initial, proposal, lift, active, increment)
-            else:
-                lock = candidate_lock.replay(initial, proposal, lift, active, motion, done)
+        lift, active, gate = candidate_lock.timing(sensors, self.phase, self.frequency)
+        if selection is None:
+            index = scores.detach().masked_fill(support <= 0., -torch.inf).argmax(-1)
+        else:
+            index = selection.choose(scores, support, lift, increment)
+        if selection is not None and selection.replay is not None:
+            # The sampled point remains fixed throughout the actual swing.
+            lock = selection.replay["point_lock"].unflatten(-1, (4, 3))
+        else:
+            with torch.no_grad():
+                confidence = support.gather(-1, index[..., None]).clamp_min(0.)
+                if self.use_risk:
+                    confidence *= (-risk.gather(-1, index[..., None])).sigmoid()
+                proposal = torch.cat((centres + self.xy[index], confidence), -1)
+                if motion is None:
+                    lock = candidate_lock.advance(initial, proposal, lift, active, increment)
+                else:
+                    lock = candidate_lock.replay(initial, proposal, lift, active, motion, done)
+                if selection is not None:
+                    selection.lock = lock.flatten(-2).clone()
         if self.conditioned:
             correction = self._conditioned(hidden, sensors, lock, centres.detach(), gate)
         else:

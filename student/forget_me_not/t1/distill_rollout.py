@@ -22,7 +22,7 @@ def _gentle(info, goals):
 
 
 def traversal_reward(info):
-    """Post-distillation only, from the executed transition before Lab resets."""
+    """Reward the executed transition before Lab resets."""
     return (5. * info["step_dx_m"] - .005 + 4. * info["goal"]
             + 2. * _gentle(info, info["goal"]) - 4. * info["fall"]
             - 3. * info["outside"] - 2. * info["timeout"]
@@ -53,14 +53,18 @@ _TERMINAL_FIELDS = ("goal", "fall", "outside", "timeout", "numeric_reset",
                     "episode_toy_events", "episode_peak_toy_force_n")
 
 
-def _terminal_totals(rows, like):
+def _terminal_totals(rows, like, explore=None):
     if not rows:
-        return torch.zeros(2, _TOTALS_WIDTH, device=like.device), torch.zeros(4, device=like.device)
+        size = 2 if explore is None else 4
+        return torch.zeros(size, _TOTALS_WIDTH, device=like.device), torch.zeros(4, device=like.device)
     done, demos, full, records = zip(*rows)
     done, demos = torch.stack(done), torch.stack(demos)
     info = {key: torch.stack([r[key] for r in records]) for key in _TERMINAL_FIELDS}
     student = done & ~demos
-    totals = torch.stack((episode_totals(info, student), episode_totals(info, done & demos)))
+    masks = [student, done & demos]
+    if explore is not None:
+        masks.extend((student & ~explore, student & explore))
+    totals = torch.stack([episode_totals(info, mask) for mask in masks])
     strong = student & torch.stack(full)
     goals = strong & info["goal"]
     return totals, torch.stack((strong.sum(), goals.sum(), _gentle(info, goals).sum(),
@@ -87,7 +91,12 @@ def _physical_dr(legs):
     """Sample the live solver and delay line before the first step can reset any lane."""
     dynamics, feedback = legs.dynamics, legs.feedback
     mu = dynamics.sim.model.geom_friction[:, dynamics.floor, 0]
-    return dict(dr_physics_full_share=dynamics.intensity.eq(1.).float().mean(),
+    extra = {}
+    if getattr(legs, "sensor_history", None) is not None:
+        delays = legs.sensor_history.lags + 20 * feedback.obs_ticks[:, None]
+        extra.update(dr_imu_ms_mean=delays[:, 0].mean(), dr_encoder_ms_mean=delays[:, 1].mean(),
+                     dr_payload_kg_max=dynamics.payload.amax())
+    return dict(**extra, dr_physics_full_share=dynamics.intensity.eq(1.).float().mean(),
                 dr_floor_mu_min=mu.amin(), dr_floor_mu_max=mu.amax(),
                 dr_command_ms_mean=4 * feedback.cmd_ticks.float().mean(),
                 dr_feedback_ms_mean=20 * feedback.obs_ticks.float().mean())
@@ -100,7 +109,13 @@ def _vision_dr(camera, control_steps):
     from .vision_dr import v25_progress
 
     p = camera.visual.episodes.params
-    return dict(dr_vision_ramp=v25_progress(control_steps),
+    extra = {}
+    if getattr(camera, "stress", None) is not None:
+        extra.update(dr_tof_stress_share=float(camera.stress.selected.mean()),
+                     dr_tof_mount_mm_max=float(np.abs(p["mount"]).max() * 1000),
+                     dr_tof_pitch_deg_min=float(camera.pitch + p["pitch"].min()),
+                     dr_tof_pitch_deg_max=float(camera.pitch + p["pitch"].max()))
+    return dict(**extra, dr_vision_ramp=v25_progress(control_steps),
                 dr_vision_heavy_share=float(p["heavy"].mean()),
                 dr_vision_strength_mean=float(p["strength"].mean()),
                 dr_vision_delay_ms_mean=float(p["latency"].mean() * 20))
@@ -146,6 +161,7 @@ class Stream:
             env.legs.fast_distill = True
             env.legs.label_graph = StaticGraph() if teacher_graph else None
         self.ppo = ppo
+        self.ppo_lanes = None
         if ppo is not None and (demo_fraction or teacher is None or model is None):
             raise ValueError("PPO requires autonomous students and a teacher for labels only")
         n = env.num_envs
@@ -187,7 +203,7 @@ class Stream:
         self.rng.manual_seed(seed + 301)
         # A fixed subset per layout keeps whole demonstration trajectories in
         # the data even after the hand-off. Never replace a student mid-episode.
-        if self.demo_count:
+        if self.demo_count and self.ppo_lanes is None:
             self.demo[torch.randperm(n, device=env.device, generator=self.rng)[:self.demo_count]] = True
         self.previous_pose = None
         self.navigation = None
@@ -208,8 +224,18 @@ class Stream:
                 self.camera.stationary_history = self.locked_candidates
                 navigation = NavigationPackets if self.locked_candidates else NavigationBias
                 self.navigation = navigation(seed, env.legs.dynamics.intensity)
+            if getattr(env.legs, "sensor_history", None) is not None and self.camera.visual is not None:
+                from .mix_i_dr import OpticalStress
+                self.camera.stress = OpticalStress(n, env.device, camera_seed)
             if heavy_probability is not None and self.camera.visual is not None:
                 self.camera.visual.episodes.light_probability = 1. - heavy_probability
+
+    def set_mix_i(self, active, seed):
+        from .mix_i import roles
+        if not (self.ppo and self.fast and self.locked_candidates and self.precision_distill):
+            raise ValueError("Mix I requires locked candidates, packed collection, precision and PPO")
+        self.takeover, self.ppo_lanes = roles(self.env.num_envs, active.phase, seed, self.env.device)
+        self.demo_count = round(active.beta * self.env.num_envs)
 
     def graph_replays(self):
         return dict(teacher_graph_replays_this_iter=self.teacher_graph.replays if self.teacher_graph else 0,
@@ -218,13 +244,16 @@ class Stream:
     def _sensors(self, legs, measured, *, preview=False):
         _, rotation, _, omega, q, qd = measured
         command = legs.task.waypoint(measured, remaining=legs.remaining, route=legs.route)
-        return dict(
+        sensors = dict(
             proprio=student_observation(
                 (rotation.transpose(-1, -2) @ omega[..., None]).squeeze(-1), -rotation[:, 2],
                 q.index_select(1, legs.actuated), qd.index_select(1, legs.actuated),
                 self.previous_q, legs.phase),
             command=self.navigation(command, preview=preview) if self.navigation is not None else command,
         )
+        if getattr(legs, "sensor_history", None) is not None:
+            legs.sensor_history.apply(sensors["proprio"], legs, preview)
+        return sensors
 
     def _student(self, legs, measured, control_steps, *, state=None):
         obs = self._sensors(legs, measured)
@@ -241,7 +270,14 @@ class Stream:
             self.clock.end("camera")
         if getattr(self.model, "sync_read", False):
             obs["depth_age_s"] = self.camera.depth_age_s
-        if self.fast:
+        selection = None
+        if getattr(self, "ppo_lanes", None) is not None:
+            from .mix_i import PointPolicy
+            selection = PointPolicy(lanes=self.ppo_lanes, rng=self.rng)
+            mean, self.state, obs["choice"] = self.model.sample_inplace(
+                obs, self.state, self.camera.fresh_device_ids, selection=selection)
+            selection.record(obs)
+        elif self.fast:
             mean, self.state, obs["choice"] = self.model.sample_inplace(obs, self.state, self.camera.fresh_device_ids)
         else:
             ids = self.camera.fresh_ids
@@ -265,6 +301,9 @@ class Stream:
         if self.ppo is not None:
             from .distill_ppo import sample_action
             obs["action"], obs["logp"] = sample_action(mean, self.ppo.std, self.rng)
+            if selection is not None:
+                obs["logp"] += selection.logp
+                obs["action"] = torch.where(self.ppo_lanes[:, None], obs["action"], mean)
             return self.model.decode(obs["action"]), obs
         return self.model.decode(mean), obs
 
@@ -335,6 +374,8 @@ class Stream:
         self.reset = row["done"] = legs.transition["done"]
         if self.ppo is not None:
             row["reward"] = traversal_reward(legs.info)
+            if self.ppo_lanes is not None:
+                row["reward"] -= .10 * (legs.info["leg_toy_peak_n"].amax(-1) > 60.)
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
@@ -375,7 +416,7 @@ class Stream:
             raise ValueError("ToF probes are only available during standalone student evaluation")
         if self.dagger_mse and beta:
             raise ValueError("Student-only sampling requires beta=0")
-        if self.ppo is not None and beta:
+        if self.ppo is not None and beta and getattr(self, "ppo_lanes", None) is None:
             raise ValueError("No teacher takeovers during on-policy fine-tuning")
         self.clock = SampleClock(self.env.device) if profile else None
         # Replay needs the pre-rollout recurrent state even after in-place writes.
@@ -427,6 +468,15 @@ class Stream:
             self.landing_air = landing_carry(batch)
         else:
             self.landing_air = None
+        if "ppo_lane" in batch:
+            from .mix_i import impact_costs
+            eligible = batch["valid"] & batch["ppo_lane"] & ~batch["takeover"]
+            denom = eligible.sum().clamp_min(1)
+            for name, cost in impact_costs(batch).items():
+                batch["reward"] -= cost
+                physical["mix_i_cost_" + name] = torch.where(eligible, cost, 0.).sum() / denom
+            physical["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
+            physical["mix_i_ppo_fraction"] = batch["ppo_lane"].float().mean()
         label_rows = None
         if "query_pose" in batch:
             from .candidate_labels import label_rollout
@@ -446,10 +496,15 @@ class Stream:
             # policy_state caches the sample used at the next control tick.
             batch["bootstrap"] = value(self.model, **self._sensors(legs, legs.policy_state(), preview=True))
         if self.fast:
-            totals, counts = _terminal_totals(terminals, self.reset)
+            totals, counts = _terminal_totals(terminals, self.reset, getattr(self, "ppo_lanes", None))
         else:
             totals = torch.stack((torch.stack(summaries).sum(0), torch.stack(demos).sum(0)))
             counts = torch.stack(full).sum((0, 2)) if full else totals.new_zeros(4)
+        # Transfer all episode counters together. Never credit exploratory episodes
+        # to the deterministic policy that will run on the robot.
+        totals = totals.cpu()
+        for name, values in zip(("greedy", "ppo"), totals[2:]):
+            dr.update({f"mix_i_{name}_{key}": v for key, v in report(values).items()})
         stats = report(totals[0])
         stats["teacher_only"] = report(totals[1])
         # Same host read as the DR counters. Use pre-reset world X motion,
