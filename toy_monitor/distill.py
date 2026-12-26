@@ -15,6 +15,10 @@ _DR_SNAPSHOT = {
     "dr_vision_heavy_share": ("视觉强档占比", "%"),
     "dr_vision_strength_mean": ("视觉平均强度", "%"),
     "dr_vision_delay_ms_mean": ("相机平均基础延迟（不含抖动）", " ms"),
+    "dr_imu_ms_mean": ("IMU 延迟", " ms"),
+    "dr_encoder_ms_mean": ("编码器延迟", " ms"),
+    "dr_tof_stress_share": ("ToF 额外扰动占比", "%"),
+    "dr_tof_age_ms_mean": ("ToF 平均帧龄", " ms"),
     "dr_vision_ramp": ("新重置回合视觉强度上限", "%"),
 }
 _DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
@@ -23,7 +27,7 @@ _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys
           "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
           "mixed_variant", "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase",
           "gait", "gait_hz", "teacher_speed", "adaptive_speed", "start_mode",
-          "mix_v2_dr_stage", "mix_v2_full_exam")
+          "mix_v2_dr_stage", "mix_v2_full_exam", "mix_i_full_dr", "mix_i", "profile")
 _OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
 _ROLLING = tuple("rolling_" + key + "_rate" for key in _OUTCOMES)
 _ARRIVAL = ("arrival_events_only", "arrival_peak_only", "arrival_both")
@@ -38,6 +42,7 @@ _WARN = tuple(f"warn80_{ms}_{key}" for ms in (120, 200)
               for key in ("recall", "fpr", "onsets", "detected", "quiet", "false"))
 _WIDE = tuple(f"future_{ms}ms_hard_{key}" for ms in (40, 80, 200) for key in ("rate", "pred", "brier"))
 CURVES = tuple("""
+    mix_i_ppo_fraction mix_i_ppo_goal_rate mix_i_ppo_gentle_goal_rate mix_i_point_draws
     window_goal_rate window_gentle_rate joint_mae_rad joint_rmse_rad teacher_fraction
     student_goal_rate student_clean_goal_rate student_gentle_goal_rate teacher_probability
     joint_loss loss odometer_loss risk_brier risk_contact_rate risk_predicted_rate terrain_mae_cm
@@ -77,13 +82,16 @@ FIELDS = set(CURVES) | set("""
     ppo_samples ppo_epochs ppo_kl_stop ppo_policy_loss ppo_value_loss ppo_clip_fraction
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
 FIELDS.update(_LEG_RATES)
+FIELDS.update(("mix_i", "mix_i_ppo_target", "mix_i_greedy_target", "mix_i_full_dr",
+               "mix_i_cost_impact_excess", "mix_i_cost_rear_contact", "mix_i_cost_touchdown"))
+FIELDS.update(f"mix_i_{role}_{key}" for role in ("greedy", "ppo") for key in _DISTILL_SCORES)
 FIELDS.update(f"mix_v2_stage_{n}" for n in _TOY_COUNTS)
 FIELDS.update(_DR_SNAPSHOT)
 FIELDS.update(f"dr_{domain}_{k}" for domain in _DR_DOMAINS for k in _DR_COUNTS)
 RATES = {
     **dict.fromkeys(_ROLLING, "rolling_episodes"),
     "window_goal_rate": "window_episodes", "window_gentle_rate": "window_episodes",
-    **{p + k: p + "episodes" for p in ("student_", "teacher_")
+    **{p + k: p + "episodes" for p in ("student_", "teacher_", "mix_i_ppo_")
        for k in ("goal_rate", "gentle_goal_rate", "clean_goal_rate")},
 }
 # Curriculum is evaluated across layouts, never deduced from a single rate.
@@ -111,7 +119,24 @@ def number(x):
     return (type(x) is int and x.bit_length() < 1024) or (type(x) is float and math.isfinite(x))
 
 
+def _joint(r):
+    return r.get("student_phase") == "joint" or r.get("mix_i") == "mix_i_v1" or number(r.get("mix_i_ppo_target"))
+
+
+def _role_scores(r, role):
+    prefix = f"mix_i_{role}_"
+    return {k: r[prefix + k] for k in _DISTILL_SCORES if number(r.get(prefix + k))}
+
+
 def normalize(r):
+    if _joint(r):
+        # The source log combines both autonomous roles in student_only.
+        # Keep the dashboard's policy estimates deterministic even on a partial TB flush.
+        r["student_phase"] = "joint"
+        greedy = _role_scores(r, "greedy")
+        for key in _DISTILL_SCORES:
+            r.pop("student_" + key, None)
+        r["student_only"] = greedy
     for group in _DISTILL_GROUPS:
         scores = r.get(group)
         if isinstance(scores, dict):
@@ -184,10 +209,14 @@ def _landing_exam(r):
 
 
 def _adaptive(r):
+    if _joint(r):
+        return False
     return _v2(r) or r.get("adaptive_distill") == "adaptive_v1" or number(r.get("mix_g_stage"))
 
 
 def _phase(r):
+    if _joint(r):
+        return "联合蒸馏 · 教师仅标注" if r.get("teacher_fraction") == 0 else "联合蒸馏 · PPO"
     if r.get("student_phase") == "ppo":
         return "PPO 微调"
     if _adaptive(r) and r.get("teacher_fraction") == 0:
@@ -201,6 +230,9 @@ def _phase(r):
 
 
 def _course(r):
+    if _joint(r):
+        arch = "Memory M" if r.get("profile") == "m" else r.get("mixed_variant")
+        return "Mix I" + (f" · {arch}" if arch else "")
     if r.get("curriculum") == "mixed":
         variant = r.get("mixed_variant")
         if _adaptive(r):
@@ -381,6 +413,11 @@ def _decision(r):
 
 
 def _gate(r):
+    if _joint(r):
+        return ("按布局退出教师，全程保留标注 · 布局 #" + fmt(r.get("mixed_layout"))
+                + " · 确定性目标 " + fmt(r.get("mix_i_greedy_target"), True)
+                + " · PPO 探索目标 " + fmt(r.get("mix_i_ppo_target"), True)
+                + " · 探索实控 " + fmt(r.get("mix_i_ppo_fraction"), True)), "", None
     if _adaptive(r):
         stage, next_stage = r.get("mix_g_stage"), r.get("mix_g_next_stage")
         parts = [("本档阶段 " if _v2(r) else "自适应阶段 ") + fmt(stage) + "/4"]
@@ -599,7 +636,11 @@ def details(card, rows):
     teacher = _aggregate(recent, "teacher_only")
     gate, remaining, progress = _gate(r)
     signals = list(_adaptive_signals(r)) if _adaptive(r) else []
-    speed = _values(r, (("student_forward_mps", "纯学生"), ("teacher_forward_mps", "教师实控")))
+    if _joint(r):
+        exploration = _aggregate([{"explore": _role_scores(row, "ppo")} for row in recent], "explore")
+        signals.append(_outcomes(exploration, "同档 PPO 探索"))
+        signals.append("主指标仅统计确定性学生。速度、风险与随机域分组含两组学生。")
+    speed = _values(r, (("student_forward_mps", "两组学生" if _joint(r) else "纯学生"), ("teacher_forward_mps", "教师实控")))
     if speed:
         signals.append("本轮有效步世界 X 平均速度 m/s · " + speed)
     signals.extend(_domain_signals(recent))
@@ -612,7 +653,7 @@ def details(card, rows):
     mode = {"layout": "地图独立", "legacy": "旧版连续"}.get(r.get("vision_seed_mode"))
     if mode:
         signals.append(f"相机随机种子 · {mode}")
-    if teacher["iterations"]:
+    if teacher["iterations"] and not (_joint(r) and not teacher.get("episodes")):
         signals.append(_outcomes(teacher, "同档教师控制（独立参照）" if _adaptive(r) else "同档教师控制（不计升档）"))
     paired = [s for s in recent if number(s.get("joint_mae_rad")) and number(s.get("copy_mae_rad"))
               and s["copy_mae_rad"] > 0 and s["joint_mae_rad"] >= 0 and s.get("valid_samples") != 0]
@@ -654,7 +695,9 @@ def details(card, rows):
                          ("fk_measured_xy_error_cm", "XY 误差 cm"))),
         ("碰撞前跟踪", (("precontact_steps", "接触前步数"), ("prehard_steps", "重碰前步数"),
                          ("precontact_joint_mae_rad", "关节 MAE rad"), ("fk_pre_xy_error_cm", "指令 XY 误差 cm"))),
-        ("PPO 微调", (("ppo_samples", "自主样本"), ("ppo_epochs", "更新轮数"), ("ppo_reward", "奖励"),
+        ("探索选点", (("mix_i_point_draws", "有效起摆采样数"), ("mix_i_cost_impact_excess", "超力代价"),
+                      ("mix_i_cost_rear_contact", "后轮代价"), ("mix_i_cost_touchdown", "触地偏差代价"))),
+        ("联合 PPO" if _joint(r) else "PPO 微调", (("ppo_samples", "探索样本" if _joint(r) else "自主样本"), ("ppo_epochs", "更新轮数"), ("ppo_reward", "奖励"),
                        ("ppo_approx_kl", "近似 KL"), ("ppo_policy_loss", "策略损失"), ("ppo_value_loss", "价值损失"))),
         ("摆动足计划辅助头", (("foothold_plan_error_cm", "计划偏移误差 cm"),
                              ("foothold_labels", "有效标签"), ("foothold_loss", "计划损失"))),
@@ -720,7 +763,8 @@ def details(card, rows):
                    and _v2(x) == _v2(r)
                    and x.get("mixed_variant") == r.get("mixed_variant") and x["iteration"] <= r["iteration"]]
     trail = "最近结算 · " + " ｜ ".join(history[-3:]) if history else ""
-    settings = (f"教师接管概率 {fmt(r.get('teacher_probability'), True)}"
+    authority = "教师示范目标" if _joint(r) else "教师接管概率"
+    settings = (f"{authority} {fmt(r.get('teacher_probability'), True)}"
                 f" · 教师实控 {fmt(r.get('teacher_fraction'), True)}")
     config = _values(r, (("teacher_iteration", "教师轮次"), ("num_envs", "环境"), ("rollout", "步长"),
                          ("teacher_demo_lanes", "示范环境"), ("swing_weight", "摆动权重"),
@@ -743,7 +787,7 @@ def details(card, rows):
                    f" · 故障 {fmt(r.get('window_faults'))}")
     return dict(strict=False, gate=gate, remaining=remaining, progress=progress,
                 window_line=window, settings=settings, trail=trail, signals=signals,
-                student=student, teacher=teacher, episodes=_outcomes(student, "同档纯学生"))
+                student=student, teacher=teacher, episodes=_outcomes(student, "同档确定性学生" if _joint(r) else "同档纯学生"))
 
 
 def lines(r, d):

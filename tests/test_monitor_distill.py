@@ -37,6 +37,35 @@ def old_row(step, **overrides):
 
 
 class DistillMonitorTest(unittest.TestCase):
+    def test_joint_policy_excludes_exploration_from_the_deployment_score(self):
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="H", profile="m",
+                   adaptive_distill="adaptive_v2", student_phase="joint", mix_i="mix_i_v1",
+                   teacher_fraction=0., teacher_probability=0., mixed_phase="late", toys=48,
+                   mix_i_greedy_target=.4, mix_i_ppo_target=.6, mix_i_ppo_fraction=.6,
+                   ppo_samples=700, mix_i_point_draws=60, dr_tof_age_ms_mean=81.,
+                   student_only=scores(100, 91, 61), teacher_only=scores(0, 0, 0))
+        for role, result in (("greedy", scores(40, 31, 1)), ("ppo", scores(60, 60, 60))):
+            row.update({f"mix_i_{role}_{k}": v for k, v in result.items()})
+        self.log(dict(row, iteration=2000))
+        card = self.card()
+        self.assertEqual(card["latest"]["student_episodes"], 40)
+        self.assertEqual(card["latest"]["rolling_episodes"], 40)
+        self.assertEqual(card["latest"]["rolling_gentle_goal_rate"], .025)
+        self.assertEqual(card["latest"]["student_goal_rate"], .775)
+        self.assertEqual(card["diagnosis"]["student"]["gentle_goals"], 1)
+        for text in (card["feedback"], card["diagnosis"]["brief"]):
+            for word in ("Mix I · Memory M", "教师仅标注", "确定性学生", "同档 PPO 探索",
+                         "轻碰达标率 100.00%", "轻碰达标率 2.50%", "探索实控 60.00%",
+                         "有效起摆采样数 60", "探索样本 700", "ToF 平均帧龄 81 ms"):
+                self.assertIn(word, text)
+            self.assertNotIn("本档阶段", text)
+        # A partial log with only combined totals must not fabricate greedy evidence.
+        self.log(dict({k: v for k, v in row.items() if not k.startswith("mix_i_greedy_")},
+                      iteration=2001, mix_i_full_dr=1))
+        card = self.card()
+        self.assertEqual(card["latest"]["rolling_episodes"], 0)
+        self.assertIsNone(card["latest"].get("student_goal_rate"))
+
     def test_adaptive_layout_keeps_control_and_supervision_separate(self):
         row = dict(task="toys-distill", curriculum="mixed", mixed_variant="D", mixed_phase="middle",
                    adaptive_distill="adaptive_v1", student_phase="distill", toys=64,

@@ -18,7 +18,8 @@
     offline: '离线',
     finished: '完成',
   }
-  const adaptiveV2 = (x) => x.adaptive_distill === 'adaptive_v2' || num(x.mix_v2_global_stage)
+  const joint = (x) => x.student_phase === 'joint'
+  const adaptiveV2 = (x) => !joint(x) && (x.adaptive_distill === 'adaptive_v2' || num(x.mix_v2_global_stage))
   const adaptive = (x) => adaptiveV2(x) || x.adaptive_distill === 'adaptive_v1' || num(x.mix_g_stage)
   const toyCounts = [4, 8, 12, 16, 24, 32, 48, 64, 80]
   const startModes = { mixed: '混合起步', standard: '标准起步', approach: '预留接近段' }
@@ -98,6 +99,12 @@
     ppo_clip_fraction: 'PPO 裁剪比例',
     ppo_policy_loss: 'PPO 策略损失',
     ppo_value_loss: 'PPO 价值损失',
+    mix_i_ppo_fraction: '探索实控占比',
+    mix_i_ppo_goal_rate: '探索到达率',
+    mix_i_ppo_gentle_goal_rate: '探索轻碰达标率',
+    mix_i_point_draws: '起摆采样数',
+    dr_tof_age_ms_mean: '平均帧龄 / ms',
+    dr_tof_stress_share: 'ToF 额外扰动占比',
     teacher_probability: '教师接管概率',
     teacher_fraction: '教师实控占比',
     demo_fraction: '固定示范比例',
@@ -331,7 +338,7 @@
   const futureRate = (k) => warningRates.includes(k) || /^future_(?:(?:40|80|200)ms_)?(contact|hard)_(rate|pred)(_(FL|FR|RL|RR))?$/.test(k)
   const isRate = (k) =>
     futureRate(k) ||
-    /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo)_fraction$/.test(k) ||
+    /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo|mix_i_ppo)_fraction$/.test(k) ||
     ['mix_g_base_beta', 'mix_g_assist', 'ppo_clip_fraction', 'foot_query_coverage'].includes(k) ||
     k === 'stance_duty' ||
     k === 'dr_vision_ramp' ||
@@ -378,7 +385,7 @@
       n,
       gentleKey,
       windowed,
-      label: metricTitle(k),
+      label: joint(x) ? '确定性学生到达率' : metricTitle(k),
       v: n > 0 ? x[k] : null,
       gentle: n > 0 ? x[gentleKey] : null,
     }
@@ -390,7 +397,7 @@
       if (!current.windowed && !(current.n > 0) && s?.episodes > 0)
         return {
           k: 'rolling_goal_rate',
-          label: '学生同档到达率',
+          label: joint(r.latest) ? '同档确定性到达率' : '学生同档到达率',
           v: s.goal_rate,
           n: s.episodes,
           gentle: s.gentle_goal_rate,
@@ -677,7 +684,7 @@
       s = r.diagnosis.student || {},
       n = s.episodes
     const counts = [
-      ['自主到达', s.goal_rate, s.goals],
+      [joint(x) ? '确定性到达' : '自主到达', s.goal_rate, s.goals],
       ['轻碰达标', s.gentle_goal_rate, s.gentle_goals],
       ['无碰到达', s.clean_goal_rate, s.clean_goals],
       ['超时', num(s.timeouts) && n > 0 ? s.timeouts / n : null, s.timeouts],
@@ -710,6 +717,9 @@
       .join('')
     const supervision = [
       ['教师实控', pct(x.teacher_fraction)],
+      ...(joint(x) ? readings(x, ['mix_i_ppo_fraction', 'mix_i_ppo_goal_rate', 'mix_i_ppo_gentle_goal_rate',
+        'mix_i_point_draws', 'candidate_top1_safe_rate', 'landing_observed_error_cm', 'dr_tof_stress_share',
+        'dr_tof_age_ms_mean']) : []),
       ...(adaptiveV2(x) ? readings(x, ['mix_v2_global_stage', 'mix_v2_graduated', 'mix_v2_verified',
         'mix_v2_ppo_ready', 'mix_v2_dr_verified', 'mix_v2_landing_count', 'mix_v2_landing_error_cm',
         'mix_v2_landing_pass', 'foot_query_coverage', 'candidate_top1_safe_rate',
@@ -1957,12 +1967,14 @@
       '生成时间 ' + reportStamp + ' 北京时间 · ' + records.length + ' 个任务',
     ]
     const hasStudents = records.some(({ r, latest }) => r.distill && latest.curriculum !== 'mixed')
-    const hasMixed = records.some(({ r, latest }) => r.distill && latest.curriculum === 'mixed' && !adaptive(latest))
+    const hasJoint = records.some(({ r, latest }) => r.distill && joint(latest))
+    const hasMixed = records.some(({ r, latest }) => r.distill && latest.curriculum === 'mixed' && !adaptive(latest) && !joint(latest))
     const hasAdaptive = records.some(({ r, latest }) => r.distill && adaptive(latest) && !adaptiveV2(latest))
     const hasAdaptiveV2 = records.some(({ r, latest }) => r.distill && adaptiveV2(latest))
     const hasTraining = records.some(({ r }) => !r.distill)
     if (records.length > 1 && hasTraining)
       parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
+    if (hasJoint) parts.push('Mix I 按布局退出教师，保留逐步标注。主指标仅统计确定性学生，PPO 探索另计。')
     if (hasStudents)
       parts.push(
         '蒸馏升档只统计学生自主完成的回合。请结合教师接管比例、关节模仿误差和课程门槛，分析学生瓶颈并建议下一轮验证。',
