@@ -47,7 +47,7 @@ def protocol_config(variant, source, resume):
     return dict(action_profile=name, candidate_lock=LOCK_VERSION, candidate_use_risk=PROFILES[name].risk)
 
 
-def _check_mix_i(cfg):
+def check_conditioned_mix_i(cfg):
     from .mix_i import VERSION
     if (cfg.get("mix_i") != VERSION or cfg.get("mixed_variant") != "F"
             or cfg.get("plan_action") or cfg.get("candidate_use_risk") is not True
@@ -61,7 +61,7 @@ def migrate_single_lock(ck):
     import torch
 
     cfg = ck["config"]
-    _check_mix_i(cfg)
+    check_conditioned_mix_i(cfg)
     if cfg.get("action_profile") != "conditioned" or MARKER in ck["student"]:
         raise ValueError("Expected an unmodified conditioned student")
     ck["config"] = dict(cfg, action_profile=SINGLE_LOCK)
@@ -83,7 +83,7 @@ def restore_actions(model, cfg):
             or model.candidates.conditioned != (name in CONDITIONED)):
         raise ValueError("Inconsistent spatial action profile")
     if name == SINGLE_LOCK:
-        _check_mix_i(cfg)
+        check_conditioned_mix_i(cfg)
         # A persistent marker prevents switching the controller by editing only metadata.
         import torch
         model.register_buffer(MARKER, model.home.new_ones((), dtype=torch.uint8))

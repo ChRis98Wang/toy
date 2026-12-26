@@ -1,5 +1,9 @@
 # QYRO T1 在密集玩具间精准落足
 
+**渐退蒸馏与自主落足**　[六卡启动和恢复](FADE_SIX.md) · [逐个实验的技术报告](Toy_Fade_Technical_Report.html)
+
+4 号 Single-Lock 和 7 号 I-Anchored 使用新目标，3 号与 6 号保留各自的原目标。默认入口仍按原协议运行。
+
 ## 实验分支 · 单锁点学生
 
 **入口为 `bash distill.sh single-lock`。** 此分支从既有 Mix I 学生分叉，只在仿真中验证动作结构。原训练入口与原检查点保持原有行为。技术方案见 [单锁点实验报告](Toy_Single_Lock.html)，下载后离线打开。

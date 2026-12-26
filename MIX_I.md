@@ -1,5 +1,9 @@
 # Toy 学生联合训练 · Mix I
 
+**渐退蒸馏与自主落足**　[六卡启动和恢复](FADE_SIX.md) · [逐个实验的技术报告](Toy_Fade_Technical_Report.html)
+
+4 号 Single-Lock 和 7 号 I-Anchored 使用新目标，3 号与 6 号保留各自的原目标。默认入口仍按原协议运行。
+
 已完成 E、I 第 1,800 轮评估的实验请参考[六卡地图对照、续训至 50,000 轮与实验记录](MIX_I_TIMELINE.md)。
 
 新版 Risk Field 采用锚定历史地图。旧存档默认保留原行为。见[同权重三组对照与独立续训](RISK_MAP_EVAL.md)。

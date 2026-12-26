@@ -1,0 +1,84 @@
+# Toy 六卡实验 · 渐退蒸馏与自主落足
+
+下载 [逐个实验的技术报告](Toy_Fade_Technical_Report.html)，用浏览器离线打开。每个实验都有独立的网络图、训练图、依据、复现步骤和否证条件。执行 `python tools/fade_technical_report.py --standalone-dir /tmp/toy-fade-reports` 可另外导出六个独立 HTML。
+
+## 六张卡各自回答什么问题
+
+| GPU | 输出目录 | 动作与地图 | 训练问题 |
+|---:|---|---|---|
+| 5 | [I-legacy](docs/fade/I-legacy.html) | I 条件头，旧图 | 只延长原训练能减少碰撞吗？ |
+| 3 | [I-single-lock](docs/fade/I-single-lock.html) | 单锁点，旧图 | 对照 5，去掉记忆与时序风险两路直接关节修正有帮助吗？ |
+| 4 | [I-single-lock-fade](docs/fade/I-single-lock-fade.html) | 单锁点，旧图 | 对照 3，渐退模仿并改为跟踪安全自选点有帮助吗？ |
+| 6 | [I-anchored](docs/fade/I-anchored.html) | I 条件头，锚定图 | 对照 5，减少历史插值能改善密集落足吗？ |
+| 7 | [I-anchored-fade](docs/fade/I-anchored-fade.html) | I 条件头，锚定图 | 对照 6，同样的渐退和自主落足是否也适用于多路动作修正？ |
+| 1 | [E-anchored](docs/fade/E-anchored.html) | E 独立摆腿计划头，锚定图 | 对照 E 自己的旧记录，独立计划是否值得继续？本轮没有同批 E 旧图对照。 |
+
+五个 I 组共享第 1,800 轮的完整 I 存档。E 组使用自己的第 1,800 轮存档。保留相应冻结教师、优化器、步数、辅助头、扫掠评分、种子和 50,000 轮总预算。先复测迁移前与 1,800 轮原策略，第 1,801 轮开始采用各自的改动。4−3 和 7−6 是两个主比较，每对共同检验两个改动的组合，无法单独归因。
+
+## 一次启动六卡
+
+在 4004 原 Toy 仓库根目录激活原 Isaac Lab 3.1 环境。下面的 OLD 为上轮的输入目录示例。它应包含 `I/report-1800.json` 和 `E/report-1800.json`，以及各自的 manifest、source.pt、train/latest.pt、train/frozen_teacher.pt、完整日志、学生导出和逐档评估。不要指向 impact-300.csv、单个权重或正在被写入的目录。
+
+```bash
+set -euo pipefail
+OLD="${OLD:-$PWD/runs/mix-i-1226}"
+OUT="${OUT:-$PWD/runs/fade-six-01}"
+CODE="$(dirname "$PWD")/toy-fade-six-01"
+git fetch origin experiment/toy-distill-single-lock
+git worktree add --detach "$CODE" FETCH_HEAD
+bash "$CODE/tools/fade_six.sh" "$OLD" "$OUT" 2400
+```
+
+脚本读取活动环境 python3，可用 PY 指定解释器。仅在新工作树缺失私有模型时尝试从 OLD 内的原工作树链接同版 XML。若缺少某一组的 1,800 轮报告，该组延后，其余准备好的卡可先运行，脚本最终会提示未完成。GPU 在用时不抢占，不自动杀进程。研究输出与原训练分离，不覆盖原目录。可在持久终端前台运行。
+
+要先只检查计划，在已具备相同 XML 的新工作树中执行下列命令。需要筛查失败立即暂停时，使用独立 OUT，将 `fixed-budget` 换为 `screened`，确认计划后把 `plan` 换为 `run`。不同策略的 OUT 不混用。
+
+```bash
+(cd "$CODE" && PYTHONPATH="$CODE/student:$CODE${PYTHONPATH:+:$PYTHONPATH}" "${PY:-python3}" -m tools.map_six plan \
+    --suite fade --previous "$OLD" --out "$OUT" --policy fixed-budget --through 2400)
+```
+
+## 先看第 2,400 轮，再决定长训
+
+默认命令按固定预算在仿真里各追加 600 轮。之前 I 在 24 玩具的跌倒从 11/384 升到 20/384，原门槛未过。研究续训保留这条失败记录。固定预算下性能退步会被记下，但不会在目标站点前自动中止。来源冲突、数值故障、评估使用教师动作、随机域异常或显存余量不足等技术问题会阻断对应实验。不要把预算跑完视为通过验收。
+
+```bash
+# 使用原 CODE、OLD、OUT 和同一提交。只在对应任务没有运行时执行。
+# 例一，补跑或恢复单卡
+bash "$CODE/tools/fade_six.sh" "$OLD" "$OUT" 2400 1
+# 例二，两对主比较继续到 3,000
+bash "$CODE/tools/fade_six.sh" "$OLD" "$OUT" 3000 3 4 6 7
+# 例三，经人工复核，全部继续到 6,000
+bash "$CODE/tools/fade_six.sh" "$OLD" "$OUT" 6000
+# 后续还可选择累计 12000、24000、36000、50000 轮。
+```
+
+每站评估 16、24、48、80 玩具，各 10 个布局 × 128 个环境首局。全部使用全物理和强视觉扰动。评估与 Play 只允许学生发出控制指令。学生可用 ToF、IMU、关节、相对 UWB 航点和自身历史。教师输出、绝对真值位姿、玩具几何与实际接触标签不得供策略选点或控制。仿真评估不代表已完成硬件验证。
+
+训练按 25 轮一图、12 图一周期交替使用 75% 全物理与 70% 强视觉、100% 全物理与 100% 强视觉。保留 deploy、V25 满强度进度、额外传感器扰动、载荷与时延。首轮 600 轮刚好覆盖两周期。不能单挑容易地图决定晋级。
+
+## 怎么读结果
+
+打开 `$OUT/index.html`，每个实验另有独立 `index.html`、记录最近 600 轮落点诊断的 `landing.csv`、逐站报告、训练日志及逐布局评估。可执行 `(cd "$CODE" && python3 -m tools.map_six report --suite fade --out "$OUT")` 重新生成汇总。先看各组 24 玩具跌倒、48 与 80 玩具的碰撞/净米、平均峰力、后轮重碰、轻碰达标率、到达率和速度。若靠减速、摔倒或少走路换来少碰，不视为改进。
+
+- 训练分组与监督强度独立。第 1,501 轮起教师实控为零，确定性学生约 40%，探索学生约 60%。只有探索样本更新 PPO。教师仍在学生到访的状态上打标。
+- 只有 4 和 7 号启用 `fade_distill=student_lock_v1`。全局轮次 500、1,500、3,000、6,000 上 `imitation_scale` 依次为 1、0.5、0.1、0，区间线性变化。第 1,801 轮约 0.42，第 2,400 轮为 0.26。恢复不会重置。关节角、增量、教师 FK、计划头和教师候选排序同时渐退。风险、候选几何安全、地形、落足支持、里程计、实际碰撞与 PPO 不随模仿退场。原始分项仍记录，倍率归零后不再给教师目标反传梯度。
+- 两组渐退从分叉开始，将学生起摆时锁定的可见安全点 S 作为落地参照。训练端用当时的世界位姿固定 S。实际首次支撑为 A，教师计划为 T。用 A−S 做 PPO 落地扣分和延迟校正，计划触地时的指令 FK 也对 S。已经提前着地的脚不会在预定触地时被二次拉回。选到可见危险点一次扣 0.08/腿，无观测则无自选点目标，不回填 T。实际碰撞与重碰仍按原计划扣分。
+- 六组同口径记录 `student_landing_*` 的起摆、可见安全、危险、未知与落地次数。检查 `landing_paired_count` 及同一批首次支撑上的 `landing_paired_as_cm`、`landing_paired_at_cm`、`landing_paired_st_cm`。A−S 小且 S−T 大才可能代表学生执行了不同的点，还要同时见到真实冲击下降。覆盖变低时先排查缺失样本。训练记录含确定性和探索学生，不替代独立评估。
+
+## 单独分叉调试
+
+下列用法适合独立短测，不代替六卡配对审计。SRC 必须是暂停在完整布局边界的原 I 训练 latest.pt，使用同版机器人和原训练的网格参数。每条命令使用独立目录和空闲卡。
+
+```bash
+cd "$CODE"
+: "${SRC:?请指定 I 训练存档 latest.pt 的绝对路径}"
+SHA="$(sha256sum "$SRC" | cut -d' ' -f1)"
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+# 两条命令按需选一
+CUDA_VISIBLE_DEVICES=4 bash distill.sh single-lock "$SRC" --out "$PWD/runs/sl-fade" \
+    --fade-distill --source-sha256 "$SHA" --extra-iters 100 "${geom[@]}"
+CUDA_VISIBLE_DEVICES=7 "${PY:-python3}" -m tools.fork_risk_map "$SRC" --out "$PWD/runs/ia-fade" \
+    --map-mode anchored --fade-distill --run --source-sha256 "$SHA" --extra-iters 100 "${geom[@]}"
+```

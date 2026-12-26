@@ -69,14 +69,22 @@ def trajectory_weights(batch, pair, samples):
     if "landing_error_world" in batch:
         # Project the *command* through FK at the measured post-step base pose.
         # The constant sole radius cancels between commanded and measured FK.
-        world = batch["landing_error_world"]
-        rot = batch["landing_rotation"]
-        ok = valid & torch.isfinite(batch["measured_q"]).all(-1) & torch.isfinite(rot).all((-2, -1))
-        goal = ok[..., None] & batch["foothold_valid"] & torch.isfinite(world).all(-1)
-        if "plan_consistent" in batch:
-            goal &= batch["plan_consistent"]
         if "landing_observed" not in batch:
             landing_carry(batch)
+        own = "student_landing_valid" in batch
+        world = batch["student_landing_error_world" if own else "landing_error_world"]
+        rot = batch["landing_rotation"]
+        ok = valid & torch.isfinite(batch["measured_q"]).all(-1) & torch.isfinite(rot).all((-2, -1))
+        goal = ok[..., None] & torch.isfinite(world).all(-1)
+        if own:
+            # Never boost a student's safe alternative because it differs from
+            # the teacher. No plan-validity gate or fallback to that plan.
+            goal &= batch["student_landing_valid"] & ~batch["takeover"][..., None]
+            edge_focus = torch.maximum(focus[:-1], focus[1:])[..., None]
+        else:
+            goal &= batch["foothold_valid"]
+            if "plan_consistent" in batch:
+                goal &= batch["plan_consistent"]
         if "landing_credit_tick" in batch:
             gain, weight, target = credit_targets(batch, command_feet)
             result["fk_swing_weight"] = normalize(swing, focus[..., None] * gain)
@@ -135,7 +143,8 @@ def _trajectory_loss(predicted, reference, per_foot, swing_weight, edge_weight, 
     return swing_loss + edge_loss, metrics
 
 
-def foot_loss(command, target, valid, swing, focus, *, precontact=None, trajectory=None, reference=None, landing=None):
+def foot_loss(command, target, valid, swing, focus, *, precontact=None, trajectory=None, reference=None,
+              landing=None, imitation_scale=1.):
     """Sum swing-weighted XYZ losses in metres. Diagnostics count valid feet.
 
     Both commands share one nominal base pose. This compares kinematic targets,
@@ -178,8 +187,10 @@ def foot_loss(command, target, valid, swing, focus, *, precontact=None, trajecto
         extra, metrics = _trajectory_loss(predicted, reference, per_foot, *trajectory)
         loss = loss + extra
         stats.update(metrics)
-        if landing is not None:
-            plan, diagnostics = landing_loss(predicted, landing)
-            loss = loss + .5 * plan
-            stats.update(diagnostics)
+    # The self-selected target has no teacher multiplier, including at zero.
+    loss = loss * imitation_scale if imitation_scale else loss.new_zeros(())
+    if trajectory is not None and landing is not None:
+        plan, diagnostics = landing_loss(predicted, landing)
+        loss = loss + .5 * plan
+        stats.update(diagnostics)
     return loss, stats

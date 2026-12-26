@@ -237,7 +237,12 @@ class JointControl(LegControl):
             delta, valid = foothold_label(held, before[1])
             targets.update(foothold_delta=delta, foothold_valid=valid)
             if getattr(self, "adaptive_labels", False):
-                targets["landing_error_world"] = self.task.feet(after)[..., :2] - held[..., :2]
+                measured = self.task.feet(after)[..., :2]
+                if getattr(self, "student_landing_labels", False):
+                    # Never reconstruct the actual contact from a possibly
+                    # invalid teacher target. Labels are captured before reset.
+                    targets["measured_world_xy"] = measured
+                targets["landing_error_world"] = measured - held[..., :2]
                 targets["landing_rotation"] = after[1][..., :2, :].clone()
                 if getattr(self, "spatial_v2", False):
                     targets["candidate_world"] = held[..., :2].clone()

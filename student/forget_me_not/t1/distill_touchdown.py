@@ -21,7 +21,7 @@ def _resolve(waiting, lift, rise, active, terminal):
 
 
 @torch.no_grad()
-def landing_carry(batch):
+def landing_carry(batch, *, use_student=True):
     """Annotate a complete rollout once. Carry three bits per lane and leg.
 
     Prefix scan over the last event before each row replaces a Python loop
@@ -53,14 +53,25 @@ def landing_carry(batch):
     hit, finished, waiting = _resolve(prior, lift, rise, active, terminal)
     observed = hit & batch["foothold_valid"] & torch.isfinite(batch["landing_error_world"]).all(-1)
     batch.update(landing_observed=observed, landing_expected=finished)
+    autonomous = "student_landing_valid" in batch
+    if autonomous:
+        # Keep A-T above as a diagnostic only. A-S needs neither a teacher
+        # plan nor agreement with the teacher's preferred cell.
+        # Do not keep pulling a landed foot at a later scheduled edge.
+        batch["student_landing_valid"] = batch["student_landing_valid"] & (waiting | hit)
+        batch["student_landing_observed"] = hit & batch["student_landing_valid"]
     if "landing_command" in batch:
         # Next closure of *this* swing. Credit is local to the replay, but
         # the measurement above includes swings started in the prior replay.
         stop = (mark & ~lift) | _next(lift)
         end = torch.where(stop, time, len(swing)).flip(0).cummin(0).values.flip(0) - 1
-        usable = waiting & swing & batch["foothold_valid"] & observed.gather(0, end)
-        if "plan_consistent" in batch:
-            usable &= batch["plan_consistent"]
+        if autonomous and use_student:
+            usable = waiting & swing & batch["student_landing_valid"]
+            usable &= batch["student_landing_observed"].gather(0, end)
+        else:
+            usable = waiting & swing & batch["foothold_valid"] & observed.gather(0, end)
+            if "plan_consistent" in batch:
+                usable &= batch["plan_consistent"]
         batch["landing_credit_tick"] = torch.where(usable, end, -1)
     return torch.stack((swing[-1:] & keep[-1:], ~contact[-1:] & keep[-1:], waiting[-1:]), -1)
 
@@ -74,7 +85,7 @@ def credit_targets(batch, command_feet):
     rotation. No gradient through the simulator or the student rollout.
     """
     index = batch["landing_credit_tick"]
-    goal = batch["landing_error_world"]
+    goal = batch["student_landing_error_world" if "student_landing_valid" in batch else "landing_error_world"]
     error = goal.gather(0, index.clamp_min(0)[..., None].expand_as(goal))
     usable = index >= 0
     error = torch.where(usable[..., None], error, 0.)

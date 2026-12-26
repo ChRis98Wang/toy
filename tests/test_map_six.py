@@ -63,6 +63,29 @@ def test_pin_and_unique_devices(prepared, monkeypatch):
         six.jobs(prepared)
 
 
+def test_fade_launch_pin_and_registry(prepared):
+    prepared.suite = "fade"
+    jobs, pending = six.jobs(prepared)
+    assert not pending
+    expected = {1: "E-anchored", 3: "I-single-lock", 4: "I-single-lock-fade",
+                5: "I-legacy", 6: "I-anchored", 7: "I-anchored-fade"}
+    assert set(jobs) == set(expected)
+    for gpu, argv in jobs.items():
+        src, arm = expected[gpu].split("-", 1)
+        assert argv[argv.index("--suite") + 1] == "fade"
+        assert argv[argv.index("--arm") + 1] == arm
+        assert argv[argv.index("--expected-checkpoint") + 1] == src
+        assert Path(argv[argv.index("--out") + 1]).name == expected[gpu]
+    prepared.out.mkdir()
+    six.map_six_report.publish(prepared.out, "fade")
+    six.map_six_report.publish(prepared.out, "fade")
+    with pytest.raises(ValueError, match="suite"):
+        six.map_six_report.publish(prepared.out, "map")
+    (prepared.previous / "E/report-1800.json").unlink()
+    partial, pending = six.jobs(prepared)
+    assert set(partial) == {3, 4, 5, 6, 7} and pending == {"E"}
+
+
 def test_shell_contract(tmp_path):
     # Only replace the Python entry point in an isolated checkout.
     import os
@@ -84,3 +107,9 @@ def test_shell_contract(tmp_path):
                                        "--out", str(tmp_path / "out"), "--policy", "fixed-budget",
                                        "--through", "50000", "--gpus", "6", "5"]
     assert (tools.parent / "assets/t1.xml").resolve() == xml
+    fade = copy(six.timeline.ROOT / "tools/fade_six.sh", tools)
+    default = subprocess.check_output(["bash", fade, trial, tmp_path / "new out"],
+                                      env=dict(os.environ, PY=str(py)), text=True)
+    assert default.splitlines() == ["-m", "tools.map_six", "run", "--suite", "fade",
+                                    "--previous", str(trial), "--out", str(tmp_path / "new out"),
+                                    "--policy", "fixed-budget", "--through", "2400"]

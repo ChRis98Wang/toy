@@ -75,6 +75,7 @@ class PointPolicy:
         logits = scores.masked_fill(~feasible, -torch.inf)
         logits = torch.where(feasible.any(-1, keepdim=True), logits, 0.)
         if self.replay is None:
+            self.lift = lift  # Includes deterministic lanes, unlike the categorical draw mask.
             self.active = lift & self.lanes[:, None] & feasible.any(-1)
             # Gumbel-max needs no CPU synchronization on all-hidden rows.
             noise = torch.empty_like(logits).exponential_(generator=self.rng).clamp_min_(1.e-30).log_()
@@ -107,7 +108,15 @@ def impact_costs(batch):
         legs = batch["leg_toy_peak_n"]
         peak, rear = legs.amax(-1), legs[..., 2:].amax(-1)
     excess = ((peak - 60.) / 120.).clamp(0., 2.)
-    miss = batch["landing_error_world"].norm(dim=-1)
-    landing = torch.where(batch["landing_observed"], (miss / .05).clamp_max(2.), 0.).sum(-1)
+    if "student_landing_error_world" in batch:
+        miss = batch["student_landing_error_world"].norm(dim=-1)
+        observed = batch["student_landing_observed"]
+        # A visible but obstructed choice must not evade all cost by failing
+        # the safety gate. Charge the capped miss once, at the decision.
+        costs["unsafe_choice"] = .08 * batch["student_landing_unsafe"].sum(-1)
+    else:
+        miss = batch["landing_error_world"].norm(dim=-1)
+        observed = batch["landing_observed"]
+    landing = torch.where(observed, (miss / .05).clamp_max(2.), 0.).sum(-1)
     return dict(**costs, impact_excess=.05 * excess, rear_contact=.04 * (rear > .5) + .06 * (rear > 60.),
                 touchdown=.04 * landing)

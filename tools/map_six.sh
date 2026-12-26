@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Use the active Lab 3.1 interpreter. Never modify the old experiment or its code.
 set -euo pipefail
+suite=()
+if [[ "${1:-}" == --fade ]]; then
+    suite=(--suite fade)
+    shift
+fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 previous="$(realpath -e -- "${1:?expected previous E/I experiment directory}")"
 out="$(realpath -m -- "${2:?expected separate output directory}")"
@@ -25,4 +30,4 @@ fi
 test -s assets/t1.xml || { echo 'Missing the original private assets/t1.xml' >&2; exit 1; }
 args=(--previous "$previous" --out "$out" --policy fixed-budget --through "$through")
 if (( $# )); then args+=(--gpus "$@"); fi
-exec "$py" -m tools.map_six run "${args[@]}"
+exec "$py" -m tools.map_six run "${suite[@]}" "${args[@]}"

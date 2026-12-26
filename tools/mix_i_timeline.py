@@ -12,11 +12,14 @@ import sys
 import tempfile
 
 if __package__:
-    from . import fork_risk_map, mix_i_batch as batch, mix_i_timeline_report
+    from . import fork_risk_map, map_six_design as design, mix_i_batch as batch, mix_i_timeline_report
+    from .mix_i_quality import LandingWindow
 else:
     import fork_risk_map
+    import map_six_design as design
     import mix_i_batch as batch
     import mix_i_timeline_report
+    from mix_i_quality import LandingWindow
 
 ROOT = batch.ROOT
 ARMS = fork_risk_map.MODES
@@ -64,6 +67,10 @@ def validate(records, iteration, seed, fingerprint):
         item, = record["results"]
         rows, totals = item["layouts"], item["summary"]
         require(record["toys"] == n and record["num_envs"] == LANES and record["start_mode"] == "standard"
+                and record.get("mode") == "student" and record.get("dr") == "deploy"
+                and record.get("vision_dr") == "v25" and record.get("eval_full_dr") is True
+                and record.get("mix_i_dr") is True and record.get("physics_full_probability") == 1.
+                and record.get("vision_heavy_probability") == 1.
                 and record.get("student_only") is True and record.get("policy_mode") == "checkpoint"
                 and record.get("policy_overrides") == {} and record["sync_read"]
                 and record["vision_seed_mode"] == "layout"
@@ -85,9 +92,10 @@ def validate(records, iteration, seed, fingerprint):
     return summaries
 
 
-def inputs(trial, out, seed, policy="screened", *, arm="legacy", gpu=None):
+def inputs(trial, out, seed, policy="screened", *, arm="legacy", gpu=None, suite="map"):
     """Bind the study to the original baseline, 1800 checkpoint and audited checkout."""
-    require(arm in ARMS and policy in ("screened", "fixed-budget"), "Unknown study")
+    require(suite in design.SUITES and (trial.name, arm) in design.SUITES[suite].values()
+            and policy in ("screened", "fixed-budget"), "Unknown study")
     require(trial.name in ("E", "I") and not out.is_relative_to(trial) and not trial.is_relative_to(out),
             "Use a separate output directory outside the original E/I trial")
     require(0 <= seed <= 2**31 - LAYOUTS and not set(range(seed, seed + LAYOUTS)).intersection(
@@ -106,7 +114,9 @@ def inputs(trial, out, seed, policy="screened", *, arm="legacy", gpu=None):
     for n in batch.LEVELS:
         item, = batch.read(trial / f"eval-1800-{n}/evaluation.json")["results"]
         require(item["iteration"] == 1800 and item["sha256"] == student, "Wrong original evaluation")
-    return dict(trial=trial.name, arm=arm, gpu=gpu, seed=seed, policy=policy, layouts=LAYOUTS, num_envs=LANES, source=info["source"],
+    # Keep historical map manifests byte-for-byte compatible.
+    study = {} if suite == "map" else {"suite": suite}
+    return dict(**study, trial=trial.name, arm=arm, gpu=gpu, seed=seed, policy=policy, layouts=LAYOUTS, num_envs=LANES, source=info["source"],
                 source_iteration=info["iteration"], teacher=info["teacher"], robot=info["robot"],
                 mesh=info["mesh"], original_verdict=prior["verdict"], original_student=student,
                 original_checkpoint=prior["checkpoint"], code=batch.git("rev-parse", "HEAD"))
@@ -119,22 +129,52 @@ def event(out, name, **fields):
 
 
 def check_config(cfg, identity, arm):
-    """Map changes affect the fork alone. The 1800 evaluation always precedes that fork."""
+    """Verify both the original and the resumed policy, including partial-stage recovery."""
+    target = design.ARMS[arm]
     require(cfg["initial_student"]["sha256"] == identity["source"]
             and cfg["teacher_sha256"] == identity["teacher"] and cfg["robot_sha256"] == identity["robot"]
-            and cfg.get("risk_map_mode", "legacy") == arm.split("-")[0]
-            and cfg.get("field_rank") == ("off" if arm == "anchored-no-rank" else "swept_v1")
+            and cfg.get("risk_map_mode", "legacy") == target.map_mode.split("-")[0]
+            and cfg.get("field_rank") == ("swept_v1" if target.field_rank else "off")
+            and cfg.get("fade_distill") == target.fade_version
             and cfg.get("risk_field_mode") == "future"
             and cfg["mixed_variant"] == ("E" if identity["trial"] == "E" else "F")
             and cfg["ppo_reward"] == "impact_v3" and cfg["seed"] == 31517 and cfg["num_envs"] == 1024
             and cfg["steps"] == 128 and cfg["layout_iters"] == 25 and cfg["mixed_schedule"]["end"] == 50000,
             "Unexpected training lineage, map or schedule")
+    if identity.get("suite") == "fade":
+        require(cfg.get("action_profile") == target.profile(identity["trial"])
+                and cfg.get("dr_profile") == "deploy" and cfg.get("vision_dr") == "v25" and cfg.get("progressive_dr")
+                and cfg.get("mix_i") == "mix_i_v1" and cfg.get("ppo") and cfg.get("candidate_use_risk") is True,
+                "Unexpected action profile, PPO or randomization")
+
+
+def check_run(folder, step, identity):
+    """Audit the fork in the existing log scan. Never require new fields in the source prefix."""
+    if step <= 1800 or identity.get("suite") != "fade":
+        return batch.check_run(folder, step)
+    from forget_me_not.t1.distill_fade import teacher_scale
+
+    target = design.ARMS[identity["arm"]]
+    profile = target.profile(identity["trial"])
+    landing = LandingWindow()
+
+    def check(row):
+        scale = teacher_scale(row["iteration"]) if target.fade_distill else 1.
+        require(row.get("fade_distill") == target.fade_version and row.get("imitation_scale") == scale
+                and row.get("action_profile") == profile and row.get("risk_map_mode") == target.map_mode
+                and row.get("field_rank") == "swept_v1", "Unexpected training objective or action profile")
+        if row["iteration"] > step - 600:
+            landing.add(row)
+
+    health = batch.check_run(folder, step, postfork_check=check)
+    health.update(imitation_scale=teacher_scale(step) if target.fade_distill else 1., landing=landing.summary())
+    return health
 
 
 def verify_training(folder, step, identity):
     import torch
 
-    health = batch.check_run(folder, step)
+    health = check_run(folder, step, identity)
     require((health["min_gpu_margin_mib"] or 0) >= 1536, "Missing or insufficient GPU margin")
     ck = torch.load(folder / "latest.pt", map_location="cpu", weights_only=True)
     cfg = ck["config"]
@@ -182,7 +222,7 @@ def recover(folder, identity, start, stop, provenance):
                 with metrics.open("r+b") as aligned:
                     aligned.truncate(keep)
                 event(folder.parent, "archived_tail", path=tail.name, iteration=step)
-        health = batch.check_run(folder, step)
+        health = check_run(folder, step, identity)
         require((health["min_gpu_margin_mib"] or 0) >= 1536, "Unsafe recovery margin")
         mesh = ["--robot-mesh-dir", identity["mesh"]] if identity["mesh"] else []
         return ["resume", "--resume", path, "--preset", cfg["preset"], "--fast-distill",
@@ -204,16 +244,22 @@ def stage(trial, out, identity, uid, step, previous):
     if complete:
         require(folder.is_dir(), f"Missing previously evaluated stage {step}, refusing to repeat training")
     cmd = None
+    target = design.ARMS[identity["arm"]]
     if not folder.exists():
         mesh = Path(identity["mesh"]) if identity["mesh"] else None
-        cmd = fork_risk_map.fork(src / "latest.pt", folder, mesh, map_mode=identity["arm"],
+        cmd = fork_risk_map.fork(src / "latest.pt", folder, mesh, map_mode=target.map_mode,
+                                 single_lock=target.single_lock, fade_distill=target.fade_distill,
                                  extra_iters=step - start, source_sha256=previous["checkpoint"])
         batch.pin(src / "metrics.jsonl", folder / "metrics.jsonl")
         require(batch.digest(folder / "metrics.jsonl") == previous["metrics_sha256"], "Metrics changed")
         cmd = cmd[2:]
     provenance = batch.read(folder / "provenance.json")
     require(provenance["source_sha256"] == previous["checkpoint"] and provenance["stop_after"] == step
-            and provenance["risk_map_mode"] == identity["arm"], "Mismatched fork")
+            and provenance["risk_map_mode"] == target.map_mode
+            and provenance.get("fade_distill") == target.fade_version, "Mismatched fork")
+    if identity.get("suite") == "fade":
+        require(provenance["action_profile"] == target.profile(identity["trial"])
+                and provenance["field_rank"] == "swept_v1", "Unexpected fork action profile or scoring")
     if cmd is None and not complete:
         cmd = recover(folder, identity, start, step, provenance)
     if cmd:
@@ -247,10 +293,13 @@ def study(trial, out, identity, uid, through, *, registry=False):
                     "Original 1800 checkpoint has changed")
         records = batch.assess(out, uid, export, step, mesh, **protocol)
         now = validate(records, step, identity["seed"], student)
-        active = "legacy" if step == 1800 else identity["arm"]
-        require(all(r.get("map_mode") == active.split("-")[0]
-                    and r.get("field_rank") is (active != "anchored-no-rank")
+        active = design.treatment(identity["arm"], step)
+        require(all(r.get("map_mode") == active.map_mode.split("-")[0]
+                    and r.get("field_rank") is active.field_rank
                     for r in records.values()), "Evaluation map differs from the training checkpoint")
+        if identity.get("suite") == "fade":
+            require(all(r.get("action_profile") == active.profile(identity["trial"]) for r in records.values()),
+                    "Evaluation action profile differs from the training checkpoint")
         delta = {n: batch.compare(base[n], records[n]) for n in batch.LEVELS}
         by_layout = {}
         for n in batch.LEVELS:
@@ -283,7 +332,7 @@ def study(trial, out, identity, uid, through, *, registry=False):
             mix_i_timeline_report.publish(out, reports)
             if registry:
                 from tools import map_six_report
-                map_six_report.publish(out.parent)
+                map_six_report.publish(out.parent, identity.get("suite", "map"))
         print(identity["trial"], step, reason, page, flush=True)
         if step == through or not eligible:
             event(out, "stopped" if step != through else "finished", through=step, screen_passed=passed)
@@ -299,7 +348,8 @@ def main(argv=None):
     parser.add_argument("--through", type=int, choices=STOPS, default=1800)
     parser.add_argument("--seed", type=int, default=990101)
     parser.add_argument("--gpu", type=int)
-    parser.add_argument("--arm", choices=ARMS, default="legacy")
+    parser.add_argument("--arm", choices=tuple(design.ARMS), default="legacy")
+    parser.add_argument("--suite", choices=tuple(design.SUITES), default="map")
     parser.add_argument("--registry", action="store_true", help="Maintain the paired six-card comparison")
     parser.add_argument("--expected-checkpoint", help="Pin the joint 1800 checkpoint across GPUs")
     parser.add_argument("--policy", choices=("screened", "fixed-budget"), default="screened",
@@ -307,7 +357,9 @@ def main(argv=None):
     a = parser.parse_args(argv)
     trial, out = a.trial.expanduser().resolve(strict=True), a.out.expanduser().resolve()
     require(not a.registry or out.name == f"{trial.name}-{a.arm}", "Wrong comparison directory")
-    identity = inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu)
+    if a.registry:
+        require(design.SUITES[a.suite].get(a.gpu) == (trial.name, a.arm), "Wrong registered GPU or arm")
+    identity = inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu, suite=a.suite)
     require(not a.expected_checkpoint or a.expected_checkpoint == identity["original_checkpoint"],
             "Starting checkpoint changed since preflight")
     if (out / "timeline.json").exists():
@@ -333,7 +385,8 @@ def main(argv=None):
             access = fcntl.LOCK_SH if path == trial / "run.lock" else fcntl.LOCK_EX
             fcntl.flock(handle, access | fcntl.LOCK_NB)
         require(batch.gpu_uuid(a.gpu) == uid, "GPU assignment changed")
-        require(inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu) == identity, "Trial changed while acquiring locks")
+        require(inputs(trial, out, a.seed, a.policy, arm=a.arm, gpu=a.gpu, suite=a.suite) == identity,
+                "Trial changed while acquiring locks")
         out.mkdir(exist_ok=True)
         try:
             ok = study(trial, out, identity, uid, a.through, registry=a.registry)

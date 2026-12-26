@@ -105,7 +105,7 @@ def candidate_weights(batch, samples):
                 launch_weight=planned.float() * (samples / planned.sum().clamp_min(1)))
 
 
-def candidate_sums(out, batch, xy):
+def candidate_sums(out, batch, xy, *, imitation_scale=1.):
     """Classify geometry, then rank the clear cell nearest the locked plan."""
     query, launch = batch["query_weight"], batch["launch_weight"]
     clear = batch["candidate_clear"]
@@ -148,4 +148,7 @@ def candidate_sums(out, batch, xy):
         if visibility is not None:
             stats.update(candidate_lift_count=(batch["liftoff"] & batch["valid"][..., None]).sum(),
                          candidate_available_count=issued.sum())
-    return BCE_WEIGHT * bce + RANK_WEIGHT * rank, stats
+    loss = BCE_WEIGHT * bce
+    if imitation_scale:
+        loss = loss + imitation_scale * RANK_WEIGHT * rank
+    return loss, stats

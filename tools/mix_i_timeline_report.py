@@ -5,6 +5,11 @@ from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+if __package__:
+    from .map_six_design import treatment
+else:
+    from map_six_design import treatment
+
 
 _LEVELS = (16, 24, 48, 80)
 _DONE = "Duration study completed. No automatic handoff."
@@ -12,6 +17,9 @@ _ARMS = {
     "legacy": ("旧版地图 · 开评分", "保留逐步插值写回和扫掠评分，用来衡量仅延长训练的效果。"),
     "anchored": ("锚定地图 · 开评分", "按里程计整格移动历史证据，保留扫掠评分，检验减少反复插值能否降低后轮重碰。"),
     "anchored-no-rank": ("锚定地图 · 关评分", "锚定历史证据，仅去掉候选落点的地图扫掠代价，保留支持过滤和其他风险输入，检验扫掠评分的额外作用。"),
+    "single-lock": ("单锁点 · 原监督", "旧地图和扫掠评分保持不变，每次摆腿锁定一个落点。与 GPU 5 比较，检验停用记忆和风险的独立关节修正是否改善控制。"),
+    "single-lock-fade": ("单锁点 · 渐退", "与 GPU 3 共用单锁点动作路径和旧地图。检验逐步降低教师目标权重、改为跟踪学生自选安全点能否减碰。"),
+    "anchored-fade": ("锚定地图 · 渐退", "与 GPU 6 共用锚定历史地图和条件动作头。检验学生能否落在自主选择的安全点，同时减少碰撞与冲击。"),
 }
 _METRICS = (
     ("每局碰撞", "events_per_episode", None, 3),
@@ -31,9 +39,8 @@ def _number(value):
 
 def _map_config(report):
     arm = report.get("arm", "legacy")
-    if int(report["through"]) == 1800 or arm == "legacy":
-        return arm, "legacy", True
-    return arm, "anchored", arm != "anchored-no-rank"
+    active = treatment(arm, int(report["through"]))
+    return arm, active.map_mode.split("-")[0], active.field_rank
 
 
 def _map_study(report):
@@ -41,11 +48,54 @@ def _map_study(report):
     name, experiment = _ARMS[arm]
     gpu = f" · GPU {escape(str(report['gpu']))}" if report.get("gpu") is not None else ""
     step = int(report["through"])
+    if report.get("suite") == "fade":
+        if report["trial"] == "E":
+            experiment = "保留 E 的摆腿计划头与原监督，使用锚定地图和扫掠评分。E 有独立训练起点，仅与自身历史比较。"
+        elif arm == "legacy":
+            experiment = "原版 I 保留逐步插值写回、扫掠评分和原监督，作为 GPU 3 与 GPU 6 同轮次的参照。"
+        elif arm == "anchored":
+            experiment += "与 GPU 5 比较地图更新方式，并作为 GPU 7 的原监督参照。"
+        if step == 1800:
+            current = "分叉前复测，仍为原版地图、原动作头与原监督。"
+        else:
+            scale = report["health"]["imitation_scale"]
+            current = f"分叉后训练 {step - 1800:,} 轮，地图为 {mode}，扫掠评分开启。教师目标损失倍率为 {scale:.2%}，教师实控为 0%。"
+        return (f"<p><strong>本路方案　{name}（{arm}）{gpu}</strong><br>第 {step:,} 轮　{current}</p>"
+                f"<p>{experiment}第 2,400 轮首次比较分叉后 600 轮的结果。</p>")
     current = ("分叉前的共同起点，三路均为旧版地图、开启扫掠评分。此处不能判断新地图效果。"
                if step == 1800 else f"分叉后已训练 {step - 1800:,} 轮，地图为 {mode}，扫掠评分{'开启' if rank else '关闭'}。")
     return f"""<p><strong>本路方案　{name}（{arm}）{gpu}</strong><br>第 {step:,} 轮　{current}</p>
 <p>六卡并行方案为 E、I 各三路，每路一张 GPU。各组内三路共享第 1,800 轮的同一份旧版快照，从第 1,801 轮起按方案分叉。
 第 2,400 轮首次检查分叉后 600 轮的表现。{experiment}</p>"""
+
+
+def _landing_study(report):
+    """Keep mixed on-policy measurements separate from the deterministic validation tables."""
+    data = report.get("health", {}).get("landing")
+    if not data:
+        return ""
+    end = int(report["through"])
+    heading = (f"<h2>自主落足训练诊断 · 第 {max(1801, end - 599):,}–{end:,} 轮</h2>"
+               "<p>混合难度，合并确定性学生与 PPO 探索学生。独立评估见分档表。</p>")
+    if not data["rows"]:
+        return heading + "<p>该窗口没有落足诊断记录。</p>"
+
+    def value(key, fmt):
+        return format(data[key], fmt) if _number(data[key]) else "—"
+
+    lifts = []
+    for kind, name in (("safe", "轮廓安全"), ("unsafe", "轮廓受阻"), ("unseen", "未知")):
+        count = data[f"student_landing_{kind}_count"]
+        rate = value(f"student_landing_{kind}_rate", ".2%")
+        lifts.append(f"{name} {count:,}（{rate}）")
+    cells = "".join(f"<td>{value(f'landing_paired_{k}_cm', '.3f')}</td>" for k in ("as", "at", "st"))
+    return heading + f"""<p>有效记录 {data['rows']:,} 轮，起摆 {data['student_landing_lift_count']:,} 次。
+{'，'.join(lifts)}。比例按全部起摆计算，未知点单列。</p>
+<p>A 为首次实际支撑，S 为起摆时学生锁定的安全点，T 为教师计划点。
+全部有效自主落地 {data['student_landing_observed_count']:,} 次，A–S 平均偏差 {value('student_landing_error_cm', '.3f')} cm。
+下表仅计同次支撑中两种参照均有效的样本，按实际样本数加权。无样本时显示 —。</p>
+<table><thead><tr><th>配对落地</th><th>A–S · cm</th><th>A–T · cm</th><th>S–T · cm</th></tr></thead>
+<tbody><tr><td>{data['landing_paired_count']:,}</td>{cells}</tr></tbody></table>"""
 
 
 def _level(report, n):
@@ -106,6 +156,13 @@ def render(report: dict) -> str:
     trial, step, layouts = escape(str(report["trial"])), int(report["through"]), int(report["layouts"])
     text = {k: escape(str(report[k])) for k in ("seed", "num_envs", "decision", "original_verdict", "source", "student")}
     model = "E 用摆腿计划头锁定目标，减少落点漂移" if trial == "E" else "I 让条件动作头根据选定落点生成关节指令"
+    pairing = "检验地图效果还需同组、同轮次、同布局比较锚定开评分与旧版，再比较锚定开关评分。"
+    supervision = "教师始终提供训练标签。"
+    if report.get("suite") == "fade":
+        pairing = "对照组与渐退组按同源快照、同一轮次和相同布局比较，E 独立记录。"
+        if treatment(report["arm"], step).fade_distill:
+            supervision = ("教师目标损失倍率按累计轮次线性分段下降，第 2,400 轮为 26%，第 3,000 轮为 10%，第 6,000 轮归零。"
+                           "学生起摆时锁定可见且轮廓无阻的自选点，首次有效支撑按该点考核。不可见点不作安全标签。")
     passed, result, advice = _status(report)
     policy = ("固定预算研究保留所有未通过记录，继续仿真采集不代表晋级。"
               if report.get("policy") == "fixed-budget" else "逐站筛选模式下，未通过即停训复核。")
@@ -129,6 +186,7 @@ thead{{background:#edf3f5}}footer{{margin-top:2em;border-top:1px solid #dbe5e8;p
 <header><h1>{title}　{result}</h1><p>{advice}</p><p>本次判定　<code>{text['decision']}</code></p>
 <small>原第 1,800 轮结论保持不变　<code>{text['original_verdict']}</code></small></header>
 {_map_study(report)}
+{_landing_study(report)}
 <h2>迁移前与当前的配对实测</h2>
 <p>每档从种子 {text['seed']} 起固定 {layouts} 张布局，每图 {text['num_envs']} 个环境，标准起点，只计首次穿越。
 两份权重均用确定性学生独立控制，逐步核对执行器延迟前的指令，教师指令为零。开启全强度物理随机化、V25 强视觉和 Mix I 附加扰动。</p>
@@ -142,10 +200,10 @@ thead{{background:#edf3f5}}footer{{margin-top:2em;border-top:1px solid #dbe5e8;p
 <h2>怎样区分地图和训练时长的影响</h2>
 <p>前 1,500 轮含教师示范，第 1,800 轮仅积累 300 轮完全自主采样。{model}。
 各路保持原 50,000 轮调度，检验更多自主接触反馈能否改善选点和执行。锚定依赖里程计，漂移可能造成历史障碍错位。</p>
-<p>本页筛选对照是迁移前学生。检验地图效果还需同组、同轮次、同布局比较锚定开评分与旧版，再比较锚定开关评分。
+<p>本页筛选对照是迁移前学生。{pairing}
 若每米碰撞、峰力和后轮重碰没有跨图改善，或仅靠减速、提前跌倒减少接触，就不能认定地图带来收益。E 与 I 的起点和动作头不同，须分组判断。</p>
 <p>训练按教师、确定性学生、PPO 探索学生分配环境。前 500 轮为 30% / 50% / 20%，第 501–1,500 轮为 10% / 50% / 40%，此后为 0% / 40% / 60%。
-教师始终提供训练标签。训练每 12 张布局在全物理与强视觉占比目标 75% / 70% 和 100% / 100% 之间交替。
+{supervision}训练每 12 张布局在全物理与强视觉占比目标 75% / 70% 和 100% / 100% 之间交替。
 推理只用 ToF、IMU、关节、UWB 航点和内部历史，仿真结果不能替代真机验证。</p>
 <footer>迁移前 SHA-256　<code>{text['source']}</code><br>当前 SHA-256　<code>{text['student']}</code>
 <br>模型 · GPT-6（Codex）</footer></main></body></html>"""
@@ -159,6 +217,10 @@ def _record(report, n):
             "seed", "layouts", "num_envs", "source", "student", "checkpoint", "code", "metrics_sha256")
     record = {key: report.get(key) for key in keys}
     record["arm"], record["map_mode"], record["field_rank"] = _map_config(report)
+    if report.get("suite") == "fade":
+        active = treatment(report["arm"], report["through"])
+        record.update(action_profile=active.profile(report["trial"]), fade_distill=active.fade_version,
+                      imitation_scale=report["health"].get("imitation_scale", 1.))
     record.update(toys=n, screen_passed=_status(report)[0], paired_wins=d.get("paired_wins"))
     for key in ("episodes", "goals", "gentle_goals", "falls", "wheel_hard_episodes", "first_dx_m",
                 *(metric[1] for metric in _METRICS)):
@@ -219,8 +281,10 @@ small{{display:block;color:#496273}}.focus{{background:#fff2d5;font-weight:600}}
 </style></head><body><main><b>TOY / T1　实验记录</b>
 <h1>{title}</h1><p><strong>最新完成第 {int(latest['through']):,} 轮　{result}</strong>　{advice}</p>
 {_map_study(latest)}
+{_landing_study(latest)}
+{'<a href="landing.csv" download>landing.csv</a>　每站一行，按起摆次数统计比例。' if latest.get("health", {}).get("landing") else ''}
 <p>计划检查第 1,800、2,400、3,000、6,000、12,000、24,000、36,000、50,000 轮，表中仅列已完成的检查。{policy}</p>
-<p>各站使用同组迁移前权重作对照。判断地图收益须另看同组、同轮次三路的配对结果。纯学生评估，物理与 V25 视觉均为全强度，保留 Mix I 附加扰动。
+<p>各站使用同组迁移前权重作对照。判断分叉收益须另看同组、同轮次的配对结果。纯学生评估，物理与 V25 视觉均为全强度，保留 Mix I 附加扰动。
 种子从 {int(latest['seed'])} 起，每档 {int(latest['layouts'])} 张图，每图 {int(latest['num_envs'])} 个环境。</p>
 <p>点击轮次查看独立报告。上行为当前值，下行为当前减迁移前，率差用百分点。浅黄标出 24 玩具跌倒率及 80 玩具碰撞和轻碰达标率。
 双降统计每局碰撞与平均峰力同时下降的布局。缺失值显示为 —。</p>
@@ -243,12 +307,18 @@ def publish(out: Path, reports: list[dict]):
     ordered = sorted(reports, key=lambda r: int(r["through"]))
     rows = [_record(report, n) for report in ordered for n in _LEVELS]
     page = _index(ordered[-1], rows)
-    for filename in ("experiments.csv", "index.html"):
+    landing = [dict(trial=r["trial"], arm=r["arm"], through=r["through"], student=r["student"],
+                    imitation_scale=r["health"]["imitation_scale"], **r["health"]["landing"]) for r in ordered
+               if r.get("health", {}).get("landing")]
+    files = {"experiments.csv": rows, "index.html": None}
+    if landing:
+        files["landing.csv"] = landing
+    for filename, records in files.items():
         with NamedTemporaryFile("w", encoding="utf-8", newline="", dir=out, delete=False) as tmp:
-            if filename.endswith(".csv"):
+            if records is not None:
                 writer = csv.writer(tmp)
-                writer.writerow(rows[0].keys())
-                writer.writerows([_csv_safe(value) for value in row.values()] for row in rows)
+                writer.writerow(records[0].keys())
+                writer.writerows([_csv_safe(value) for value in row.values()] for row in records)
             else:
                 tmp.write(page)
         Path(tmp.name).replace(out / filename)

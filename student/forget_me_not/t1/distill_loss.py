@@ -49,7 +49,8 @@ def _precision_batch(batch, samples):
 
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False, future_scale=1., window_scale=None):
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
+               future_scale=1., window_scale=None, imitation_scale=1.):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -150,7 +151,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     residual = integrated_steps(prediction, ends) - integrated_steps(motion, ends)
     odometer = ((prediction - motion) / .01).square() + 10 * residual.square()
     odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
-    total = joint + odometer
+    total = imitation_scale * joint + odometer if imitation_scale else odometer
     stats = dict(joint_loss=joint.detach(), odometer_loss=odometer.detach(), joint_mae_rad=mae, mse=mse, **diagnostics)
     if focus is not None or trajectory is not None:
         from .distill_fk import foot_loss
@@ -158,7 +159,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         before = batch.get("precontact")
         feet, metrics = foot_loss(command, target, batch["valid"], batch["swing"], focus,
                                   precontact=before, trajectory=trajectory, reference=batch.get("fk_reference"),
-                                  landing=batch if "landing_weight" in batch else None)
+                                  landing=batch if "landing_weight" in batch else None,
+                                  imitation_scale=imitation_scale)
         total = total + feet
         stats.update(metrics)
         if before is not None:
@@ -169,11 +171,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         diff = torch.where(batch["delta_pair"][..., None], diff, 0.)
         delta = F.smooth_l1_loss(diff, torch.zeros_like(diff), beta=.05, reduction="none")
         delta = delta.mean(-1).sum() * delta_scale
-        total = total + delta_weight * delta
+        if imitation_scale:
+            total = total + imitation_scale * delta_weight * delta
         stats.update(delta_loss=delta.detach(), delta_mae_rad=diff.detach().abs().mean(-1).sum() * delta_scale)
     if heads is not None:
         predictions = heads(out["memory"], inputs["proprio"] * model.scale)
-        cost, metrics = heads.loss_sums(predictions, batch, frame_scale)
+        cost, metrics = heads.loss_sums(predictions, batch, frame_scale, imitation_scale=imitation_scale)
         total = total + cost
         stats.update(metrics)
     if ppo is not None:
@@ -182,7 +185,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
     if "candidate_logits" in out:
         from .candidate_labels import candidate_sums
-        cost, metrics = candidate_sums(out, batch, model.candidates.xy)
+        cost, metrics = candidate_sums(out, batch, model.candidates.xy, imitation_scale=imitation_scale)
         total = total + cost
         stats.update(metrics)
     if "future_logits" in out:
@@ -223,7 +226,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
 
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
-                   delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False):
+                   delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -239,6 +242,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("swing_weight must be positive and finite")
     if not math.isfinite(delta_weight) or delta_weight < 0:
         raise ValueError("delta_weight must be non-negative and finite")
+    if not 0. <= imitation_scale <= 1.:
+        raise ValueError("Expected imitation scale in [0, 1]")
+    if imitation_scale < 1. and (ppo is None or not precision_distill or "ppo_lane" not in batch
+                                 or "adaptive_distill" not in batch or "student_landing_valid" not in batch
+                                 or "student_landing_error_world" not in batch):
+        raise ValueError("Fading imitation requires autonomous landing labels and joint PPO")
     adaptive = "adaptive_distill" in batch
     if adaptive and (batch["adaptive_distill"].shape != shape or batch["adaptive_distill"].dtype != torch.bool):
         raise ValueError("Expected a boolean adaptive_distill mask per time and lane")
@@ -360,7 +369,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
-                window_scale=window_scale)
+                window_scale=window_scale, imitation_scale=imitation_scale)
             (loss / samples).backward()
             for name, value in metrics.items():
                 stats[name] = stats.get(name, 0.) + value

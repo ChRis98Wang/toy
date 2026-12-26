@@ -28,6 +28,48 @@ def _faults(row):
             raise ValueError(f"Simulation fault {key}={row[key]}")
 
 
+class LandingWindow:
+    """Pool per-iteration training diagnostics, preserving separate denominators."""
+
+    kinds = ("safe", "unsafe", "unseen")
+    errors = {"student_landing_observed_count": ("student_landing_error_cm",),
+              "landing_paired_count": ("landing_paired_as_cm", "landing_paired_at_cm", "landing_paired_st_cm")}
+
+    def __init__(self):
+        self.rows = 0
+        self.counts = dict.fromkeys([f"student_landing_{k}_count" for k in ("lift", *self.kinds)], 0)
+        self.counts.update(dict.fromkeys(self.errors, 0))
+        self.sums = {k: 0. for group in self.errors.values() for k in group}
+
+    def add(self, row):
+        if "student_landing_lift_count" not in row:
+            return
+        counts = {k: _number(row, k) for k in self.counts}
+        if any(int(v) != v for v in counts.values()):
+            raise ValueError("Noninteger student landing count")
+        if counts["student_landing_lift_count"] != sum(counts[f"student_landing_{k}_count"] for k in self.kinds):
+            raise ValueError("Unaccounted student footholds")
+        if counts["landing_paired_count"] > counts["student_landing_observed_count"]:
+            raise ValueError("More paired landings than observed")
+        for key, fields in self.errors.items():
+            if counts[key]:
+                for field in fields:
+                    self.sums[field] += counts[key] * _number(row, field)
+        for key, count in counts.items():
+            self.counts[key] += int(count)
+        self.rows += 1
+
+    def summary(self):
+        result = dict(self.counts, rows=self.rows)
+        for key, fields in self.errors.items():
+            for field in fields:
+                result[field] = self.sums[field] / result[key] if result[key] else None
+        lifts = result["student_landing_lift_count"]
+        for kind in self.kinds:
+            result[f"student_landing_{kind}_rate"] = result[f"student_landing_{kind}_count"] / lifts if lifts else None
+        return result
+
+
 def _training_row(row, i):
     layout, step = divmod(i - 1, 25)
     phase, teacher, explore = (("early", .30, .20) if i <= 500 else
@@ -72,7 +114,7 @@ def _training_row(row, i):
             raise ValueError("Heavy vision below full strength")
 
 
-def check_run(path: Path, through: int) -> dict:
+def check_run(path: Path, through: int, *, postfork_check=None) -> dict:
     """Validate an exact training prefix. Count completed episodes over whole layouts."""
     if type(through) is not int or not 1 <= through <= 50_000:
         raise ValueError("Expected through in 1..50000")
@@ -83,6 +125,8 @@ def check_run(path: Path, through: int) -> dict:
             for i, line in enumerate(lines, 1):
                 row = json.loads(line)
                 _training_row(row, i)
+                if postfork_check is not None and i > 1800:
+                    postfork_check(row)
                 if i % 25 == 1:
                     layout = dict.fromkeys((*_COUNTS, "ppo_samples", "tof_stress"), 0)
                 for key in _COUNTS:

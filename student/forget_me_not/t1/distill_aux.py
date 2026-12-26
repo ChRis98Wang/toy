@@ -81,7 +81,7 @@ class MemoryHeads(nn.Module):
             return terrain, risk, offsets
         return terrain, risk
 
-    def loss_sums(self, predictions, labels, frame_scale):
+    def loss_sums(self, predictions, labels, frame_scale, *, imitation_scale=1.):
         """Gradients reach the memory, never the labels. Sum over lanes and time."""
         terrain, logits = predictions[:2]
         valid = labels["valid"]
@@ -152,7 +152,8 @@ class MemoryHeads(nn.Module):
                 error = residual.detach().norm(dim=-1) * 10.
                 stats.update(liftoff_plan_sum_cm=(error * lift).sum(), liftoff_count=lift.sum())
             plan_loss = (xy.mean(-1).sum(-1) / mask.sum(-1).clamp_min(1)).sum()
-            cost = cost + self.foothold_weight * plan_loss
+            if imitation_scale:
+                cost = cost + imitation_scale * self.foothold_weight * plan_loss
             # Label error of the training head, not measured touchdown error.
             stats.update(foothold_loss=plan_loss.detach(),
                          foothold_error_cm=residual.detach().norm(dim=-1).sum() * 10.,

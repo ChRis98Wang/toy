@@ -1,5 +1,6 @@
 """Duration-study tests. No GPU, hardware, external files or model downloads."""
 
+import csv
 import json
 
 import pytest
@@ -80,13 +81,78 @@ def test_incomplete_or_assisted_probe_rejected():
         study.validate(raw, 1800, 990101, "a")
 
 
-@pytest.mark.parametrize("key,variant", [("I", "F"), ("E", "E")])
-@pytest.mark.parametrize("arm", study.ARMS)
-def test_duration_study_rechecks_then_preserves_map(tmp_path, monkeypatch, key, variant, arm):
+@pytest.mark.parametrize("field", ["eval_full_dr", "mix_i_dr", "physics_full_probability", "vision_heavy_probability"])
+def test_reject_reduced_eval_dr(field):
+    raw = _records(2400, "a")
+    raw[80][field] = 0
+    with pytest.raises(ValueError, match="Unmatched"):
+        study.validate(raw, 2400, 990101, "a")
+
+
+def test_fade_checks_postfork_rollouts(monkeypatch, tmp_path):
+    row = dict(iteration=2400, action_profile="single_lock", risk_map_mode="legacy", field_rank="swept_v1",
+               fade_distill="student_lock_v1", imitation_scale=.26, student_landing_lift_count=12,
+               student_landing_safe_count=5, student_landing_unsafe_count=3, student_landing_unseen_count=4,
+               student_landing_observed_count=0, landing_paired_count=0)
+    identity = dict(trial="I", suite="fade", arm="single-lock-fade")
+
+    def scan(folder, step, *, postfork_check):
+        postfork_check(row)
+        return {}
+
+    monkeypatch.setattr(study.batch, "check_run", scan)
+    assert study.check_run(tmp_path, 2400, identity)["imitation_scale"] == .26
+    for key, wrong in dict(action_profile="conditioned", risk_map_mode="anchored", field_rank="off",
+                           imitation_scale=1., fade_distill=None, student_landing_safe_count=9).items():
+        with monkeypatch.context() as patch:
+            patch.setitem(row, key, wrong)
+            with pytest.raises(ValueError):
+                study.check_run(tmp_path, 2400, identity)
+
+
+def test_pooled_landing_counts_and_missing_data(monkeypatch, tmp_path):
+    row = dict(action_profile="conditioned", risk_map_mode="anchored", field_rank="swept_v1", imitation_scale=1.,
+               student_landing_lift_count=10, student_landing_safe_count=5, student_landing_unsafe_count=2,
+               student_landing_unseen_count=3, student_landing_observed_count=5, student_landing_error_cm=2.,
+               landing_paired_count=2, landing_paired_as_cm=1., landing_paired_at_cm=4., landing_paired_st_cm=3.)
+    samples = [dict(row, iteration=2400)]
+
+    def scan(folder, step, *, postfork_check):
+        for sample in samples:
+            postfork_check(sample)
+        return {}
+
+    monkeypatch.setattr(study.batch, "check_run", scan)
+    identity = dict(trial="I", suite="fade", arm="anchored")
+    empty = study.check_run(tmp_path, 3000, identity)["landing"]
+    assert not empty["rows"] and empty["student_landing_safe_rate"] is None
+    assert empty["student_landing_error_cm"] is None and empty["landing_paired_st_cm"] is None
+    samples.extend([dict(row, iteration=2401),
+                    dict(row, iteration=3000, student_landing_observed_count=1, student_landing_error_cm=8.,
+                         student_landing_lift_count=20, student_landing_safe_count=15,
+                         landing_paired_count=1, landing_paired_as_cm=4., landing_paired_at_cm=10., landing_paired_st_cm=6.)])
+    health = study.check_run(tmp_path, 3000, identity)
+    pooled = health["landing"]
+    assert pooled["rows"] == 2 and pooled["student_landing_lift_count"] == 30
+    assert pooled["student_landing_safe_rate"] == 20 / 30 and pooled["student_landing_unsafe_rate"] == 4 / 30
+    assert pooled["student_landing_unseen_rate"] == 6 / 30
+    assert pooled["student_landing_observed_count"] == 6 and pooled["student_landing_error_cm"] == 3.
+    assert pooled["landing_paired_count"] == 3 and pooled["landing_paired_as_cm"] == 2.
+    assert pooled["landing_paired_at_cm"] == 6. and pooled["landing_paired_st_cm"] == 4.
+    panel = study.mix_i_timeline_report._landing_study(dict(through=3000, health=health))
+    assert "2,401" in panel and "PPO" in panel and "66.67%" in panel and "3.000 cm" in panel
+
+
+@pytest.mark.parametrize("suite,gpu,key,arm", [
+    (suite, gpu, trial, arm) for suite, slots in study.design.SUITES.items() for gpu, (trial, arm) in slots.items()
+])
+def test_duration_study_rechecks_then_preserves_map(tmp_path, monkeypatch, suite, gpu, key, arm):
+    variant = "F" if key == "I" else "E"
+    target = study.design.ARMS[arm]
     monkeypatch.setattr(study, "ROOT", tmp_path)
     monkeypatch.setattr(study.fork_risk_map, "ROOT", tmp_path)
     monkeypatch.setattr(study.batch, "git", lambda *args: "" if args[0] == "status" else "audit-code")
-    monkeypatch.setattr(study.batch, "check_run", lambda folder, step: dict(through=step, min_gpu_margin_mib=2500))
+    monkeypatch.setattr(study.batch, "check_run", lambda folder, step, **kw: dict(through=step, min_gpu_margin_mib=2500))
     trial, out = tmp_path / key, tmp_path / "timeline"
     initial = _source(tmp_path, variant)
     trial.mkdir()
@@ -120,7 +186,7 @@ def test_duration_study_rechecks_then_preserves_map(tmp_path, monkeypatch, key, 
         folder.mkdir()
         study.batch.write(folder / "evaluation.json", data)
     fixed = key == "I"
-    identity = study.inputs(trial, out, 990101, "fixed-budget" if fixed else "screened", arm=arm, gpu=6)
+    identity = study.inputs(trial, out, 990101, "fixed-budget" if fixed else "screened", arm=arm, gpu=gpu, suite=suite)
     calls = []
 
     def command(root, uid, name, args, *, checkout):
@@ -137,6 +203,7 @@ def test_duration_study_rechecks_then_preserves_map(tmp_path, monkeypatch, key, 
             data = _records(step, study.batch.digest(args[1]))[n]
             if step != 7225:
                 data.update(map_mode=ck["config"].get("risk_map_mode", "legacy"),
+                            action_profile=ck["config"]["action_profile"],
                             field_rank=ck["config"]["field_rank"] == "swept_v1")
             study.batch.write(folder / "evaluation.json", data)
         else:
@@ -148,8 +215,10 @@ def test_duration_study_rechecks_then_preserves_map(tmp_path, monkeypatch, key, 
                 assert study.batch.digest(opts.resume) == study.batch.digest(
                     frozen if not calls else out / f"train-{calls[-1]}/latest.pt")
             ck.update(torch.load(opts.resume, map_location="cpu", weights_only=True))
-            assert ck["config"].get("risk_map_mode", "legacy") == arm.split("-")[0]
+            assert ck["config"].get("risk_map_mode", "legacy") == target.map_mode.split("-")[0]
             assert (ck["config"]["field_rank"] == "off") == (arm == "anchored-no-rank")
+            assert ck["config"].get("fade_distill") == target.fade_version
+            assert ck["config"]["action_profile"] == target.profile(key)
             calls.append(opts.stop_after)
             emit(opts.resume.parent, opts.stop_after)
 
@@ -158,6 +227,14 @@ def test_duration_study_rechecks_then_preserves_map(tmp_path, monkeypatch, key, 
     assert study.study(trial, out, identity, "GPU-test", 3000)  # repeat never trains twice
     assert calls == [2400, 3000]
     assert "1,800" in (out / "timeline-1800.html").read_text()
+    if suite == "fade":
+        page = (out / "timeline-2400.html").read_text()
+        assert ("26.00%" if target.fade_distill else "100.00%") in page
+        assert "三路" not in page and "没有落足诊断记录" in page
+        with (out / "landing.csv").open() as file:
+            records = list(csv.DictReader(file))
+            assert [r["through"] for r in records] == ["2400", "3000"]
+            assert not records[0]["student_landing_error_cm"]
     assert study.study(trial, out, identity, "GPU-test", 50000) == fixed
     assert calls == (list(study.STOPS[1:]) if fixed else [2400, 3000, 6000])
     assert (out / "experiments.csv").is_file() and (out / "index.html").is_file()

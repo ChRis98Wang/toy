@@ -18,7 +18,8 @@ class SixReportTest(unittest.TestCase):
     def write(self, trial, arm, step=2400, **updates):
         folder = self.out / f"{trial}-{arm}"
         folder.mkdir(exist_ok=True)
-        i = ("legacy", "anchored", "anchored-no-rank").index(arm)
+        i = {"legacy": 0, "anchored": 1, "anchored-no-rank": 2, "single-lock": 1,
+             "single-lock-fade": 2, "anchored-fade": 2}[arm]
         summary = dict(episodes=10, goals=6+i, gentle_goals=i, falls=3-i, wheel_hard_episodes=8-i,
                        mean_peak_n=100-3*i, events_per_episode=9-i)
         # Reverse the order in one arm. The first layout improves and the other ties.
@@ -31,8 +32,8 @@ class SixReportTest(unittest.TestCase):
         (folder / f"timeline-{step}.html").touch()
         (folder / f"timeline-{step}.json").write_text(json.dumps(r))
 
-    def read(self):
-        publish(self.out)
+    def read(self, suite="map"):
+        publish(self.out, suite)
         self.html = (self.out / "index.html").read_text()
         with (self.out / "comparisons.csv").open() as stream:
             return list(csv.DictReader(stream))
@@ -74,6 +75,21 @@ class SixReportTest(unittest.TestCase):
                 self.write("I", "anchored", **{k: bad})
                 self.assertEqual(self.read(), [])
                 self.assertIn(k, self.html)
+
+    def test_fade_pairs_never_mix_trials_or_locks(self):
+        from tools.map_six_design import FADE_SLOTS
+        for gpu, (trial, arm) in FADE_SLOTS.items():
+            self.write(trial, arm, suite="fade", gpu=gpu)
+        records = self.read("fade")
+        self.assertEqual(len(records), 16)
+        self.assertIn("E-anchored/timeline-2400.html", self.html)
+        self.assertTrue(all(r["trial"] == "I" for r in records))
+        self.assertEqual({(r["arm"], r["reference"]) for r in records}, {
+            ("single-lock-fade", "single-lock"), ("anchored-fade", "anchored"),
+            ("single-lock", "legacy"), ("anchored", "legacy")})
+        self.write("I", "single-lock-fade", suite="fade", gpu=4, original_checkpoint="other")
+        self.assertEqual(len(self.read("fade")), 12)
+        self.assertIn("original_checkpoint", self.html)
 
     def test_partial(self):
         self.write("E", "legacy")

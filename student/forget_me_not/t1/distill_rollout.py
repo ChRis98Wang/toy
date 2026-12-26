@@ -159,6 +159,7 @@ class Stream:
             env.legs.label_graph = StaticGraph() if teacher_graph else None
         self.ppo = ppo
         self.ppo_lanes = None
+        self.fade_distill = False
         if ppo is not None and (demo_fraction or teacher is None or model is None):
             raise ValueError("PPO requires autonomous students and a teacher for labels only")
         n = env.num_envs
@@ -196,6 +197,7 @@ class Stream:
                 self.state.zero_()
         self.failed_student = None
         self.landing_air = None
+        self.student_landing_state = None
         self.rng.manual_seed(seed + 301)
         # A fixed subset per layout keeps whole demonstration trajectories in
         # the data even after the hand-off. Never replace a student mid-episode.
@@ -247,6 +249,7 @@ class Stream:
         if not (self.ppo and self.fast and self.locked_candidates and self.precision_distill):
             raise ValueError("Mix I requires locked candidates, packed collection, precision and PPO")
         self.takeover, self.ppo_lanes = roles(self.env.num_envs, active.phase, seed, self.env.device)
+        self.env.legs.student_landing_labels = True
         self.demo_count = round(active.beta * self.env.num_envs)
 
     def graph_replays(self):
@@ -292,6 +295,7 @@ class Stream:
             mean, self.state, obs["choice"] = self.model.sample_inplace(
                 obs, self.state, self.camera.fresh_device_ids, selection=selection)
             selection.record(obs)
+            obs["point_lift"] = selection.lift
         elif self.fast:
             mean, self.state, obs["choice"] = self.model.sample_inplace(obs, self.state, self.camera.fresh_device_ids)
         else:
@@ -302,8 +306,14 @@ class Stream:
             if getattr(self.model, "candidates", None) is not None:
                 # Snapshot the last synchronized odometry increment before reset.
                 # The true pose is consumed only by the offline label builder.
-                core, _ = self.model._split_action_state(self.state)
-                obs["query_pose"] = torch.cat((p[:, :2], R[:, :2, 0], core[:, -3:]), -1)
+                if selection is None:
+                    core, _ = self.model._split_action_state(self.state)
+                    increment = core[:, -3:]
+                else:
+                    # Identical to the synchronized history tail, directly
+                    # from the candidate draw used by packed PPO replay.
+                    increment = selection.step
+                obs["query_pose"] = torch.cat((p[:, :2], R[:, :2, 0], increment), -1)
             if getattr(self.model, "risk_field", None) is not None:
                 obs["field_grid"] = self.model.risk_field_grid(self.state).to(torch.float16)
                 if self.model.risk_field.sweep is not None:
@@ -437,7 +447,7 @@ class Stream:
                 # Only replay's offline loss sees these three labels.
                 for name in ("toy_events", "toy_contact_s", "episode_peak_toy_force_n"):
                     row[name] = legs.info[name]
-            for name in ("measured_q", "foot_contact", "landing_rotation", "landing_error_world",
+            for name in ("measured_q", "measured_world_xy", "foot_contact", "landing_rotation", "landing_error_world",
                          "candidate_world", "terrain_target", "contact_target",
                          "teacher_risk", "foothold_delta", "foothold_valid"):
                 if name in legs.info:
@@ -460,6 +470,8 @@ class Stream:
             raise ValueError("Student-only sampling requires beta=0")
         if self.ppo is not None and beta and getattr(self, "ppo_lanes", None) is None:
             raise ValueError("No teacher takeovers during on-policy fine-tuning")
+        if self.fade_distill and self.ppo_lanes is None:
+            raise ValueError("Student landing labels require a joint Mix I rollout")
         self.clock = SampleClock(self.env.device) if profile else None
         # Replay needs the pre-rollout recurrent state even after in-place writes.
         initial = self.state.detach().clone() if self.fast else self.state.detach()
@@ -515,22 +527,12 @@ class Stream:
             batch["field_target_frames"], batch["field_valid_frames"] = pack_field_labels(
                 pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"])
             )
-        if "landing_error_world" in batch:
-            from .distill_fk import landing_carry
-            if self.landing_air is not None:
-                batch["landing_initial_air"] = self.landing_air
-            self.landing_air = landing_carry(batch)
-        else:
-            self.landing_air = None
-        if "ppo_lane" in batch:
-            from .mix_i import impact_costs
-            eligible = batch["valid"] & batch["ppo_lane"] & ~batch["takeover"]
-            denom = eligible.sum().clamp_min(1)
-            for name, cost in impact_costs(batch).items():
-                batch["reward"] -= cost
-                physical["mix_i_cost_" + name] = torch.where(eligible, cost, 0.).sum() / denom
-            physical["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
-            physical["mix_i_ppo_fraction"] = batch["ppo_lane"].float().mean()
+        # Geometry labels consume query_pose. Keep the pre-action heading
+        # only long enough to anchor the student's own issued point.
+        observe_points = "point_lift" in batch and "measured_world_xy" in batch
+        if self.fade_distill and not observe_points:
+            raise RuntimeError("Missing student lock or measured foot positions in fading distillation")
+        pose = batch["query_pose"] if observe_points else None
         label_rows = None
         if "query_pose" in batch:
             from .candidate_labels import label_rollout
@@ -544,6 +546,33 @@ class Stream:
                 physical["plan_conflict_count"] = (planned & ~batch["plan_consistent"]).float().sum()
             if self.clock:
                 self.clock.end("candidate")
+        if pose is not None:
+            from . import student_landing
+            self.student_landing_state, lifts = student_landing.anchor(batch, pose, self.student_landing_state)
+            physical.update(lifts)
+            del pose
+        if "landing_error_world" in batch:
+            from .distill_fk import landing_carry
+            if self.landing_air is not None:
+                batch["landing_initial_air"] = self.landing_air
+            self.landing_air = landing_carry(batch, use_student=self.fade_distill)
+            if observe_points:
+                physical.update(student_landing.metrics(batch))
+                if not self.fade_distill:
+                    # Controls log identical metrics but retain the original
+                    # teacher-relative PPO cost and replay objective.
+                    student_landing.discard(batch)
+        else:
+            self.landing_air = None
+        if "ppo_lane" in batch:
+            from .mix_i import impact_costs
+            eligible = batch["valid"] & batch["ppo_lane"] & ~batch["takeover"]
+            denom = eligible.sum().clamp_min(1)
+            for name, cost in impact_costs(batch).items():
+                batch["reward"] -= cost
+                physical["mix_i_cost_" + name] = torch.where(eligible, cost, 0.).sum() / denom
+            physical["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
+            physical["mix_i_ppo_fraction"] = batch["ppo_lane"].float().mean()
         if self.ppo is not None:
             from .distill_ppo import value
             legs = self.env.legs
@@ -574,6 +603,8 @@ class Stream:
         snapshot = torch.stack((*physical.values(), batch["takeover"].float().mean(),
                                 *(v for pair in speeds.values() for v in pair), *counts)).tolist()
         dr.update(zip(physical, snapshot))
+        if observe_points:
+            student_landing.normalize_metrics(dr)
         stats["teacher_fraction"] = snapshot[len(physical)]
         for i, name in enumerate(speeds):
             start = len(physical) + 1 + 2 * i

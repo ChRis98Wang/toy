@@ -1265,6 +1265,10 @@ def _objectives(args, saved):
         if reward not in ("traversal_v1", "impact_v2", "impact_v3"):
             raise ValueError("Unknown PPO reward")
         config.update(ppo=asdict(ppo), ppo_reward=reward)
+    if args.resume and "fade_distill" in saved:
+        from . import distill_fade
+        distill_fade.validate(saved)
+        config["fade_distill"] = distill_fade.VERSION
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1448,6 +1452,9 @@ def train(args, root):
         from .distill_memory import MixedMemory
         memory = MixedMemory(torch.cuda, args.device)
     objective, ppo = _objectives(args, saved)
+    fade = "fade_distill" in objective
+    if fade:
+        from .distill_fade import teacher_scale
     if args.precision_distill is None:
         args.precision_distill = bool(args.resume and ck.get("precision_distill", False))
     if args.precision_distill and ppo is not None and not args.mix_i:
@@ -1700,6 +1707,7 @@ def train(args, root):
                     stream.student_led = getattr(adaptive, "student_led", False)
                     stream.impact_penalty = config.get("ppo_reward") == "impact_v2"
                 if args.mix_i:
+                    stream.fade_distill = fade
                     stream.wheel_impact = config["ppo_reward"] == "impact_v3"
                     stream.set_mix_i(active, seed)
                 layout_build_s = time.perf_counter() - build_start
@@ -1737,7 +1745,9 @@ def train(args, root):
             model.train()
             if adaptive:
                 batch["adaptive_distill"] = batch["valid"]
+            scale = teacher_scale(iteration) if fade else 1.
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
+                                     imitation_scale=scale,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
                                      precision_distill=args.precision_distill, dagger_mse=dagger_mse)
@@ -1839,6 +1849,10 @@ def train(args, root):
                           **env.fault_stats(), **metrics)
             if args.mix_i:
                 record["impact_version"] = config["ppo_reward"]
+                record["imitation_scale"] = scale
+                record["landing_target_source"] = "student_lock" if fade else "teacher_plan"
+                if fade:
+                    record["fade_distill"] = config["fade_distill"]
             if "action_profile" in config:
                 record["action_profile"] = config["action_profile"]
             if "future_risk" in config:

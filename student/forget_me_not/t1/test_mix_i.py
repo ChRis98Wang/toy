@@ -105,6 +105,9 @@ class JointRollout(_Rollout):
             state[done] = 0.
         b.update({name: torch.stack([row[name] for row in rows]) for name in rows[0]})
         b.update(reward=torch.rand(9, 3), bootstrap=torch.zeros(3))
+        if getattr(self, "fade_distill", False):
+            b.update(student_landing_valid=torch.ones_like(b["swing"]),
+                     student_landing_error_world=torch.full_like(b["landing_error_world"], .02))
         return initial, b, scores
 
 
@@ -188,6 +191,9 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
                 assert check(control, 10)["outputs"] == 12
                 assert not control.policy.foot_memory.action_enabled and not control.policy.future_risk.enabled
                 assert control.policy.candidates.conditioned and control.policy.risk_field.sweep is not None
+            # Exercise absolute scheduling, log persistence, resume and native
+            # export on either side of the final imitation update.
+            _resume_fading_arms(tmp_path, legacy, saved)
             return
         target = tmp_path / "anchored"
         cmd = fork_risk_map.fork(legacy / "latest.pt", target, batch_envs=2)
@@ -199,3 +205,29 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
             row = json.loads((out / "metrics.jsonl").read_text())
             assert row["iteration"] == 4 and row["risk_map_mode"] == out.name
             assert JointController.from_checkpoint(out / "student.pt").policy.risk_field.map_mode == out.name
+
+
+def _resume_fading_arms(root, legacy, saved):
+    from tools import fork_risk_map
+    from .distill_fade import VERSION, teacher_scale
+
+    saved["config"]["mixed_schedule"]["end"] = saved["mix_g"]["until"] = 50000
+    saved["iteration"] = saved["mix_g"]["iteration"] = 5998
+    saved["steps_collected"] = 5998 * saved["config"]["num_envs"] * saved["config"]["steps"]
+    torch.save(saved, legacy / "latest.pt")
+    for single in (True, False):
+        src = legacy / "latest.pt"
+        for i in (5999, 6000):
+            out = root / f"fade-{single}-{i}"
+            cmd = fork_risk_map.fork(src, out, batch_envs=2, single_lock=single, fade_distill=True,
+                                     source_sha256=distill.digest(src), extra_iters=1)
+            distill.train(distill.options(["--toy-root", str(root), "--device", "cpu",
+                                           "--no-tensorboard", *cmd[3:]]), root)
+            row = json.loads((out / "metrics.jsonl").read_text())
+            assert row["iteration"] == i and row["teacher_fraction"] == 0.
+            assert row["imitation_scale"] == teacher_scale(i) and row["fade_distill"] == VERSION
+            assert row["ppo_samples"] == 18 and row["student_updates"] > 0
+            policy = JointController.from_checkpoint(out / "student.pt").policy
+            assert policy.action_profile == ("single_lock" if single else "conditioned")
+            assert policy.risk_field.map_mode == ("legacy" if single else "anchored")
+            src = out / "latest.pt"

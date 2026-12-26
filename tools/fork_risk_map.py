@@ -1,4 +1,4 @@
-"""Fork a paused joint student for a map comparison or a single-lock action trial."""
+"""Fork a paused joint student for a map, action or fading imitation trial."""
 import argparse
 import hashlib
 import os
@@ -17,10 +17,11 @@ MODES = ("legacy", "anchored", "anchored-no-rank")
 
 
 def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=None, source_sha256=None,
-         single_lock=False):
-    """Keep Adam, schedules and both randomization profiles. Change at most one factor."""
+         single_lock=False, fade_distill=False):
+    """Keep Adam, schedules and both randomization profiles. Explicitly pin the training treatment."""
     import torch
-    from forget_me_not.t1 import distill, risk_field
+    from forget_me_not.t1 import distill, distill_fade, risk_field
+    from forget_me_not.t1.distill_protocol import SINGLE_LOCK, migrate_single_lock
     from forget_me_not.t1.distill_policy import JointStudent
     from forget_me_not.t1.mix_i import MixI, VERSION
 
@@ -46,8 +47,17 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
     source_mode = "anchored-no-rank" if rank == "off" else source_map
     if map_mode is None:
         map_mode = source_mode if single_lock else "anchored"
+    locked = cfg.get("action_profile") == SINGLE_LOCK
+    fading = "fade_distill" in cfg
+    if fading:
+        distill_fade.validate(cfg)
+        require(fade_distill and source_sha256 and source_mode == map_mode,
+                "Preserve the fade treatment and pin the source on continuation")
+    if locked:
+        require(single_lock and source_sha256, "Pin the Single-Lock continuation or use a conditioned Mix I")
     if single_lock:
-        require(cfg.get("action_profile") == "conditioned", "--single-lock requires an original conditioned Mix I")
+        require(locked or cfg.get("action_profile") == "conditioned",
+                "--single-lock requires an original conditioned Mix I")
         require(map_mode == source_mode, "--single-lock must keep the source map and sweep scoring")
     require(source_mode == "legacy" or (source_mode == map_mode and source_sha256 is not None),
             "Start from a legacy checkpoint or pin the matching continuation with --source-sha256")
@@ -74,8 +84,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
     JointStudent.from_payload(ck)
     target_map = "legacy" if map_mode == "legacy" else "anchored"
     target_rank = "off" if map_mode == "anchored-no-rank" else "swept_v1"
-    if single_lock:
-        from forget_me_not.t1.distill_protocol import SINGLE_LOCK, migrate_single_lock
+    if single_lock and not locked:
         migrate_single_lock(ck)
     elif source_mode != map_mode:
         ck["config"] = dict(cfg, risk_field=risk_field.VERSION, risk_map_mode=target_map, field_rank=target_rank)
@@ -83,6 +92,10 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
             # SweptRisk has no learned weights. Only its fixed wheel geometry
             # buffer belongs to the removed module. Keep every field projection.
             del ck["student"]["risk_field.sweep.offsets"]
+
+    if fade_distill:
+        ck["config"]["fade_distill"] = distill_fade.VERSION
+        distill_fade.validate(ck["config"])
 
     flags = ["--preset", cfg["preset"], "--fast-distill", "--batch-envs", str(batch_envs),
              "--until", str(end), "--vision-dr", cfg["vision_dr"], "--teacher-sha256", cfg["teacher_sha256"]]
@@ -100,7 +113,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
         pin(source.with_name(teacher.name), teacher)
         require(digest(teacher) == cfg["teacher_sha256"], "Frozen teacher differs from training")
         latest = stage / "latest.pt"
-        if source_mode == map_mode and not single_lock:
+        if source_mode == map_mode and single_lock == locked and fade_distill == fading:
             pin(source, latest)
             require(digest(latest) == fingerprint, "Source changed while preparing the continuation")
         else:
@@ -115,7 +128,9 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
                     "Forked single-lock policy did not restore its action contract")
         opts = distill.options(["--toy-root", str(ROOT), "--resume", str(latest), *flags])
         distill._adaptive_schedule(opts, saved, model)
-        distill._objectives(opts, saved["config"])
+        objective, _ = distill._objectives(opts, saved["config"])
+        require(objective.get("fade_distill") == (distill_fade.VERSION if fade_distill else None),
+                "Forked training objective differs from the request")
         distill._aux_config(opts, saved["config"])
         # Strictly reload the saved auxiliary and Adam groups on CPU, without a simulator.
         opts.device = "cpu"
@@ -124,6 +139,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=No
               fork_sha256=saved["sha256"], teacher_sha256=cfg["teacher_sha256"], robot_sha256=cfg["robot_sha256"],
               source_mode=source_mode, risk_map_mode=map_mode, field_rank=target_rank,
               source_action_profile=cfg.get("action_profile"), action_profile=saved["config"].get("action_profile"),
+              **({"fade_distill": distill_fade.VERSION} if fade_distill else {}),
               until=end, layout_iters=schedule.layout_iters,
               extra_iters=extra_iters, stop_after=stop_after, resume=shlex.join(cmd)))
         out.mkdir(exist_ok=False)
@@ -140,15 +156,18 @@ def main():
     parser.add_argument("--batch-envs", type=int, default=32)
     parser.add_argument("--map-mode", choices=MODES, help="Defaults to anchored, or the source map for --single-lock")
     parser.add_argument("--single-lock", action="store_true", help="Fork conditioned Mix I with one locked point per swing")
+    parser.add_argument("--fade-distill", action="store_true",
+                        help="Use student landing targets and taper teacher losses on Single-Lock or I-Anchored")
     parser.add_argument("--extra-iters", type=int, help="Pause after this many additional iterations, in whole layouts")
     parser.add_argument("--source-sha256", help="Pin the exact source latest.pt. Required for anchored continuations")
-    parser.add_argument("--run", action="store_true", help="Execute a bounded single-lock trial after verification")
+    parser.add_argument("--run", action="store_true", help="Execute a bounded single-lock or fade trial after verification")
     args = parser.parse_args()
-    if args.run and not (args.single_lock and args.extra_iters):
-        parser.error("--run requires --single-lock and a positive --extra-iters")
+    if args.run and not ((args.single_lock or args.fade_distill) and args.extra_iters):
+        parser.error("--run requires --single-lock or --fade-distill and a positive --extra-iters")
     sys.path[:0] = [str(ROOT / "student"), str(ROOT)]
     cmd = fork(args.source, args.out, args.robot_mesh_dir, args.batch_envs, map_mode=args.map_mode,
-               extra_iters=args.extra_iters, source_sha256=args.source_sha256, single_lock=args.single_lock)
+               extra_iters=args.extra_iters, source_sha256=args.source_sha256, single_lock=args.single_lock,
+               fade_distill=args.fade_distill)
     print(shlex.join(cmd), flush=True)
     if args.run:
         cmd[1] = str(ROOT / "distill.sh")
