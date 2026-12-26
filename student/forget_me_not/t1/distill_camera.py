@@ -156,6 +156,7 @@ class ToyCamera:
         self.fresh_ids = []
         self.fresh_device_ids = torch.empty(0, dtype=torch.long, device=self.device)
         self.image = torch.full((count, depth.HEIGHT, depth.WIDTH), depth.FAR, device=device)
+        self.reuse_image = False
         self.raw_image = None
         self.poses = torch.empty((count, vision.max_latency("v25") + 1,
                                   12 if robot_mesh is None else 26), device=device)
@@ -270,18 +271,33 @@ class ToyCamera:
                 self._speeds = torch.cat((speed, self._speeds[:, :-1]), 1)
         if reset.any():
             self.ticks[reset] = 0
-            ids = torch.from_numpy(np.flatnonzero(reset)).to(self.device, non_blocking=True)
+            lanes = np.flatnonzero(reset)
+            ids = torch.from_numpy(lanes).to(self.device, non_blocking=True)
             self.poses[ids] = current[ids, None]
             if self.track_exposure and self.visual is not None:
                 self._speeds[ids] = speed[ids]
             dr = self.visual.reset(reset, control_steps, packed=self.fused_tof) if self.visual else None
             if self.stress is not None:
                 self.stress.reset(reset, dr)
-            optical = depth.rotation(np, dr["roll"] if dr else 0.,
-                                     self.pitch + (dr["pitch"] if dr else 0.), dr["yaw"] if dr else 0.)
-            mount = self.mount + dr["mount"] if dr else self.mount
-            self.offset = torch.as_tensor(mount, dtype=p.dtype).to(self.device, non_blocking=True).expand(len(p), 3)
-            self.optical = torch.as_tensor(optical, dtype=p.dtype).to(self.device, non_blocking=True).expand(len(p), 3, 3)
+            if dr and self.reuse_image:
+                # Episode calibration only changes in reset lanes. Include
+                # OpticalStress above and preserve the original per-lane RNG.
+                optical = depth.rotation(np, dr["roll"][lanes], self.pitch + dr["pitch"][lanes], dr["yaw"][lanes])
+                mount = self.mount + dr["mount"][lanes]
+                pose_rows = np.concatenate((mount, optical.reshape(-1, 9)), axis=1)
+                values = torch.as_tensor(pose_rows, dtype=p.dtype).to(self.device, non_blocking=True)
+                if len(lanes) == len(p):  # always true for a new camera
+                    self._calibration = values
+                    self.offset = values[:, :3]
+                    self.optical = values[:, 3:].unflatten(1, (3, 3))
+                else:
+                    self._calibration.index_copy_(0, ids, values)
+            else:
+                optical = depth.rotation(np, dr["roll"] if dr else 0.,
+                                         self.pitch + (dr["pitch"] if dr else 0.), dr["yaw"] if dr else 0.)
+                mount = self.mount + dr["mount"] if dr else self.mount
+                self.offset = torch.as_tensor(mount, dtype=p.dtype).to(self.device, non_blocking=True).expand(len(p), 3)
+                self.optical = torch.as_tensor(optical, dtype=p.dtype).to(self.device, non_blocking=True).expand(len(p), 3, 3)
         fresh = self.ticks % lab_tof._TICKS == 0
         if self.track_exposure:
             age = self._delivery(fresh, reset)
@@ -290,8 +306,9 @@ class ToyCamera:
         self.fresh_device_ids = torch.from_numpy(fresh_ids).to(self.device, non_blocking=True)
         self.ticks += 1
         if self.fresh_ids:
-            # Previous frames may be referenced by the learner's rollout.
-            self.image = self.image.clone()
+            if not self.reuse_image:
+                # Legacy callers may retain full frames across control ticks.
+                self.image = self.image.clone()
             # The fused path only retains a single full-sized noisy depth
             # tensor besides the renderer outputs. At 256 frames that is ~54 MiB.
             chunk = 256 if self.fused_tof else lab_tof._RAW_CHUNK

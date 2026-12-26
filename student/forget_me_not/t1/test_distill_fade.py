@@ -52,6 +52,9 @@ def test_same_start_and_pinned_fade_continuation(tmp_path, monkeypatch, single):
         torch.testing.assert_close(after.pop(key), before.pop(key), rtol=0., atol=0.)
     assert after == before
     args = distill.options(["--toy-root", str(tmp_path), *cmd[3:]])
+    assert args.profile_every == 53 and not args.dense_odometry
+    manual = distill.options(["--toy-root", str(tmp_path), *cmd[3:], "--dense-odometry", "--profile-every", "0"])
+    assert manual.profile_every == 0 and manual.dense_odometry
     actor, ck = distill.read_student(path)
     distill._adaptive_schedule(args, ck, actor)
     objective, ppo = distill._objectives(args, ck["config"])

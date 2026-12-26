@@ -27,19 +27,26 @@ class DepthFrames:
 
     @torch.no_grad()
     def append(self, image, fresh_device_ids, fresh_ids):
+        # Snapshot arrivals before the camera overwrites its delivery buffer.
+        part = image.index_select(0, fresh_device_ids) if len(fresh_device_ids) else image[:0]
+        self.append_selected(part, len(image), fresh_ids)
+
+    @torch.no_grad()
+    def append_selected(self, part, count, fresh_ids):
+        """Take ownership of a preselected copy (e.g. the pre-reset risk grid)."""
+        shape = (count, *part.shape[1:])
         if self._counts is None:
-            self._counts = np.zeros(len(image), dtype=np.int64)
-            self._shape = image.shape
-            self._empty = image.new_empty(0)
-        if image.shape != self._shape or len(fresh_device_ids) != len(fresh_ids):
+            self._counts = np.zeros(count, dtype=np.int64)
+            self._shape = shape
+            self._empty = part.new_empty(0)
+        if shape != self._shape or len(part) != len(fresh_ids):
             raise ValueError("Inconsistent ToF batch or arrival count")
         if not len(fresh_ids):
             return
         lanes = np.asarray(fresh_ids, dtype=np.int64)
-        self._slots.append(self._counts[lanes] * len(image) + lanes)
+        self._slots.append(self._counts[lanes] * count + lanes)
         self._counts[lanes] += 1
-        # This copy also isolates replay from later camera writes.
-        self._pixels.append(image.index_select(0, fresh_device_ids))
+        self._pixels.append(part)
 
     @torch.no_grad()
     def pack(self):

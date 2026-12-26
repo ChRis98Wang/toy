@@ -4,6 +4,8 @@ The rollout still uses the online actor and records slot replacements. During
 PPO those choices are frozen. This permits a causal, parallel attention pass
 over new camera frames, projecting each old key/value just once per layer.
 """
+from typing import NamedTuple
+
 import numpy as np
 import torch
 
@@ -12,6 +14,55 @@ from .sync_read import HISTORY, exposure_poses
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
     age_rel_features_torch, pose_features_torch,
 )
+
+
+class OdometryPlan(NamedTuple):
+    """A permutation of all ticks, never padding or joining across episode boundaries."""
+    order: torch.Tensor
+    inverse: torch.Tensor
+    initial: torch.Tensor
+    sizes: torch.Tensor
+
+
+def make_replay_plan(done, device):
+    """Plan one packed GRU call per lane chunk from the host flags already available.
+
+    A stop in lane A should not force the GRU to restart all unrelated lanes.
+    Only a fragment beginning at t=0 inherits the incoming hidden state. Every
+    fragment has two parallel views (normal, mirrored) with equal length.
+    """
+    ticks, lanes = done.shape
+    lane_ids, end_ticks = np.nonzero(done[:-1].T)
+    cuts = np.unique(end_ticks) + 1
+    if len(cuts) < 4:
+        return cuts.tolist()  # few resets: avoid permutations and use the dense fast path
+
+    # Flat lane-major fragment boundaries. Last-tick terminals have no successor.
+    bounds = np.sort(np.concatenate((np.arange(lanes + 1) * ticks, lane_ids * ticks + end_ticks + 1)))
+    lengths = np.diff(bounds)
+    perm = np.argsort(-lengths, kind="stable")
+    col, start = np.divmod(bounds[perm], ticks)
+    elapsed = np.arange(lengths.max())[:, None]
+    alive = elapsed < lengths[perm]
+    rows = ((start + elapsed) * (2 * lanes) + col)[alive]
+    order = np.stack((rows, rows + lanes), axis=-1).ravel()
+    inverse = np.empty_like(order)
+    inverse[order] = np.arange(order.size)
+    # Final index points to the zero initial state, including for both mirrored views.
+    initial = np.stack((col, col + lanes), axis=-1)
+    initial[start > 0] = 2 * lanes
+    # Upload the three index arrays together. torch.gru requires CPU batch_sizes.
+    indices = np.concatenate((order, inverse, initial.ravel())).astype(np.int64, copy=False)
+    args = torch.from_numpy(indices).to(device, non_blocking=True).split((order.size, order.size, initial.size))
+    return OdometryPlan(*args, torch.from_numpy(2 * alive.sum(axis=1, dtype=np.int64)))
+
+
+def _odometry_gru(x, h, weights, plan, training):
+    zeros = h.new_zeros(1, h.size(-1))
+    hx = torch.cat((h, zeros)).index_select(0, plan.initial)[None]
+    packed = x.flatten(0, 1).index_select(0, plan.order)
+    output, _ = torch.gru(packed, plan.sizes, hx, weights, True, 1, 0., training, False)
+    return output.index_select(0, plan.inverse).view(*x.shape[:2], -1)
 
 
 def odometer_steps(a, p, init_odo, done, cuts=None):
@@ -26,7 +77,6 @@ def odometer_steps(a, p, init_odo, done, cuts=None):
     # Batch both reflections and all control ticks for the input projections.
     x = a.odo_encoder(torch.cat((p, a.mirror_observation(p)), dim=1))
     keep = (~done[:-1]).unsqueeze(-1)
-    keep_both = torch.cat((keep, keep), dim=1)
     # The upstream gate order is PyTorch's reset/update/candidate. Share the
     # original parameters so checkpoints and optimizer state are unchanged.
     # Only the candidate has a recurrent bias. Fused GRU calls span all ticks
@@ -36,17 +86,21 @@ def odometer_steps(a, p, init_odo, done, cuts=None):
                a.odo_gru_input.bias, recurrent_bias]
     if cuts is None:
         cuts = (np.flatnonzero(done[:-1].cpu().numpy().any(axis=1)) + 1).tolist()
-    h = h[None]
-    trajectory = []
-    start = 0
-    for stop in (*cuts, len(p)):
-        if start:
-            h = h * keep_both[start - 1]
-        output, h = torch.gru(x[start:stop], h, weights, True, 1, 0., a.training, False, False)
-        trajectory.append(output)
-        start = stop
+    if isinstance(cuts, OdometryPlan):
+        hidden = _odometry_gru(x, h, weights, cuts, a.training)
+    else:
+        keep_both = torch.cat((keep, keep), dim=1)
+        h = h[None]
+        trajectory = []
+        start = 0
+        for stop in (*cuts, len(p)):
+            if start:
+                h = h * keep_both[start - 1]
+            output, h = torch.gru(x[start:stop], h, weights, True, 1, 0., a.training, False, False)
+            trajectory.append(output)
+            start = stop
 
-    hidden = trajectory[0] if len(trajectory) == 1 else torch.cat(trajectory)
+        hidden = trajectory[0] if len(trajectory) == 1 else torch.cat(trajectory)
     raw = a.odometer_increment_scale * a.odo_head(hidden)[..., :3]
     # Scalars avoid Python-tuple-to-device transfers inside the recurrent loop.
     dx, dy, yaw = (b * torch.tanh(v / b) for v, b in zip(raw.unbind(-1), a.odometer_step_bounds[:3]))

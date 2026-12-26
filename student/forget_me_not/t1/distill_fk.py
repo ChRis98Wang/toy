@@ -1,6 +1,4 @@
 """Training-only matching of the foot positions implied by two joint commands."""
-from functools import lru_cache
-
 import torch
 from torch.nn import functional as F
 
@@ -10,26 +8,20 @@ from .distill_touchdown import (RESIDUAL_WEIGHT, UNSAFE_M, LandingObserver, cred
 __all__ = ["LandingObserver", "command_feet", "foot_loss", "landing_carry", "landing_loss", "trajectory_weights"]
 
 
-@lru_cache(maxsize=8)
-@torch.inference_mode(False)
-def _base(device, dtype):
-    from t1 import robot
-
-    return (torch.zeros(3, device=device, dtype=dtype),
-            torch.eye(3, device=device, dtype=dtype),
-            torch.tensor(robot.ACTUATED_INDICES, device=device, dtype=torch.long))
-
-
 def command_feet(q):
     """Nominal sole points in the base frame. Wheel spin does not move either hub."""
     from t1 import robot
 
     if q.shape[-1] != 12:
         raise ValueError("Expected twelve commanded angles in FL, FR, RL, RR order")
-    p, rotation, actuated = _base(q.device, q.dtype)
-    joints = q.new_zeros(*q.shape[:-1], len(robot.JOINT_NAMES))
-    joints.index_copy_(-1, actuated, q)
-    return robot.feet(p, rotation, joints)
+    # The input already has actuated order, and the base pose is identity.
+    # Reuse robot.feet's rotations and site offsets without allocating,
+    # scattering and re-gathering wheel joints or applying an identity matmul.
+    g = robot._geometry(q.device, q.dtype)
+    roll, pitch, knee = q.unflatten(-1, (4, 3)).unbind(-1)
+    shin = pitch + knee
+    offset = robot._rotate_pitch(pitch, g.knee) + robot._rotate_pitch(shin, g.center)
+    return g.hip + robot._rotate_roll(roll, offset) - g.down
 
 
 @torch.no_grad()

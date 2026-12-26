@@ -127,16 +127,23 @@ class ToFFootprints(nn.Module):
     @torch.no_grad()
     def dense_projection(self, depth, gravity):
         """Return dense crop [N,16,44] (x, y, relief_norm, support_conf, visible) for 2D grids."""
-        x_img, y_img, relief, visible, confidence, raised, count, core = self._project(depth, gravity)
+        return self._dense(self._project(depth, gravity))
+
+    @staticmethod
+    def _dense(projection):
+        x_img, y_img, relief, visible, confidence, raised, count, core = projection
         relief_norm = torch.where(raised & (count >= 2.), (relief / .05).clamp(0., 1.), 0.)
         support_full = torch.zeros_like(relief_norm)
         support_full[core] = confidence
         return x_img, y_img, relief_norm, support_full, visible
 
     @torch.no_grad()
-    def forward(self, depth, gravity):
-        x_img, y_img, relief, _, confidence, raised, count, core = self._project(depth, gravity)
+    def forward(self, depth, gravity, *, with_dense=False):
+        """Fit one floor plane per exposure for both sparse and dense consumers."""
+        projection = self._project(depth, gravity)
+        x_img, y_img, relief, _, confidence, raised, count, core = projection
         good = _select(x_img[core], y_img[core], confidence, 3, 4, self.preference)
         risk = (relief / .035).clamp(0., 1.)
         bad = _select(x_img, y_img, torch.where(raised & (count >= 2.), -risk, 0.), 2, 2)
-        return torch.cat((good, bad), 1)
+        sparse = torch.cat((good, bad), 1)
+        return (sparse, self._dense(projection)) if with_dense else sparse

@@ -97,7 +97,7 @@ class FootMemory(nn.Module):
         super().__init__()
         self.state_size = STATE_SIZE
         self.sensor = ToFFootprints()
-        self.register_buffer("ordinal", torch.arange(SLOTS), persistent=False)
+        self.register_buffer("ordinal", torch.arange(SLOTS, dtype=torch.int32), persistent=False)
         # The read contains XY, signed confidence and observation age. The
         # query sees current proprioception (including phase) and waypoint.
         self.spatial = nn.Linear(READ_SIZE, 96, bias=False)
@@ -130,11 +130,15 @@ class FootMemory(nn.Module):
             previous = torch.where(empty[:, None, None], gravity[:, None], previous)
         return torch.cat((previous, gravity[:, None]), dim=1)
 
-    @torch.no_grad()
     def update(self, state, gravity, window, depth, age_s, ids):
+        return self.observe(state, gravity, window, depth, age_s, ids)[0]
+
+    @torch.no_grad()
+    def observe(self, state, gravity, window, depth, age_s, ids, *, with_dense=False):
         """Advance at 50 Hz. A held frame never refreshes its timestamp or inserts twice."""
         bank = _advance(self.points(state), window[:, -1].detach())
         history = self.gravity_history(state, gravity)
+        projection = None
         if len(ids):
             full = len(ids) == len(state)
 
@@ -145,8 +149,14 @@ class FootMemory(nn.Module):
             usable = (age >= 0.) & (age <= GRAVITY_TICKS * DT)
             safe = torch.where(usable, age, 0.)
             tilt = _gravity_at_exposure(fresh(history), safe)
-            new = self.sensor(fresh(depth), tilt)
             offset = exposure_offset(fresh(window), safe)
+            # The map uses FP32 timestamps. Preserve independent interpolation
+            # for callers that store the sparse bank's timestamps differently.
+            if with_dense and age.dtype == torch.float32:
+                new, pixels = self.sensor(fresh(depth), tilt, with_dense=True)
+                projection = (pixels, offset, usable, safe)
+            else:
+                new = self.sensor(fresh(depth), tilt)
             old = fresh(bank)
             written = _insert(old, new, offset, safe)
             # Unknown frames cannot refresh memory, evict known points or
@@ -157,7 +167,8 @@ class FootMemory(nn.Module):
                 bank = written
             else:
                 bank.index_copy_(0, ids, written)
-        return torch.cat((bank.flatten(1), history[:, 1:].flatten(1)), 1)
+        packed = torch.cat((bank.flatten(1), history[:, 1:].flatten(1)), 1)
+        return packed, history, projection
 
     def _local_best(self, points, centres):
         """Restrict evidence to actual reach. Missing quadrants remain unknown.
@@ -169,28 +180,32 @@ class FootMemory(nn.Module):
         """
         x, y, conf, age = points.unbind(-1)
         right = (y < 0.).long()
-        valid = (conf.abs() > 0.) & (conf.abs() <= 1.) & (age >= 0.) & (age < TTL - 1.e-5)
-        quality = conf.abs() * (1. - age / TTL)
-        base = right * 4 + 16 * (conf < 0.).long()
-        best = base.new_zeros(len(points), READ_SIZE // 4)
+        strength, veto = conf.abs(), conf < 0.
+        valid = (strength > 0.) & (strength <= 1.) & (age >= 0.) & (age < TTL - 1.e-5)
+        quality = strength * (1. - age / TTL)
+        base = right * 4 + 16 * veto.long()
+        # Valid scores lie in [0, 1]. At most 65536*384 fits in int32,
+        # so the scatter does not need a 64-bit atomic per stored point.
+        best = base.new_zeros(len(points), READ_SIZE // 4, dtype=torch.int32)
         for pair, reach in ((0, .120), (2, .165)):
             # +/-90 x 75 mm candidate grid plus sole/rim and sampling margin.
             cx, cy = centres[:, pair:pair+2].unbind(-1)
             dx = x - cx.gather(1, right)
             dy = y - cy.gather(1, right)
-            ok = valid & (dx.abs() <= reach) & (dy.abs() <= .110)
+            distance = dx.abs()
+            ok = valid & (distance <= reach) & (dy.abs() <= .110)
             cell = base + 4 * pair + 2 * (dx >= 0.) + (dy >= 0.)
             # Reward proximity on the 30 mm candidate spacing. A raised return
             # along the rear wheel's 110 mm centre line matters even at its ends.
             if pair:
-                dx = torch.where(conf < 0., (dx.abs() - .055).clamp_min(0.), dx)
+                dx = torch.where(veto, (distance - .055).clamp_min(0.), dx)
             score = quality / (1. + (dx.square() + dy.square()) / .030**2)
             self._rank(best, cell, score, ok)
         return best
 
     def _rank(self, best, cell, score, valid):
         # The low digits break score ties toward the newest entry.
-        key = (score * 65535.).long() * SLOTS + SLOTS - self.ordinal[:score.shape[1]]
+        key = (score * 65535.).to(best.dtype) * SLOTS + SLOTS - self.ordinal[:score.shape[1]]
         best.scatter_reduce_(1, cell, torch.where(valid, key, 0), reduce="amax", include_self=True)
 
     @torch.no_grad()
@@ -207,7 +222,7 @@ class FootMemory(nn.Module):
             best = self._local_best(points, centres)
         else:
             best = self._grid_best(points)
-        slots = (-best) % SLOTS
+        slots = ((-best) % SLOTS).long()
         selected = points.gather(1, slots[..., None].expand(-1, -1, 4))
         return torch.where((best > 0)[..., None], selected, 0.).flatten(1)
 

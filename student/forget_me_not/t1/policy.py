@@ -278,10 +278,14 @@ class T1Policy(nn.Module):
             readout = readout.clone()
         if self.sync_reader is not None:
             readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim], depth_age_s)
+        # All online heads read the same normalized memory for this tick.
+        memory_features = None
+        if inplace or self.plan_action is not None or self.foot_memory is not None:
+            memory_features = a._memory_features(readout)
         if inplace:
             # Auxiliary labels are trained in packed replay. The T1 policy
             # masks integrated odometry at the action head in both paths.
-            head = a._combine_memory(a._memory_features(readout), residual)
+            head = a._combine_memory(memory_features, residual)
             masked = head.new_zeros((len(head), a.odometer_width))
             mean = a.module(torch.cat((head, masked), -1))
             aux = {"choice": choice}
@@ -291,7 +295,7 @@ class T1Policy(nn.Module):
             aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
                        stationary=a.aux_stationary_logit, step=step, choice=choice)
         if self.plan_action is not None:
-            inputs = (a._memory_features(readout), p, features[..., 44:49])
+            inputs = (memory_features, p, features[..., 44:49])
             if lock is not None:
                 delta, locked = self.plan_action.online(*inputs, step.detach(), lock)
                 if inplace:
@@ -305,8 +309,12 @@ class T1Policy(nn.Module):
         if self.foot_memory is not None:
             # No planner/teacher inputs. Use the same detached, body-local
             # increments as FMN and gravity from the raw proprio stream.
-            g_hist = self.foot_memory.gravity_history(storage, proprio[:, 3:6]) if self.risk_field is not None else None
-            bank = self.foot_memory.update(storage, proprio[:, 3:6], window, depth, depth_age_s, ids)
+            # Both heads consume the same calibrated V25 exposure. Reuse only
+            # this tick's projected returns, never a cached or privileged map.
+            bank, g_hist, projection = self.foot_memory.observe(
+                storage, proprio[:, 3:6], window, depth, depth_age_s, ids,
+                with_dense=self.risk_field is not None,
+            )
             rf_state = self._risk_field_state(storage)
             previous = self._candidate_state(storage)
             centres = None
@@ -319,9 +327,9 @@ class T1Policy(nn.Module):
             field_features = field_cost = None
             if self.risk_field is not None:
                 rf_grid, rf_history = self.risk_field.update_grid(
-                    rf_state, step.detach(), depth, g_hist, window, depth_age_s, ids
+                    rf_state, step.detach(), depth, g_hist, window, depth_age_s, ids, projection=projection
                 )
-                rf_logits = self.risk_field(rf_grid, a._memory_features(readout))
+                rf_logits = self.risk_field(rf_grid, memory_features)
                 rf_prob = rf_logits.detach().sigmoid()
                 rf_next = self.risk_field.pack_state(rf_prob, rf_grid, rf_history, out=rf_state if inplace else None)
                 if not inplace:
@@ -345,7 +353,7 @@ class T1Policy(nn.Module):
                         self.risk_field._last_cost = field_cost
                         aux["field_cost"] = field_cost
             if self.candidates is not None and not self.candidates.ablate:
-                inputs = (a._memory_features(readout), features[..., :49], evidence, step)
+                inputs = (memory_features, features[..., :49], evidence, step)
                 if previous is not None:
                     _, _, _, correction, current = self.candidates.locked(
                         *inputs, previous, centres=centres, field_cost=field_cost, selection=selection)
@@ -362,7 +370,7 @@ class T1Policy(nn.Module):
             if self.future_risk is not None:
                 from .future_risk import probabilities
                 result = self.future_risk(
-                    a._memory_features(readout), features[..., :49], evidence, mean,
+                    memory_features, features[..., :49], evidence, mean,
                     field_features=field_features,
                 )
                 logits, correction = result[:2]

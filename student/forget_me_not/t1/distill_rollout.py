@@ -219,6 +219,8 @@ class Stream:
             self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=self.vision_dr,
                                     mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh,
                                     fused_tof=self.fused_tof)
+            # Packed collection snapshots every new image before the next tick.
+            self.camera.reuse_image = self.fast and self.teacher is not None
             if getattr(model, "sync_read", False):
                 self.camera.stationary_history = self.locked_candidates
                 navigation = NavigationPackets if self.locked_candidates else NavigationBias
@@ -277,6 +279,10 @@ class Stream:
             state = legs.state()
         p, R, v = state[:3]
         reset = self.reset if legs.did_reset else self.no_reset
+        if self.fast and legs.did_reset:
+            cached = getattr(self.env, "last_auto_reset", None)
+            if cached is not None and cached[0] is reset:
+                reset = cached[1]
         if self.clock:
             self.clock.end("other")
         obs["depth"], obs["fresh"] = self.camera.capture(
@@ -315,7 +321,10 @@ class Stream:
                     increment = selection.step
                 obs["query_pose"] = torch.cat((p[:, :2], R[:, :2, 0], increment), -1)
             if getattr(self.model, "risk_field", None) is not None:
-                obs["field_grid"] = self.model.risk_field_grid(self.state).to(torch.float16)
+                # The recurrent state is reset in-place after env.step. Own only
+                # the delivered rows before that point, then convert to FP16.
+                grid = self.model.risk_field_grid(self.state)
+                obs["field_grid"] = grid.index_select(0, self.camera.fresh_device_ids).to(torch.float16)
                 if self.model.risk_field.sweep is not None:
                     obs["field_cost"] = self.model.risk_field._last_cost
                 if self.model.risk_field.control_mode == "future":
@@ -495,7 +504,7 @@ class Stream:
             if frames is not None:
                 frames.append(rows[-1].pop("depth"), self.camera.fresh_device_ids, self.camera.fresh_ids)
             if field_grids is not None:
-                field_grids.append(rows[-1].pop("field_grid"), self.camera.fresh_device_ids, self.camera.fresh_ids)
+                field_grids.append_selected(rows[-1].pop("field_grid"), len(self.reset), self.camera.fresh_ids)
             if tick == 0:
                 dr = _vision_dr(self.camera, control_steps)
             # Separate student-only episodes even during the hand-off.
@@ -520,6 +529,8 @@ class Stream:
             batch["depth_frames"] = frames.pack()
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
+        if self.clock:
+            self.clock.end("pack")
         if field_grids is not None:
             from .risk_field import pack_field_labels
             batch["field_grid_frames"] = field_grids.pack()
@@ -527,6 +538,8 @@ class Stream:
             batch["field_target_frames"], batch["field_valid_frames"] = pack_field_labels(
                 pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"])
             )
+            if self.clock:
+                self.clock.end("field_labels")
         # Geometry labels consume query_pose. Keep the pre-action heading
         # only long enough to anchor the student's own issued point.
         observe_points = "point_lift" in batch and "measured_world_xy" in batch
@@ -564,6 +577,8 @@ class Stream:
                     student_landing.discard(batch)
         else:
             self.landing_air = None
+        if self.clock:
+            self.clock.end("landing")
         if "ppo_lane" in batch:
             from .mix_i import impact_costs
             eligible = batch["valid"] & batch["ppo_lane"] & ~batch["takeover"]

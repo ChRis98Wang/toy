@@ -171,8 +171,10 @@ def options(argv=None):
                         help="Capture deterministic teacher plans and supervision on CUDA (default with --fast-distill)")
     parser.add_argument("--fused-tof", action=argparse.BooleanOptionalAction, default=None,
                         help="Fuse V25 camera processing on CUDA (default with --fast-distill)")
-    parser.add_argument("--profile-every", type=int, default=0,
-                        help="Time sampling stages in the first and every Nth training iteration (0 disables)")
+    parser.add_argument("--profile-every", type=int, default=None,
+                        help="Time first and every Nth iteration (fast CUDA default 53, 0 disables)")
+    parser.add_argument("--dense-odometry", action="store_true",
+                        help="Use the original per-reset GRU replay for timing comparisons")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--toys", type=int, help="Fixed toy count. Omit for a course from 4 or evaluation at 64.")
     parser.add_argument("--course-max-toys", type=int, choices=(80, 96),
@@ -306,6 +308,8 @@ def options(argv=None):
         args.start_mode = "standard"
     if args.precision_distill and (args.eval or args.ppo_from):
         parser.error("--precision-distill is for supervised distillation only")
+    if args.profile_every is None:
+        args.profile_every = 53 if args.fast_distill and args.device.startswith("cuda") and not args.eval else 0
     if args.profile_every < 0:
         parser.error("--profile-every must be nonnegative")
     if args.eval and (args.fast_distill or args.teacher_graph or args.fused_tof or args.profile_every):
@@ -1647,6 +1651,8 @@ def train(args, root):
     try:
         progress("starting", "starting")
         last = args.stop_after or args.until
+        prev_start = None
+        packed_odometry, probe = False, {}
         for iteration in range(start + 1, last + 1):
             stage = "schedule"
             wall_start = time.perf_counter()
@@ -1712,6 +1718,14 @@ def train(args, root):
                     stream.set_mix_i(active, seed)
                 layout_build_s = time.perf_counter() - build_start
 
+            if (iteration == start + 1 and args.fast_distill and args.device.startswith("cuda")
+                    and not args.dense_odometry and not args.smoke):
+                from .distill_speed import benchmark_odometry
+                stage = "odometry_probe"
+                model.train()
+                packed_odometry, probe = benchmark_odometry(
+                    model.actor, args.steps, min(args.num_envs, args.batch_envs))
+                print(f"Odometry packed={packed_odometry} {probe}", flush=True)
             stage = "collect"
             progress("train")
             env.begin_rollout(iteration)
@@ -1747,7 +1761,7 @@ def train(args, root):
                 batch["adaptive_distill"] = batch["valid"]
             scale = teacher_scale(iteration) if fade else 1.
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
-                                     imitation_scale=scale,
+                                     imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
                                      precision_distill=args.precision_distill, dagger_mse=dagger_mse)
@@ -1847,6 +1861,11 @@ def train(args, root):
                           steps_per_second=round(args.num_envs * args.steps / (t2 - t0)),
                           steps=collected,
                           **env.fault_stats(), **metrics)
+            if prev_start is not None:
+                # Start-to-start includes JSON/progress writes, checkpoint and cache trimming.
+                record["previous_iteration_s"] = round(wall_start - prev_start, 5)
+            prev_start = wall_start
+            record.update(probe, odometry_replay="adaptive" if packed_odometry else "dense")
             if args.mix_i:
                 record["impact_version"] = config["ppo_reward"]
                 record["imitation_scale"] = scale

@@ -207,6 +207,7 @@ class LabEnv:
         return self.legs
 
     def reset(self, mask=None, *, ids=None):
+        self.last_auto_reset = None  # Manual resets and new layouts invalidate the host mirror.
         sim, legs = self.sim, self.legs
         if mask is None:
             ids = torch.arange(self.num_envs, device=self.device)
@@ -316,8 +317,12 @@ class LabEnv:
         if host_bad.any():
             self._isolate(bad, fatal, invalid_action)
         indices = host_done.nonzero(as_tuple=True)[0]
+        self.last_auto_reset = None
         if len(indices):
             self.reset(done, ids=indices.to(self.device, non_blocking=True))
+            # The camera needs these same host flags on the next tick. _isolate
+            # has marked all bad rows done. Tie the mirror to this transition.
+            self.last_auto_reset = (row["done"], host_done.numpy())
 
     def close(self):
         if self.ctx is None:

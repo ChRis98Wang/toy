@@ -82,3 +82,24 @@ CUDA_VISIBLE_DEVICES=4 bash distill.sh single-lock "$SRC" --out "$PWD/runs/sl-fa
 CUDA_VISIBLE_DEVICES=7 "${PY:-python3}" -m tools.fork_risk_map "$SRC" --out "$PWD/runs/ia-fade" \
     --map-mode anchored --fade-distill --run --source-sha256 "$SHA" --extra-iters 100 "${geom[@]}"
 ```
+
+## 每轮耗时和显存
+
+六卡各自独立训练。每张卡一轮收集 1,024 个环境 × 128 个控制步，共 131,072 个状态转移。每步包含 5 个物理子步，合计 640 次批量物理推进。每次遍历将 1,024 条轨迹分成 32 个微批，若完成两遍 PPO 就需要 64 次微批前向和反向计算。教师实控为零时仍要计算监督标签，评估只使用学生动作。
+
+从这个版本的工作树分析已在运行的旧日志也可以。把 OUT 设为对应实验父目录，切勿改动在跑任务的代码、清单或权重。
+
+```bash
+python -m tools.iteration_profile "$OUT/I-anchored/train-2400" --last 100
+# 若要逐卡查看
+for log in "$OUT"/*/train-2400/metrics.jsonl; do
+    test -s "$log" || continue
+    echo "$log"
+    python -m tools.iteration_profile "$log" --last 100
+done
+```
+
+- 工具只统计同一进程连续轮次。新版用下一轮开头补齐前一轮的保存、日志、缓存整理等尾部时间。最后一行和缺少该字段的历史行只计到更新结束。无换图轮次的耗时单列为 `without_layout_s`。显存区分整卡采样值与 PyTorch 峰值。
+- 快速 CUDA 训练默认首轮及每 53 轮细分相机、学生、教师、环境、帧打包、风险标签、候选标签和落地统计，避免总与 25 轮换图同步。子项只在采样轮有值，不能再次加到 `sample_s`。设备流区间包含主机等待，不能当作单个核函数的耗时。直接调用训练入口时可设置 `--profile-every 0` 关闭。
+- 里程计在有多条回合边界时可以把真实轨迹片段合并成一次 GRU 调用。启动时用独立随机数和模拟重置比较前向和反向结果，五次交替计时的中位数快过 10% 才选择合并。CPU 保持原实现。直接训练可用 `--dense-odometry` 强制原路径。这个局部测速不代表整轮提速。
+- 新版本请使用独立工作树和全新 OUT，沿用相同的第 1,800 轮源存档。先用空闲卡跑一组，核对相同卡、相同档位与种子、相同随机域、相同 PPO 更新次数的连续 100 轮。比较整轮中位数、P95、吞吐、剩余显存、重置和碰撞指标。保留换图与保存耗时，单独看启动预热。禁止为提速降低物理或视觉随机域、减少回合、缩短控制时域或关闭数值检查。

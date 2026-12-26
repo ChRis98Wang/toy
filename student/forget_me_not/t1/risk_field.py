@@ -89,15 +89,19 @@ def _fresh_rows(x, ids):
     return x if len(ids) == len(x) else x.index_select(0, ids)
 
 
-def _returns(sensor, depth, gravity_history, window, age_s, ids):
+def _returns(sensor, depth, gravity_history, window, age_s, ids, projection=None):
     """Align only newly arrived pixels with the current robot heading."""
-    age = _fresh_rows(age_s, ids).float()
-    usable = (age >= 0.0) & (age <= GRAVITY_TICKS * DT)
-    safe = torch.where(usable, age, 0.0)
-    tilt = _gravity_at_exposure(_fresh_rows(gravity_history, ids), safe)
-    x, y, relief, support, valid = sensor.dense_projection(_fresh_rows(depth, ids), tilt)
-    offset = exposure_offset(_fresh_rows(window, ids), safe).float()
-    dx, dy, yaw = offset.unbind(-1)
+    if projection is None:
+        age = _fresh_rows(age_s, ids).float()
+        usable = (age >= 0.0) & (age <= GRAVITY_TICKS * DT)
+        safe = torch.where(usable, age, 0.0)
+        tilt = _gravity_at_exposure(_fresh_rows(gravity_history, ids), safe)
+        pixels = sensor.dense_projection(_fresh_rows(depth, ids), tilt)
+        offset = exposure_offset(_fresh_rows(window, ids), safe)
+    else:
+        pixels, offset, usable, safe = projection
+    x, y, relief, support, valid = pixels
+    dx, dy, yaw = offset.float().unbind(-1)
     c, s = yaw.cos()[:, None, None], yaw.sin()[:, None, None]
     x_cur = dx[:, None, None] + c * x - s * y
     y_cur = dy[:, None, None] + s * x + c * y
@@ -120,11 +124,11 @@ def _raster(ix, iy, relief, support, valid, h, w):
 
 
 @torch.no_grad()
-def insert_grid(grid, sensor, depth, gravity_history, window, age_s, ids):
+def insert_grid(grid, sensor, depth, gravity_history, window, age_s, ids, *, projection=None):
     """Original exposure update for unmarked checkpoints and paired evaluation."""
     if not len(ids):
         return grid
-    x, y, relief, support, valid, safe = _returns(sensor, depth, gravity_history, window, age_s, ids)
+    x, y, relief, support, valid, safe = _returns(sensor, depth, gravity_history, window, age_s, ids, projection)
     ix = ((x - X_MIN) / RES).floor().long()
     iy = ((y - Y_MIN) / RES).floor().long()
     raised, floor, seen = _raster(ix, iy, relief, support, valid, H, W)
@@ -193,7 +197,8 @@ def _render_anchor(reference, pose, centres):
 
 
 @torch.no_grad()
-def anchored_grid(history, step, sensor, depth, gravity_history, window, age_s, ids, centres, uv):
+def anchored_grid(history, step, sensor, depth, gravity_history, window, age_s, ids, centres, uv,
+                  *, projection=None):
     """Advance fixed evidence, then render a disposable CNN input at 50 Hz."""
     old = history[:, :-3].reshape(-1, 2, SIDE, SIDE).float()
     pose, shift = _move_anchor(history[:, -3:].float(), step)
@@ -204,7 +209,7 @@ def anchored_grid(history, step, sensor, depth, gravity_history, window, age_s, 
     life.sub_(DT / TTL)
     reference.masked_fill_(life <= 1e-5, 0.)
     if len(ids):
-        x, y, relief, support, valid, age = _returns(sensor, depth, gravity_history, window, age_s, ids)
+        x, y, relief, support, valid, age = _returns(sensor, depth, gravity_history, window, age_s, ids, projection)
         # Keep the original sensor extent even when the backing array is larger.
         valid = valid & (x >= X_MIN) & (x < X_MAX) & (y >= Y_MIN) & (y < Y_MAX)
         ax, ay = _to_anchor(x, y, _fresh_rows(pose, ids))
@@ -318,14 +323,15 @@ class RiskFieldHead(nn.Module):
         return torch.cat((prob.flatten(1), grid.flatten(1), history), dim=-1)
 
     @torch.no_grad()
-    def update_grid(self, state, step, depth, gravity_history, window, age_s, ids):
+    def update_grid(self, state, step, depth, gravity_history, window, age_s, ids, *, projection=None):
         history = state[:, STATE_SIZE:]
         if self.map_mode == "anchored":
             return anchored_grid(history, step, self.sensor, depth, gravity_history, window,
-                                 age_s, ids, self._centres, self._uv)
+                                 age_s, ids, self._centres, self._uv, projection=projection)
         _, grid = self.split_state(state)
         grid = advance_grid(grid, step, centres=self._centres)
-        return insert_grid(grid, self.sensor, depth, gravity_history, window, age_s, ids), history
+        return insert_grid(grid, self.sensor, depth, gravity_history, window, age_s, ids,
+                           projection=projection), history
 
     def forward(self, grid, memory):
         """Predict toy risk logits [..., H, W] from [..., 4, H, W] grid and [..., D] memory."""

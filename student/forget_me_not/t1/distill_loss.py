@@ -6,7 +6,7 @@ import torch
 from torch.nn import functional as F
 
 from . import distill_ppo
-from .packed import integrated_steps, packed_replay
+from .packed import integrated_steps, make_replay_plan, packed_replay
 
 
 PRECONTACT_TICKS = 6  # 120 ms of 50 Hz supervision, local to this rollout
@@ -99,7 +99,9 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     command = torch.where(valid, model.decode(mean), 0.)
     with torch.no_grad():
         error = command - target
-        mae = error.abs().mean(-1).sum()
+        absolute = error.abs()
+        tick_mae = absolute.mean(-1)
+        mae = tick_mae.sum()
         mse = error.square().mean(-1).sum()
         diagnostics = {}
         if "foot_delta" in out:
@@ -129,7 +131,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             diagnostics["plan_locked_error_cm"] = 100. * diff.norm(dim=-1).sum()
             diagnostics["plan_locked_count"] = mask.sum()
         if "swing" in batch:
-            angles = error.abs().unflatten(-1, (4, 3)).mean(-1)
+            angles = absolute.unflatten(-1, (4, 3)).mean(-1)
             swing = batch["swing"]
             for name, mask in (("swing", swing), ("stance", ~swing)):
                 diagnostics[name + "_error"] = (angles * mask).sum()
@@ -139,7 +141,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             diagnostics["copy_mae_rad"] = (torch.where(valid, last, 0.) - target).abs().mean(-1).sum()
         if "takeover" in batch:
             for name, mask in (("teacher", batch["takeover"]), ("student", ~batch["takeover"])):
-                diagnostics[name + "_error"] = (error.abs().mean(-1) * mask).sum()
+                diagnostics[name + "_error"] = (tick_mae * mask).sum()
                 diagnostics[name + "_count"] = (mask & batch["valid"]).sum()
 
     # The actor detaches pose tags. Train its side GRU using the same local
@@ -165,7 +167,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         stats.update(metrics)
         if before is not None:
             stats.update(precontact_count=before.sum(), prehard_count=batch["prehard"].sum(),
-                         precontact_error=(error.abs().mean(-1) * before).sum())
+                         precontact_error=(tick_mae * before).sum())
     if delta_weight:
         diff = command.diff(dim=0) - target.diff(dim=0)
         diff = torch.where(batch["delta_pair"][..., None], diff, 0.)
@@ -202,14 +204,6 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                                               batch["wide_valid"], window_scale)
             total = total + AUX_WEIGHT * extra_loss
             stats.update(metrics)
-            if "issued_alarms" in batch:
-                from .risk_windows import warning_counts
-                counts = warning_counts(batch["issued_alarms"], batch["leg_toy_peak_n"],
-                                        batch["valid"] & ~batch["takeover"], batch["done"],
-                                        batch["wide_y"], batch["wide_valid"]).sum(-1)
-                for ms, row in zip((120, 200), counts):
-                    for key, count in zip(("onsets", "detected", "quiet", "false"), row):
-                        stats[f"warn80_{ms}_{key}"] = count
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
     if "field_logits" in out:
         from .risk_field import FIELD_WEIGHT, field_sums
@@ -225,8 +219,29 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     return total, dict(stats, loss=total.detach())
 
 
+@torch.no_grad()
+def _pack_metrics(metrics):
+    """Pack each dtype separately so GPU concatenation needs no per-item casts.
+
+    Hundreds of scalar metrics otherwise launch a scalar add per key, chunk
+    and epoch. Keep the original order of additions over replay chunks (KL
+    drives early stopping), and never retain a diagnostic's autograd graph.
+    """
+    groups = {}
+    for key, value in metrics.items():
+        groups.setdefault(value.dtype, []).append(key)
+    keys = tuple(key for group in groups.values() for key in group)
+    parts = []
+    for group in groups.values():
+        values = torch.stack([metrics[key] for key in group])
+        # The previous scalar accumulator started with 0. for integer counts.
+        parts.append(values if values.is_floating_point() else values.float())
+    return keys, torch.cat(parts)
+
+
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
-                   delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.):
+                   delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
+                   packed_odometry=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -354,14 +369,28 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             host = start + np.flatnonzero(usable[rows])
             rows = torch.as_tensor(host, device=initial.device)
         frames = max(1, int(arrivals[host].max()))
-        cuts = (np.flatnonzero(done[:-1, host].any(axis=1)) + 1).tolist()
+        if initial.is_cuda and packed_odometry:
+            cuts = make_replay_plan(done[:, host], initial.device)
+        else:
+            cuts = (np.flatnonzero(done[:-1, host].any(axis=1)) + 1).tolist()
         chunks.append((rows, frames, cuts))
+
+    # Alarms and observed peaks are frozen rollout data. Count once across
+    # all lanes. Quarantined lanes cannot contribute because valid is false.
+    warnings = {}
+    if window_scale is not None and "issued_alarms" in batch:
+        from .risk_windows import warning_counts
+        counts = warning_counts(batch["issued_alarms"], batch["leg_toy_peak_n"],
+                                student, batch["done"], batch["wide_y"], batch["wide_valid"]).sum(-1)
+        for ms, row in zip((120, 200), counts):
+            for key, count in zip(("onsets", "detected", "quiet", "false"), row):
+                warnings[f"warn80_{ms}_{key}"] = count
 
     applied = 0
     stopped = False
     for _ in range(ppo.epochs if autonomous else 1):
         optimizer.zero_grad(set_to_none=True)
-        stats = {}
+        totals = None
         for rows, frames, cuts in chunks:
             chunk = {key: value[:, rows] for key, value in data.items()}
             loss, metrics = _loss_sums(
@@ -371,8 +400,15 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
                 window_scale=window_scale, imitation_scale=imitation_scale)
             (loss / samples).backward()
-            for name, value in metrics.items():
-                stats[name] = stats.get(name, 0.) + value
+            names, values = _pack_metrics(metrics)
+            if totals is None:
+                keys, totals = names, values
+            else:
+                if names != keys:
+                    raise RuntimeError("Replay chunks returned inconsistent metric keys")
+                totals.add_(values)
+        stats = dict(zip(keys, totals.unbind()))
+        stats.update(warnings)
         result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
         if autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
             optimizer.zero_grad(set_to_none=True)

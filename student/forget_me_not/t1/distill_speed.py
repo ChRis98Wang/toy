@@ -97,3 +97,60 @@ class SampleClock:
             duration = start.elapsed_time(end) * .001 if self.cuda else end - start
             totals[key] = totals.get(key, 0.) + duration
         return {key: round(seconds, 6) for key, seconds in totals.items()}
+
+
+@torch.enable_grad()
+def benchmark_odometry(actor, ticks, lanes):
+    """Choose once per trainer. Do not advance DR, Adam, rollout state or sampler RNG.
+
+    The best cuDNN kernel depends on the board and batch size. Compare the
+    same staggered resets, including host planning, weights and backward.
+    """
+    import statistics
+    import numpy as np
+    from .packed import make_replay_plan, odometer_steps
+
+    device = actor.odo_gru_input.weight.device
+    if ticks < 10 or lanes < 8 or lanes > 128:
+        return False, {}
+    flags = np.zeros((ticks, lanes), dtype=bool)
+    rows = np.arange(0, lanes, 2)
+    flags[np.linspace(0, ticks - 2, len(rows), dtype=int), rows] = True
+    cuts = (np.flatnonzero(flags[:-1].any(axis=1)) + 1).tolist()
+    done = torch.from_numpy(flags).to(device)
+    rng = torch.Generator(device=device).manual_seed(31)
+    p = torch.randn(ticks, lanes, 44, generator=rng, device=device)
+    init = torch.randn(lanes, actor.odometer_side_state_dim, generator=rng, device=device)
+    init[:, -1] = 1.
+    weight = torch.randn(ticks, lanes, 3, generator=rng, device=device)
+    inputs = [v for name, v in actor.named_parameters() if name.startswith("odo_") and v.requires_grad]
+    if not inputs:
+        return False, {}
+
+    def run(packed):
+        plan = make_replay_plan(flags, device) if packed else cuts
+        out = odometer_steps(actor, p, init, done, plan)
+        return out.detach(), torch.autograd.grad(out, inputs, weight)
+
+    def sync():
+        if device.type == "cuda":
+            torch.cuda.current_stream(device).synchronize()
+
+    with torch.inference_mode(False):
+        dense_y, dense_grad = run(False)
+        packed_y, packed_grad = run(True)
+        if not torch.allclose(dense_y, packed_y, atol=3e-6, rtol=3e-5) or not all(
+            torch.allclose(x, y, atol=2e-5, rtol=3e-4) for x, y in zip(dense_grad, packed_grad)
+        ):
+            return False, {"odometry_probe_match": False}
+        times = {False: [], True: []}
+        sync()
+        for i in range(5):
+            for packed in ((True, False) if i % 2 else (False, True)):
+                start = time.perf_counter()
+                run(packed)
+                sync()
+                times[packed].append(1000. * (time.perf_counter() - start))
+        dense_ms, packed_ms = (statistics.median(times[k]) for k in (False, True))
+        return packed_ms < .90 * dense_ms, dict(odometry_probe_match=True, odometry_dense_ms=round(dense_ms, 4),
+                                                odometry_packed_ms=round(packed_ms, 4))
