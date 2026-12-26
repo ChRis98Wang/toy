@@ -596,6 +596,11 @@ class Stream:
             if observer is not None:
                 observer.record(info, pending)
             if self.measure_forecast:
+                # For M, record the two horizons against the very same first traversal.
+                if getattr(self.model, "profile", None) == "m":
+                    if row.get("near_prob") is None:
+                        raise RuntimeError(f"M evaluation missing near_prob at tick {tick}")
+                    near.append(row["near_prob"])
                 observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),
                                      self.reset.clone(), info["numeric_reset"]))
             if tick == 0 and check_camera is not None:

@@ -34,8 +34,15 @@ def options(argv=None):
     parser.add_argument("--robot-mesh-dir", type=Path, default=os.getenv("T1_MESH_DIR") or None)
     parser.add_argument("--densities", type=int, nargs="+", default=[4, 12], choices=(4, 8, 12, 16, 24, 32, 48, 64, 80))
     parser.add_argument("--layouts", type=int, default=3)
+    parser.add_argument("--reuse-from", type=Path, help="Reuse matching probe reports read-only in a NEW evaluation directory")
+    parser.add_argument("--keep-missing-40ms", action="store_true",
+                        help="Keep legacy outcomes and leave unavailable near-window metrics blank")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.reuse_from and (not args.checkpoint or not (args.reuse_from / "probes").is_dir()):
+        parser.error("--reuse-from requires --checkpoint and a previous directory containing probes/")
+    if args.keep_missing_40ms and not args.reuse_from:
+        parser.error("--keep-missing-40ms requires --reuse-from")
     if len(set(args.densities)) != len(args.densities) or args.layouts < 1:
         parser.error("Use distinct densities and at least one layout")
     if args.out is None:
@@ -83,7 +90,7 @@ def _brier(layouts, horizon):
             f"hard_{horizon}_constant": rate * (1. - rate)}
 
 
-def summarize(report, toys, name, layouts, digest):
+def summarize(report, toys, name, layouts, digest, *, allow_missing_near=False):
     entry, = report["results"]
     rows, total = entry["layouts"], entry["summary"]
     expected = dict(profile="m", mode="student", toys=toys, eval_full_dr=True, dr="deploy",
@@ -102,8 +109,15 @@ def summarize(report, toys, name, layouts, digest):
         raise ValueError(f"Unmatched or faulty M evaluation: {toys}/{name}")
     fields = ("goal_rate", "gentle_goal_rate", "clean_goal_rate", "events_per_episode", "mean_peak_n",
               "landing_observed_count", "landing_expected_count", "landing_coverage", "landing_observed_error_cm")
+    missing = [r["seed"] for r in rows if r.get("forecast_40ms") is None]
+    if missing and not allow_missing_near:
+        raise ValueError(f"Missing forecast_40ms for {toys}/{name}, seeds={missing}")
+    # Do not score a subset of layouts or substitute probabilities from another horizon.
+    near = (dict(clear_40_n=None, hard_40_brier=None, hard_40_rate=None,
+                 hard_40_pred=None, hard_40_constant=None) if missing else _brier(rows, 40))
     return dict(toys=toys, probe=name, iteration=entry["iteration"], sha256=digest,
-                **{k: total.get(k) for k in fields}, **_brier(rows, 40), **_brier(rows, 120))
+                forecast_40ms_complete=not missing,
+                **{k: total.get(k) for k in fields}, **near, **_brier(rows, 120))
 
 
 def main(argv=None):
@@ -129,12 +143,37 @@ def main(argv=None):
             if model.profile != "m" or meta["config"]["robot_sha256"] != distill.digest(args.toy_root / "assets/t1.xml"):
                 raise ValueError("Expected an M policy and its original robot model")
             digest = meta["sha256"]
+            iteration = meta["iteration"]
+            geometry = meta["config"].get("vision_geometry")
+            mix_i_dr = bool(meta["config"].get("mix_i"))
             del model, meta
         print(f"M eval: {toys} toys / {name}", flush=True)
-        distill.main(cmd)
-        folder = args.out / "probes" / str(toys) / name
-        report = json.loads((folder / "evaluation.json").read_text())
-        row = summarize(report, toys, name, args.layouts, digest)
+        rel = Path("probes") / str(toys) / name / "evaluation.json"
+        dest = args.out / rel
+        source = args.reuse_from / rel if args.reuse_from else None
+        reused = False
+        if source and source.is_file():
+            payload = source.read_bytes()
+            report = json.loads(payload)
+            entry, = report["results"]
+            if (report.get("task") != distill.TASK or entry["iteration"] != iteration
+                    or report.get("vision_geometry") != geometry or report.get("mix_i_dr") != mix_i_dr
+                    or entry["summary"]["faults"] != 0):
+                raise ValueError(f"Checkpoint, camera, DR or health mismatch: {source}")
+            row = summarize(report, toys, name, args.layouts, digest, allow_missing_near=True)
+            if row["forecast_40ms_complete"] or args.keep_missing_40ms:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("xb") as f:
+                    f.write(payload)
+                reused = True
+                print(f"Reused {source}, complete 40ms: {row['forecast_40ms_complete']}", flush=True)
+            else:
+                print(f"Re-evaluating {toys}/{name} to collect forecast_40ms", flush=True)
+        if not reused:
+            distill.main(cmd)
+            report = json.loads(dest.read_text())
+            row = summarize(report, toys, name, args.layouts, digest)
+        row["reused_report"] = reused
         if name == "full":
             base = row
         row.update(full_minus_probe_gentle_pp=100. * (base["gentle_goal_rate"] - row["gentle_goal_rate"]),
