@@ -2,6 +2,19 @@
 
 在 [Mix H 预热课程](STUDENT_H.md) 上只训练一份新学生。随后固定权重，分别屏蔽长期槽、足端信息或风险修正，在同一批未训练布局上比较纯学生成绩。目标是让后轮经过已经离开 ToF 视野的玩具时少发生重碰，同时保住到达率。
 
+## 已有 800 轮存档时补齐消融
+
+在更新后的本分支和原 Python 环境中运行，使用原实验的私有 XML 和相同网格配置。OLD_M 指向同时含有 `probe-000800.pt` 和 `probes/` 的旧输出目录。无需重训。新目录会在每个探针完成后更新 `memory.csv`。
+
+```bash
+: "${OLD_M:?请设置 M 原输出目录的绝对路径}"
+NEW_M="${OLD_M}-eval-$(date +%Y%m%d-%H%M%S)"
+bash distill.sh memory-m --checkpoint "$OLD_M/probe-000800.pt" --reuse-from "$OLD_M" \
+  --out "$NEW_M" --densities 4 12 --layouts 3
+```
+
+默认只复用摘要、种子、几何和评估条件匹配且两个预测窗口完整的报告。旧完整模型结果若缺少 40 ms 预测，将重新评估该组。若只需保留已有到达与接触统计，可加 `--keep-missing-40ms`，缺失列留空并标记 `forecast_40ms_complete=False`，不会用 120 ms 预测替代。两个密度共 14 组，若仅有 4 玩具 full 一组可复用，剩余 13 组会实际评估。需要全部新诊断时去掉 `--reuse-from`，在新目录完整评估。
+
 ## 本机启动
 
 从已有 Toy 检出目录操作。先在有 Isaac Lab 3.1 的 Python 环境中设置 `TEACHER`，指向本机已保存的 Trot Precision 第 22408 轮、80 玩具冻结权重的绝对路径。可复用原实验目录中的 `frozen_teacher.pt`。训练会检查教师轮次、玩具数、步态、形状和航点设置，复制一份到新目录。学生从零初始化。旧 H 或 B/C/D 学生的权重尺寸与 M 不兼容。
