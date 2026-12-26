@@ -177,9 +177,9 @@ def gpu_uuid(index):
     return uid
 
 
-def command(trial, uid, name, args):
+def command(trial, uid, name, args, *, checkout=None):
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=uid, PY=sys.executable)
-    code = trial / "code"
+    code = checkout or trial / "code"
     log = trial / (name + ".log")
     print(f"{trial.name}: {name} -> {log}", flush=True)
     with log.open("a") as out:
@@ -189,8 +189,10 @@ def command(trial, uid, name, args):
         raise RuntimeError(f"{name} exited {proc.returncode}. Inspect {log}")
 
 
-def assess(trial, uid, ck, tag, mesh):
+def assess(trial, uid, ck, tag, mesh, *, seed=890001, layouts=3, checkout=None, vision_seed_mode=None):
     summary = {}
+    vision = ["--vision-seed-mode", vision_seed_mode] if vision_seed_mode else []
+    options = {"checkout": checkout} if checkout else {}
     for n in LEVELS:
         folder = trial / f"eval-{tag}-{n}"
         result = folder / "evaluation.json"
@@ -198,8 +200,8 @@ def assess(trial, uid, ck, tag, mesh):
             if folder.exists():
                 raise RuntimeError(f"Incomplete evaluation {folder}. Move it aside before retrying")
             command(trial, uid, folder.name, ["eval", ck, "--eval-full-dr", "--eval-mix-i-dr",
-                    "--toys", n, "--layouts", 3, "--seed", 890001, "--num-envs", 128,
-                    "--start-mode", "standard", "--out", folder, *mesh])
+                    "--toys", n, "--layouts", layouts, "--seed", seed, "--num-envs", 128,
+                    "--start-mode", "standard", "--out", folder, *vision, *mesh], **options)
         record = read(result)
         require(record["results"][0]["sha256"] == digest(ck), f"Stale result at {folder}")
         summary[n] = record
