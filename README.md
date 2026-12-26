@@ -1,5 +1,66 @@
 # QYRO T1 在密集玩具间精准落足
 
+## 实验分支 · 单锁点学生
+
+**入口为 `bash distill.sh single-lock`。** 此分支从既有 Mix I 学生分叉，只在仿真中验证动作结构。原训练入口与原检查点保持原有行为。技术方案见 [单锁点实验报告](Toy_Single_Lock.html)，下载后离线打开。
+
+| 路径 | 原 Mix I | 单锁点 |
+| --- | --- | --- |
+| FMN 主干 | 基础 12 关节目标 | 保留 |
+| 足端记忆 | 证据读出、直接关节修正 | 仅提供历史支持和禁落证据 |
+| Risk Field 与逐腿选点 | 四腿各 49 格，足印过滤与扫掠评分 | 保留，每次起摆只锁一个点 |
+| 条件动作头 | 四腿共享，按锁点修正 | 唯一的落足修正 |
+| 时间风险 | 多时距预测、直接关节修正 | 保留预测与监督，跳过关节修正 |
+
+### 从暂停的 I 续训
+
+使用原 Isaac Lab 环境及获准的同版机器人资源。SRC 必须是暂停在完整布局边界的原 Mix I 训练存档，旁边有 frozen_teacher.pt。内部标记应为 F、conditioned、swept_v1、impact_v3。启动器校验源存档、冻结教师、机器人与优化器，在全新目录落盘后启动。普通恢复不会把已有模型改成单锁点。旧版加载器无法读取新档。
+
+```bash
+set -euo pipefail
+: "${SRC:?请先将 SRC 指向原 Mix I 的 latest.pt 绝对路径}"
+OUT="$PWD/runs/single-lock-$(date +%Y%m%d-%H%M%S)"
+SHA=$(sha256sum "$SRC" | cut -d' ' -f1)
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+bash distill.sh single-lock "$SRC" --out "$OUT" --source-sha256 "$SHA" \
+  --extra-iters 100 "${geom[@]}"
+```
+
+初测 100 轮覆盖四张默认布局，检查换图、显存余量、数值与日志的 action_profile=single_lock。若需只做准备，改用 `python tools/fork_risk_map.py "$SRC" --single-lock --out "$OUT" --source-sha256 "$SHA" --extra-iters 100 "${geom[@]}"`。不要对同一 OUT 重复分叉。
+
+保留源存档的 Adam、教师、地图、扫掠、布局预算、物理与视觉随机域。两条旧修正的参数随存档保留以维持优化器次序，前向跳过对应动作网络。第 1501 轮起教师实控为零，依然提供训练标签。原 I 第 1800 轮分叉后目标先到第 1900 轮。检查通过后可按原配置恢复到第 2400 轮，合计追加 600 轮。恢复时沿用原参数，仅修改停止轮次。
+
+```bash
+python - "$OUT" 2400 <<'PY'
+import json, pathlib, shlex, subprocess, sys
+out = pathlib.Path(sys.argv[1]).resolve()
+cmd = shlex.split(json.loads((out / 'provenance.json').read_text())['resume'])
+assert cmd[:4] == ['bash', 'distill.sh', 'resume', '--resume']
+assert pathlib.Path(cmd[4]) == out / 'latest.pt'
+cmd[cmd.index('--stop-after') + 1] = str(int(sys.argv[2]))
+subprocess.run(cmd, check=True)
+PY
+```
+
+### 纯学生检查
+
+使用固定检查点。查看每张图的 control_audit，确认动作来源 student.act 且教师指令数为零。回放只使用机载传感链。仿真真值只用于训练标签、物理和评估统计。
+
+```bash
+bash distill.sh check-deploy "$OUT/student.pt" --device cpu --ticks 250
+for n in 16 24 48 80 96; do
+  bash distill.sh eval "$OUT/student.pt" --toys "$n" --layouts 10 --num-envs 128 \
+    --eval-full-dr --eval-mix-i-dr --vision-seed-mode layout --start-mode standard \
+    --seed 990101 --out "$OUT/eval-$n" "${geom[@]}"
+done
+bash distill.sh play --checkpoint "$OUT/student.pt" --full-dr --toys 80 --seed 990101 "${geom[@]}"
+```
+
+96 玩具只作额外压力测试。用相同来源、相同训练轮数、地图、种子及全随机域的原 I 作对照。原 I 还可在上述评估命令中单独或同时追加 `--ablate-foot-action` 和 `--ablate-risk`，仅关掉相应关节修正。不要用 `--foot-read off` 替代。干预结果带 override 标记，不作为原检查点的原生表现。先看 24 玩具跌倒，再看 48、80 玩具的每净米碰撞、峰力、后轮重碰与前速。独立仿真结果待测，禁止用离线检查代替实机验收。
+
+## 原版入口
+
 [Trot 学生混合难度蒸馏 · A/B 分支训练与回放](STUDENT_MIX.md)
 
 **Isaac Lab 3.1 精准落足教师** 支持 `cat-waypoint-c-dr` 和 `trot-waypoint-c-dr`。参见[训练和迁移](LAB_CAT_C_DR.md)、[教师评估](EVAL_TEACHER.md)和 [Lab Play](LAB_PLAY.md)。使用独立 Lab 环境和私有模型，训练由操作者手动启动。原 Lab 预设见[对照与梯度验证](ISAACLAB_31.md)，下方 mjlab 命令仅适用于旧后端。

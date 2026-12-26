@@ -20,7 +20,7 @@ class RiskWindows(nn.Module):
         with torch.no_grad():
             self.timing.bias.copy_(torch.tensor([0., 0., .69, .69, -3., -1.5] * 4))
 
-    def forward(self, x, hidden, reference):
+    def forward(self, x, hidden, reference, *, react=True):
         # Both nested events must be monotone, and hard must imply contact.
         a, b, c, d, e, f = self.timing(hidden).float().sigmoid().unflatten(-1, (4, 6)).unbind(-1)
         hit, hard = reference.unbind(-1)
@@ -32,6 +32,8 @@ class RiskWindows(nn.Module):
         hard200 = hard + (hit200 - hard) * f
         windows = torch.stack((hit40, hard40, hit80, hard80, hit, hard, hit200, hard200), -1)
         windows = windows.unflatten(-1, (4, 2)).transpose(-3, -2)
+        if not react:
+            return windows, None
         # Earlier danger receives more authority. Only imitation learns the
         # direction. A transferred student issues exactly its old action at transfer.
         gate = (.4 * hard40 + .3 * hard80 + .3 * hard200).detach()

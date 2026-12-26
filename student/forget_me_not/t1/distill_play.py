@@ -298,6 +298,9 @@ def play(env, model, a, title):
     overrides = {name: getattr(a, name) for name in ("ablate_candidate", "foot_read") if getattr(a, name)}
     policy = "override" if overrides else "checkpoint"
     title = f"STUDENT ONLY   {title}   {a.sha256[:12]}"
+    action_profile = getattr(model, "action_profile", None)
+    if action_profile:
+        title += f"   Actions {action_profile}"
     if getattr(model, "risk_field", None) is not None:
         title += f"   Map {model.risk_field.map_mode}"
     if overrides:
@@ -314,7 +317,8 @@ def play(env, model, a, title):
             raise RuntimeError("Student action count does not match playback")
         result = dict(controller="student", student_only=True, episode=episode, control_audit=audit,
                       iteration=a.iteration, sha256=a.sha256, seed=a.seed, toys=a.toys, start_mode=a.start_mode,
-                      policy_mode=policy, policy_overrides=overrides, ablate_candidate=a.ablate_candidate,
+                      action_profile=action_profile, policy_mode=policy, policy_overrides=overrides,
+                      ablate_candidate=a.ablate_candidate,
                       vision_dr=a.vision_dr, mix_i_dr=a.mix_i, full_dr=a.full_dr, actual_dr=dr,
                       physics_full_probability=a.full_share, vision_heavy_probability=a.heavy_probability,
                       steps=step, seconds=step * env.step_dt, reason=reason, toy_events=events, peak_force_n=peak,

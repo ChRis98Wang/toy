@@ -11,12 +11,17 @@ class Actions:
 
 # The FMN trunk, memory dimensions, auxiliary losses and DR are shared.
 # B and E also retain their existing separate plan heads.
+SINGLE_LOCK = "single_lock"
+MARKER = "_single_lock_v1"
+CONDITIONED = ("conditioned", SINGLE_LOCK)
+
 PROFILES = {
     "base": Actions("off", False, False),
     "latest": Actions("latest", True, False),
     "history": Actions("all", True, False),
     "full": Actions("all", True, True),
     "conditioned": Actions("all", True, True),
+    SINGLE_LOCK: Actions("all", True, True),  # Keep spatial risk in the 49-way ranking.
 }
 DEFAULT = dict(A="base", B="history", C="latest", D="history", E="full", F="full", H="conditioned")
 
@@ -35,9 +40,32 @@ def protocol_config(variant, source, resume):
     # path must preserve it. New heads on legacy A/B/C start at zero.
     default = "full" if source.get("future_risk") or source.get("foot_memory") else DEFAULT[variant]
     name = source.get("action_profile", default)
+    if name == SINGLE_LOCK and (not resume or variant != "F"):
+        raise ValueError("Single-lock training requires an explicit Mix I fork or its resume")
     if name not in PROFILES or (name == "conditioned" and variant not in ("E", "F")):
         raise ValueError("Unknown spatial action profile")
     return dict(action_profile=name, candidate_lock=LOCK_VERSION, candidate_use_risk=PROFILES[name].risk)
+
+
+def _check_mix_i(cfg):
+    from .mix_i import VERSION
+    if (cfg.get("mix_i") != VERSION or cfg.get("mixed_variant") != "F"
+            or cfg.get("plan_action") or cfg.get("candidate_use_risk") is not True
+            or not cfg.get("risk_windows") or cfg.get("risk_field_mode") != "future"
+            or cfg.get("field_rank") != "swept_v1" or cfg.get("ppo_reward") != "impact_v3"):
+        raise ValueError("Single-lock requires a conditioned Mix I student with swept risk and impact_v3")
+
+
+def migrate_single_lock(ck):
+    """Mark a previously validated I payload. Keep weights and Adam parameter order intact."""
+    import torch
+
+    cfg = ck["config"]
+    _check_mix_i(cfg)
+    if cfg.get("action_profile") != "conditioned" or MARKER in ck["student"]:
+        raise ValueError("Expected an unmodified conditioned student")
+    ck["config"] = dict(cfg, action_profile=SINGLE_LOCK)
+    ck["student"][MARKER] = torch.ones((), dtype=torch.uint8)
 
 
 def restore_actions(model, cfg):
@@ -52,12 +80,18 @@ def restore_actions(model, cfg):
     if (profile is None or cfg.get("candidate_lock") != LOCK_VERSION or
             cfg.get("candidate_use_risk") is not profile.risk or model.candidates is None
             or model.future_risk is None or model.foot_memory is None
-            or model.candidates.conditioned != (name == "conditioned")):
+            or model.candidates.conditioned != (name in CONDITIONED)):
         raise ValueError("Inconsistent spatial action profile")
+    if name == SINGLE_LOCK:
+        _check_mix_i(cfg)
+        # A persistent marker prevents switching the controller by editing only metadata.
+        import torch
+        model.register_buffer(MARKER, model.home.new_ones((), dtype=torch.uint8))
     model.foot_memory.stationary_bootstrap = True
     model.foot_memory.read_mode = profile.evidence
     model.candidates.ablate = not profile.candidate
-    model.future_risk.enabled = profile.risk
+    model.foot_memory.action_enabled = name != SINGLE_LOCK
+    model.future_risk.enabled = profile.risk and name != SINGLE_LOCK
     model.action_profile = name
 
 
@@ -65,7 +99,7 @@ def prepare_actions(model, config, frequency):
     """Add a new scorer or upgrade the existing scorer without dropping weights."""
     if model.candidates is None:
         model.enable_candidates(frequency, locked=True, use_risk=config["candidate_use_risk"],
-                                conditioned=config["action_profile"] == "conditioned")
+                                conditioned=config["action_profile"] in CONDITIONED)
     else:
         model.candidates.set_lock(use_risk=config["candidate_use_risk"])
     restore_actions(model, config)

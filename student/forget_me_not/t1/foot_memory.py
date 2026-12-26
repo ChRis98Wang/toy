@@ -107,6 +107,7 @@ class FootMemory(nn.Module):
         self.local_read = False  # Existing checkpoints retain the fixed grid.
         self.frequency = None
         self.stationary_bootstrap = False
+        self.action_enabled = True  # Eval may isolate the residual while retaining all ToF reads.
         self.read_mode = "all"   # Checkpoint profile or explicit evaluation override.
 
     @staticmethod
@@ -229,6 +230,8 @@ class FootMemory(nn.Module):
         """Learn a bounded joint correction from the same sensory evidence used online."""
         if read.shape != (*sensors.shape[:-1], READ_SIZE):
             raise ValueError("Expected one spatial memory read per control tick and robot")
+        if not self.action_enabled:
+            return sensors.new_zeros((*sensors.shape[:-1], 12))
         confidence = read[..., 2::4].abs()
         age = read[..., 3::4]
         # Scale the spatial contribution down with uncertainty. Empty memory

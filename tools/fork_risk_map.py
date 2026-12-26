@@ -1,6 +1,7 @@
-"""Prepare a matched Risk Map resume from a paused joint student."""
+"""Fork a paused joint student for a map comparison or a single-lock action trial."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -15,8 +16,9 @@ else:
 MODES = ("legacy", "anchored", "anchored-no-rank")
 
 
-def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_iters=None, source_sha256=None):
-    """Keep Adam, schedules and both randomization profiles. Change map semantics only."""
+def fork(source, out, mesh=None, batch_envs=32, *, map_mode=None, extra_iters=None, source_sha256=None,
+         single_lock=False):
+    """Keep Adam, schedules and both randomization profiles. Change at most one factor."""
     import torch
     from forget_me_not.t1 import distill, risk_field
     from forget_me_not.t1.distill_policy import JointStudent
@@ -24,7 +26,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
 
     source = source.expanduser().resolve(strict=True)
     out = out.expanduser().resolve()
-    require(map_mode in MODES, "Unknown map mode")
+    require(map_mode is None or map_mode in MODES, "Unknown map mode")
     require(source.name == "latest.pt" and not out.is_relative_to(source.parent),
             "Use the run's latest.pt and a new directory outside that run")
     require(not out.exists() and batch_envs > 0, "Choose a new directory and positive replay batch")
@@ -42,6 +44,11 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
             (rank == "swept_v1" or (source_map == "anchored" and rank == "off")),
             "Expected a swept legacy or a recognized anchored map")
     source_mode = "anchored-no-rank" if rank == "off" else source_map
+    if map_mode is None:
+        map_mode = source_mode if single_lock else "anchored"
+    if single_lock:
+        require(cfg.get("action_profile") == "conditioned", "--single-lock requires an original conditioned Mix I")
+        require(map_mode == source_mode, "--single-lock must keep the source map and sweep scoring")
     require(source_mode == "legacy" or (source_mode == map_mode and source_sha256 is not None),
             "Start from a legacy checkpoint or pin the matching continuation with --source-sha256")
     require(cfg.get("mix_i") == VERSION
@@ -67,7 +74,10 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
     JointStudent.from_payload(ck)
     target_map = "legacy" if map_mode == "legacy" else "anchored"
     target_rank = "off" if map_mode == "anchored-no-rank" else "swept_v1"
-    if source_mode != map_mode:
+    if single_lock:
+        from forget_me_not.t1.distill_protocol import SINGLE_LOCK, migrate_single_lock
+        migrate_single_lock(ck)
+    elif source_mode != map_mode:
         ck["config"] = dict(cfg, risk_field=risk_field.VERSION, risk_map_mode=target_map, field_rank=target_rank)
         if target_rank == "off":
             # SweptRisk has no learned weights. Only its fixed wheel geometry
@@ -90,7 +100,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
         pin(source.with_name(teacher.name), teacher)
         require(digest(teacher) == cfg["teacher_sha256"], "Frozen teacher differs from training")
         latest = stage / "latest.pt"
-        if source_mode == map_mode:
+        if source_mode == map_mode and not single_lock:
             pin(source, latest)
             require(digest(latest) == fingerprint, "Source changed while preparing the continuation")
         else:
@@ -99,6 +109,10 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
         require(model.risk_field.map_mode == target_map
                 and (model.risk_field.sweep is not None) == (target_rank == "swept_v1"),
                 "Forked map or scoring mode differs from the request")
+        if single_lock:
+            require(model.action_profile == SINGLE_LOCK and not model.foot_memory.action_enabled
+                    and not model.future_risk.enabled and model.candidates.use_risk and not model.candidates.ablate,
+                    "Forked single-lock policy did not restore its action contract")
         opts = distill.options(["--toy-root", str(ROOT), "--resume", str(latest), *flags])
         distill._adaptive_schedule(opts, saved, model)
         distill._objectives(opts, saved["config"])
@@ -109,6 +123,7 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
         write(stage / "provenance.json", dict(iteration=schedule.iteration, source_sha256=fingerprint,
               fork_sha256=saved["sha256"], teacher_sha256=cfg["teacher_sha256"], robot_sha256=cfg["robot_sha256"],
               source_mode=source_mode, risk_map_mode=map_mode, field_rank=target_rank,
+              source_action_profile=cfg.get("action_profile"), action_profile=saved["config"].get("action_profile"),
               until=end, layout_iters=schedule.layout_iters,
               extra_iters=extra_iters, stop_after=stop_after, resume=shlex.join(cmd)))
         out.mkdir(exist_ok=False)
@@ -123,13 +138,21 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--batch-envs", type=int, default=32)
-    parser.add_argument("--map-mode", choices=MODES, default="anchored")
+    parser.add_argument("--map-mode", choices=MODES, help="Defaults to anchored, or the source map for --single-lock")
+    parser.add_argument("--single-lock", action="store_true", help="Fork conditioned Mix I with one locked point per swing")
     parser.add_argument("--extra-iters", type=int, help="Pause after this many additional iterations, in whole layouts")
     parser.add_argument("--source-sha256", help="Pin the exact source latest.pt. Required for anchored continuations")
+    parser.add_argument("--run", action="store_true", help="Execute a bounded single-lock trial after verification")
     args = parser.parse_args()
+    if args.run and not (args.single_lock and args.extra_iters):
+        parser.error("--run requires --single-lock and a positive --extra-iters")
     sys.path[:0] = [str(ROOT / "student"), str(ROOT)]
-    print(shlex.join(fork(args.source, args.out, args.robot_mesh_dir, args.batch_envs,
-                         map_mode=args.map_mode, extra_iters=args.extra_iters, source_sha256=args.source_sha256)))
+    cmd = fork(args.source, args.out, args.robot_mesh_dir, args.batch_envs, map_mode=args.map_mode,
+               extra_iters=args.extra_iters, source_sha256=args.source_sha256, single_lock=args.single_lock)
+    print(shlex.join(cmd), flush=True)
+    if args.run:
+        cmd[1] = str(ROOT / "distill.sh")
+        os.execvpe(cmd[0], cmd, dict(os.environ, PY=sys.executable))
 
 
 if __name__ == "__main__":

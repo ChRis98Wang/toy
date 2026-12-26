@@ -201,7 +201,8 @@ class JointStudent(T1Policy):
         variant = cfg.get("mixed_variant")
         adaptive = cfg.get("adaptive_distill") is not None
         plan = cfg.get("plan_action", False)
-        conditioned = cfg.get("action_profile") == "conditioned"
+        from .distill_protocol import CONDITIONED, MARKER, SINGLE_LOCK, restore_actions
+        conditioned = cfg.get("action_profile") in CONDITIONED
         if (variant == "H" and not conditioned) or (conditioned and (
                 variant not in ("H", "E", "F") or cfg.get("adaptive_distill") != ADAPTIVE_V2)):
             raise ValueError("Unknown conditioned student contract")
@@ -230,7 +231,6 @@ class JointStudent(T1Policy):
         model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit, future_risk=future,
                     plan_frequency=ck["frequency"] if plan else None, locked_plan=locked, adaptive_distill=adaptive)
         from .candidate_risk import LOCK_VERSION as CANDIDATE_LOCK
-        from .distill_protocol import restore_actions
         contract = cfg.get("candidate_lock")
         if contract is not None and (contract != CANDIDATE_LOCK or cfg.get("adaptive_distill") != ADAPTIVE_V2):
             raise ValueError("Unknown or inconsistent candidate swing lock")
@@ -240,7 +240,7 @@ class JointStudent(T1Policy):
         if "risk_windows" in cfg:
             from .risk_windows import VERSION as WINDOWS_VERSION
             if (cfg["risk_windows"] != WINDOWS_VERSION or variant not in ("E", "F")
-                    or cfg.get("action_profile") not in ("conditioned", "full")
+                    or cfg.get("action_profile") not in (*CONDITIONED, "full")
                     or cfg.get("adaptive_distill") != ADAPTIVE_V2):
                 raise ValueError("Unknown risk windows contract")
             model.enable_risk_windows()
@@ -269,6 +269,12 @@ class JointStudent(T1Policy):
                     raise ValueError("Disabled field ranking requires an anchored Mix I future field")
             else:
                 raise ValueError("Unknown field ranking version")
+        restore_actions(model, cfg)
+        if cfg.get("action_profile") == SINGLE_LOCK:
+            marker = ck["student"].get(MARKER)
+            if (not torch.is_tensor(marker) or marker.ndim or marker.dtype != torch.uint8
+                    or marker.item() != 1):
+                raise ValueError("Invalid single-lock checkpoint marker")
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
@@ -276,7 +282,6 @@ class JointStudent(T1Policy):
                 if other is None or not torch.equal(tensor, other):
                     raise ValueError("Student and auxiliary foothold weights disagree")
         model.validate_limits()
-        restore_actions(model, cfg)
         return model
 
     def validate_limits(self):

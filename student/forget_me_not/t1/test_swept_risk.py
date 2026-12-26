@@ -1,4 +1,5 @@
 """Tests for the student-led transfer, actual impact cost and 49-way field."""
+import pytest
 import torch
 
 from .candidate_risk import CandidateRisk
@@ -79,8 +80,9 @@ def test_field_changes_argmax_only_on_supported_cells():
     assert not c.locked(*inputs, field_cost=cost)[4].any()
 
 
+@pytest.mark.parametrize("single", [False, True])
 @torch.no_grad()
-def test_online_field_and_packed_actions_match_through_resets():
+def test_online_field_and_packed_actions_match_through_resets(single):
     from . import test_distill_d_replay as fixture
     from .distill_policy import JointStudent
     from .packed import packed_replay
@@ -98,6 +100,10 @@ def test_online_field_and_packed_actions_match_through_resets():
     model.future_risk.correct[-1].weight.normal_(0., .1)
     model.future_risk.field_correct.weight.normal_(0., .1)
     model.future_risk.windows.reaction.weight.normal_(0., .1)
+    model.foot_memory.mapper[-1].weight.normal_(0., .1)
+    if single:
+        from .test_foot_action_ablation import single_payload
+        model = JointStudent.from_payload(single_payload(model)).eval()
     state = model.initial(3)
     fast = state.clone()
     values = {k: [] for k in ("choice", "field_features", "field_cost", "foot_read")}

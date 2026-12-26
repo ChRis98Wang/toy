@@ -88,26 +88,31 @@ class FutureRisk(nn.Module):
         spatial = torch.cat((xy, confidence, age / TTL), -1).flatten(-2)
         x = torch.cat((memory, sensors, spatial, proposal.detach()), -1)
         pre_p = self.predict[0](x)
-        pre_c = self.correct[0](x)
         if self.field_predict is not None:
             if field_features is None:
                 raise ValueError("Expected detached 2D risk-field leg features")
-            f = field_features.detach()
-            pre_p = pre_p + self.field_predict(f)
-            pre_c = pre_c + self.field_correct(f)
+            pre_p = pre_p + self.field_predict(field_features.detach())
         hidden = self.predict[1](pre_p)
         logits = self.predict[2](hidden).unflatten(-1, (4, 2))
-        # Distillation learns the correction directions. Do not let imitation
-        # tune the risk logits as an unconstrained control signal.
-        p, hard = probabilities(logits.detach()).unbind(-1)
-        gates = torch.stack((p - hard, hard), -1)
-        moves = self.correct[2](self.correct[1](pre_c)).unflatten(-1, (4, 2, 3)).tanh()
-        delta = MAX_CORRECTION_RAD * (moves * gates[..., None]).sum(-2).flatten(-2)
+        reference = probabilities(logits) if self.windows is not None else None
+        if self.enabled:
+            pre_c = self.correct[0](x)
+            if self.field_correct is not None:
+                pre_c = pre_c + self.field_correct(field_features.detach())
+            # Only the forecast losses may train the probability gates.
+            forecast = probabilities(logits.detach()) if reference is None else reference.detach()
+            p, hard = forecast.unbind(-1)
+            gates = torch.stack((p - hard, hard), -1)
+            moves = self.correct[2](self.correct[1](pre_c)).unflatten(-1, (4, 2, 3)).tanh()
+            delta = MAX_CORRECTION_RAD * (moves * gates[..., None]).sum(-2).flatten(-2)
+        else:
+            delta = torch.zeros_like(proposal)
         if self.windows is None:
-            return logits, delta if self.enabled else torch.zeros_like(delta)
-        windows, extra = self.windows(x, hidden, probabilities(logits))
-        delta = (delta + extra).clamp(-MAX_CORRECTION_RAD, MAX_CORRECTION_RAD)
-        return logits, delta if self.enabled else torch.zeros_like(delta), windows
+            return logits, delta
+        windows, extra = self.windows(x, hidden, reference, react=self.enabled)
+        if extra is not None:
+            delta = (delta + extra).clamp(-MAX_CORRECTION_RAD, MAX_CORRECTION_RAD)
+        return logits, delta, windows
 
 
 def risk_sums(logits, target, valid, scale):

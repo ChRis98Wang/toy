@@ -108,7 +108,12 @@ class JointRollout(_Rollout):
         return initial, b, scores
 
 
-def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
+@pytest.mark.parametrize("single", [False, True])
+def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
+    if single:
+        # Match the conditioned H -> I decoder on the small CPU training fixture.
+        from . import distill_protocol
+        monkeypatch.setitem(distill_protocol.DEFAULT, "F", "conditioned")
     from . import distill_variant
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets/t1.xml").write_text("model fixture")
@@ -170,6 +175,20 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
         saved["config"]["risk_field"] = LEGACY_VERSION
         torch.save(saved, legacy / "latest.pt")
         (legacy / "frozen_teacher.pt").write_bytes(source.read_bytes())
+        if single:
+            single_out = tmp_path / "single"
+            cmd = fork_risk_map.fork(legacy / "latest.pt", single_out, batch_envs=2, single_lock=True)
+            distill.train(distill.options(["--toy-root", str(tmp_path), "--device", "cpu",
+                                           "--no-tensorboard", *cmd[3:]]), tmp_path)
+            row = json.loads((single_out / "metrics.jsonl").read_text())
+            assert row["iteration"] == 4 and row["action_profile"] == "single_lock"
+            assert row["student_updates"] and row["ppo_samples"] == 18
+            for name in ("student.pt", "latest.pt"):
+                control = JointController.from_checkpoint(single_out / name)
+                assert check(control, 10)["outputs"] == 12
+                assert not control.policy.foot_memory.action_enabled and not control.policy.future_risk.enabled
+                assert control.policy.candidates.conditioned and control.policy.risk_field.sweep is not None
+            return
         target = tmp_path / "anchored"
         cmd = fork_risk_map.fork(legacy / "latest.pt", target, batch_envs=2)
         distill.train(distill.options(["--toy-root", str(tmp_path), "--device", "cpu",

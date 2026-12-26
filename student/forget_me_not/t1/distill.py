@@ -129,6 +129,8 @@ def options(argv=None):
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     _spatial_options(parser)
+    parser.add_argument("--ablate-foot-action", action="store_true",
+                        help="Eval only. Suppress the foot-memory joint residual but keep spatial evidence")
     parser.add_argument("--ablate-risk", action="store_true",
                         help="Forecast evaluation only. Remove only the risk-conditioned joint correction")
     parser.add_argument("--ablate-plan", action="store_true",
@@ -271,6 +273,11 @@ def options(argv=None):
         parser.error("--foot-read is only for --eval-student")
     if args.ablate_candidate and not args.eval_student:
         parser.error("--ablate-candidate is only for --eval-student")
+    if args.ablate_foot_action and (
+        not args.eval_student or not args.eval_full_dr or not args.eval_mix_i_dr
+        or args.foot_read or args.ablate_candidate or args.ablate_plan or args.eval_risk_map
+    ):
+        parser.error("--ablate-foot-action needs full Mix I student evaluation and only combines with --ablate-risk")
     if args.ablate_risk and not args.eval_student:
         parser.error("--ablate-risk is only for --eval-student")
     if args.ablate_plan and not args.eval_student:
@@ -690,6 +697,13 @@ def _evaluate_full_dr(stream, env, count):
 def _apply_spatial_options(model, args):
     """Use identical memory and candidate ablations in evaluation and play."""
     memory = model.foot_memory
+    if getattr(args, "ablate_foot_action", False):
+        head = getattr(model, "candidates", None)
+        if (memory is None or memory.read_mode != "all" or not memory.local_read or head is None
+                or head.ablate or not head.state_size or not head.conditioned or model.plan_action is not None
+                or model.future_risk is None or not model.future_risk.enabled):
+            raise ValueError("--ablate-foot-action requires a conditioned point lock and active risk and memory")
+        memory.action_enabled = False
     if args.foot_read:
         if memory is None:
             raise ValueError("--foot-read requires a student with ToF memory")
@@ -706,12 +720,15 @@ def _apply_spatial_options(model, args):
 
 def _eval_risk_map(model, mode):
     """Override inference only after loading the complete, unmodified checkpoint."""
+    from .distill_protocol import SINGLE_LOCK
+
     field = getattr(model, "risk_field", None)
     candidates = getattr(model, "candidates", None)
+    single = getattr(model, "action_profile", None) == SINGLE_LOCK
     if (getattr(field, "map_mode", None) not in ("legacy", "anchored")
             or field.sweep is None or field.control_mode != "future"
             or candidates is None or not candidates.state_size or not candidates.use_risk
-            or candidates.ablate or not model.future_risk.enabled or not model.sync_read):
+            or candidates.ablate or not model.sync_read or (not single and not model.future_risk.enabled)):
         raise ValueError("Risk-map evaluation needs an active swept-field checkpoint with locked candidates")
     field.map_mode = "legacy" if mode == "legacy" else "anchored"
     if mode == "anchored-no-rank":
@@ -792,8 +809,8 @@ def evaluate(args):
                 if ck["config"].get("robot_sha256") != digest(args.toy_root / "assets/t1.xml"):
                     raise ValueError("Risk-map evaluation needs the original robot XML")
             if args.ablate_risk:
-                if model.future_risk is None:
-                    raise ValueError("--ablate-risk requires a Mix F checkpoint")
+                if model.future_risk is None or not model.future_risk.enabled:
+                    raise ValueError("--ablate-risk requires an active risk correction")
                 model.future_risk.enabled = False
             if args.ablate_plan:
                 if model.plan_action is None:
@@ -872,7 +889,7 @@ def evaluate(args):
                    mix_i_dr=bool(getattr(args, "mix_i", False)), results=results)
     if not args.eval_teacher:
         overrides = {name: getattr(args, name) for name in (
-            "ablate_candidate", "ablate_plan", "ablate_risk", "foot_read", "eval_risk_map"
+            "ablate_candidate", "ablate_plan", "ablate_risk", "ablate_foot_action", "foot_read", "eval_risk_map"
         ) if getattr(args, name, None)}
         summary.update(student_only=True, policy_overrides=overrides,
                        policy_mode="override" if overrides else "checkpoint",
@@ -881,6 +898,7 @@ def evaluate(args):
             summary.update(map_mode=model.risk_field.map_mode, field_rank=model.risk_field.sweep is not None)
         if getattr(args, "eval_risk_map", None):
             summary["eval_risk_map"] = args.eval_risk_map
+        summary["action_profile"] = ck["config"].get("action_profile")
         summary["plan_action"] = model.plan_action is not None
         summary["ablate_plan"] = args.ablate_plan
         summary["ablate_risk"] = args.ablate_risk
@@ -1821,6 +1839,8 @@ def train(args, root):
                           **env.fault_stats(), **metrics)
             if args.mix_i:
                 record["impact_version"] = config["ppo_reward"]
+            if "action_profile" in config:
+                record["action_profile"] = config["action_profile"]
             if "future_risk" in config:
                 for key in ("future_risk", "future_risk_steps", "future_risk_weight"):
                     record[key] = config[key]

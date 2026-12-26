@@ -11,7 +11,7 @@ from tools import fork_risk_map as fork
 
 from . import distill, mix_i, risk_field, risk_windows
 from .distill_policy import ADAPTIVE_V2, JointStudent
-from .distill_protocol import protocol_config
+from .distill_protocol import MARKER, protocol_config
 from .test_mix_g_deploy import _payload
 
 
@@ -137,3 +137,90 @@ def test_reject_mismatched_source_and_unattainable_budget(monkeypatch, tmp_path)
     with pytest.raises(ValueError, match="Source SHA256"):
         fork.fork(src, out, source_sha256=original)
     assert not out.exists()
+
+
+@pytest.mark.parametrize("mode", ("legacy", "anchored"))
+def test_single_lock_changes_only_action_contract(monkeypatch, tmp_path, capsys, mode):
+    monkeypatch.setattr(fork, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    src = _source(tmp_path, "F")
+    if mode == "anchored":
+        fork.fork(src, tmp_path / "anchored")
+        src = tmp_path / "anchored/latest.pt"
+    original = distill.digest(src)
+    before = torch.load(src, weights_only=True)
+    out = tmp_path / "single lock"
+    monkeypatch.setattr(sys, "argv", ["fork_risk_map.py", str(src), "--out", str(out), "--single-lock",
+                                     "--source-sha256", original, "--extra-iters", "600"])
+    fork.main()
+    cmd = shlex.split(capsys.readouterr().out)
+    record = json.loads((out / "provenance.json").read_text())
+    assert record["source_mode"] == record["risk_map_mode"] == mode
+    assert record["source_action_profile"] == "conditioned" and record["action_profile"] == "single_lock"
+    assert record["source_sha256"] == distill.digest(src) == original
+    assert record["fork_sha256"] == distill.digest(out / "latest.pt") != original
+    args = distill.options(["--toy-root", str(tmp_path), *cmd[3:]])
+    assert args.resume == out / "latest.pt" and args.stop_after == 900
+    after = torch.load(args.resume, weights_only=True)
+    assert after["config"] == dict(before["config"], action_profile="single_lock")
+    assert after["optimizer"]["param_groups"] == before["optimizer"]["param_groups"]
+    torch.testing.assert_close(after["optimizer"]["state"], before["optimizer"]["state"], rtol=0., atol=0.)
+    torch.testing.assert_close(after["auxiliary"], before["auxiliary"], rtol=0., atol=0.)
+    for key in ("iteration", "mix_g", "steps_collected"):
+        assert after[key] == before[key]
+    assert after["student"].pop(MARKER).item() == 1
+    torch.testing.assert_close(after["student"], before["student"], rtol=0., atol=0.)
+    model, saved = distill.read_student(args.resume)
+    assert model.action_profile == "single_lock" and model.risk_field.map_mode == mode
+    assert model.risk_field.sweep is not None and model.candidates.use_risk and model.candidates.conditioned
+    assert model.foot_memory.read_mode == "all" and not model.foot_memory.action_enabled
+    assert model.future_risk.windows is not None and not model.future_risk.enabled
+    _, variant, _, schedule = distill._adaptive_schedule(args, saved, model)
+    assert schedule.state_dict() == before["mix_g"]
+    assert protocol_config(variant, saved["config"], True)["action_profile"] == "single_lock"
+    with pytest.raises(ValueError, match="conditioned Mix I"):
+        fork.fork(args.resume, tmp_path / "again", single_lock=True)
+
+
+def test_single_lock_refuses_plan_head(monkeypatch, tmp_path):
+    monkeypatch.setattr(fork, "ROOT", tmp_path)
+    src = _source(tmp_path, "E")
+    out = tmp_path / "bad"
+    with pytest.raises(ValueError, match="conditioned Mix I"):
+        fork.fork(src, out, single_lock=True)
+    assert not out.exists()
+
+
+def test_single_lock_refuses_simultaneous_map_change(monkeypatch, tmp_path):
+    monkeypatch.setattr(fork, "ROOT", tmp_path)
+    src = _source(tmp_path, "F")
+    out = tmp_path / "bad"
+    for mode in ("anchored", "anchored-no-rank"):
+        with pytest.raises(ValueError, match="keep the source map"):
+            fork.fork(src, out, map_mode=mode, single_lock=True)
+    ck = torch.load(src, weights_only=True)
+    ck["config"]["ppo_reward"] = "impact_v2"
+    torch.save(ck, src)
+    with pytest.raises(ValueError, match="impact_v3"):
+        fork.fork(src, out, single_lock=True)
+    assert not out.exists()
+
+
+def test_single_lock_entry_runs_verified_fork_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(fork, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    source = _source(tmp_path, "F")
+    out = tmp_path / "new trial"
+    cmd = ["fork_risk_map.py", str(source), "--out", str(out), "--run", "--single-lock"]
+    monkeypatch.setattr(sys, "argv", cmd)
+    calls = []
+    monkeypatch.setattr(fork.os, "execvpe", lambda exe, argv, env: calls.append((exe, argv, env["PY"])))
+    with pytest.raises(SystemExit):
+        fork.main()
+    assert not calls and not out.exists()
+    cmd.extend(("--extra-iters", "100"))
+    fork.main()
+    (exe, argv, py), = calls
+    assert exe == "bash" and py == sys.executable
+    assert argv[:5] == ["bash", str(tmp_path / "distill.sh"), "resume", "--resume", str(out / "latest.pt")]
+    assert argv[argv.index("--stop-after") + 1] == "400"
