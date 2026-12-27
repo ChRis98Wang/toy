@@ -15,6 +15,8 @@ import sys
 import tempfile
 import time
 
+from .distill_protocol import K_INPUTS, K_MODES, SPATIAL_ACTOR
+
 
 TASK = "toys-distill"
 SYNC_PRESET = "trot-precision-sync"
@@ -23,7 +25,10 @@ VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(field_rank=("swept_v1", "off"), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
-                 mixed_variant=("A", "B", "C", "D", "E", "F", "K"), mixed_phase=("early", "middle", "late"),
+                 k_inputs=K_INPUTS,
+                 action_profile=("base", "latest", "history", "full", "conditioned", "single_lock", "spatial_actor"),
+                 risk_map_mode=("legacy", "anchored"),
+                 mixed_variant=("A", "B", "C", "D", "E", "F", "K"), mixed_phase=("early", "middle", "late", "warmup"),
                  student_phase=("distill", "ppo", "joint"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
                  start_mode=("mixed", "standard", "approach"),
                  mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
@@ -94,6 +99,8 @@ def options(argv=None):
     parser.add_argument("--adaptive-mix", action="store_true",
                         help="Gate teacher exit, density and DR on student episodes. Use with --fresh-mix, --init-student or --ppo-from")
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
+    parser.add_argument("--fresh-k", choices=K_INPUTS,
+                        help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
     parser.add_argument("--wide-risk", action="store_true",
                         help="Transfer a synchronized H or matching E/F checkpoint into this E/F branch")
     parser.add_argument("--risk-field", action="store_true",
@@ -206,12 +213,25 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.fresh_k:
+        if args.progressive_timeout:
+            parser.error("--fresh-k uses the frozen teacher's 18 s waypoint countdown")
+        args.progressive_timeout = False
+        if (args.variant or args.fresh_mix or args.legacy_mix or args.mix_i or args.wide_risk
+                or args.init_student or args.resume or args.ppo_from or args.risk_field_mode != "future"
+                or args.steps not in (None, 128) or args.layout_iters not in (None, 25)
+                or args.smoke or args.vision_dr != "v25"):
+            parser.error("--fresh-k needs a new student, 128 steps, 25-iteration layouts and V25")
+        args.variant = "K"
+        args.fresh_mix = args.adaptive_mix = args.mix_i = args.risk_field = args.fast_distill = True
+        if args.num_envs is None:
+            args.num_envs = 1024
     if args.eval_student and (args.demo_fraction or args.teacher_only_iters or args.anneal_iters is not None
                               or args.teacher_iteration is not None or args.teacher_sha256 is not None):
         parser.error("--eval-student accepts no teacher schedule, demonstrations or teacher checkpoint pins")
     if args.legacy_mix and (not args.fresh_mix or args.adaptive_mix):
         parser.error("--legacy-mix only applies to a new baseline, without --adaptive-mix")
-    if args.mix_i and not (args.wide_risk and args.risk_field and args.risk_field_mode == "future"
+    if args.mix_i and not args.fresh_k and not (args.wide_risk and args.risk_field and args.risk_field_mode == "future"
                            and args.fast_distill and args.init_student):
         parser.error("Use distill.sh mix-i STUDENT with swept future risk and packed replay")
     if args.wide_risk and not (args.adaptive_mix and args.init_student):
@@ -483,6 +503,8 @@ def _vision_geometry(args, parent=None):
 
 
 def _check_teacher(args, teacher):
+    if getattr(args, "fresh_k", None) and teacher.episode_seconds != 18:
+        raise ValueError("K requires the original Toy teacher's 18 s waypoint countdown")
     if getattr(args, "teacher_iteration", None) is not None and teacher.iteration != args.teacher_iteration:
         raise ValueError(f"Expected teacher iteration {args.teacher_iteration}, got {teacher.iteration}")
     if getattr(args, "teacher_sha256", None) is not None and teacher.sha256 != args.teacher_sha256:
@@ -712,6 +734,11 @@ def _apply_spatial_options(model, args):
     if getattr(args, "mask_k_input", None):
         if getattr(model, "spatial_actor", None) is None:
             raise ValueError("--mask-k-input requires a K spatial actor")
+        inputs = model.spatial_actor.inputs
+        spec = K_MODES[inputs]
+        if ((args.mask_k_input == "space" and not spec.spatial) or
+                (args.mask_k_input == "time" and spec.temporal == "off")):
+            raise ValueError(f"K-{inputs} has no {args.mask_k_input} input to mask")
         model.spatial_actor.mask_input = args.mask_k_input
     if getattr(args, "ablate_foot_action", False):
         head = getattr(model, "candidates", None)
@@ -721,6 +748,8 @@ def _apply_spatial_options(model, args):
             raise ValueError("--ablate-foot-action requires a conditioned point lock and active risk and memory")
         memory.action_enabled = False
     if args.foot_read:
+        if getattr(getattr(model, "spatial_actor", None), "inputs", None) == "pure":
+            raise ValueError("K-Pure has no foot-memory action input")
         if memory is None:
             raise ValueError("--foot-read requires a student with ToF memory")
         if args.foot_read == "grid":
@@ -892,6 +921,8 @@ def evaluate(args):
                             frequency=teacher.frequency if teacher else ck["frequency"],
                             teacher_toys=teacher.toys if teacher else ck["config"].get("teacher_toys"),
                             summary=aggregate, layouts=rows))
+        if getattr(model, "spatial_actor", None) is not None:
+            results[-1]["k_inputs"] = model.spatial_actor.inputs
     # Never promote a run with invalid physics ahead of a fault-free run.
     def rank(entry):
         s = entry["summary"]
@@ -922,6 +953,8 @@ def evaluate(args):
         summary["ablate_candidate"] = args.ablate_candidate
         summary["adaptive_distill"] = ck["config"].get("adaptive_distill")
         summary["mixed_variant"] = ck["config"].get("mixed_variant")
+        if "k_inputs" in results[0]:
+            summary["k_inputs"] = results[0]["k_inputs"]
         if model.foot_memory is not None:
             summary["foot_read"] = model.foot_memory.read_mode
         summary["vision_heavy_probability"] = heavy if args.vision_dr == "v25" else 0.
@@ -1282,6 +1315,10 @@ def _objectives(args, saved):
         if reward not in ("traversal_v1", "impact_v2", "impact_v3"):
             raise ValueError("Unknown PPO reward")
         config.update(ppo=asdict(ppo), ppo_reward=reward)
+    if getattr(args, "fresh_k", None):
+        from .distill_fade import SPATIAL_VERSION
+        config.update(fade_distill=SPATIAL_VERSION, k_scratch=True, k_inputs=args.fresh_k,
+                      action_profile=SPATIAL_ACTOR)
     if args.resume and "fade_distill" in saved:
         from . import distill_fade
         distill_fade.validate(saved)
@@ -1350,8 +1387,8 @@ def _adaptive_schedule(args, ck, model):
     variant = cfg.get("mixed_variant") or ("B" if model is not None and model.plan_action is not None else "A")
     if args.fresh_mix:
         variant = args.variant
-        if getattr(args, "risk_field", False) and variant not in ("E", "F"):
-            raise ValueError("Fresh risk-field training requires Mix E or F")
+        if getattr(args, "risk_field", False) and variant not in ("E", "F", "K"):
+            raise ValueError("Fresh risk-field training requires Mix E, F or K")
     if getattr(args, "wide_risk", False):
         from .distill_variant import VARIANT
         if args.mix_i and variant == "E":
@@ -1398,7 +1435,8 @@ def _adaptive_schedule(args, ck, model):
                             or cfg.get("field_rank") not in TB_STATES["field_rank"]
                             or cfg.get("ppo_reward") not in ("impact_v2", "impact_v3")):
             raise ValueError("Mix I resume requires the original checkpoint, horizon and objectives")
-        return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state)
+        scratch = bool(getattr(args, "fresh_k", None) or cfg.get("k_scratch"))
+        return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state, k_scratch=scratch)
     # An upgrade from an old PPO checkpoint is a new distillation run.
     autonomous = bool(args.ppo_from or (args.resume and "ppo" in cfg))
     args.teacher_only_iters = 0 if autonomous else WARM_LAYOUTS * args.layout_iters
@@ -1547,7 +1585,8 @@ def train(args, root):
             if args.spatial_v2:
                 from .candidate_labels import BCE_WEIGHT, RANK_WEIGHT
                 from .distill_protocol import packet_history, prepare_actions, protocol_config
-                config.update(protocol_config(variant, ck.get("config", {}), args.resume))
+                if not args.fresh_k:
+                    config.update(protocol_config(variant, ck.get("config", {}), args.resume))
                 args.packet_dr = packet_history(config)
                 if args.packet_dr:
                     config["student_navigation_dr"] = describe(True)
@@ -1577,7 +1616,9 @@ def train(args, root):
                 config["risk_field"] = MAP_VERSIONS[map_mode]
                 if not args.resume or "risk_map_mode" in saved:
                     config["risk_map_mode"] = map_mode
-                if ((new_field and args.risk_field_mode == "future")
+                if args.fresh_k:
+                    config["field_rank"] = "off"
+                elif ((new_field and args.risk_field_mode == "future")
                         or getattr(getattr(model, "risk_field", None), "sweep", None) is not None):
                     config["field_rank"] = "swept_v1"
                 elif args.resume and saved.get("field_rank") == "off":
@@ -1595,6 +1636,10 @@ def train(args, root):
         if variant == "E":
             from .locked_plan import VERSION as LOCK_VERSION
             config["plan_lock"] = LOCK_VERSION
+    if config.get("k_scratch"):
+        from .distill_fade import validate
+        from .mix_i import scratch_lr
+        validate(config)
     calibrate = saved.get("calibration_layouts", 0) if args.resume else (args.layouts if args.calibrate_course else 0)
     if args.calibrate_course and not calibrate:
         raise ValueError("Cannot enable course calibration partway through an existing run")
@@ -1703,7 +1748,7 @@ def train(args, root):
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read,
                                          foot_memory="foot_memory" in config, future_risk="future_risk" in config,
                                          adaptive_distill=adaptive is not None).to(args.device)
-                    if args.spatial_v2:
+                    if args.spatial_v2 and not args.fresh_k:
                         prepare_actions(model, config, teacher.frequency)
                     if "risk_windows" in config:
                         model.enable_risk_windows()
@@ -1711,6 +1756,10 @@ def train(args, root):
                         model.enable_risk_field(control_mode=config.get("risk_field_mode", "observe"))
                         if config.get("field_rank") == "swept_v1":
                             model.enable_sweep()
+                    if args.fresh_k:
+                        from .spatial_actor import install
+                        install(model, teacher.frequency, inputs=args.fresh_k)
+                        model.critic.requires_grad_(True)
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):
                         _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
@@ -1730,6 +1779,9 @@ def train(args, root):
                     stream.fade_distill = lock_fade
                     stream.wheel_impact = config["ppo_reward"] == "impact_v3"
                     stream.set_mix_i(active, seed)
+                    if config.get("k_scratch"):
+                        # Once per layout, after graph capture and several delayed feedback samples.
+                        stream.teacher_check_in = 9
                 layout_build_s = time.perf_counter() - build_start
 
             if (iteration == start + 1 and args.fast_distill and args.device.startswith("cuda")
@@ -1774,6 +1826,9 @@ def train(args, root):
             if adaptive:
                 batch["adaptive_distill"] = batch["valid"]
             scale = teacher_scale(iteration) if fade else 1.
+            if config.get("k_scratch"):
+                for group in optimizer.param_groups:
+                    group["lr"] = scratch_lr(iteration, args.lr)
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
@@ -1885,6 +1940,10 @@ def train(args, root):
                 record["imitation_scale"] = scale
                 record["landing_target_source"] = "student_lock" if lock_fade else "teacher_plan"
                 if variant == "K":
+                    record["k_inputs"] = model.spatial_actor.inputs
+                    record.update(k_scratch=bool(config.get("k_scratch")), learning_rate=optimizer.param_groups[0]["lr"])
+                    if getattr(stream, "teacher_reference_max_rad", None) is not None:
+                        record["teacher_reference_max_rad"] = stream.teacher_reference_max_rad
                     record["landing_target_source"] = "teacher_aux_only" if scale else "diagnostic_only"
                     record["ppo_action"] = "joint_only"
                 if fade:

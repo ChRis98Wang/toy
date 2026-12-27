@@ -199,13 +199,8 @@ class T1Policy(nn.Module):
             return mean + result[1] / self.joint_scale, result
         # Gradients through the probability values would let PPO reshape
         # their semantics. Keep the per-leg encoder trainable independently.
-        windows = result[2].detach().flatten(-3)
-        local = self.spatial_actor(evidence, field)
-        if self.spatial_actor.mask_input == "time":
-            windows = torch.zeros_like(windows)
-        elif self.spatial_actor.mask_input == "space":
-            local = torch.zeros_like(local)
-        return self.actor.module(torch.cat((head, windows, local), -1)), result
+        inputs = self.spatial_actor.actor_input(head, result[2], evidence, field)
+        return self.actor.module(inputs), result
 
     def _actor_tick(self, proprio, command, depth, fresh, state, *, fresh_ids, depth_age_s,
                     replay_choice=None, rollout_odometer=None, selection=None):
@@ -317,8 +312,9 @@ class T1Policy(nn.Module):
                 head = a._with_estimate(head, increments)
             aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
                        stationary=a.aux_stationary_logit, step=step, choice=choice)
-        # K defers its only call to the motor MLP until risk is available.
-        mean = a.module(head) if self.spatial_actor is None else None
+        # Pure robot inference strips the auxiliary spatial modules at load.
+        # Training and evaluation retain them for diagnostics and supervision.
+        mean = a.module(head) if self.spatial_actor is None or self.foot_memory is None else None
         if self.plan_action is not None:
             inputs = (memory_features, p, features[..., 44:49])
             if lock is not None:

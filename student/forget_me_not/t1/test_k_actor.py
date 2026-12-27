@@ -5,15 +5,18 @@ import torch
 from . import test_distill_d_replay as fixture
 from .distill_frames import DepthFrames
 from .distill_policy import JointStudent
+from .distill_protocol import K_INPUTS, K_MODES
 from .foot_memory import TTL
 from .packed import packed_replay
-from .spatial_actor import MARKER, NEW_COLUMNS, SpatialReadout, install
+from .spatial_actor import MARKER, NEW_COLUMNS, WINDOW_WIDTH, SpatialReadout, install
 from .test_foot_action_ablation import student
 
 
 @torch.no_grad()
 @pytest.mark.parametrize("profile,width", [("small", 320), ("paper", 480)])
-def test_migrate_base_motor_head_and_remove_correction_parameters(profile, width):
+@pytest.mark.parametrize("mode,extra", [("full", NEW_COLUMNS), ("lite", WINDOW_WIDTH), ("pure", 0),
+                                        ("space", 128), ("lead", 24), ("lead-space", 152)])
+def test_migrate_base_motor_head_and_remove_correction_parameters(profile, width, mode, extra):
     model = JointStudent(profile, sync_read=True, foot_memory=True, future_risk=True,
                          adaptive_distill=True)
     model.enable_candidates(3.2, locked=True, conditioned=True)
@@ -25,10 +28,10 @@ def test_migrate_base_motor_head_and_remove_correction_parameters(profile, width
     shared = torch.randn(4, width - NEW_COLUMNS)
     baseline = actor.module(torch.cat((shared, torch.zeros(4, actor.odometer_width)), -1))
     before = torch.random.get_rng_state()
-    install(model, 3.2)
+    install(model, 3.2, inputs=mode)
     assert torch.equal(before, torch.random.get_rng_state())
-    assert actor.module[0].in_features == width
-    assert not actor.module[0].weight[:, -NEW_COLUMNS:].any()
+    assert actor.module[0].in_features == shared.shape[-1] + extra
+    assert not actor.module[0].weight[:, shared.shape[-1]:].any()
     assert model.candidates is None and model.plan_action is None and model.risk_field.sweep is None
     assert model.risk_field.map_mode == "anchored"
     assert model.foot_memory.stationary_bootstrap and model.foot_memory.local_read
@@ -36,7 +39,7 @@ def test_migrate_base_motor_head_and_remove_correction_parameters(profile, width
     assert not any(k.startswith(("candidates.", "foot_memory.mapper.", "future_risk.correct.",
                                  "future_risk.field_correct.", "future_risk.windows.reaction."))
                    for k in model.state_dict())
-    output = actor.module(torch.cat((shared, torch.randn(4, NEW_COLUMNS)), -1))
+    output = actor.module(torch.cat((shared, torch.randn(4, extra)), -1))
     torch.testing.assert_close(output, baseline)
     with pytest.raises(ValueError):
         install(model, 3.2)
@@ -79,7 +82,17 @@ def _collect(model):
             mean, state, aux = model.act(**obs, state=state)
             assert len(calls) == 2
             torch.testing.assert_close(calls[0], obs["proprio"][:, 30:42])
-            torch.testing.assert_close(calls[1][:, -160:-128], aux["risk_windows"].flatten(1))
+            shared = model.actor.residual_encoder[0].out_features + model.actor.memory_dim
+            mode = model.spatial_actor.inputs
+            if mode == "pure":
+                assert calls[1].shape[-1] == shared
+            elif mode in ("full", "lite"):
+                torch.testing.assert_close(calls[1][:, shared:shared+WINDOW_WIDTH], aux["risk_windows"].flatten(1))
+            elif mode in ("lead", "lead-space"):
+                expected = torch.diff(aux["risk_windows"], dim=1).flatten(1)
+                torch.testing.assert_close(calls[1][:, shared:shared+24], expected)
+            else:
+                assert calls[1].shape[-1] == shared + 128
             actual, fast, choice = model.sample_inplace(obs, fast, ids)
             assert len(calls) == 4
             calls.clear()
@@ -102,12 +115,14 @@ def _collect(model):
     return batch, torch.stack(outputs), torch.stack(forecasts)
 
 
-def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset():
+@pytest.mark.parametrize("mode", K_INPUTS)
+def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset(mode):
     torch.manual_seed(47)
-    model = install(student(), 3.2)
+    model = install(student(), 3.2, inputs=mode)
+    shared = model.actor.residual_encoder[0].out_features + model.actor.memory_dim
     # Exercise nonzero actor columns after the transfer identity.
     with torch.no_grad():
-        model.actor.module[0].weight[:, -NEW_COLUMNS:].normal_(0., .05)
+        model.actor.module[0].weight[:, shared:].normal_(0., .05)
         model.future_risk.field_predict.weight.normal_(0., .01)
     batch, expected, forecasts = _collect(model)
     batch["teacher"] = torch.full_like(expected, float("nan"))
@@ -119,8 +134,15 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset():
     torch.testing.assert_close(out["mean"], expected, atol=5e-6, rtol=1e-4)
     torch.testing.assert_close(out["risk_windows"], forecasts, atol=5e-6, rtol=1e-4)
     out["mean"].square().sum().backward(retain_graph=True)
-    assert model.spatial_actor.weight.grad.abs().sum() > 0.
-    assert model.actor.module[0].weight.grad[:, -160:-128].abs().sum() > 0.
+    if K_MODES[mode].spatial:
+        assert model.spatial_actor.weight.grad.abs().sum() > 0.
+    else:
+        assert not list(model.spatial_actor.parameters())
+    grad = model.actor.module[0].weight.grad
+    assert grad[:, :shared].abs().sum() > 0.
+    if K_MODES[mode].temporal != "off":
+        width = 24 if mode.startswith("lead") else WINDOW_WIDTH
+        assert grad[:, shared:shared+width].abs().sum() > 0.
     assert batch["foot_read"].grad is None and batch["field_features"].grad is None
     assert all(p.grad is None for p in model.future_risk.parameters())
     assert all(p.grad is None for p in model.risk_field.parameters())
@@ -129,6 +151,55 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset():
     assert model.future_risk.predict[-1].weight.grad.abs().sum() > 0.
     assert model.future_risk.windows.timing.weight.grad.abs().sum() > 0.
     assert model.risk_field.out.weight.grad.abs().sum() > 0.
+
+
+@torch.no_grad()
+def test_lead_uses_only_increments_and_space_ignores_forecasts():
+    from . import distill
+
+    head = torch.ones(2, 160)
+    windows = torch.tensor([.15, .20, .28, .48]).view(1, 4, 1, 1).expand(2, 4, 4, 2)
+    lead = install(student(), 3.2, inputs="lead").spatial_actor
+    expected = torch.tensor([.05, .08, .20]).repeat_interleave(8).expand(2, -1)
+    for w in (windows, windows + .1):
+        torch.testing.assert_close(lead.actor_input(head, w, None, None)[:, 160:], expected)
+    space = install(student(), 3.2, inputs="space")
+    readout = space.spatial_actor
+    args = (torch.randn(2, 128), torch.randn(2, 12))
+    direct = readout.actor_input(head, None, *args)
+    torch.testing.assert_close(direct, torch.cat((head, readout(*args)), dim=-1))
+    with pytest.raises(ValueError, match="no time input"):
+        distill._apply_spatial_options(space, distill.options([
+            "--toy-root", ".", "--eval-student", "k.pt", "--eval-full-dr", "--eval-mix-i-dr",
+            "--mask-k-input", "time"]))
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("mode", ["lite", "pure"])
+def test_reduced_head_observes_only_its_own_inputs(mode):
+    from . import distill
+
+    model = install(student(), 3.2, inputs=mode)
+    readout = model.spatial_actor
+    head = torch.randn(2, 160)
+    forecasts = torch.rand(2, 4, 4, 2)
+    # Poison both spatial arguments. Neither is an input column of a reduced motor head.
+    bad = torch.tensor(float("nan"))
+    features = readout.actor_input(head, forecasts, bad, bad)
+    expected = torch.cat((head, forecasts.flatten(1)), -1) if mode == "lite" else head
+    torch.testing.assert_close(features, expected)
+    flags = ["--toy-root", ".", "--eval-student", "k.pt", "--eval-full-dr", "--eval-mix-i-dr", "--mask-k-input"]
+    with pytest.raises(ValueError, match="no space input"):
+        distill._apply_spatial_options(model, distill.options([*flags, "space"]))
+    if mode == "pure":
+        torch.testing.assert_close(readout.actor_input(head, forecasts * bad, bad, bad), head)
+        with pytest.raises(ValueError, match="no time input"):
+            distill._apply_spatial_options(model, distill.options([*flags, "time"]))
+    else:
+        distill._apply_spatial_options(model, distill.options([*flags, "time"]))
+        masked = readout.actor_input(head, forecasts, bad, bad)
+        assert not masked[:, -WINDOW_WIDTH:].any()
+        torch.testing.assert_close(masked[:, :-WINDOW_WIDTH], head)
 
 
 @torch.no_grad()

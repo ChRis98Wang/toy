@@ -78,6 +78,7 @@ class Teacher:
 
         self.sha256 = fingerprint
         self.iteration = iteration
+        self.episode_seconds = record.get("episode_seconds", 18)
         self.toys = task.get("toys", record.get("toys"))
         self.toy_shapes = record.get("toy_shapes", "classic")
         if self.toy_shapes not in ("classic", "rich"):
@@ -143,6 +144,20 @@ class Teacher:
         # Mirror LegControl.process_actions, including its explicit emergency hold.
         hold = legs.qpos[:, 7:].index_select(1, legs.actuated)
         return torch.where(legs.external_block[:, None], hold, target)
+
+    @torch.no_grad()
+    def verify_step(self, legs, measured, before, expert, lock):
+        """Check one moving tick against native Toy, without sampling feedback again."""
+        from t1 import world_reference
+
+        command = self.angles(legs, measured)
+        plan = world_reference.prepare(legs.task, before, legs.phase, legs.held, route=legs.route)
+        try:
+            torch.testing.assert_close(expert, command, rtol=1.e-5, atol=2.e-5)
+            torch.testing.assert_close(lock, plan, rtol=1.e-5, atol=2.e-6)
+        except AssertionError as exc:
+            raise RuntimeError(f"Frozen teacher command or lock diverged from Toy: {exc}") from exc
+        return (expert - command).abs().amax().item()
 
     @torch.no_grad()
     def plan_step(self, legs, measured, before, prev, phase, held, route, remaining, external_block):

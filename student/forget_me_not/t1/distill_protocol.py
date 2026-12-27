@@ -9,9 +9,23 @@ class Actions:
     risk: bool
 
 
-# The FMN trunk, memory dimensions, auxiliary losses and DR are shared.
-# B and E also retain their existing separate plan heads.
+@dataclass(frozen=True)
+class ActorInputs:
+    temporal: str
+    spatial: bool
+
+
+# Stable order for TensorBoard and the six-card experiment.
 SPATIAL_ACTOR = "spatial_actor"
+K_MODES = {
+    "full": ActorInputs("cumulative", True),
+    "lite": ActorInputs("cumulative", False),
+    "pure": ActorInputs("off", False),
+    "space": ActorInputs("off", True),
+    "lead": ActorInputs("lead", False),
+    "lead-space": ActorInputs("lead", True),
+}
+K_INPUTS = tuple(K_MODES)
 SINGLE_LOCK = "single_lock"
 MARKER = "_single_lock_v1"
 CONDITIONED = ("conditioned", SINGLE_LOCK)
@@ -31,10 +45,18 @@ def protocol_config(variant, source, resume):
     """Never silently disable learned corrections on an existing policy."""
     from .candidate_risk import LOCK_VERSION
 
+    if "k_inputs" in source and (variant != "K" or source["k_inputs"] not in K_INPUTS):
+        raise ValueError("Unknown or misplaced K actor inputs")
     if variant == "K" or source.get("action_profile") == SPATIAL_ACTOR:
         if not resume or variant != "K" or source.get("action_profile") != SPATIAL_ACTOR:
             raise ValueError("Mix K requires its own spatial-actor checkpoint")
-        return dict(action_profile=SPATIAL_ACTOR)
+        # Preserve the exact original config for pre-ablation K resumes.
+        result = dict(action_profile=SPATIAL_ACTOR)
+        if "k_scratch" in source:
+            result["k_scratch"] = source["k_scratch"]
+        if "k_inputs" in source:
+            result["k_inputs"] = source["k_inputs"]
+        return result
     if variant == "H":
         if (resume or source) and source.get("action_profile") != "conditioned":
             raise ValueError("Mix H needs fresh training or a conditioned checkpoint")

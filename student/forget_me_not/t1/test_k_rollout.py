@@ -18,7 +18,7 @@ from .test_footprint_tof import _scene
 
 
 @pytest.fixture
-def collected(geometry, monkeypatch):
+def collected(geometry, monkeypatch, request):
     from .spatial_actor import NEW_COLUMNS, install
 
     torch.manual_seed(27)
@@ -85,13 +85,24 @@ def collected(geometry, monkeypatch):
                                     ppo=cfg, precision_distill=True, fast_distill=True, heavy_probability=.7)
     stream._sensors = sensors
     stream.wheel_impact = True
-    stream.set_mix_i(SimpleNamespace(phase="late", beta=0.), 2)
+    phase = getattr(request, "param", "late")
+    beta = .8 if phase == "warmup" else 0.
+    stream.set_mix_i(SimpleNamespace(phase=phase, beta=beta), 2)
     assert camera.stationary_history and isinstance(stream.navigation, NavigationPackets)
     assert isinstance(camera.stress, OpticalStress)
     assert camera.visual.episodes.light_probability == pytest.approx(.3)
     assert not legs.student_landing_labels and not legs.spatial_v2
 
-    return model, cfg, *stream.collect(6, 0, 0.)
+    return model, cfg, *stream.collect(6, 0, beta)
+
+
+@pytest.mark.parametrize("collected", ["warmup"], indirect=True)
+def test_warmup_collects_deterministic_student_lanes_without_exploration(collected):
+    _, _, _, batch, stats = collected
+    assert stats["teacher_fraction"] == pytest.approx(.8)
+    assert stats["domain"]["mix_i_ppo_fraction"] == 0.
+    assert not distill_ppo.policy_mask(batch).any()
+    assert (~batch["takeover"]).sum() == 6
 
 
 def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):

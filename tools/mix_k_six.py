@@ -1,0 +1,146 @@
+"""Plan six fresh K students. Only --run starts processes, one per idle GPU."""
+import argparse
+from contextlib import ExitStack
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+if __name__ == "__main__":
+    root = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(root / "student"), str(root)]
+
+from forget_me_not.t1.distill_protocol import K_INPUTS
+from tools import mix_i_batch as batch
+
+ROOT = batch.ROOT
+
+
+def gpu_list(value):
+    ids = [item.strip() for item in value.split(",")]
+    if (len(ids) != len(K_INPUTS) or not all(item.isdecimal() for item in ids)
+            or len(set(map(int, ids))) != len(K_INPUTS)):
+        raise argparse.ArgumentTypeError("Specify six distinct, non-negative GPU indices")
+    return list(map(int, ids))
+
+
+def plan(args):
+    """Reuse the trainer's CLI and CPU teacher validation before reserving any devices."""
+    from forget_me_not.t1 import distill
+    from forget_me_not.t1.distill_teacher import load_teacher
+
+    out = args.out.expanduser()
+    batch.require(not out.is_symlink() and not out.exists(), f"Choose a new output: {out}")
+    out = out.resolve()
+    distill.resolve_toy(ROOT)
+    source = args.teacher.expanduser().resolve(strict=True)
+    teacher = load_teacher(source)
+    mesh = args.robot_mesh_dir.expanduser().resolve(strict=True) if args.robot_mesh_dir else None
+    geometry = distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh))
+    jobs = []
+    for variant, gpu in zip(K_INPUTS, args.gpus, strict=True):
+        flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", variant,
+                 "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
+                 "--out", str(out / variant / "train"), "--until", str(args.until),
+                 "--num-envs", "1024", "--steps", "128", "--seed", str(args.seed)]
+        if mesh:
+            flags.extend(["--robot-mesh-dir", str(mesh)])
+        opts = distill.options(flags)
+        distill._check_teacher(opts, teacher)
+        batch.require(opts.preset == distill.SYNC_PRESET and opts.vision_dr == "v25"
+                      and opts.progressive_dr and opts.layout_iters == 25
+                      and not (opts.resume or opts.init_student or opts.ppo_from),
+                      "K requires fresh students and the full deploy/V25 schedule")
+        jobs.append(dict(gpu=gpu, variant=variant, log=str(out / variant / "train.log"),
+                         argv=[sys.executable, "-m", "forget_me_not.t1.distill", *flags]))
+    return dict(out=str(out), teacher=str(source), teacher_sha256=teacher.sha256,
+                teacher_iteration=teacher.iteration, robot_sha256=batch.digest(ROOT / "assets/t1.xml"),
+                vision_geometry=geometry, seed=args.seed, until=args.until, jobs=jobs)
+
+
+def reserve(jobs, stack):
+    """Share the GPU lock namespace with earlier Toy studies and refuse busy cards."""
+    locks = Path(tempfile.gettempdir()) / f"toy-mix-i-{os.getuid()}"
+    locks.mkdir(mode=0o700, exist_ok=True)
+    handles = {}
+    for job in jobs:
+        gpu = job["gpu"]
+        uid = batch.gpu_uuid(gpu)
+        batch.require(uid.startswith("GPU-") and "/" not in uid and uid not in handles,
+                      f"GPU {gpu} returned an invalid or duplicate physical UUID")
+        handle = stack.enter_context((locks / uid).open("a"))
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f"GPU {gpu} is reserved by another Toy run. No jobs started") from exc
+        handles[uid] = handle
+        job["gpu_uuid"] = uid
+    return handles
+
+
+def run(study):
+    """Pin one teacher snapshot and let each trainer inherit its own physical-GPU lock."""
+    out = Path(study["out"])
+    jobs = study["jobs"]
+    with ExitStack() as stack:
+        handles = reserve(jobs, stack)
+        out.mkdir(parents=True, exist_ok=False)
+        snapshot = out / "teacher.pt"
+        batch.pin(Path(study["teacher"]), snapshot)
+        batch.require(batch.digest(snapshot) == study["teacher_sha256"], "Teacher changed during launch")
+        batch.require(batch.digest(ROOT / "assets/t1.xml") == study["robot_sha256"], "Robot XML changed")
+        for job in jobs:
+            gpu = job["gpu"]
+            batch.require(batch.gpu_uuid(gpu) == job["gpu_uuid"], f"GPU {gpu} changed during launch")
+        pythonpath = os.pathsep.join(filter(None, (str(ROOT / "student"), str(ROOT), os.getenv("PYTHONPATH"))))
+        env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONSAFEPATH="1", PYTHONUNBUFFERED="1",
+                   PYTHONPATH=pythonpath)
+        env.setdefault("OMP_NUM_THREADS", "1")
+        env.setdefault("MKL_NUM_THREADS", "1")
+        batch.write(out / "manifest.json", study)
+        for job in jobs:
+            uid = job["gpu_uuid"]
+            trial = out / job["variant"]
+            trial.mkdir()
+            with Path(job["log"]).open("x") as log:
+                process = subprocess.Popen(job["argv"], cwd=ROOT, env=dict(env, CUDA_VISIBLE_DEVICES=uid),
+                                           stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                           pass_fds=(handles[uid].fileno(),))
+            job["pid"] = process.pid
+            batch.write(trial / "manifest.json", {**job, "teacher_sha256": study["teacher_sha256"]})
+            batch.write(out / "manifest.json", study)
+            print(f"GPU {job['gpu']} {job['variant']} PID {process.pid} -> {job['log']}", flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--teacher", required=True, type=Path, help="Trusted frozen Trot teacher")
+    parser.add_argument("--out", required=True, type=Path, help="New study directory")
+    parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated in order: " + ", ".join(K_INPUTS))
+    parser.add_argument("--until", type=int, default=50000)
+    parser.add_argument("--seed", type=int, default=31517)
+    parser.add_argument("--robot-mesh-dir", type=Path)
+    parser.add_argument("--run", action="store_true", help="Check GPU availability and start all six in background")
+    args = parser.parse_args(argv)
+    if args.until <= 0 or args.until % 25:
+        parser.error("--until must end on a complete 25-iteration layout")
+    try:
+        study = plan(args)
+        print(f"Frozen teacher #{study['teacher_iteration']} {study['teacher_sha256']} · "
+              f"fresh students · seed {args.seed} · through {args.until}")
+        for job in study["jobs"]:
+            print(f"GPU {job['gpu']} {job['variant']} -> {job['log']}")
+        if args.run:
+            run(study)
+        else:
+            print("CPU plan only. Use --run to check GPUs and launch.")
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,23 +1,55 @@
-"""K: causal per-leg features and impact forecasts feed one joint policy."""
+"""K joint actors. The choice of inputs changes the motor layer itself."""
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .distill_protocol import K_MODES
 from .foot_memory import TTL
 
 MARKER = "_spatial_actor_v1"
 WINDOW_WIDTH = 4 * 4 * 2
 LEG_WIDTH = 32
 NEW_COLUMNS = WINDOW_WIDTH + 4 * LEG_WIDTH
+TIME_WIDTHS = {"cumulative": WINDOW_WIDTH, "lead": 3 * 4 * 2, "off": 0}
 
 
-class SpatialReadout(nn.Linear):
+class _Readout:
+    """Build exactly the same actor features during sampling and replay."""
+
+    def actor_input(self, head, windows, evidence, field):
+        spec = K_MODES[self.inputs]
+        parts = [head]
+        if spec.temporal != "off":
+            time = windows.detach()
+            if spec.temporal == "lead":
+                # Nested CDF differences give first-crossing mass after 40 ms.
+                # Never look ahead in the rollout or condition on observed hits.
+                time = torch.diff(time, dim=-3).clamp_min(0.)
+            time = time.flatten(-3)
+            parts.append(torch.zeros_like(time) if self.mask_input == "time" else time)
+        if spec.spatial:
+            local = self(evidence, field)
+            parts.append(torch.zeros_like(local) if self.mask_input == "space" else local)
+        return torch.cat(parts, -1) if len(parts) > 1 else head
+
+
+class ReducedReadout(_Readout, nn.Module):
+    """No spatial projection or unused action weights."""
+
+    def __init__(self, inputs):
+        super().__init__()
+        self.inputs = inputs
+        self.mask_input = None
+
+
+class SpatialReadout(_Readout, nn.Linear):
     """Project each leg separately, sharing weights across the four legs."""
 
-    def __init__(self):
+    def __init__(self, inputs="full"):
         # Sparse support + veto (two signs, four quadrants, four values),
         # plus the dilated field's probability and two local derivatives.
         super().__init__(2 * 4 * 4 + 3, LEG_WIDTH)
+        self.inputs = inputs
         self.mask_input = None  # Evaluation override, never persisted.
         self.register_buffer("units", torch.tensor([1., 1., 1., 1. / TTL] * 8), persistent=False)
 
@@ -30,8 +62,8 @@ class SpatialReadout(nn.Linear):
 
 
 @torch.no_grad()
-def install(model, frequency):
-    """Convert a loaded I policy in place, or build K before a strict restore.
+def install(model, frequency, inputs="full"):
+    """Install a direct actor on a fresh or loaded backbone before optimizer setup.
 
     Keep the trained residual encoder, FMN and motor MLP. Only the masked
     odometry suffix of the first linear layer is replaced. Zero new columns
@@ -39,6 +71,8 @@ def install(model, frequency):
     """
     from .distill_protocol import SPATIAL_ACTOR
 
+    if inputs not in K_MODES:
+        raise ValueError("Unknown K actor inputs")
     a, bank, field, risk = model.actor, model.foot_memory, model.risk_field, model.future_risk
     if (model.spatial_actor is not None or not model.adaptive_distill or not model.sync_read
             or model.plan_action is not None or bank is None or risk is None or risk.windows is None
@@ -50,9 +84,13 @@ def install(model, frequency):
     if (not a.odometer_head_mask or a.module_config_dict.memory_combine_method != "concat"
             or old.in_features != shared + a.odometer_width):
         raise ValueError("K needs a concatenated FMN head with masked odometry")
+    spec = K_MODES[inputs]
+    extra = TIME_WIDTHS[spec.temporal] + (4 * LEG_WIDTH if spec.spatial else 0)
     with torch.random.fork_rng(devices=[]):
-        new = nn.Linear(shared + NEW_COLUMNS, old.out_features).to(old.weight)
-        model.spatial_actor = SpatialReadout().to(old.weight).train(model.training)
+        # Initialize shared projections before any mode-dependent random draw.
+        readout = SpatialReadout(inputs) if spec.spatial else ReducedReadout(inputs)
+        new = nn.Linear(shared + extra, old.out_features).to(old.weight)
+        model.spatial_actor = readout.to(old.weight).train(model.training)
     new.weight[:, :shared].copy_(old.weight[:, :shared])
     new.weight[:, shared:].zero_()
     new.bias.copy_(old.bias)

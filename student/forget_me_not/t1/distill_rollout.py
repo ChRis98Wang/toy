@@ -200,6 +200,8 @@ class Stream:
             if model is not None:
                 self.state.zero_()
         self.failed_student = None
+        self.teacher_check_in = 0
+        self.teacher_reference_max_rad = None
         self.landing_air = None
         self.student_landing_state = None
         self.rng.manual_seed(seed + 301)
@@ -382,6 +384,11 @@ class Stream:
                 else:
                     expert, lock, swing, agreement = self.teacher_graph.run(
                         lambda *args: self.teacher.plan_step(legs, *args), *inputs)
+                if self.teacher_check_in:
+                    self.teacher_check_in -= 1
+                    if self.teacher_check_in == 0:
+                        self.teacher_reference_max_rad = self.teacher.verify_step(
+                            legs, measured, before, expert, lock)
                 legs.pending_plan = (before, lock)
                 if self.locked_candidates or self.spatial_actor:
                     row["plan_consistent"] = agreement

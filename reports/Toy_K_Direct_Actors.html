@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Toy T1 · K 系列直出动作对照实验</title>
+<style>
+:root{--fg:#152f3a;--muted:#49626d;--base:#f8f8f4;--green:#076e5e;--line:#cfdcd9;--obs:#466d9d;--hist:#18806c;--risk:#7c56a4;--space:#bf6c21;--mono:ui-monospace,Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.75 system-ui,"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;color:var(--fg);background:var(--base);font-variant-numeric:tabular-nums}
+main,nav,header>div,footer{width:min(1152px,92%);margin:auto}
+header{background:#122f39;color:#fdfffd;padding:28px 0 40px;border-top:5px solid #85e4c7}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font:600 13px/1.5 var(--mono);letter-spacing:.06em;color:#a8dccc}
+h1,h2,h3,p,figure{margin:0}
+h1,h2,h3{line-height:1.35;text-wrap:balance}
+h1{font-size:clamp(28px,3.7vw,49px);margin:24px 0 10px;letter-spacing:-.02em}
+h1 span{color:#91e8cc}
+h2{font-size:clamp(22px,3vw,32px);letter-spacing:-.015em}
+h3{font-size:18px;margin-bottom:7px}
+header p{max-width:54em;color:#e0f0ef;font-size:17px}
+nav{display:flex;flex-wrap:wrap;gap:8px 27px;padding:15px 0;font-size:14px;border-bottom:1px solid var(--line)}
+a{color:var(--green);text-underline-offset:4px}nav a{font-weight:680;text-decoration:none;color:var(--fg)}
+a:hover,summary:hover{text-decoration:underline}
+section{padding:38px 0;border-bottom:1px solid var(--line)}
+section p+p,details p+p{margin-top:9px}
+.kicker{display:block;font:700 13px/1.6 var(--mono);color:var(--green);letter-spacing:.08em;margin-bottom:7px}
+.lead{margin:9px 0 16px;color:var(--muted)}
+.columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 36px;margin:19px 0}
+.columns p{font-size:15px}
+small,.small,figcaption{font-size:14px;color:var(--muted)}
+figcaption{border-top:1px solid #e8eeeb;padding:12px 16px;line-height:1.6}
+figure,.table,details{border:1px solid var(--line);border-radius:12px;background:white;overflow:hidden}
+figure{margin:15px 0 12px}
+.scroll,.table{overflow-x:auto}
+svg{display:block;width:100%;height:auto;min-width:950px}
+svg text{font-family:inherit;font-size:15px;fill:var(--fg)}
+svg .tag,svg .invtag{font:700 13px var(--mono);letter-spacing:.03em;fill:#39545e}
+svg .inv,svg .invtitle{fill:white}
+svg .bold,svg .invtitle{font-size:18px;font-weight:700}
+svg .center{text-anchor:middle}
+svg .invtag{fill:#b1efdd}
+svg .sensor{stroke:#adc8e1;fill:#f0f6fd}
+svg .history{stroke:#9ecac0;fill:#e2f4ed}
+svg .space{stroke:#e8c18f;fill:#fff3de}
+svg .risk{stroke:#c9b8da;fill:#f6f0fc}
+svg .aux{stroke:#81909a;stroke-dasharray:5 5;fill:#f6f7f6}
+svg .motor{fill:#143741}
+svg .wire{fill:none;stroke:#596f7c;stroke-width:1.6;stroke-linejoin:round}
+svg .auxline{stroke-dasharray:4 3}
+.bars{padding:16px 22px 6px}
+.bar{display:grid;align-items:center;gap:12px;grid-template-columns:145px 1fr 76px;margin-bottom:12px;list-style:none}
+.bar strong,.bar b{font:700 17px var(--mono)}.bar b{text-align:right}
+.strip{display:flex;gap:0;background:#f0f3f2;border-radius:5px;overflow:hidden}
+.strip span{background:var(--obs);color:white;font:650 14px/36px var(--mono);text-align:center}
+.strip span+span{background:var(--hist)}.strip span+span+span{background:var(--risk)}.strip span+span+span+span{background:var(--space)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--muted);padding:10px 0 16px}
+.legend i{width:11px;height:11px;border-radius:2px;display:inline-block;vertical-align:baseline;margin-right:5px}
+pre,code{font:14px/1.65 var(--mono);overflow-wrap:anywhere}
+pre{background:#122f39;color:#e0f8f1;border-radius:9px;padding:15px 19px;overflow:auto;margin:9px 0}
+aside{padding:12px 16px;background:#e4f1ec;border-left:4px solid var(--green);font-size:15px;margin-top:15px}
+.warn{background:#fff0d9;border-color:var(--space);color:#6a3d15}
+table{border-collapse:collapse;text-align:left;min-width:680px;width:100%;font-size:15px}
+th,td{padding:12px 16px;vertical-align:top;border-bottom:1px solid #dee6e3}
+th{background:#e6edeb}
+tr:last-child td{border:none}td:first-child{font-weight:650;white-space:nowrap}
+.num td:not(:first-child),.num th:not(:first-child){text-align:right}
+.table{margin:15px 0}
+details{padding:14px 18px;margin:14px 0;font-size:15px}
+summary{font-weight:680;cursor:pointer}
+details[open]>summary{margin-bottom:9px}
+p+pre{margin-top:13px}
+footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
+@media screen and (max-width:820px){.columns{grid-template-columns:1fr}section{padding:28px 0}body{font-size:15px}nav{gap:5px 16px}.bars{padding:14px 12px 3px}.bar{grid-template-columns:100px 1fr 45px;gap:5px}.bar b,.bar strong{font-size:13px}.strip span{font-size:12px}}
+@media screen and (max-width:1036px){.scroll:before{content:"横向滑动查看完整网络图";display:block;font-size:12px;padding:8px 14px 0;color:var(--muted)}}
+@media screen and (max-width:665px){.bar{grid-template-columns:88px minmax(0,1fr) 49px}.bar strong,.bar b{font-size:12px}.bar b{white-space:nowrap}.strip span{font-size:10px}.strip span[style*="--risk"]{font-size:0}.legend{font-size:12px;gap:4px 10px}}
+@page{size:A4;margin:10mm}
+@media print{*{print-color-adjust:exact;-webkit-print-color-adjust:exact}body{background:white;font-size:10pt}header,section{padding:12px 0}nav,.scroll:before{display:none}main,footer,header>div{width:100%}.table,.scroll,pre{overflow:visible}svg,table{min-width:0}.columns{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}pre{white-space:pre-wrap}p,table,aside,pre,code,.columns p,small,.small,figcaption,details{font-size:9.5pt}.experiment{break-before:page}figure,aside,.table,.columns,pre,details{break-inside:avoid}h2,h3{break-after:avoid}}
+@media print{h1{margin:8px 0 5px}header p{font-size:10pt}.strip span{line-height:27px}.bar{margin-bottom:6px}.bar b,.bar strong{font-size:13px}.legend{padding:0 0 8px}.lead,.columns,figure,.table,details{margin:8px 0}th,td{padding:7px 9px}aside,figcaption,details{padding:8px 11px}#compare,#run,#train{line-height:1.55}pre{padding:9px 12px}#train,#run{break-before:page}#run h3{margin-top:14px!important}#run p,#run th,#run td,#run aside,#run code,#run pre,#run pre code{font-size:9pt;line-height:1.5}#run h3:nth-of-type(2){break-before:page}footer{padding:12px 0}h3{font-size:15px}#train *{line-height:1.36}#train th,#train td{padding:5px 9px}#train p,#train table,#train details,#train code{font-size:9pt}#train .columns p+p{margin-top:6px}}
+</style>
+</head>
+<body>
+<header><div>
+<div class="top"><span>TOY / T1　·　DIRECT JOINT ACTOR　/　50,000 轮</span><span>从零训练　/　待固定评估</span></div>
+<h1>一个动作头，<span>六组输入对照</span></h1>
+<p>使用同一冻结教师，六组学生从随机初始化开始训练。每组每 20 ms 直接输出四条腿的 12 个关节目标，组合两个空间选项和三个时间选项，检验空间线索和碰撞概率各自能带来多少收益。</p>
+</div></header>
+<nav aria-label="章节"><a href="#compare">实验速览</a><a href="#full">01　K</a><a href="#lite">02　K-Lite</a><a href="#pure">03　K-Pure</a><a href="#space">04　K-Space</a><a href="#lead">05　K-Lead</a><a href="#lead-space">06　K-Lead-Space</a><a href="#teacher">冻结教师</a><a href="#train">共同训练协议</a><a href="#run">启动与验收</a></nav>
+<main>
+<section id="compare">
+<span class="kicker">EXPERIMENT DESIGN　/　PAPER 配置</span>
+<h2>六次独立训练，改变动作头能读到的信息</h2>
+<p class="lead">共同保留 ToF、IMU、关节、UWB 相对航点和历史记忆。六组都取消了 49 选一、摆动锁点和多路关节修正。选定的输入宽度从第 1 轮开始生效，训练与确定性执行使用相同结构。</p>
+<figure><div class="bars">
+<div class="legend"><span><i style="background:var(--obs)"></i>当前观测</span><span><i style="background:var(--hist)"></i>FMN 记忆</span><span><i style="background:var(--risk)"></i>时序概率</span><span><i style="background:var(--space)"></i>局部空间</span></div>
+<div class="bar"><strong>K</strong><div class="strip"><span style="width:53.3333%">256</span><span style="width:13.3333%">64</span><span style="width:6.6667%;background:var(--risk)">32</span><span style="width:26.6667%;background:var(--space)">128</span></div><b>480 维</b></div>
+<div class="bar"><strong>K-Lite</strong><div class="strip"><span style="width:53.3333%">256</span><span style="width:13.3333%">64</span><span style="width:6.6667%;background:var(--risk)">32</span></div><b>352 维</b></div>
+<div class="bar"><strong>K-Pure</strong><div class="strip"><span style="width:53.3333%">256</span><span style="width:13.3333%">64</span></div><b>320 维</b></div>
+<div class="bar"><strong>K-Space</strong><div class="strip"><span style="width:53.3333%">256</span><span style="width:13.3333%">64</span><span style="width:26.6667%;background:var(--space)">128</span></div><b>448 维</b></div>
+<div class="bar"><strong>K-Lead</strong><div class="strip"><span style="width:53.3333%">256</span><span style="width:13.3333%">64</span><span style="width:5%;background:var(--risk)">24</span></div><b>344 维</b></div>
+<div class="bar"><strong>K-Lead-Space</strong><div class="strip"><span style="width:53.3333%">256</span><span style="width:13.3333%">64</span><span style="width:5%;background:var(--risk)">24</span><span style="width:26.6667%;background:var(--space)">128</span></div><b>472 维</b></div>
+</div><figcaption>图 1　条宽与首层输入维度成比例。图中数字对应 paper 主干。small 主干的当前观测为 96 维，六组动作头的输入宽度依次为 320、192、160、288、184、312。</figcaption></figure>
+<div class="table"><table>
+<thead><tr><th>空间编码直连</th><th>无时间输入</th><th>累计概率 · 32 维</th><th>后三区间增量 · 24 维</th></tr></thead>
+<tbody>
+<tr><td>关闭</td><td><a href="#pure">K-Pure</a> · GPU 4</td><td><a href="#lite">K-Lite</a> · GPU 3</td><td><a href="#lead">K-Lead</a> · GPU 6</td></tr>
+<tr><td>开启 · 128 维</td><td><a href="#space">K-Space</a> · GPU 5</td><td><a href="#full">K</a> · GPU 1</td><td><a href="#lead-space">K-Lead-Space</a> · GPU 7</td></tr>
+</tbody></table></div>
+<div class="columns"><div><h3>纵向比较，空间方向有用吗</h3><p>在同一列对比两行，固定时序输入，判断直接给动作头提供障碍相对方位能否减少后轮重碰。关闭直连时，K-Lite 与 K-Lead 的时间预测器仍会查询地图。只有 K-Pure 的动作路径不依赖显式空间场或时序风险输出。</p></div><div><h3>横向比较，怎样表示危险的时间</h3><p>同一行依次检查无时间输入、四窗累计量和后三区间增量。三者都训练风险预测。增量方式同时改变表示、丢弃前 40 ms 的概率质量并减少 8 个输入，因此差异不能单独归因于“提前预警”。</p></div></div>
+<aside>六组均待同条件固定评估。临时遮蔽完整 K 的输入无法代替独立训练。图表中的卡号对应示例分配，启动前须确认卡位空闲。各章节的单卡命令与末尾的<a href="#run">六卡入口</a>任选一种。</aside>
+</section>
+<section id="full" class="experiment">
+<span class="kicker">01　/　GPU 1　·　FULL　·　480 → 512 → 256 → 128 → 12</span>
+<h2>K　同时读出危险的方位和时间</h2>
+<p class="lead">右后轮即将接近玩具时，概率告诉策略危险有多近，局部特征保留障碍在内侧还是外侧的信息。最终如何调整步幅和抬腿幅度，由同一个网络结合全身状态决定。</p>
+<figure><div class="scroll"><svg role="img" aria-label="K 网络，当前特征、历史读出、时序预测与局部空间编码拼接后输出关节目标" viewBox="0 0 1110 500" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arr-full" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path fill="#596f7c" d="M0 0L6 3L0 6Z"/></marker></defs>
+<g transform="translate(18 18)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   10 Hz</text><text class="bold" x="16" y="50">ToF + 曝光时间</text><text class="" x="16" y="75">190 × 288 → 42 × 72</text><text class="" x="16" y="98">CNN 输出 64 维</text></g>
+<g transform="translate(18 149)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   50 Hz</text><text class="bold" x="16" y="50">本体与航点</text><text class="" x="16" y="75">IMU、关节、上次动作、相位</text><text class="" x="16" y="98">44 维本体 + 5 维指令</text></g>
+<g transform="translate(18 280)"><rect class="sensor" rx="9" width="228" height="99"/><text class="tag" x="16" y="23">POSE   •   50 Hz</text><text class="bold" x="16" y="50">GRU 里程计</text><text class="" x="16" y="75">估计平面位移与偏航增量</text></g>
+<path class="wire " d="M130 262V280" marker-end="url(#arr-full)"/>
+<path class="wire " d="M246 77H266V64H295" marker-end="url(#arr-full)"/>
+<path class="wire " d="M246 185H266V64H295" marker-end="url(#arr-full)"/>
+<path class="wire " d="M266 159H295" marker-end="url(#arr-full)"/>
+<path class="wire " d="M246 333H258V215H295" marker-end="url(#arr-full)"/>
+<g transform="translate(295 18)"><rect class="sensor" rx="9" width="350" height="93"/><text class="tag" x="16" y="23">CURRENT   •   256</text><text class="bold" x="16" y="50">当前观测编码</text><text class="" x="16" y="75">64 维深度与 49 维本体、指令融合</text></g>
+<g transform="translate(295 128)"><rect class="history" rx="9" width="350" height="134"/><text class="tag" x="16" y="23">HISTORY   •   64</text><text class="bold" x="16" y="49">FMN   /   Transformer-XL</text><text class="" x="16" y="73">6 层 × 8 头 · 仅新帧写入 · 50 Hz 读出</text><rect x="16" y="87" width="251" height="10" fill="#196e64" rx="2"/><rect x="270" y="87" width="64" height="10" fill="#78b6ac" rx="2"/><text class="" x="16" y="119">长期 160 个槽</text><text class="" x="246" y="119">近期 40 个槽</text></g>
+<g transform="translate(688 32)"><rect class="sensor" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">256 维</text><text class="center" x="61" y="51">当前特征</text></g>
+<path class="wire " d="M645 66H688" marker-end="url(#arr-full)"/>
+<g transform="translate(688 156)"><rect class="history" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">64 维</text><text class="center" x="61" y="51">历史读出</text></g>
+<path class="wire " d="M645 190H688" marker-end="url(#arr-full)"/>
+<g transform="translate(688 296)"><rect class="risk" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">32 维</text><text class="center" x="61" y="51">累计概率</text></g>
+<path class="wire " d="M645 330H688" marker-end="url(#arr-full)"/>
+<g transform="translate(688 398)"><rect class="space" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">128 维</text><text class="center" x="61" y="51">局部编码</text></g>
+<path class="wire " d="M645 432H688" marker-end="url(#arr-full)"/>
+<path class="wire bar" d="M810 66H838V432"/>
+<path class="wire" d="M810 190H838"/>
+<path class="wire" d="M810 330H838"/>
+<path class="wire" d="M810 432H838"/>
+<path class="wire " d="M838 194H863" marker-end="url(#arr-full)"/>
+<path class="wire " d="M18 95H7V418H18" marker-end="url(#arr-full)"/>
+<path class="wire " d="M130 379V395" marker-end="url(#arr-full)"/>
+<path class="wire " d="M266 185V300H295" marker-end="url(#arr-full)"/>
+<g transform="translate(295 280)"><rect class="risk" rx="9" width="350" height="100"/><text class="tag" x="16" y="23">FORECAST   •   4 × 4 × 2</text><text class="bold" x="16" y="50">时序风险头</text><text class="" x="16" y="75">4 个时间窗 · 四腿 · 接触 / 重碰</text></g>
+<path class="wire " d="M451 262V280" marker-end="url(#arr-full)"/>
+<g transform="translate(18 395)"><rect class="space" rx="9" width="228" height="87"/><text class="tag" x="16" y="23">SPACE   •   ToF + 姿态</text><text class="bold" x="16" y="50">点记忆 + 锚定地图</text><text class="" x="16" y="75">逐腿查询名义落足中心</text></g>
+<path class="wire " d="M246 417H279V333H295" marker-end="url(#arr-full)"/>
+<g transform="translate(295 395)"><rect class="space" rx="9" width="350" height="87"/><text class="tag" x="16" y="23">PER LEG   •   4 × 32</text><text class="bold" x="16" y="50">逐腿共享编码</text><text class="" x="16" y="75">每腿 32 维点记忆 + 3 维场特征 → 32 维</text></g>
+<path class="wire " d="M246 432H295" marker-end="url(#arr-full)"/>
+<g transform="translate(863 18)"><rect class="motor" rx="9" width="227" height="361"/><text class="invtag center" x="113" y="34">ACTION HEAD</text><text class="invtitle center" x="113" y="68">480 维输入</text><rect x="29" y="90" width="168" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="113">512</text><rect x="43" y="133" width="140" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="156">256</text><rect x="57" y="176" width="112" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="199">128</text><text class="invtitle center" x="113" y="246">12 维关节动作 μ</text><text class="inv center" x="113" y="276">缩放 · 叠加站姿 · 限位</text><circle cx="30" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="44" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="58" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="44" y="336">FL</text><circle cx="76" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="90" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="104" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="90" y="336">FR</text><circle cx="122" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="136" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="150" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="136" y="336">RL</text><circle cx="168" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="182" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="196" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="182" y="336">RR</text></g><text class="bold" x="867" y="429">每条腿 3 个关节目标</text><text class="" x="867" y="457">后轮自由转动</text>
+</svg></div><figcaption>图 2　空间场和点记忆同时进入风险预测与局部编码。图中箭头代表前向信息流。最后一个矩阵层统一输出 12 个关节的归一化动作均值。</figcaption></figure>
+<div class="columns">
+<div><h3>点记忆与风险场怎样描述位置</h3><p>ToF 观测在本体估计的相对位姿下对齐。点记忆保存相对 XY、带符号的置信度和年龄，容量为 384 点，2.4 s 后失效。每条腿在名义落点附近按四象限分别读支持和禁落证据，得到 4 × 2 × 4 = 32 个值。名义中心只负责查询，学生可以改变落脚位置。</p><p>锚定地图从历史中读出 32 × 24、分辨率 4 cm 的局部视图。空间风险场按前足、后轮轮廓聚合，每腿再取危险程度与两个方向差分。每腿 35 维输入经过共享线性层和 ELU 压到 32 维，四腿共 128 维。</p></div>
+<div><h3>时序概率怎样影响动作</h3><p>风险预测使用 FMN 记忆、本体和指令、点记忆、上一关节指令及空间场特征。碰撞概率在下发本步动作前产生。32 维概率和 128 维局部编码追加到 320 维主干之后，动作头可综合调整四条腿。</p><p>动作损失在概率、原始空间场采样和点坐标处停止回传。逐腿局部编码层可随策略学习。动作头比 K-Pure 多出 160 列输入。新增列权重从零开始，首次前向不依赖这两路信息。若训练后遮蔽局部编码仍不影响动作，应检查网络是否用上了它。</p></div>
+</div>
+<h3>本组验证</h3>
+<p>重点检查后轮重碰次数、每净前进米碰撞和平均峰力。若低速时有效、转向时恶化，按帧龄与偏航速度切分，查后足附近的历史证据是否已错位。对同一权重额外做遮蔽评估时，<code>--mask-k-input space</code> 只移除局部编码直连，地图仍可影响预测值。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=1 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
+  --toy-root . --device cuda:0 --fresh-k full --teacher "$TEACHER" \
+  --out "$OUT/full/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
+</section>
+<section id="lite" class="experiment">
+<span class="kicker">02　/　GPU 3　·　LITE　·　352 → 512 → 256 → 128 → 12</span>
+<h2>K-Lite　只把 32 个概率交给动作头</h2>
+<p class="lead">保留分腿、分时间窗的风险，去掉局部空间编码直连。概率预测器本身仍读取点记忆和锚定地图，地图偏差仍可能经预测值影响动作。</p>
+<figure><div class="scroll"><svg role="img" aria-label="K-Lite 网络，空间信息只经预测器传给动作头" viewBox="0 0 1110 455" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arr-lite" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path fill="#596f7c" d="M0 0L6 3L0 6Z"/></marker></defs>
+<g transform="translate(18 18)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   10 Hz</text><text class="bold" x="16" y="50">ToF + 曝光时间</text><text class="" x="16" y="75">190 × 288 → 42 × 72</text><text class="" x="16" y="98">CNN 输出 64 维</text></g>
+<g transform="translate(18 149)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   50 Hz</text><text class="bold" x="16" y="50">本体与航点</text><text class="" x="16" y="75">IMU、关节、上次动作、相位</text><text class="" x="16" y="98">44 维本体 + 5 维指令</text></g>
+<g transform="translate(18 280)"><rect class="sensor" rx="9" width="228" height="99"/><text class="tag" x="16" y="23">POSE   •   50 Hz</text><text class="bold" x="16" y="50">GRU 里程计</text><text class="" x="16" y="75">估计平面位移与偏航增量</text></g>
+<path class="wire " d="M130 262V280" marker-end="url(#arr-lite)"/>
+<path class="wire " d="M246 77H266V64H295" marker-end="url(#arr-lite)"/>
+<path class="wire " d="M246 185H266V64H295" marker-end="url(#arr-lite)"/>
+<path class="wire " d="M266 159H295" marker-end="url(#arr-lite)"/>
+<path class="wire " d="M246 333H258V215H295" marker-end="url(#arr-lite)"/>
+<g transform="translate(295 18)"><rect class="sensor" rx="9" width="350" height="93"/><text class="tag" x="16" y="23">CURRENT   •   256</text><text class="bold" x="16" y="50">当前观测编码</text><text class="" x="16" y="75">64 维深度与 49 维本体、指令融合</text></g>
+<g transform="translate(295 128)"><rect class="history" rx="9" width="350" height="134"/><text class="tag" x="16" y="23">HISTORY   •   64</text><text class="bold" x="16" y="49">FMN   /   Transformer-XL</text><text class="" x="16" y="73">6 层 × 8 头 · 仅新帧写入 · 50 Hz 读出</text><rect x="16" y="87" width="251" height="10" fill="#196e64" rx="2"/><rect x="270" y="87" width="64" height="10" fill="#78b6ac" rx="2"/><text class="" x="16" y="119">长期 160 个槽</text><text class="" x="246" y="119">近期 40 个槽</text></g>
+<g transform="translate(688 32)"><rect class="sensor" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">256 维</text><text class="center" x="61" y="51">当前特征</text></g>
+<path class="wire " d="M645 66H688" marker-end="url(#arr-lite)"/>
+<g transform="translate(688 156)"><rect class="history" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">64 维</text><text class="center" x="61" y="51">历史读出</text></g>
+<path class="wire " d="M645 190H688" marker-end="url(#arr-lite)"/>
+<g transform="translate(688 296)"><rect class="risk" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">32 维</text><text class="center" x="61" y="51">累计概率</text></g>
+<path class="wire " d="M645 330H688" marker-end="url(#arr-lite)"/>
+<path class="wire bar" d="M810 66H838V330"/>
+<path class="wire" d="M810 190H838"/>
+<path class="wire" d="M810 330H838"/>
+<path class="wire " d="M838 194H863" marker-end="url(#arr-lite)"/>
+<path class="wire " d="M18 95H7V418H18" marker-end="url(#arr-lite)"/>
+<path class="wire " d="M130 379V395" marker-end="url(#arr-lite)"/>
+<path class="wire " d="M266 185V300H295" marker-end="url(#arr-lite)"/>
+<g transform="translate(295 280)"><rect class="risk" rx="9" width="350" height="100"/><text class="tag" x="16" y="23">FORECAST   •   4 × 4 × 2</text><text class="bold" x="16" y="50">时序风险头</text><text class="" x="16" y="75">4 个时间窗 · 四腿 · 接触 / 重碰</text></g>
+<path class="wire " d="M451 262V280" marker-end="url(#arr-lite)"/>
+<g transform="translate(18 395)"><rect class="space" rx="9" width="228" height="47"/><text class="bold" x="16" y="30">点记忆 + 锚定地图</text></g>
+<path class="wire " d="M246 417H279V333H295" marker-end="url(#arr-lite)"/>
+<g transform="translate(863 18)"><rect class="motor" rx="9" width="227" height="361"/><text class="invtag center" x="113" y="34">ACTION HEAD</text><text class="invtitle center" x="113" y="68">352 维输入</text><rect x="29" y="90" width="168" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="113">512</text><rect x="43" y="133" width="140" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="156">256</text><rect x="57" y="176" width="112" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="199">128</text><text class="invtitle center" x="113" y="246">12 维关节动作 μ</text><text class="inv center" x="113" y="276">缩放 · 叠加站姿 · 限位</text><circle cx="30" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="44" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="58" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="44" y="336">FL</text><circle cx="76" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="90" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="104" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="90" y="336">FR</text><circle cx="122" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="136" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="150" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="136" y="336">RL</text><circle cx="168" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="182" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="196" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="182" y="336">RR</text></g><text class="small" x="295" y="427">空间线索通过时序预测间接影响动作。</text>
+</svg></div><figcaption>图 3　位置证据经过风险预测头压缩。首层比 K 少 128 个输入，对应减少 65,536 个首层权重。实际耗时与显存需在相同硬件上测量。</figcaption></figure>
+<div class="columns">
+<div><h3>32 维概率是怎样算出来的</h3><p>预测头先把 FMN 的 64 维记忆、49 维本体与命令、128 维四腿点记忆和 12 维上次指令拼成 253 维。线性投影到 96 维后加上 12 维场特征的独立投影，经过 ELU，输出每腿两个主窗分数。</p><p>120 ms 主窗先求接触概率 <code>p = σ(a)</code>，重碰概率为 <code>p × σ(b)</code>。另一个时间预测层生成 40、80、200 ms 的嵌套概率。时间窗越大累计概率越高或相等，同一窗口重碰概率不会超过接触概率。汇总为四窗 × 四腿 × 两事件。</p></div>
+<div><h3>压缩帮助和限制了什么</h3><p>概率经过梯度截断后拼入动作头。策略可以学习“右后轮接近障碍时提前抬腿”，却无法直接从标量概率区分同一只脚左、右两侧的障碍。避让方向必须更多依靠当前视觉和 FMN 历史。</p><p>输入简化主要影响动作决策。预测器仍需执行空间查询，不能把首层参数量减少直接换算成训练加速。训练后应检查概率输入是否实际改变了动作。</p></div>
+</div>
+<h3>本组验证</h3>
+<p>在无接触后首次重碰前 80 ms，按腿统计报警召回和误报。若预警良好但左右轮反复碰撞，比较 K 的逐腿方向信息能否改善。若警报集中在已经接触之后，先复核时序与标签。全局预测率接近实测率不足以证明提前预警有效。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=3 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
+  --toy-root . --device cuda:0 --fresh-k lite --teacher "$TEACHER" \
+  --out "$OUT/lite/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
+</section>
+<section id="pure" class="experiment">
+<span class="kicker">03　/　GPU 4　·　PURE　·　320 → 512 → 256 → 128 → 12</span>
+<h2>K-Pure　只靠当前观测和历史记忆做动作</h2>
+<p class="lead">网络通过辅助损失学习障碍与碰撞规律。推理时只需当前特征和历史记忆就能计算关节目标，动作头完全没有接收风险概率或地图的输入列。</p>
+<figure><div class="scroll"><svg role="img" aria-label="K-Pure 网络，当前特征与历史读出直接拼接到动作头，风险辅助分支不向动作头提供输入" viewBox="0 0 1110 396" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arr-pure" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path fill="#596f7c" d="M0 0L6 3L0 6Z"/></marker></defs>
+<g transform="translate(18 18)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   10 Hz</text><text class="bold" x="16" y="50">ToF + 曝光时间</text><text class="" x="16" y="75">190 × 288 → 42 × 72</text><text class="" x="16" y="98">CNN 输出 64 维</text></g>
+<g transform="translate(18 149)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   50 Hz</text><text class="bold" x="16" y="50">本体与航点</text><text class="" x="16" y="75">IMU、关节、上次动作、相位</text><text class="" x="16" y="98">44 维本体 + 5 维指令</text></g>
+<g transform="translate(18 280)"><rect class="sensor" rx="9" width="228" height="99"/><text class="tag" x="16" y="23">POSE   •   50 Hz</text><text class="bold" x="16" y="50">GRU 里程计</text><text class="" x="16" y="75">估计平面位移与偏航增量</text></g>
+<path class="wire " d="M130 262V280" marker-end="url(#arr-pure)"/>
+<path class="wire " d="M246 77H266V64H295" marker-end="url(#arr-pure)"/>
+<path class="wire " d="M246 185H266V64H295" marker-end="url(#arr-pure)"/>
+<path class="wire " d="M266 159H295" marker-end="url(#arr-pure)"/>
+<path class="wire " d="M246 333H258V215H295" marker-end="url(#arr-pure)"/>
+<g transform="translate(295 18)"><rect class="sensor" rx="9" width="350" height="93"/><text class="tag" x="16" y="23">CURRENT   •   256</text><text class="bold" x="16" y="50">当前观测编码</text><text class="" x="16" y="75">64 维深度与 49 维本体、指令融合</text></g>
+<g transform="translate(295 128)"><rect class="history" rx="9" width="350" height="134"/><text class="tag" x="16" y="23">HISTORY   •   64</text><text class="bold" x="16" y="49">FMN   /   Transformer-XL</text><text class="" x="16" y="73">6 层 × 8 头 · 仅新帧写入 · 50 Hz 读出</text><rect x="16" y="87" width="251" height="10" fill="#196e64" rx="2"/><rect x="270" y="87" width="64" height="10" fill="#78b6ac" rx="2"/><text class="" x="16" y="119">长期 160 个槽</text><text class="" x="246" y="119">近期 40 个槽</text></g>
+<g transform="translate(688 32)"><rect class="sensor" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">256 维</text><text class="center" x="61" y="51">当前特征</text></g>
+<path class="wire " d="M645 66H688" marker-end="url(#arr-pure)"/>
+<g transform="translate(688 156)"><rect class="history" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">64 维</text><text class="center" x="61" y="51">历史读出</text></g>
+<path class="wire " d="M645 190H688" marker-end="url(#arr-pure)"/>
+<path class="wire bar" d="M810 66H838V190"/>
+<path class="wire" d="M810 190H838"/>
+<path class="wire " d="M838 145H863" marker-end="url(#arr-pure)"/>
+<g transform="translate(295 280)"><rect class="aux" rx="9" width="515" height="99"/><text class="tag" x="16" y="24">TRAINING ONLY   •   无动作输出</text><text class="bold" x="16" y="51">空间风险场与碰撞概率辅助监督</text><text class="" x="16" y="78">训练时塑造共享表征，特征不拼接到关节动作头。</text></g>
+<path class="wire auxline" d="M451 262V280" marker-end="url(#arr-pure)"/>
+<g transform="translate(863 18)"><rect class="motor" rx="9" width="227" height="361"/><text class="invtag center" x="113" y="34">ACTION HEAD</text><text class="invtitle center" x="113" y="68">320 维输入</text><rect x="29" y="90" width="168" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="113">512</text><rect x="43" y="133" width="140" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="156">256</text><rect x="57" y="176" width="112" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="199">128</text><text class="invtitle center" x="113" y="246">12 维关节动作 μ</text><text class="inv center" x="113" y="276">缩放 · 叠加站姿 · 限位</text><circle cx="30" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="44" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="58" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="44" y="336">FL</text><circle cx="76" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="90" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="104" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="90" y="336">FR</text><circle cx="122" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="136" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="150" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="136" y="336">RL</text><circle cx="168" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="182" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="196" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="182" y="336">RR</text></g>
+</svg></div><figcaption>图 4　虚线表示训练侧的辅助预测。固定权重后，改变独立风险输出不应改变同一状态下动作头给出的命令。FMN 内部仍使用里程计对齐历史。</figcaption></figure>
+<div class="columns">
+<div><h3>当前观测支撑快速控制</h3><p>ToF 的光轴深度按 0.25–6 m 归一化。新帧到达后 CNN 输出 64 维，帧间复用最近一次编码。50 Hz 本体数据由 IMU 角速度与投影重力 6 维、关节角与速度 24 维、上一目标 12 维、正余弦相位 2 维组成。</p><p>UWB 与航向估计给出相对航点 XY 和偏航差正余弦，时钟提供剩余时间。合计 49 维的本体与命令加上视觉编码，经过独立编码器得到 256 维当前特征。</p></div>
+<div><h3>历史信息保留到后轮经过</h3><p>新深度帧触发视觉记忆写入。6 层、8 头、宽度 256 的 Transformer-XL 保留 40 个近期槽和 160 个长期槽，首层注意力参与长期筛选。GRU 用本体估计相对位移与偏航，将曝光时刻与当前机身坐标对齐。</p><p>同步读出层结合本体、命令与帧龄查询最近 8 个槽中的有效记录，形成 64 维记忆。其与当前特征拼接，直接生成 12 维动作。辅助损失仍能改变共享表征，错误里程计或失帧仍会影响这条路径。</p></div>
+</div>
+<h3>本组验证</h3>
+<p>核对同一传感器与历史输入在只运行控制路径时的动作一致性。若 K-Pure 行走稳定但后轮重碰显著增加，显式预警可能有价值。若它在相同前速下与 K-Lite 接近，则优先核查实机端推理时延和失帧恢复。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=4 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
+  --toy-root . --device cuda:0 --fresh-k pure --teacher "$TEACHER" \
+  --out "$OUT/pure/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
+</section>
+<section id="space" class="experiment">
+<span class="kicker">04　/　GPU 5　·　SPACE　·　448 → 512 → 256 → 128 → 12</span>
+<h2>K-Space　知道玩具在哪一侧，由动作头判断时机</h2>
+<p class="lead">在 320 维当前特征与历史记忆之后，只追加 128 维局部空间编码。四个时间窗的碰撞预测继续接受监督，预测结果不会拼进关节动作头。</p>
+<figure><div class="scroll"><svg role="img" aria-label="K-Space 网络，只追加局部空间编码，概率不传给动作头" viewBox="0 0 1110 500" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arr-space" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path fill="#596f7c" d="M0 0L6 3L0 6Z"/></marker></defs>
+<g transform="translate(18 18)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   10 Hz</text><text class="bold" x="16" y="50">ToF + 曝光时间</text><text class="" x="16" y="75">190 × 288 → 42 × 72</text><text class="" x="16" y="98">CNN 输出 64 维</text></g>
+<g transform="translate(18 149)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   50 Hz</text><text class="bold" x="16" y="50">本体与航点</text><text class="" x="16" y="75">IMU、关节、上次动作、相位</text><text class="" x="16" y="98">44 维本体 + 5 维指令</text></g>
+<g transform="translate(18 280)"><rect class="sensor" rx="9" width="228" height="99"/><text class="tag" x="16" y="23">POSE   •   50 Hz</text><text class="bold" x="16" y="50">GRU 里程计</text><text class="" x="16" y="75">估计平面位移与偏航增量</text></g>
+<path class="wire " d="M130 262V280" marker-end="url(#arr-space)"/>
+<path class="wire " d="M246 77H266V64H295" marker-end="url(#arr-space)"/>
+<path class="wire " d="M246 185H266V64H295" marker-end="url(#arr-space)"/>
+<path class="wire " d="M266 159H295" marker-end="url(#arr-space)"/>
+<path class="wire " d="M246 333H258V215H295" marker-end="url(#arr-space)"/>
+<g transform="translate(295 18)"><rect class="sensor" rx="9" width="350" height="93"/><text class="tag" x="16" y="23">CURRENT   •   256</text><text class="bold" x="16" y="50">当前观测编码</text><text class="" x="16" y="75">64 维深度与 49 维本体、指令融合</text></g>
+<g transform="translate(295 128)"><rect class="history" rx="9" width="350" height="134"/><text class="tag" x="16" y="23">HISTORY   •   64</text><text class="bold" x="16" y="49">FMN   /   Transformer-XL</text><text class="" x="16" y="73">6 层 × 8 头 · 仅新帧写入 · 50 Hz 读出</text><rect x="16" y="87" width="251" height="10" fill="#196e64" rx="2"/><rect x="270" y="87" width="64" height="10" fill="#78b6ac" rx="2"/><text class="" x="16" y="119">长期 160 个槽</text><text class="" x="246" y="119">近期 40 个槽</text></g>
+<g transform="translate(688 32)"><rect class="sensor" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">256 维</text><text class="center" x="61" y="51">当前特征</text></g>
+<path class="wire " d="M645 66H688" marker-end="url(#arr-space)"/>
+<g transform="translate(688 156)"><rect class="history" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">64 维</text><text class="center" x="61" y="51">历史读出</text></g>
+<path class="wire " d="M645 190H688" marker-end="url(#arr-space)"/>
+<g transform="translate(688 398)"><rect class="space" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">128 维</text><text class="center" x="61" y="51">局部编码</text></g>
+<path class="wire " d="M645 432H688" marker-end="url(#arr-space)"/>
+<path class="wire bar" d="M810 66H838V432"/>
+<path class="wire" d="M810 190H838"/>
+<path class="wire" d="M810 432H838"/>
+<path class="wire " d="M838 194H863" marker-end="url(#arr-space)"/>
+<path class="wire " d="M18 95H7V418H18" marker-end="url(#arr-space)"/>
+<path class="wire " d="M130 379V395" marker-end="url(#arr-space)"/>
+<path class="wire " d="M266 185V300H295" marker-end="url(#arr-space)"/>
+<g transform="translate(295 280)"><rect class="aux" rx="9" width="350" height="100"/><text class="tag" x="16" y="23">AUXILIARY   •   4 × 4 × 2</text><text class="bold" x="16" y="50">风险预测仅用于监督与诊断</text><text class="" x="16" y="75">保留四窗预测，动作头无时间输入</text></g>
+<path class="wire auxline" d="M451 262V280" marker-end="url(#arr-space)"/>
+<g transform="translate(18 395)"><rect class="space" rx="9" width="228" height="87"/><text class="tag" x="16" y="23">SPACE   •   ToF + 姿态</text><text class="bold" x="16" y="50">点记忆 + 锚定地图</text><text class="" x="16" y="75">逐腿查询名义落足中心</text></g>
+<path class="wire auxline" d="M246 417H279V333H295" marker-end="url(#arr-space)"/>
+<g transform="translate(295 395)"><rect class="space" rx="9" width="350" height="87"/><text class="tag" x="16" y="23">PER LEG   •   4 × 32</text><text class="bold" x="16" y="50">逐腿共享编码</text><text class="" x="16" y="75">每腿 32 维点记忆 + 3 维场特征 → 32 维</text></g>
+<path class="wire " d="M246 432H295" marker-end="url(#arr-space)"/>
+<g transform="translate(863 18)"><rect class="motor" rx="9" width="227" height="361"/><text class="invtag center" x="113" y="34">ACTION HEAD</text><text class="invtitle center" x="113" y="68">448 维输入</text><rect x="29" y="90" width="168" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="113">512</text><rect x="43" y="133" width="140" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="156">256</text><rect x="57" y="176" width="112" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="199">128</text><text class="invtitle center" x="113" y="246">12 维关节动作 μ</text><text class="inv center" x="113" y="276">缩放 · 叠加站姿 · 限位</text><circle cx="30" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="44" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="58" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="44" y="336">FL</text><circle cx="76" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="90" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="104" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="90" y="336">FR</text><circle cx="122" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="136" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="150" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="136" y="336">RL</text><circle cx="168" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="182" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="196" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="182" y="336">RR</text></g><text class="bold" x="867" y="429">每条腿 3 个关节目标</text><text class="" x="867" y="457">后轮自由转动</text>
+</svg></div><figcaption>图 5　局部编码直接进入动作头。虚线连接仅供监督与诊断的时间预测支路，空间场和点记忆仍需在线计算。</figcaption></figure>
+<div class="columns">
+<div><h3>输入怎样描述后轮周边</h3><p>点记忆在每条腿的名义落足中心附近读取局部坐标、支持或禁落置信度及观测年龄。锚定图额外提供空间危险程度与前后、左右方向差分。观测得到的空间值在送入逐腿编码层前截断梯度，四条腿共享 35 → 32 维线性映射和 ELU。</p><p>同一处障碍相对前足与后轮的方向可以不同。按 FL、FR、RL、RR 顺序拼接，有助于动作头在前足避开障碍时，也为后轮留出空间。</p></div>
+<div><h3>去掉时序概率会怎样</h3><p>即使没有显式时间预警，网络仍能从步态相位、关节速度、IMU 和连续观测推断接近速度。这条路径能检验预测值的波动是否会干扰运动。</p><p>如果后轮已接近玩具，二维局部信息可能无法区分“即将压到”和“已经远离”。查询中心偏离真实轮迹、里程计漂移、延迟补偿失准，也可能让正确的空间判断落在错误位置。</p></div>
+</div>
+<h3>本组验证</h3>
+<p>先配对 K-Pure 看位置线索的独立贡献，再与 K 和 K-Lead-Space 比较不同时间输入。按相近前速比较后轮重碰、支撑滑移、转向出界和跌倒。若只有低速档受益，应排查历史位置偏差随速度增长的问题。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=5 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
+  --toy-root . --device cuda:0 --fresh-k space --teacher "$TEACHER" \
+  --out "$OUT/space/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
+</section>
+<section id="lead" class="experiment">
+<span class="kicker">05　/　GPU 6　·　LEAD　·　344 → 512 → 256 → 128 → 12</span>
+<h2>K-Lead　只保留未来三个区间的新增风险</h2>
+<p class="lead">四个累计窗口都包含最初 40 ms 的事件。当碰撞已经迫近，四个累计值可能同时很高。这里将相邻预测相减，检验动作头能否更好地区分有时间调整的风险。</p>
+<figure><div class="scroll"><svg role="img" aria-label="K-Lead 网络，只追加三个区间的首碰与首次重碰概率增量" viewBox="0 0 1110 455" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arr-lead" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path fill="#596f7c" d="M0 0L6 3L0 6Z"/></marker></defs>
+<g transform="translate(18 18)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   10 Hz</text><text class="bold" x="16" y="50">ToF + 曝光时间</text><text class="" x="16" y="75">190 × 288 → 42 × 72</text><text class="" x="16" y="98">CNN 输出 64 维</text></g>
+<g transform="translate(18 149)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   50 Hz</text><text class="bold" x="16" y="50">本体与航点</text><text class="" x="16" y="75">IMU、关节、上次动作、相位</text><text class="" x="16" y="98">44 维本体 + 5 维指令</text></g>
+<g transform="translate(18 280)"><rect class="sensor" rx="9" width="228" height="99"/><text class="tag" x="16" y="23">POSE   •   50 Hz</text><text class="bold" x="16" y="50">GRU 里程计</text><text class="" x="16" y="75">估计平面位移与偏航增量</text></g>
+<path class="wire " d="M130 262V280" marker-end="url(#arr-lead)"/>
+<path class="wire " d="M246 77H266V64H295" marker-end="url(#arr-lead)"/>
+<path class="wire " d="M246 185H266V64H295" marker-end="url(#arr-lead)"/>
+<path class="wire " d="M266 159H295" marker-end="url(#arr-lead)"/>
+<path class="wire " d="M246 333H258V215H295" marker-end="url(#arr-lead)"/>
+<g transform="translate(295 18)"><rect class="sensor" rx="9" width="350" height="93"/><text class="tag" x="16" y="23">CURRENT   •   256</text><text class="bold" x="16" y="50">当前观测编码</text><text class="" x="16" y="75">64 维深度与 49 维本体、指令融合</text></g>
+<g transform="translate(295 128)"><rect class="history" rx="9" width="350" height="134"/><text class="tag" x="16" y="23">HISTORY   •   64</text><text class="bold" x="16" y="49">FMN   /   Transformer-XL</text><text class="" x="16" y="73">6 层 × 8 头 · 仅新帧写入 · 50 Hz 读出</text><rect x="16" y="87" width="251" height="10" fill="#196e64" rx="2"/><rect x="270" y="87" width="64" height="10" fill="#78b6ac" rx="2"/><text class="" x="16" y="119">长期 160 个槽</text><text class="" x="246" y="119">近期 40 个槽</text></g>
+<g transform="translate(688 32)"><rect class="sensor" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">256 维</text><text class="center" x="61" y="51">当前特征</text></g>
+<path class="wire " d="M645 66H688" marker-end="url(#arr-lead)"/>
+<g transform="translate(688 156)"><rect class="history" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">64 维</text><text class="center" x="61" y="51">历史读出</text></g>
+<path class="wire " d="M645 190H688" marker-end="url(#arr-lead)"/>
+<g transform="translate(688 296)"><rect class="risk" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">24 维</text><text class="center" x="61" y="51">区间增量</text></g>
+<path class="wire " d="M645 330H688" marker-end="url(#arr-lead)"/>
+<path class="wire bar" d="M810 66H838V330"/>
+<path class="wire" d="M810 190H838"/>
+<path class="wire" d="M810 330H838"/>
+<path class="wire " d="M838 194H863" marker-end="url(#arr-lead)"/>
+<path class="wire " d="M18 95H7V418H18" marker-end="url(#arr-lead)"/>
+<path class="wire " d="M130 379V395" marker-end="url(#arr-lead)"/>
+<path class="wire " d="M266 185V300H295" marker-end="url(#arr-lead)"/>
+<g transform="translate(295 280)"><rect class="risk" rx="9" width="350" height="100"/><text class="tag" x="16" y="23">LEAD   •   3 × 4 × 2</text><text class="bold" x="16" y="50">四窗累计概率 → 三段增量</text><text class="" x="16" y="75">40–80 / 80–120 / 120–200 ms</text></g>
+<path class="wire " d="M451 262V280" marker-end="url(#arr-lead)"/>
+<g transform="translate(18 395)"><rect class="space" rx="9" width="228" height="47"/><text class="bold" x="16" y="30">点记忆 + 锚定地图</text></g>
+<path class="wire " d="M246 417H279V333H295" marker-end="url(#arr-lead)"/>
+<g transform="translate(863 18)"><rect class="motor" rx="9" width="227" height="361"/><text class="invtag center" x="113" y="34">ACTION HEAD</text><text class="invtitle center" x="113" y="68">344 维输入</text><rect x="29" y="90" width="168" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="113">512</text><rect x="43" y="133" width="140" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="156">256</text><rect x="57" y="176" width="112" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="199">128</text><text class="invtitle center" x="113" y="246">12 维关节动作 μ</text><text class="inv center" x="113" y="276">缩放 · 叠加站姿 · 限位</text><circle cx="30" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="44" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="58" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="44" y="336">FL</text><circle cx="76" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="90" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="104" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="90" y="336">FR</text><circle cx="122" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="136" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="150" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="136" y="336">RL</text><circle cx="168" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="182" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="196" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="182" y="336">RR</text></g><text class="small" x="295" y="427">空间线索通过时序预测间接影响动作。</text>
+</svg></div><figcaption>图 6　四个累计时间窗仍按原标签训练。给动作头的是三个相邻差值 × 四腿 × 两种事件，共 24 维。锚定图仍通过概率预测间接影响动作。</figcaption></figure>
+<div class="columns">
+<div><h3>由累计量得到首次越阈时间</h3><p>对同一只脚、同一阈值的预测，记 <code>F(t)</code> 为窗口开始后 t 毫秒内至少越阈一次的累计概率。动作侧计算 <code>max(F(b) − F(a), 0)</code>，时间段为 (40, 80]、(80, 120]、(120, 200] ms。接触和重碰分别计算，不共享首次越阈时刻。</p><p>差值直接表示从本窗口起，首次越阈发生在该时段的概率质量。没有除以此前仍安全的概率，也不按区间长度归一化。最后一个区间长 80 ms，前两个各长 40 ms。</p></div>
+<div><h3>举例看丢掉的信号</h3><p>假设某腿在 40、80、120、200 ms 的重碰累计概率为 0.30、0.45、0.55、0.70，送入动作头的三个数为 0.15、0.10、0.15，和为 0.40。最初 40 ms 的 0.30 不直接输入。例子只用于解释公式。</p><p>因此，若四个累计值都接近 1，差值可能都很小。策略仍必须依赖当前本体与视觉处理迫近风险。差值不表示全程安全，也不会统计首次越阈之后的重复碰撞。</p></div>
+</div>
+<h3>本组验证</h3>
+<p>与 K-Lite 比较首次重碰前 80 ms 的响应、短时重复冲击和实际峰力。若远期预警变好而近场冲击加重，说明舍去最初 40 ms 可能有代价。与 K-Pure 比较，检查这些时间增量是否值得保留整条预测路径。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=6 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
+  --toy-root . --device cuda:0 --fresh-k lead --teacher "$TEACHER" \
+  --out "$OUT/lead/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
+</section>
+<section id="lead-space" class="experiment">
+<span class="kicker">06　/　GPU 7　·　LEAD-SPACE　·　472 → 512 → 256 → 128 → 12</span>
+<h2>K-Lead-Space　将危险方位与时间增量一起输入</h2>
+<p class="lead">把 K-Lead 的三个概率增量与 K-Space 的局部编码放回同一个动作头。检验空间线索能否帮助预警转化为正确方向的动作，并补足最初 40 ms 风险的缺失。</p>
+<figure><div class="scroll"><svg role="img" aria-label="K-Lead-Space 网络，追加三个概率增量和局部空间编码" viewBox="0 0 1110 500" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arr-lead-space" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path fill="#596f7c" d="M0 0L6 3L0 6Z"/></marker></defs>
+<g transform="translate(18 18)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   10 Hz</text><text class="bold" x="16" y="50">ToF + 曝光时间</text><text class="" x="16" y="75">190 × 288 → 42 × 72</text><text class="" x="16" y="98">CNN 输出 64 维</text></g>
+<g transform="translate(18 149)"><rect class="sensor" rx="9" width="228" height="113"/><text class="tag" x="16" y="23">INPUT   •   50 Hz</text><text class="bold" x="16" y="50">本体与航点</text><text class="" x="16" y="75">IMU、关节、上次动作、相位</text><text class="" x="16" y="98">44 维本体 + 5 维指令</text></g>
+<g transform="translate(18 280)"><rect class="sensor" rx="9" width="228" height="99"/><text class="tag" x="16" y="23">POSE   •   50 Hz</text><text class="bold" x="16" y="50">GRU 里程计</text><text class="" x="16" y="75">估计平面位移与偏航增量</text></g>
+<path class="wire " d="M130 262V280" marker-end="url(#arr-lead-space)"/>
+<path class="wire " d="M246 77H266V64H295" marker-end="url(#arr-lead-space)"/>
+<path class="wire " d="M246 185H266V64H295" marker-end="url(#arr-lead-space)"/>
+<path class="wire " d="M266 159H295" marker-end="url(#arr-lead-space)"/>
+<path class="wire " d="M246 333H258V215H295" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(295 18)"><rect class="sensor" rx="9" width="350" height="93"/><text class="tag" x="16" y="23">CURRENT   •   256</text><text class="bold" x="16" y="50">当前观测编码</text><text class="" x="16" y="75">64 维深度与 49 维本体、指令融合</text></g>
+<g transform="translate(295 128)"><rect class="history" rx="9" width="350" height="134"/><text class="tag" x="16" y="23">HISTORY   •   64</text><text class="bold" x="16" y="49">FMN   /   Transformer-XL</text><text class="" x="16" y="73">6 层 × 8 头 · 仅新帧写入 · 50 Hz 读出</text><rect x="16" y="87" width="251" height="10" fill="#196e64" rx="2"/><rect x="270" y="87" width="64" height="10" fill="#78b6ac" rx="2"/><text class="" x="16" y="119">长期 160 个槽</text><text class="" x="246" y="119">近期 40 个槽</text></g>
+<g transform="translate(688 32)"><rect class="sensor" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">256 维</text><text class="center" x="61" y="51">当前特征</text></g>
+<path class="wire " d="M645 66H688" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(688 156)"><rect class="history" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">64 维</text><text class="center" x="61" y="51">历史读出</text></g>
+<path class="wire " d="M645 190H688" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(688 296)"><rect class="risk" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">24 维</text><text class="center" x="61" y="51">区间增量</text></g>
+<path class="wire " d="M645 330H688" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(688 398)"><rect class="space" rx="9" width="122" height="68"/><text class="bold center" x="61" y="27">128 维</text><text class="center" x="61" y="51">局部编码</text></g>
+<path class="wire " d="M645 432H688" marker-end="url(#arr-lead-space)"/>
+<path class="wire bar" d="M810 66H838V432"/>
+<path class="wire" d="M810 190H838"/>
+<path class="wire" d="M810 330H838"/>
+<path class="wire" d="M810 432H838"/>
+<path class="wire " d="M838 194H863" marker-end="url(#arr-lead-space)"/>
+<path class="wire " d="M18 95H7V418H18" marker-end="url(#arr-lead-space)"/>
+<path class="wire " d="M130 379V395" marker-end="url(#arr-lead-space)"/>
+<path class="wire " d="M266 185V300H295" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(295 280)"><rect class="risk" rx="9" width="350" height="100"/><text class="tag" x="16" y="23">LEAD   •   3 × 4 × 2</text><text class="bold" x="16" y="50">四窗累计概率 → 三段增量</text><text class="" x="16" y="75">40–80 / 80–120 / 120–200 ms</text></g>
+<path class="wire " d="M451 262V280" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(18 395)"><rect class="space" rx="9" width="228" height="87"/><text class="tag" x="16" y="23">SPACE   •   ToF + 姿态</text><text class="bold" x="16" y="50">点记忆 + 锚定地图</text><text class="" x="16" y="75">逐腿查询名义落足中心</text></g>
+<path class="wire " d="M246 417H279V333H295" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(295 395)"><rect class="space" rx="9" width="350" height="87"/><text class="tag" x="16" y="23">PER LEG   •   4 × 32</text><text class="bold" x="16" y="50">逐腿共享编码</text><text class="" x="16" y="75">每腿 32 维点记忆 + 3 维场特征 → 32 维</text></g>
+<path class="wire " d="M246 432H295" marker-end="url(#arr-lead-space)"/>
+<g transform="translate(863 18)"><rect class="motor" rx="9" width="227" height="361"/><text class="invtag center" x="113" y="34">ACTION HEAD</text><text class="invtitle center" x="113" y="68">472 维输入</text><rect x="29" y="90" width="168" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="113">512</text><rect x="43" y="133" width="140" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="156">256</text><rect x="57" y="176" width="112" height="33" rx="4" fill="#ade1d6"/><text class="bold center" x="113" y="199">128</text><text class="invtitle center" x="113" y="246">12 维关节动作 μ</text><text class="inv center" x="113" y="276">缩放 · 叠加站姿 · 限位</text><circle cx="30" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="44" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="58" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="44" y="336">FL</text><circle cx="76" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="90" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="104" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="90" y="336">FR</text><circle cx="122" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="136" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="150" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="136" y="336">RL</text><circle cx="168" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="182" cy="307" r="4.5" fill="#a9e9c9"/><circle cx="196" cy="307" r="4.5" fill="#a9e9c9"/><text class="inv center" x="182" y="336">RR</text></g><text class="bold" x="867" y="429">每条腿 3 个关节目标</text><text class="" x="867" y="457">后轮自由转动</text>
+</svg></div><figcaption>图 7　256 维当前、64 维历史、24 维时间增量、128 维局部空间。两路风险线索共用观测与对齐结果，可能同时受到空间错位影响。</figcaption></figure>
+<div class="columns">
+<div><h3>怎样联合利用两种线索</h3><p>例如，若左后轮的 (80, 120] ms 重碰概率增量较大，逐腿编码又保留了障碍偏左的位置，策略可以学习协调左侧步幅与右侧支撑。预测值不会指定具体关节修正量，也没有阈值触发的手写避障动作。</p><p>风险时间差值在进入动作头之前截断梯度，动作损失可以更新逐腿空间投影与共享感知主干。独立的风险监督继续训练累计概率。</p></div>
+<div><h3>怎样判断两种输入是否互补</h3><p>比较 K-Lead-Space 与 K-Lead，检查加入空间直连的变化。再比较 K-Lead-Space 与 K-Space，检查已有空间信息时，时间增量还能带来多少收益。最后与 K 对照，比较累计和增量的两种编码方式。</p><p>若高速转向时两种线索一起变差，优先检查曝光时刻和坐标对齐。两条路径共用深度与里程计，无法把其中一条当作另一条的独立校验。</p></div>
+</div>
+<h3>本组验证</h3>
+<p>在相同布局上算交互差值。以越低越好的碰撞 / 净前进米为例，计算 <code>(K-Lead-Space − K-Lead) − (K-Space − K-Pure)</code>。负值意味着加入位置线索在提供时间增量时收益更大。还要核对前速、到达与跌倒，并用多个训练种子复查。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=7 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
+  --toy-root . --device cuda:0 --fresh-k lead-space --teacher "$TEACHER" \
+  --out "$OUT/lead-space/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
+</section>
+<section id="teacher" class="experiment">
+<span class="kicker">07　/　FROZEN TEACHER　·　TROT PRECISION</span>
+<h2>教师如何从 56 + 340 维观测生成标签</h2>
+<p class="lead">六组共享同一份冻结教师。教师用仿真高程和世界坐标落足计划生成参考角度，学生从自己的传感器和历史中学习。学生独立执行时，控制链中没有教师、特权高程、锁点器或 IK 求解器。</p>
+<figure><div class="scroll"><svg role="img" aria-label="冻结教师以本体、航点和时限预测扫描中心，结合地形与落点计划输出关节残差，再与下一相位的逆运动学参考合成教师标签。真实步前状态独立更新下一锁点。" viewBox="0 0 1110 324" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-teacher" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path fill="#596f7c" d="M0 0L6 3L0 6Z"/></marker></defs>
+<path class="wire" d="M138 40V16H963V40" marker-end="url(#arr-teacher)"/>
+<rect x="454" y="5" width="205" height="23" fill="white"/><text class="center" x="556" y="21">同一份 56 维本体观测</text>
+<path class="wire" d="M257 89h37" marker-end="url(#arr-teacher)"/>
+<path class="wire" d="M532 89h37" marker-end="url(#arr-teacher)"/>
+<path class="wire" d="M807 89h37" marker-end="url(#arr-teacher)"/>
+<path class="wire" d="M532 251h37" marker-end="url(#arr-teacher)"/>
+<path class="wire" d="M807 251h37" marker-end="url(#arr-teacher)"/>
+<path class="wire" d="M138 138v31h275v33" marker-end="url(#arr-teacher)"/>
+<path class="wire" d="M478 202v-33h210v-31" marker-end="url(#arr-teacher)"/>
+<path class="wire" d="M963 138v64" marker-end="url(#arr-teacher)"/>
+<text x="713" y="173">计划偏差</text><text x="977" y="173">关节残差</text>
+<g transform="translate(19 40)"><rect class="sensor" width="238" height="98" rx="10"/><text class="tag" x="13" y="23">OBSERVATION　/　56</text><text class="bold" x="13" y="52">延迟反馈与当前时钟</text><text class="" x="13" y="79">本体、上一指令、相位、航点</text></g>
+<g transform="translate(294 40)"><rect class="history" width="238" height="98" rx="10"/><text class="tag" x="13" y="23">FPM　/　56 → 128 → 128 → 8</text><text class="bold" x="13" y="52">预测扫描中心</text><text class="" x="13" y="79">四足相对当前位置的 XY 偏移</text></g>
+<g transform="translate(569 40)"><rect class="space" width="238" height="98" rx="10"/><text class="tag" x="13" y="23">SCAN　/　324 + 8 + 8</text><text class="bold" x="13" y="52">航向对齐的高程扫描</text><text class="" x="13" y="79">四张 9 × 9 高程块及两组坐标</text></g>
+<g transform="translate(844 40)"><rect class="risk" width="238" height="98" rx="10"/><text class="tag" x="13" y="23">POLICY　/　396 → 12</text><text class="bold" x="13" y="52">冻结策略网络</text><text class="" x="13" y="79">隐藏层 512 → 256 → 128</text></g>
+<g transform="translate(19 202)"><rect class="aux" width="238" height="98" rx="10"/><text class="tag" x="13" y="23">NEXT LOCK　/　t + 1</text><text class="bold" x="13" y="52">独立计算下步锁点</text><text class="" x="13" y="79">使用执行前真实状态和旧锁点</text></g>
+<g transform="translate(294 202)"><rect class="space" width="238" height="98" rx="10"/><text class="tag" x="13" y="23">WORLD PLAN　/　t</text><text class="bold" x="13" y="52">世界坐标落足计划</text><text class="" x="13" y="79">根据反馈起摆选点，摆动中保持</text></g>
+<g transform="translate(569 202)"><rect class="history" width="238" height="98" rx="10"/><text class="tag" x="13" y="23">REFERENCE　/　t + 1</text><text class="bold" x="13" y="52">下一相位的参考角</text><text class="" x="13" y="79">有效腿求 IK，无效腿用标称步态</text></g>
+<g transform="translate(844 202)"><rect class="motor" width="238" height="98" rx="10"/><text class="invtag" x="13" y="23">LABEL　/　12</text><text class="invtitle" x="13" y="52">教师指令标签</text><text class="inv" x="13" y="79">叠加缩放残差，按关节限位裁剪</text></g>
+</svg></div><figcaption>图 8　上方用同一帧反馈生成决策。左下虚线框按原训练逻辑更新下一步锁点，避免把真实状态的选点提前写进本步教师决策。FPM 预测扫描中心，世界坐标计划决定参考落点，两者可以不同。</figcaption></figure>
+<div class="columns">
+<div><h3>本体与任务输入 · 56 维</h3>
+<p>机身坐标系线速度 3、角速度 × 0.2 共 3、投影重力 3。包含两个被动轮的全部 14 个关节给出 <code>sin(q − home)</code> 和 <code>0.05 × q̇</code>，共 28 维。</p>
+<p>其后是上次实际下发的 12 维归一化指令、当前相位的正余弦 2 维，以及航点 5 维。航点含航向系平面位移（长度上限 5 m）、目标航向差的正余弦和剩余秒数。合计 9 + 28 + 12 + 2 + 5。</p></div>
+<div><h3>地形与足端输入 · 340 维</h3>
+<p>FPM 用同一份 56 维观测预测四足水平偏移，按航向旋回世界系并加到反馈足位。各中心沿航向采样 9 × 9 格，间隔 2.5 cm。324 个高度值取 <code>clamp(机身高度 − 地形高度 − 0.4, −1, 1)</code>，长度单位为米。</p>
+<p>再拼接相对机身的四个中心坐标 8 维，以及计划目标减去中心的坐标差 8 维。两组都用航向系，计划无效时对应差值为零。策略对本体和扫描分别归一化，沿用存档的统计量。</p></div>
+</div>
+<div class="columns">
+<div><h3>一个 20 ms 周期中的先后关系</h3>
+<p>反馈可延迟 0 或 20 ms，且同一步只采一次。教师用缓存反馈搭配当前相位、旧锁点、当前航点和倒计时。<code>prev</code> 记录执行器延迟前真正发出的指令，无论当时由谁控制，均按当时标称步态和动作缩放反编码。</p>
+<p>教师关闭探索噪声，按下一相位合成角度。仅残差限制在 ±1，叠加 IK 后的动作按物理限位裁剪。外部阻断时保持当前角度并屏蔽无效样本。每次执行 5 个 4 ms 物理步，随后更新相位、航点和剩余时间。六组从零训练均使用固定 <strong>18 秒</strong>倒计时，最多 900 步。</p></div>
+<div><h3>锁点和标签如何核对</h3>
+<p>原训练按执行前的真实状态生成下步锁点。快速路径把延迟反馈与真实状态并批计算，各自保留结果。锁点标记 0 表示未初始化，正值有效，负值受阻。两侧计划都有效且平面差 ≤12.5 mm 时才通过一致性检查，数值容差 1 µm。计划不一致会屏蔽相应计划监督，教师角度标签仍按反馈产生。</p>
+<p><a href="../student/forget_me_not/t1/test_k_teacher.py">CPU 回归</a>以 80 玩具真实任务、合成非零网络参数、六路环境和连续两步，对比原版 <code>Learner.act</code> 与快速采样的 56 / 340 维输入、指令、下步锁点、有效标记及航点切换。该测试不含真实教师权重、GPU 图回放或物理求解。</p></div>
+</div>
+<aside><strong>训练时再核对一次。</strong> 每个布局第 9 个控制步，使用该次训练加载的冻结权重和同一份输入，按原版 <code>Teacher.angles</code> 与原锁点逻辑独立复算。日志 <code>teacher_reference_max_rad</code> 记录关节指令最大绝对差，单位为 rad。核对失败即报错。该值验证两条教师计算路径是否一致，不能用来衡量学生表现。原有物理和视觉随机域、学生探索安排均保留。</aside>
+</section>
+
+<section id="train">
+<span class="kicker">08　/　COMMON PROTOCOL</span>
+<h2>六组同时从零训练，统一到 50,000 轮</h2>
+<p class="lead">用相同种子初始化六份独立的 FMN 主干和基础动作头，首层新增风险输入列置零。初始的基础控制策略一致，各自训练后允许自然分化。六组只读取同一份冻结教师权重，不继承任何旧学生权重或 Adam 状态。</p>
+<div class="table"><table class="num">
+<thead><tr><th>累计轮次</th><th>教师示范</th><th>确定性学生</th><th>学生 PPO 探索</th><th>模仿倍率 α</th></tr></thead>
+<tbody>
+<tr><td>1–250</td><td>80%</td><td>20%</td><td>0%</td><td>1.00</td></tr>
+<tr><td>251–500</td><td>30%</td><td>50%</td><td>20%</td><td>1.00</td></tr>
+<tr><td>501–1,500</td><td>10%</td><td>50%</td><td>40%</td><td>1.00 → 0.50</td></tr>
+<tr><td>1,501–3,000</td><td>0%</td><td>40%</td><td>60%</td><td>0.50 → 0.10</td></tr>
+<tr><td>3,001–6,000</td><td>0%</td><td>40%</td><td>60%</td><td>0.10 → 0</td></tr>
+<tr><td>6,001–50,000</td><td>0%</td><td>40%</td><td>60%</td><td>0</td></tr>
+</tbody></table></div>
+<p class="small">百分比是环境分配目标，整数取整和各局时长会影响完结回合的比例。前 250 轮学习率从 1×10⁻⁴ 线性降至 1×10⁻⁵。α 控制教师动作标签的损失权重，表中箭头表示区间线性渐退，控制权则按阶段切换。</p>
+<div class="columns">
+<div><h3>教师怎样教，何时退出</h3>
+<p>冻结的 Trot Precision 以仿真高程、分足 9 × 9 扫描、规划和 IK 生成参考关节角与落点。预热时用教师轨迹示范步态，保留一部分学生自主轨迹来暴露模型失误。PPO 从第 251 轮开始。确定性 Play 和 Eval 始终只允许学生发出控制信号。</p>
+<p>第 1,501 轮开始教师不再实控，但会在学生访问的状态上给出参考标签。关节角、动作增量、摆腿与落地跟踪和教师计划损失随 α 下降，第 6,000 轮归零。之后仍保留里程计、地形、支持、时序风险和空间场的辅助监督。</p></div>
+<div><h3>哪些样本影响动作</h3>
+<p>确定性学生执行动作均值，探索学生在 12 维关节动作上采样高斯噪声。仅有效探索样本用 GAE 和裁剪 PPO 更新学生和价值网络。策略概率只对应连续关节动作。六组都没有“偏离某个指定落点”的 PPO 扣分。</p>
+<p>训练端以实测接触峰力打标签，接触阈值为 0.5 N，重碰为 60 N。时间窗含本步执行后的结果，不跨回合重置。学生前向不接收特权地图、本步教师目标或未来接触标签。上一条已下发指令属于本体历史，在示范环境中可能来自教师。确定性执行把 μ 还原为 <code>clamp(home + scale × μ, lo, hi)</code>，输出为角度目标。</p></div>
+</div>
+<details open><summary>实际碰撞怎样影响 PPO 奖励</summary>
+<div class="table"><table><thead><tr><th>信号</th><th>每步或每事件计分</th><th>为什么保留</th></tr></thead><tbody>
+<tr><td>净推进</td><td>世界 X 每米 +5，每步 −0.005。</td><td>避免通过停步减少碰撞。</td></tr>
+<tr><td>终止</td><td>到达 +4，轻碰达标再 +2。跌倒 −4，出界 −3，超时 −2。</td><td>把任务完成和稳定性纳入目标。</td></tr>
+<tr><td>玩具接触</td><td>新增事件每次 −0.25，严重度增量乘 −0.20，接触每秒 −0.5。</td><td>同时限制重复碰撞与持续挤压。</td></tr>
+<tr><td>全身重碰</td><td>当步峰力超过 60 N 扣 0.10。超额每 120 N 再扣 0.05，额外扣分最多 0.10。</td><td>区分不同强度的冲击。</td></tr>
+<tr><td>后轮接触</td><td>两后轮较大峰力超过 0.5 N 扣 0.04，超过 60 N 再扣 0.06。</td><td>前足成功避开后，后轮仍可能碰到玩具。</td></tr>
+</tbody></table></div>
+<p>核对 <code>ppo_epochs</code> 和 <code>ppo_kl_stop</code>。若某遍重放超过 KL 阈值，程序丢弃该遍梯度并退出循环，之前已应用的更新保留。单看最后的 KL 数值无法判断实际更新次数。</p>
+</details>
+<details open><summary>保持物理与视觉扰动</summary>
+<p>沿用 deploy 物理和 V25 视觉配置。每 25 轮更换布局，每 12 个布局组成一个周期。4、8、12、16、24、32、48、64、80 玩具各一次，另外三个布局在早期重点重复 8、12、16，中期重复 16、24、32，后期重复 48、64、80。每个周期的额外难度在该周期开始时确定。相邻周期交替使用 75% 全物理和 70% 强视觉、100% 全物理和 100% 强视觉。这里的百分比指抽样比例。</p>
+<p>保留摩擦、载荷、质心、电机、指令与反馈延迟、IMU 和编码器噪声、UWB 丢包与跳变。ToF 继续模拟曝光延迟与抖动、外参误差、低反射、深度缺失、边缘失效及帧冻结。六组均须核对实际采样强度，不能直接用不同难度下的最近一轮排名。</p>
+</details>
+</section>
+
+<section id="run">
+<span class="kicker">09　/　RUN &amp; EVALUATE</span>
+<h2>六卡启动与统一评估</h2>
+<p class="lead">在原 Toy 仓库中创建独立工作树。使用同一套 Isaac Lab 3.1 环境、已验证的私有 <code>assets/t1.xml</code>、同一份冻结 Trot Precision 教师与相同的机器人视觉几何。先确认 GPU 1、3、4、5、6、7 均空闲。下方命令使用 Bash。</p>
+<pre><code>set -euo pipefail
+SRC="$(git rev-parse --show-toplevel)"
+cd "$SRC"
+git fetch origin experiment/toy-distill-mix-k
+git worktree add --detach ../toy-k-direct FETCH_HEAD
+cd ../toy-k-direct
+if [[ ! -e assets/t1.xml &amp;&amp; -s "$SRC/assets/t1.xml" ]]; then
+  mkdir -p assets
+  ln -s "$SRC/assets/t1.xml" assets/t1.xml
+fi
+export PY="${PY:-python3}"
+export TEACHER="${TEACHER:?请设置冻结教师权重的绝对路径}"
+export OUT="$PWD/runs/k-direct-50000"
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+test -s "$TEACHER"
+test -s assets/t1.xml</code></pre>
+<p>如果私有模型没有随 Git 工作树提供，请在该工作树配置好同一份 <code>assets/t1.xml</code> 后再继续。若原训练使用外部网格目录，先设置相同的 <code>MESH</code> 路径。OUT 指向全新实验目录。</p>
+<h3 style="margin-top:20px">先预检，再一次性启动</h3>
+<pre><code>args=(--teacher "$TEACHER" --out "$OUT" --gpus 1,3,4,5,6,7 --until 50000)
+"$PY" tools/mix_k_six.py "${args[@]}" "${geom[@]}"
+"$PY" tools/mix_k_six.py "${args[@]}" "${geom[@]}" --run</code></pre>
+<p>第一条 Python 命令仅在 CPU 上核对教师、输入参数与几何配置。第二条加 <code>--run</code>，检查卡位后在后台逐一启动。启动后仍需从各卡日志确认第一轮采样和更新完成。卡号按 <code>full, lite, pure, space, lead, lead-space</code> 顺序绑定。各组使用种子 31517，1,024 个环境，每轮采样 128 步。需换卡时保持命令中的分组顺序。</p>
+<p>查看 <code>$OUT/manifest.json</code> 和 <code>$OUT/&lt;模式&gt;/manifest.json</code>。每组有独立的 <code>train.log</code> 和 <code>train/</code>。在清单中查看 <code>variant</code>，对照训练指标的 <code>k_inputs</code> 确认实际模式。若只需一组，可使用该组章节的单卡命令，先在同一个 Bash 终端执行以上准备步骤，选择新的输出路径，避免与六卡入口重复启动。</p>
+<h3 style="margin-top:20px">只恢复中断的那一组</h3>
+<p>示例恢复 GPU 1 的 K。先确认旧进程已退出、卡位空闲。回到首次运行的工作树，沿用 <code>PY</code>、<code>OUT</code> 和 <code>geom</code>。重新打开 Bash 时先重设这三个变量，外部网格沿用原目录。切换组别时把 <code>MODE</code> 改成对应目录名。</p>
+<pre><code>GPU=1
+MODE=full
+TRIAL="$OUT/$MODE"
+test -s "$TRIAL/train/latest.pt"
+test -s "$TRIAL/train/frozen_teacher.pt"
+CUDA_VISIBLE_DEVICES="$GPU" bash distill.sh resume \
+  --resume "$TRIAL/train/latest.pt" --preset trot-precision-sync \
+  --device cuda:0 --fast-distill --num-envs 1024 --steps 128 \
+  --seed 31517 --until 50000 "${geom[@]}"</code></pre>
+<p>恢复时直接读取该组 <code>latest.pt</code> 和同目录的教师快照，延续模式、优化器和训练轮次。<code>--until</code> 指累计目标。不要附加 <code>--fresh-k</code>、<code>--init-student</code> 或改写到另一组目录。</p>
+<h3 style="margin-top:20px">训练结束后执行一次固定评估</h3>
+<p>以下示范评估 GPU 1 的 K。针对其余五组修改 <code>GPU</code> 和 <code>MODE</code>。先核实各组达到同一目标轮次且 <code>latest.pt</code> 已停止写入。各档用 10 张图，每图 128 个环境仅取首局，共 1,280 局。使用相同评估种子、全物理和强视觉扰动。</p>
+<pre><code>GPU=1
+MODE=full
+TRIAL="$OUT/$MODE"
+for count in 16 24 48 80; do
+  CUDA_VISIBLE_DEVICES="$GPU" bash distill.sh eval "$TRIAL/train/latest.pt" \
+    --eval-full-dr --eval-mix-i-dr --toys "$count" --layouts 10 \
+    --seed 990101 --num-envs 128 --vision-seed-mode layout \
+    --start-mode standard --out "$TRIAL/eval-$count" "${geom[@]}"
+done</code></pre>
+<div class="table"><table><thead><tr><th>验收项目</th><th>关注信号</th><th>判读方法</th></tr></thead>
+<tbody>
+<tr><td>安全地到达</td><td>到达、轻碰、跌倒、出界、前速。</td><td>轻碰达标须到达且碰撞 ≤2 次、全程玩具接触峰力 ≤60 N。先排除减速或提前终止带来的假改善。</td></tr>
+<tr><td>密集场景</td><td>48、80 玩具的碰撞 / 局、碰撞 / 净前进米、平均峰力、后轮重碰。</td><td>按相同布局配对。轻碰率均为零时，优先查碰撞密度、各局最大玩具接触力的均值及左右轮冲击次数。</td></tr>
+<tr><td>80 ms 提前量</td><td>按腿统计首次重碰前的召回率及无重碰窗口误报率。</td><td>对 120、200 ms 预测各用 0.10 阈值。要求前四步无接触，第五步发生重碰才计入正例。负例要求整个窗口无重碰。分别列出分母。</td></tr>
+<tr><td>部署代价</td><td>相同设备、相同传感器流，测端到端时延分位数和显存。</td><td>K-Pure 的 Play 与 Eval 保留诊断输出。<code>JointController.from_checkpoint</code> 严格加载后移除点记忆、空间场与风险预测器。部署时延须用这个精简控制器测量。</td></tr>
+</tbody></table></div>
+<aside class="warn"><strong>选择下一条主线。</strong> 六组优先比较稳定性，再看相近前速下的后轮重碰与峰力。如果简化路径表现相当，优先减少部署依赖。仿真验证和真机验证均待完成。实际部署前需核验相机外参与时间戳、IMU 坐标轴、UWB 航向、关节次序、限位和控制延迟。</aside>
+</section>
+</main>
+<footer>TOY / T1　·　代码索引　<a href="../student/forget_me_not/t1/spatial_actor.py">动作输入</a>　<a href="../student/forget_me_not/t1/policy.py">前向路径</a>　<a href="../student/forget_me_not/t1/distill_policy.py">部署控制器</a>　<a href="../student/forget_me_not/t1/distill_loss.py">损失</a>　<a href="../student/forget_me_not/t1/distill_teacher.py">冻结教师</a>　<a href="../tools/mix_k_six.py">六卡入口</a></footer>
+</body>
+</html>

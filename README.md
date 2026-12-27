@@ -1,32 +1,74 @@
 # QYRO T1 在密集玩具间精准落足
 
-## Mix K · 风险直接进入关节动作头
+## Mix K · 六组关节直出，从零训练
 
-[独立技术报告与网络图](reports/Toy_K_Spatial_Risk_Actor.html) · [学生前向](student/forget_me_not/t1/policy.py) · [训练迁移](tools/spatial_fork.py)
+[逐组技术报告与六张网络图](reports/Toy_K_Direct_Actors.html) · [六卡入口](tools/mix_k_six.py) · [动作头](student/forget_me_not/t1/spatial_actor.py) · [教师核对](student/forget_me_not/t1/test_k_teacher.py)
 
-K 让一个学生动作头同时读取当前传感器编码、FMN 记忆、四腿的 32 个多时距风险概率和 128 维局部特征，直接输出 12 个关节目标。时间窗为 40、80、120、200 ms，分别预测接触与重碰。每条腿查询附近的可落足和禁落证据，以及锚定地图的概率和空间梯度。查询中心只用于取特征，学生控制链取消 49 选 1、锁点、扫掠排序和多路关节修正。推理不调用教师或 IK。空间估计和帧时序依然可能出错，收益须用固定布局验证。
+六个独立学生使用同一个冻结的 Trot Precision 教师、同一个种子和相同的训练布局。学生主干、动作头、里程计、价值网络与优化器全部新建，不读取旧学生的任何一轮权重。六组保留相同的训练辅助监督，比较风险和空间证据以什么形式进入动作头。FMN 记忆与当前本体编码合计 320 维。
 
-### 一张空闲卡连续训练
+| GPU 示例 | 模式 | 额外送入动作头的特征 | 动作头输入 |
+|---|---|---|---:|
+| 1 | full | 32 维累计风险和 128 维逐腿空间特征 | 480 |
+| 3 | lite | 32 维累计风险 | 352 |
+| 4 | pure | 无额外输入，部署时移除辅助风险分支 | 320 |
+| 5 | space | 128 维逐腿空间特征 | 448 |
+| 6 | lead | 24 维分时段首次越阈概率 | 344 |
+| 7 | lead-space | 24 维分时段概率和 128 维逐腿空间特征 | 472 |
 
-在原 Toy 仓库根目录激活 Isaac Lab 3.1 环境。下面用 6 号卡举例。OLD 应包含原始 I 组的 manifest.json、report-1800.json、train/latest.pt 和 train/frozen_teacher.pt。核实原 I 已停止写入。脚本读取原记录的校验值与视觉参数，在独立工作树缺少本地模型时尝试链接原 I 目录的同版文件。
+每条腿估计接触和重碰在 40、80、120、200 ms 内发生的累计概率。Lead 对相邻时间窗求差，保留 40–80、80–120、120–200 ms 三段。空间分支只提供局部特征，不选择落点。学生每 20 ms 直接输出 12 个关节目标，后面没有 IK、锁点、候选排序或第二个修正头。回放和学生评估均用学生指令。部署需 ToF、IMU、主动关节反馈和由 UWB 等导航数据构造的机身相对任务量，包含相对航向和倒计时。不能把原始 UWB 测距直接当作五维航点。未验证硬件控制。
+
+### 启动六张空闲卡
+
+在已有 Toy 仓库根目录激活 Isaac Lab 3.1 环境，确认 `TEACHER` 指向完整教师存档。如原实验使用机器人视觉网格，设置 `MESH` 为同一网格目录的绝对路径。不要同时启用旧版 `tools/mix_k.sh`，它专用于旧学生迁移。下面第一段创建独立工作树并做 CPU 预检，不会启动作业。
 
 ```bash
 set -euo pipefail
-OLD="${OLD:-$PWD/runs/mix-i-1226}"
-OUT="$PWD/runs/mix-k-6000"
-CODE="$(dirname "$PWD")/toy-k"
+SRC="$(git rev-parse --show-toplevel)"
+test -f "$SRC/assets/t1.xml"
+CODE="$(dirname "$SRC")/toy-k-direct"
 git fetch origin experiment/toy-distill-mix-k
 git worktree add --detach "$CODE" FETCH_HEAD
-CUDA_VISIBLE_DEVICES=6 bash "$CODE/tools/mix_k.sh" "$OLD" "$OUT" 6000
+cd "$CODE"
+ln -s "$SRC/assets/t1.xml" assets/t1.xml
+: "${TEACHER:?请先将 TEACHER 设为冻结 Trot 教师权重的绝对路径}"
+OUT="$PWD/runs/k-direct-50000"
+args=(--teacher "$TEACHER" --out "$OUT" --gpus 1,3,4,5,6,7 --until 50000 --seed 31517)
+if [[ -n "${MESH:-}" ]]; then args+=(--robot-mesh-dir "$MESH"); fi
+python tools/mix_k_six.py "${args[@]}"
 ```
 
-如只做预检，使用 `bash "$CODE/tools/mix_k.sh" --prepare-only "$OLD" "$PWD/runs/mix-k-check" 6000`。它会准备一份独立存档并打印恢复命令。第一次正式运行需要全新 OUT。中断后在 K 工作树根目录使用该次 OUT 的 provenance.json 中记录的 resume 命令，不要重新执行迁移。已备好原始 I 存档但没有批量实验目录时，见报告中的直接入口。
+核对教师轮次、摘要、卡号和保存路径后，在同一个终端运行下段命令。六卡入口按 GPU 列表顺序分配上表任务。正式启动时检查所有 GPU 的空闲状态和物理 UUID，遇到占用会拒绝启动，不会停止旧任务。六个进程独立运行，不做跨卡梯度同步，不插入阶段评估。
 
-- 从原版 I 的第 1,800 轮完整存档分叉，继承共享参数和对应 Adam 状态。新增的动作头输入列初始化为零，保留原始基础动作。旧修正已移除，初始输出可能有变化。
-- 目标 6,000 表示追加 4,200 轮。默认不插入独立评估。最后一个参数可改为 50,000，绝对排程和随机域不变。每 25 轮切换布局，75% 全物理和 70% 强视觉周期与双 100% 周期交替。
-- 教师实控始终为零。约 40% 环境由学生确定性控制，其余约 60% 供关节 PPO 探索。教师动作和落足监督在第 6,000 轮归零，此后仍可记录教师诊断。风险和地形监督、真实碰撞代价保留。
-- 回放、独立评估及部署只允许学生输出动作，输入为前向 ToF、IMU、关节反馈和 UWB 相对航点，历史命令和相位由控制器维护。硬件部署尚未验证。
-- 报告列出了固定评估命令。原生结果必须保留控制审计。可在相同完整随机域下额外使用 `--mask-k-input time` 或 `--mask-k-input space`，单独衡量风险和局部证据对动作头的作用。干预结果带 override 标记。
+```bash
+python tools/mix_k_six.py "${args[@]}" --run
+```
+
+- 总清单为 `$OUT/manifest.json`，每组有自己的 `$OUT/<模式>/train.log`、`train/metrics.jsonl`、`train/latest.pt` 和 `train/student.pt`。首次启动需要全新 OUT。单卡首次启动也可以用 `bash distill.sh fresh-k pure --teacher "$TEACHER" --out "$OUT-pure" --until 50000`，按需追加同一网格参数。
+- 只恢复本次实验自己的完整断点。在同一个工作树执行以下命令，按实际模式和空闲卡号设置变量，保留原实验的种子、网格和训练目标。不能通过重跑六卡入口恢复。
+
+```bash
+MODE=full
+GPU=1
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom+=(--robot-mesh-dir "$MESH"); fi
+CUDA_VISIBLE_DEVICES="$GPU" bash distill.sh resume --resume "$OUT/$MODE/train/latest.pt" \
+  --preset trot-precision-sync --fast-distill --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"
+```
+
+### 教师、学生与训练进程
+
+教师沿用 Toy 的冻结 FPM 和策略，保留训练时的归一化、步态、扇形航点、速度设置、目标前移、玩具形状和 18 秒倒计时。56 维输入含机身速度、角速度、重力、14 个关节的位置编码和速度、上一条实际下发指令的编码、相位和五维任务量。FPM 的预测中心用于查询四块 9×9 真值高程，再附加 8 维中心和 8 维落点差值，共 340 维。教师看到带反馈延迟的观测，下一步锁点按真实步前状态更新。学生特有的视觉、导航与本体扰动只加在学生侧。
+
+每个布局的第 9 个控制步，在同一个反馈缓存上对照原版教师和快速路径的关节指令、下一步锁点。超差会在执行该步前报错，正常时本布局的 `teacher_reference_max_rad` 记录该次最大关节差。该检查验证计算路径。教师在学生偏离示范后能否纠正动作，仍需看闭环结果。
+
+| 绝对轮次 | 教师实控 | 确定性学生 | PPO 探索 |
+|---|---:|---:|---:|
+| 1–250 | 80% | 20% | 0% |
+| 251–500 | 30% | 50% | 20% |
+| 501–1,500 | 10% | 50% | 40% |
+| 1,501–50,000 | 0% | 40% | 60% |
+
+控制权按布局分配，整回合不切换。第 500、1,500、3,000、6,000 轮的教师动作与计划模仿系数分别为 1、0.5、0.1、0，区间线性插值。学生自主轨迹同样可获得教师标签。后期保留真实冲击惩罚、风险和地形等辅助监督。训练保持 deploy 与 V25，每 25 轮换图，每 12 张图交替使用全物理 75% / 强视觉 70% 与双 100% 的组合。玩具数变化只代表布局采样。最终用固定种子和相同强随机域评估，分别报告 48、80 玩具下纯学生轻碰达标率、碰撞次数、峰力、后轮重碰、跌倒和到达率。
 
 ---
 

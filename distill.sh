@@ -14,6 +14,7 @@ case "${1:-}" in
     pair) shift; module=distill_pair ;;
     recover) shift; module=distill_pair; set -- --recover "$@" ;;
     fresh) shift; module=distill; set -- --adaptive-mix --fresh-mix --fast-distill "$@" ;;
+    fresh-k) shift; module=distill; set -- --fresh-k "$@" ;;
     risk-wide) shift; module=distill; set -- --adaptive-mix --fast-distill --wide-risk --init-student "$@" ;;
     mix-i) shift; module=distill; set -- --mix-i --adaptive-mix --fast-distill --wide-risk --risk-field --init-student "$@" ;;
     risk-field) shift; module=distill; set -- --adaptive-mix --fast-distill --wide-risk --risk-field --init-student "$@" ;;

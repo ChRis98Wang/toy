@@ -120,19 +120,13 @@ class JointRollout(_Rollout):
         return initial, b, scores
 
 
-@pytest.mark.parametrize("single", [False, True])
-def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
-    if single:
-        # Match the conditioned H -> I decoder on the small CPU training fixture.
-        from . import distill_protocol
-        monkeypatch.setitem(distill_protocol.DEFAULT, "F", "conditioned")
-    from . import distill_variant
+def _joint_fixture(monkeypatch, tmp_path):
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets/t1.xml").write_text("model fixture")
     source = tmp_path / "teacher.pt"
     source.write_text("teacher fixture")
     teacher = SimpleNamespace(sha256=distill.digest(source), settings=dict(gait="trot-precision", duty=.6, speed=1.),
-                              teacher_speed=1., frequency=3.2, risk_mix=0., toys=80, adaptive_speed=True,
+                              teacher_speed=1., frequency=3.2, risk_mix=0., toys=80, adaptive_speed=True, episode_seconds=18,
                               iteration=22408, fan_fov_deg=112, finish_lead_m=.15, toy_shapes="rich")
     env = SimpleNamespace(legs=SimpleNamespace(lo=torch.tensor(gait.LIMITS.T[0]).flatten().float(),
                                               hi=torch.tensor(gait.LIMITS.T[1]).flatten().float()),
@@ -142,6 +136,17 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
     monkeypatch.setattr(distill_teacher, "load_teacher", lambda *a, **k: teacher)
     monkeypatch.setitem(sys.modules, __package__+".distill_rollout", SimpleNamespace(Stream=JointRollout))
     monkeypatch.setattr(distill, "_close", lambda env: None)
+    return source
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
+    if single:
+        # Match the conditioned H -> I decoder on the small CPU training fixture.
+        from . import distill_protocol
+        monkeypatch.setitem(distill_protocol.DEFAULT, "F", "conditioned")
+    from . import distill_variant
+    source = _joint_fixture(monkeypatch, tmp_path)
     old, new = tmp_path / "base", tmp_path / "joint"
     old.mkdir()
     new.mkdir()

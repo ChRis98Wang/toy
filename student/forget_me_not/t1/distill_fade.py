@@ -1,5 +1,5 @@
 """Opt-in joint-training objective. No actor state or simulator inputs."""
-from .distill_protocol import SINGLE_LOCK, SPATIAL_ACTOR, check_conditioned_mix_i
+from .distill_protocol import K_INPUTS, SINGLE_LOCK, SPATIAL_ACTOR, check_conditioned_mix_i
 
 VERSION = "student_lock_v1"
 SPATIAL_VERSION = "spatial_joint_v1"
@@ -24,6 +24,12 @@ def validate(cfg):
     if cfg.get("action_profile") == SPATIAL_ACTOR:
         from .mix_i import VERSION as MIX_I
         from .risk_field import VERSION as ANCHORED
+        if cfg.get("k_inputs", "full") not in K_INPUTS:
+            raise ValueError("Unknown K actor inputs")
+        if "k_scratch" in cfg and (cfg["k_scratch"] is not True or "initial_student" in cfg
+                                  or "k_inputs" not in cfg or cfg.get("layout_iters") != 25
+                                  or cfg.get("steps") != 128 or cfg.get("progressive_timeout") is not False):
+            raise ValueError("Scratch K must start without student transfer and keep its original timing")
         if (cfg.get("fade_distill") != SPATIAL_VERSION or cfg.get("mixed_variant") != "K"
                 or cfg.get("mix_i") != MIX_I or cfg.get("adaptive_distill") != "adaptive_v2"
                 or not cfg.get("ppo") or cfg.get("ppo_reward") != "impact_v3"

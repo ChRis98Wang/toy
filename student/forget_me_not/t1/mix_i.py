@@ -8,7 +8,9 @@ from .distill_mix import MixedLayout
 VERSION = "mix_i_v1"
 LEVELS = (4, 8, 12, 16, 24, 32, 48, 64, 80)
 # Teacher, deterministic DAgger, stochastic PPO. Counts only change at map resets.
-SHARES = {"early": (.30, .50, .20), "middle": (.10, .50, .40), "late": (0., .40, .60)}
+SHARES = {"warmup": (.80, .20, 0.), "early": (.30, .50, .20),
+          "middle": (.10, .50, .40), "late": (0., .40, .60)}
+K_WARMUP = 250
 PRACTICE = ((8, 12, 16), (16, 24, 32), (48, 64, 80))
 REPLAY = ("point_step", "point_index", "point_active", "point_lock")
 
@@ -16,24 +18,34 @@ REPLAY = ("point_step", "point_index", "point_active", "point_lock")
 class MixI:
     dr_floor_stage = 4
 
-    def __init__(self, seed, layout_iters, until, state=None):
+    def __init__(self, seed, layout_iters, until, state=None, *, k_scratch=False):
         self.seed, self.layout_iters, self.until = seed, layout_iters, until
+        self.k_scratch = k_scratch
+        if k_scratch and layout_iters != 25:
+            raise ValueError("Fresh K requires 25-iteration layouts")
         self.iteration = 0 if state is None else state["iteration"]
         if (min(layout_iters, until) < 1 or not 0 <= self.iteration <= until
                 or (state is not None and state != self.state_dict())):
             raise ValueError("Mix I checkpoint and schedule disagree")
 
     def state_dict(self):
-        return dict(version=VERSION, seed=self.seed, layout_iters=self.layout_iters,
-                    until=self.until, iteration=self.iteration)
+        state = dict(version=VERSION, seed=self.seed, layout_iters=self.layout_iters,
+                     until=self.until, iteration=self.iteration)
+        if self.k_scratch:
+            state["k_scratch"] = True
+        return state
 
     def current(self, iteration):
         if iteration != self.iteration + 1:
             raise ValueError("Mix I requires sequential collection")
         layout, step = divmod(self.iteration, self.layout_iters)
         # Cap teacher authority by elapsed layouts, never by a pass streak.
-        span = max(1, min(20, (self.until + 10 * self.layout_iters - 1) // (10 * self.layout_iters)))
+        # A short scratch run is a prefix of the long run, including DR and roles.
+        block = 10 * self.layout_iters
+        span = 20 if self.k_scratch else max(1, min(20, (self.until + block - 1) // block))
         phase = "early" if layout < span else "middle" if layout < 3 * span else "late"
+        if self.k_scratch and iteration <= K_WARMUP:
+            phase = "warmup"
         cycle, slot = divmod(layout, 12)
         # Freeze the entire permutation, including repeats, even at a phase boundary.
         extra = 0 if cycle * 12 < span else 1 if cycle * 12 < 3 * span else 2
@@ -54,13 +66,20 @@ class MixI:
                     mix_i_full_dr=active.full == 1.)
 
 
+def scratch_lr(iteration, base_lr):
+    """A pure imitation warm-up decays to the joint training rate."""
+    if iteration >= K_WARMUP:
+        return base_lr
+    return base_lr * (1. + 9. * (K_WARMUP - iteration) / (K_WARMUP - 1))
+
+
 def roles(n, phase, seed, device):
     if n < 3:
         raise ValueError("Mix I needs at least three lanes")
     teacher, _, explore = SHARES[phase]
     order = torch.randperm(n, device=device, generator=torch.Generator(device=device).manual_seed(seed))
-    demos = max(int(teacher > 0.), round(teacher * n))
-    samples = min(n - demos - 1, max(1, round(explore * n)))
+    demos = min(n - 1, max(int(teacher > 0.), round(teacher * n)))
+    samples = min(n - demos - 1, max(int(explore > 0.), round(explore * n)))
     return order < demos, order >= n - samples
 
 

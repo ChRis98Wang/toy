@@ -203,7 +203,7 @@ class JointStudent(T1Policy):
         plan = cfg.get("plan_action", False)
         from .distill_protocol import CONDITIONED, MARKER, SINGLE_LOCK, SPATIAL_ACTOR, restore_actions
         spatial = cfg.get("action_profile") == SPATIAL_ACTOR
-        if spatial != (variant == "K"):
+        if spatial != (variant == "K") or ("k_inputs" in cfg and not spatial):
             raise ValueError("Mix K requires the spatial actor")
         if spatial:
             from .distill_fade import validate
@@ -266,7 +266,7 @@ class JointStudent(T1Policy):
             raise ValueError("Risk map mode requires a risk field")
         if spatial:
             from . import spatial_actor
-            spatial_actor.install(model, ck["frequency"])
+            spatial_actor.install(model, ck["frequency"], inputs=cfg.get("k_inputs", "full"))
         elif "field_rank" in cfg:
             if cfg["field_rank"] == "swept_v1":
                 model.enable_sweep(restore=True)
@@ -357,6 +357,10 @@ class JointController(T1Controller):
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
         config = ckpt.get("config", {})
         policy = JointStudent.from_payload(ckpt)
+        if policy.spatial_actor is not None and policy.spatial_actor.inputs == "pure":
+            # Validate the complete training state first. The deployed path
+            # needs only the camera, proprioception, waypoint and FMN memory.
+            policy.foot_memory = policy.future_risk = policy.risk_field = None
         if config.get("gait") == "cat-smooth" and config.get("teacher_speed", .2) > .5:
             timing.setdefault("initial_phase", .25)
         return cls(policy, frequency=ckpt["frequency"], device=device, **timing)
