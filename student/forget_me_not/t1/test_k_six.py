@@ -126,3 +126,23 @@ def test_frozen_clock_mismatch_does_not_launch(study):
     with pytest.raises(SystemExit):
         six.main([*argv, "--run"])
     assert not calls and not out.exists()
+
+
+def test_reference_pins_checked_on_plan_and_run(study):
+    argv, out, calls = study
+    teacher = Path(argv[1])
+    sha = six.batch.digest(teacher)
+    pinned = [*argv, "--teacher-iteration", "22408", "--teacher-sha256", sha]
+    for mode in ([], ["--run"]):
+        for flag, mismatch in (("--teacher-iteration", "24361"), ("--teacher-sha256", "0" * 64)):
+            with pytest.raises(SystemExit) as exc:
+                six.main([*argv, flag, mismatch, *mode])
+            assert exc.value.code == 1
+            assert not calls and not out.exists()
+    six.main(pinned)
+    assert not calls and not out.exists()
+    six.main([*pinned, "--run"])
+    assert len(calls) == 6
+    for cmd, _ in calls:
+        opts = distill.options(cmd[3:])
+        assert opts.teacher_iteration == 22408 and opts.teacher_sha256 == sha

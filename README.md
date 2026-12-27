@@ -2,7 +2,7 @@
 
 ## Mix K · 六组关节直出，从零训练
 
-[逐组技术报告与六张网络图](reports/Toy_K_Direct_Actors.html) · [六卡入口](tools/mix_k_six.py) · [动作头](student/forget_me_not/t1/spatial_actor.py) · [教师核对](student/forget_me_not/t1/test_k_teacher.py)
+[技术报告 v2 与六张网络图](reports/Toy_K_Direct_Actors.html) · [旧组取舍](reports/Toy_K_Direct_Actors.html#records) · [Agent 训练指令](reports/Toy_K_Direct_Actors.html#dispatch) · [六卡入口](tools/mix_k_six.py) · [动作头](student/forget_me_not/t1/spatial_actor.py) · [教师核对](student/forget_me_not/t1/test_k_teacher.py)
 
 六个独立学生使用同一个冻结的 Trot Precision 教师、同一个种子和相同的训练布局。学生主干、动作头、里程计、价值网络与优化器全部新建，不读取旧学生的任何一轮权重。六组保留相同的训练辅助监督，比较风险和空间证据以什么形式进入动作头。FMN 记忆与当前本体编码合计 320 维。
 
@@ -19,31 +19,43 @@
 
 ### 启动六张空闲卡
 
-在已有 Toy 仓库根目录激活 Isaac Lab 3.1 环境，确认 `TEACHER` 指向完整教师存档。如原实验使用机器人视觉网格，设置 `MESH` 为同一网格目录的绝对路径。不要同时启用旧版 `tools/mix_k.sh`，它专用于旧学生迁移。下面第一段创建独立工作树并做 CPU 预检，不会启动作业。
+**交给 4004 Agent**　六组 K 从零训练到 50,000 轮，只在终点评估。使用原 480 局评估的冻结教师 #24361，核对原 XML 和视觉网格。缺文件、校验失败或有卡占用就回报，保留所有旧任务。启动后按[回执检查](reports/Toy_K_Direct_Actors.html#receipt)核对首轮及第 25 → 26 轮。旧 E 可在本机按[独立续训说明](reports/Toy_K_Direct_Actors.html#legacy)恢复，保持原教师 #22408。
+
+在原 Toy 工作树激活 Isaac Lab 3.1 环境，设置两个绝对路径。`TEACHER` 指向固定权重，`TEACHER_EVAL` 指向原本机评估的根 `evaluation.json`。如原实验使用机器人视觉网格，设置 `MESH` 为同一网格目录的绝对路径。旧版 `tools/mix_k.sh` 会继承旧学生，不用于这轮实验。第一段创建独立工作树并做 CPU 预检，不会启动作业。
 
 ```bash
 set -euo pipefail
 SRC="$(git rev-parse --show-toplevel)"
-test -f "$SRC/assets/t1.xml"
-CODE="$(dirname "$SRC")/toy-k-direct"
+cd "$SRC"
+PY="$(command -v "${PY:-python3}")"
+export PY
+: "${TEACHER:?请先指定原评估的教师文件}" "${TEACHER_EVAL:?请指定原评估 JSON}"
+test -s "$SRC/assets/t1.xml" && test -s "$TEACHER_EVAL" || exit 1
+[[ "$TEACHER" = /* && -s "$TEACHER" ]]
+EXPECTED_SHA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$TEACHER_EVAL")
+[[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+git remote get-url origin | grep -Ei '[:/]ChRis98Wang/toy(\.git)?$' >/dev/null
 git fetch origin experiment/toy-distill-mix-k
+CODE="$(dirname "$SRC")/toy-k-$(git rev-parse --short FETCH_HEAD)"
 git worktree add --detach "$CODE" FETCH_HEAD
 cd "$CODE"
+git rev-parse HEAD
 ln -s "$SRC/assets/t1.xml" assets/t1.xml
-: "${TEACHER:?请先将 TEACHER 设为冻结 Trot 教师权重的绝对路径}"
-OUT="$PWD/runs/k-direct-50000"
-args=(--teacher "$TEACHER" --out "$OUT" --gpus 1,3,4,5,6,7 --until 50000 --seed 31517)
-if [[ -n "${MESH:-}" ]]; then args+=(--robot-mesh-dir "$MESH"); fi
-python tools/mix_k_six.py "${args[@]}"
+OUT="$CODE/runs/k-direct-50000"
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+args=(--teacher "$TEACHER" --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA"
+      --out "$OUT" --gpus 1,3,4,5,6,7 --until 50000 --seed 31517 "${geom[@]}")
+"$PY" tools/mix_k_six.py "${args[@]}"
 ```
 
 核对教师轮次、摘要、卡号和保存路径后，在同一个终端运行下段命令。六卡入口按 GPU 列表顺序分配上表任务。正式启动时检查所有 GPU 的空闲状态和物理 UUID，遇到占用会拒绝启动，不会停止旧任务。六个进程独立运行，不做跨卡梯度同步，不插入阶段评估。
 
 ```bash
-python tools/mix_k_six.py "${args[@]}" --run
+"$PY" tools/mix_k_six.py "${args[@]}" --run
 ```
 
-- 总清单为 `$OUT/manifest.json`，每组有自己的 `$OUT/<模式>/train.log`、`train/metrics.jsonl`、`train/latest.pt` 和 `train/student.pt`。首次启动需要全新 OUT。单卡首次启动也可以用 `bash distill.sh fresh-k pure --teacher "$TEACHER" --out "$OUT-pure" --until 50000`，按需追加同一网格参数。
+- 总清单为 `$OUT/manifest.json`，每组有自己的 `$OUT/<模式>/train.log`、`train/metrics.jsonl`、`train/latest.pt` 和 `train/student.pt`。首次启动需要全新 OUT。单卡首次启动也可以用 `bash distill.sh fresh-k pure --teacher "$TEACHER" --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" --out "$OUT-pure" --until 50000`，按需追加同一网格参数。
 - 只恢复本次实验自己的完整断点。在同一个工作树执行以下命令，按实际模式和空闲卡号设置变量，保留原实验的种子、网格和训练目标。不能通过重跑六卡入口恢复。
 
 ```bash

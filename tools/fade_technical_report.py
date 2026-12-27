@@ -402,8 +402,15 @@ def page(experiments):
             f'<a title="{x.question}" href="#gpu{x.gpu}"><small>GPU {x.gpu}</small><b>{x.name}</b></a>'
             for x in experiments
         )
-        contents = f'''<nav id="index" aria-label="按实验阅读">{cards}</nav>
-<details><summary>启动整套六卡 · 第 6,000 轮再评估</summary>
+        direct = "reports/Toy_K_Direct_Actors.html"
+        contents = f'''<article>
+<small>新版　/　2026-12-27　·　K 从零直出</small>
+<h2><a href="{direct}">六组学生独立训练，动作头直接输出 12 个关节目标 ↗</a></h2>
+<p>旧 E、I 实验保留在下方。新版取消学生端的选点、锁点和 IK，检验时序风险与局部空间特征能否减少后轮重碰。每组从零训练，使用同一份校验后的冻结教师。</p>
+<p><a href="{direct}#records"><u>旧组取舍</u></a>　<a href="{direct}#compare"><u>六张新版网络图</u></a>　<a href="{direct}#dispatch"><u>4004 Agent 训练指令</u></a>　<a href="{direct}#legacy"><u>旧 E 本机续训</u></a></p>
+</article>
+<nav id="index" aria-label="按实验阅读">{cards}</nav>
+<details><summary>旧版 E / I 六卡命令 · 第 6,000 轮再评估</summary>
 <p>在训练仓库根目录激活原 Isaac Lab 环境，OLD 指向原 E、I 所在父目录，OUT 使用新的独立输出目录。
 确认资源与存档齐备后执行。每卡实验的单独启动方法见各章。</p>
 <pre>bash tools/fade_six.sh --continuous "$OLD" "$OUT" 6000</pre>

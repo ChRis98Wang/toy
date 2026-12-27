@@ -38,6 +38,9 @@ def plan(args):
     distill.resolve_toy(ROOT)
     source = args.teacher.expanduser().resolve(strict=True)
     teacher = load_teacher(source)
+    if args.teacher_sha256 is not None:
+        batch.require(teacher.sha256 == args.teacher_sha256,
+                      "Teacher SHA256 differs from the reference evaluation")
     mesh = args.robot_mesh_dir.expanduser().resolve(strict=True) if args.robot_mesh_dir else None
     geometry = distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh))
     jobs = []
@@ -46,6 +49,8 @@ def plan(args):
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
                  "--out", str(out / variant / "train"), "--until", str(args.until),
                  "--num-envs", "1024", "--steps", "128", "--seed", str(args.seed)]
+        if args.teacher_iteration is not None:
+            flags.extend(["--teacher-iteration", str(args.teacher_iteration)])
         if mesh:
             flags.extend(["--robot-mesh-dir", str(mesh)])
         opts = distill.options(flags)
@@ -119,6 +124,8 @@ def run(study):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teacher", required=True, type=Path, help="Trusted frozen Trot teacher")
+    parser.add_argument("--teacher-iteration", type=int, help="Require this frozen teacher iteration")
+    parser.add_argument("--teacher-sha256", type=str.lower, help="Require the SHA256 from the teacher evaluation")
     parser.add_argument("--out", required=True, type=Path, help="New study directory")
     parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated in order: " + ", ".join(K_INPUTS))
     parser.add_argument("--until", type=int, default=50000)

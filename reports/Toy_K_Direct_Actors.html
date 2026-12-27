@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Toy T1 · K 系列直出动作对照实验</title>
+<title>Toy T1 · K 系列直出动作对照实验 · 技术报告 v2</title>
 <style>
 :root{--fg:#152f3a;--muted:#49626d;--base:#f8f8f4;--green:#076e5e;--line:#cfdcd9;--obs:#466d9d;--hist:#18806c;--risk:#7c56a4;--space:#bf6c21;--mono:ui-monospace,Consolas,"Liberation Mono",monospace}
 *{box-sizing:border-box}
@@ -75,16 +75,31 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 @media screen and (max-width:665px){.bar{grid-template-columns:88px minmax(0,1fr) 49px}.bar strong,.bar b{font-size:12px}.bar b{white-space:nowrap}.strip span{font-size:10px}.strip span[style*="--risk"]{font-size:0}.legend{font-size:12px;gap:4px 10px}}
 @page{size:A4;margin:10mm}
 @media print{*{print-color-adjust:exact;-webkit-print-color-adjust:exact}body{background:white;font-size:10pt}header,section{padding:12px 0}nav,.scroll:before{display:none}main,footer,header>div{width:100%}.table,.scroll,pre{overflow:visible}svg,table{min-width:0}.columns{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}pre{white-space:pre-wrap}p,table,aside,pre,code,.columns p,small,.small,figcaption,details{font-size:9.5pt}.experiment{break-before:page}figure,aside,.table,.columns,pre,details{break-inside:avoid}h2,h3{break-after:avoid}}
-@media print{h1{margin:8px 0 5px}header p{font-size:10pt}.strip span{line-height:27px}.bar{margin-bottom:6px}.bar b,.bar strong{font-size:13px}.legend{padding:0 0 8px}.lead,.columns,figure,.table,details{margin:8px 0}th,td{padding:7px 9px}aside,figcaption,details{padding:8px 11px}#compare,#run,#train{line-height:1.55}pre{padding:9px 12px}#train,#run{break-before:page}#run h3{margin-top:14px!important}#run p,#run th,#run td,#run aside,#run code,#run pre,#run pre code{font-size:9pt;line-height:1.5}#run h3:nth-of-type(2){break-before:page}footer{padding:12px 0}h3{font-size:15px}#train *{line-height:1.36}#train th,#train td{padding:5px 9px}#train p,#train table,#train details,#train code{font-size:9pt}#train .columns p+p{margin-top:6px}}
+@media print{h1{margin:8px 0 5px}header p{font-size:10pt}.strip span{line-height:27px}.bar{margin-bottom:6px}.bar b,.bar strong{font-size:13px}.legend{padding:0 0 8px}.lead,.columns,figure,.table,details{margin:8px 0}th,td{padding:7px 9px}aside,figcaption,details{padding:8px 11px}#compare,#run,#train{line-height:1.55}pre{padding:9px 12px}#train,#run{break-before:page}#run h3{margin-top:14px!important}#run p,#run th,#run td,#run aside,#run code,#run pre,#run pre code{font-size:9pt;line-height:1.5}footer{padding:12px 0}h3{font-size:15px}#train *{line-height:1.36}#train th,#train td{padding:5px 9px}#train p,#train table,#train details,#train code{font-size:9pt}#train .columns p+p{margin-top:6px}}
+@media screen and (max-width:540px){.record .task{overflow-wrap:anywhere}.record .task .copy{float:none;margin:0 0 7px}}
+nav .priority{color:var(--green);font-weight:780}
+.picked{background:#e5f4ed}
+.record h3{margin-top:18px}
+.record .columns h3{margin-top:0}
+.record .num td,.record .num th{white-space:nowrap}
+.record td,.record th{padding:10px 12px}
+.record .table{overflow-x:auto}
+.record .task{background:#e4f1ec;border:1px solid #b5d8ca;border-radius:11px;padding:17px 19px}
+.task p{white-space:pre-line}
+.copy{float:right;cursor:pointer;background:var(--green);color:white;border:0;border-radius:7px;margin:0 0 6px 12px;padding:7px 12px;font-family:inherit;font-weight:600;font-size:14px;line-height:1.5}
+.copy:hover{background:#114643}
+.copy:focus-visible{outline:3px solid #d9934c;outline-offset:3px}
+pre{position:relative}
+@media print{.copy{display:none}.record,.record p,.record td,.record th,.record pre,.record code,.record aside{font-size:9pt;line-height:1.55}.record .task{padding:10px}.record .table{overflow:visible}.record td,.record th{padding:6px}.record .num td,.record .num th{font-size:8.5pt}.record h3{margin:12px 0 5px}.record pre,.record pre code,#run pre,#run pre code{font-size:8.2pt;line-height:1.39}.record h2{font-size:18pt}}
 </style>
 </head>
 <body>
 <header><div>
-<div class="top"><span>TOY / T1　·　DIRECT JOINT ACTOR　/　50,000 轮</span><span>从零训练　/　待固定评估</span></div>
+<div class="top"><span>TOY / T1　·　DIRECT JOINT ACTOR　/　50,000 轮</span><span>技术报告 v2　/　2026-12-27　·　K 待训练</span></div>
 <h1>一个动作头，<span>六组输入对照</span></h1>
 <p>使用同一冻结教师，六组学生从随机初始化开始训练。每组每 20 ms 直接输出四条腿的 12 个关节目标，组合两个空间选项和三个时间选项，检验空间线索和碰撞概率各自能带来多少收益。</p>
 </div></header>
-<nav aria-label="章节"><a href="#compare">实验速览</a><a href="#full">01　K</a><a href="#lite">02　K-Lite</a><a href="#pure">03　K-Pure</a><a href="#space">04　K-Space</a><a href="#lead">05　K-Lead</a><a href="#lead-space">06　K-Lead-Space</a><a href="#teacher">冻结教师</a><a href="#train">共同训练协议</a><a href="#run">启动与验收</a></nav>
+<nav aria-label="章节"><a class="priority" href="#dispatch">Agent 六卡指令</a><a href="#records">旧实验取舍</a><a href="#benchmarks">固定评估</a><a href="#compare">实验速览</a><a href="#full">01　K</a><a href="#lite">02　K-Lite</a><a href="#pure">03　K-Pure</a><a href="#space">04　K-Space</a><a href="#lead">05　K-Lead</a><a href="#lead-space">06　K-Lead-Space</a><a href="#teacher">冻结教师</a><a href="#train">共同训练协议</a><a href="#receipt">首轮回执</a><a href="#recovery">恢复与评估</a><a href="#legacy">旧 E 续训</a></nav>
 <main>
 <section id="compare">
 <span class="kicker">EXPERIMENT DESIGN　/　PAPER 配置</span>
@@ -106,7 +121,54 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 <tr><td>开启 · 128 维</td><td><a href="#space">K-Space</a> · GPU 5</td><td><a href="#full">K</a> · GPU 1</td><td><a href="#lead-space">K-Lead-Space</a> · GPU 7</td></tr>
 </tbody></table></div>
 <div class="columns"><div><h3>纵向比较，空间方向有用吗</h3><p>在同一列对比两行，固定时序输入，判断直接给动作头提供障碍相对方位能否减少后轮重碰。关闭直连时，K-Lite 与 K-Lead 的时间预测器仍会查询地图。只有 K-Pure 的动作路径不依赖显式空间场或时序风险输出。</p></div><div><h3>横向比较，怎样表示危险的时间</h3><p>同一行依次检查无时间输入、四窗累计量和后三区间增量。三者都训练风险预测。增量方式同时改变表示、丢弃前 40 ms 的概率质量并减少 8 个输入，因此差异不能单独归因于“提前预警”。</p></div></div>
-<aside>六组均待同条件固定评估。临时遮蔽完整 K 的输入无法代替独立训练。图表中的卡号对应示例分配，启动前须确认卡位空闲。各章节的单卡命令与末尾的<a href="#run">六卡入口</a>任选一种。</aside>
+<aside>六组均待同条件固定评估。临时遮蔽完整 K 的输入无法代替独立训练。图表中的卡号对应本轮建议分配，启动前须确认卡位空闲。各章节的单卡命令与末尾的<a href="#run">六卡入口</a>任选一种。</aside>
+</section>
+<section id="records" class="experiment record">
+<span class="kicker">记录 01　/　2026-12-27　13:57–13:58 北京时间　·　训练快照</span>
+<h2>旧实验中，只有 E 值得保留一条续训对照</h2>
+<p class="lead">六张服务器卡留给新 K。若本机空闲且能取得完整断点，再将 4004 GPU 1 的 E 复制到本机，沿用原设置跑到 12,000 轮。GPU 5 的 F 留作离线比较，其余旧组建议归档。这些是资源分配建议，尚未操作任何训练进程。</p>
+<div class="table"><table class="num"><thead><tr><th>机器 · 看板组别</th><th>日志 / 保存</th><th>玩具</th><th>回合</th><th>到达</th><th>轻碰</th><th>碰撞 / 局</th><th>平均峰力</th></tr></thead>
+<tbody>
+<tr class="picked"><td>4004 · 1 E</td><td>6109 / 6100</td><td>48</td><td>2,683</td><td>89.12%</td><td>0.19%</td><td>10.96</td><td>300.6 N</td></tr>
+<tr><td>4004 · 3 F</td><td>6031 / 6025</td><td>80</td><td>9,205</td><td>84.48%</td><td>0%</td><td>25.87</td><td>419.1 N</td></tr>
+<tr><td>4004 · 4 F</td><td>6092 / 6075</td><td>32</td><td>8,258</td><td>73.92%</td><td>0.21%</td><td>8.94</td><td>308.2 N</td></tr>
+<tr><td>4004 · 5 F</td><td>6019 / 6000</td><td>80</td><td>5,783</td><td>87.01%</td><td>0%</td><td>23.59</td><td>398.9 N</td></tr>
+<tr><td>4004 · 7 F</td><td>5780 / 5775</td><td>32</td><td>1,854</td><td>47.30%</td><td>0.38%</td><td>6.52</td><td>239.0 N</td></tr>
+<tr><td>本机 · 0 F</td><td>8385 / 8375</td><td>80</td><td>2,738</td><td>82.51%</td><td>0%</td><td>23.62</td><td>432.1 N</td></tr>
+</tbody></table></div>
+<p class="small">来源为操作者导出的同档纯学生回合，六组教师实控均为 0%。按表中顺序统计最近 9、31、17、19、5、10 轮。末两组为全物理、强视觉双满强度，其余四组的实际占比约为 76% / 70%。种子、玩具数和回合长度均有差异。看板简称不能辨认具体地图版本。</p>
+<div class="columns">
+<div><h3>GPU 1 · E　保留一个对照</h3><p>48 玩具中约 5 局达标。已到达却未达标的 2,386 局全部超过 60 N，其中 2,359 局还超过 2 次碰撞。继续这条线可以检验更长训练能否改善重碰，当前成绩还不足以证明 E 更优。</p></div>
+<div><h3>GPU 5 · F　保留 80 玩具参照</h3><p>5,032 个到达回合全部同时超出次数与峰力上限。保存完整权重和布局记录，供后续以相同条件复评。GPU 3 的 7,776 个到达回合也全都两项超限。</p></div>
+<div><h3>GPU 4 / 7　先查出界</h3><p>两组分别有 1,931 / 8,258 和 864 / 1,854 局出界。提早出界会减少接触机会。GPU 7 的碰撞次数较少，单凭这一项不能推断避障能力更强。</p></div>
+<div><h3>本机 F　留作风险诊断</h3><p>120 ms 重碰实测 9.68%，预测 9.46%。平均概率相近，仍然每局碰撞 23.62 次。新实验需要回答哪些腿能提前报警，以及这些信息是否改变了动作。</p></div>
+</div>
+<aside><strong>新旧权重隔离。</strong> 旧 E 用原教师 #22408 和原优化器续训。六组 K 只共用拟选的冻结教师 #24361，学生均从零开始。旧 E、F、I 或第 1,800 轮的学生权重都不进入 K。<a href="#dispatch">直接查看六卡指令</a>　·　<a href="#legacy">查看旧 E 续训条件</a></aside>
+</section>
+<section id="benchmarks" class="experiment record">
+<span class="kicker">记录 02　/　固定评估　·　旧学生与候选教师</span>
+<h2>80 玩具下，三组旧学生的后轮重碰率均超过 98%</h2>
+<p class="lead">下表为第 2,400 轮固定评估，每档 1,280 局，学生独立控制。真机更关心能持续前进并避开玩具，因此同时记录到达、重碰频率与冲击。平均峰力取每局最大的玩具接触力再按回合求均值。</p>
+<div class="table"><table class="num"><thead><tr><th>旧学生 · 固定评估</th><th>玩具</th><th>到达</th><th>轻碰</th><th>碰撞 / 局</th><th>平均峰力</th><th>后轮重碰局占比</th></tr></thead><tbody>
+<tr><td>E 锚定 · 4004 / 4</td><td>48</td><td>88.75%</td><td>0%</td><td>13.47</td><td>359.55 N</td><td>95.94%</td></tr>
+<tr><td>I 锚定关扫掠 · 4004 / 7</td><td>48</td><td>85.55%</td><td>0.16%</td><td>13.31</td><td>351.24 N</td><td>95.55%</td></tr>
+<tr><td>I 锚定 · 本机 / 0</td><td>48</td><td>87.03%</td><td>0%</td><td>13.32</td><td>342.26 N</td><td>96.02%</td></tr>
+<tr><td>E 锚定 · 4004 / 4</td><td>80</td><td>81.88%</td><td>0%</td><td>23.93</td><td>438.41 N</td><td>98.83%</td></tr>
+<tr><td>I 锚定关扫掠 · 4004 / 7</td><td>80</td><td>84.14%</td><td>0%</td><td>24.11</td><td>424.92 N</td><td>98.91%</td></tr>
+<tr><td>I 锚定 · 本机 / 0</td><td>80</td><td>83.59%</td><td>0%</td><td>24.17</td><td>427.82 N</td><td>98.52%</td></tr>
+</tbody></table></div>
+<h3>候选冻结教师　Trot Precision #24361</h3>
+<p>操作者使用原代码 <code>8998c1b</code> 在本机测了 480 局，每档 10 张图、每图 16 局。全程无跌倒、超时或数值故障，9 局未到达均为出界。96 是评估玩具数，教师存档的训练档位以文件元数据为准。</p>
+<div class="table"><table class="num"><thead><tr><th>玩具</th><th>到达</th><th>无碰撞到达</th><th>轻碰</th><th>碰撞 / 局</th><th>平均峰力</th><th>落足误差</th></tr></thead><tbody>
+<tr><td>64</td><td>98.13%</td><td>41.88%</td><td>52.50%</td><td>1.00</td><td>68.38 N</td><td>1.32 cm</td></tr>
+<tr class="picked"><td>80</td><td>98.75%</td><td>42.50%</td><td>49.38%</td><td>1.30</td><td>77.18 N</td><td>1.39 cm</td></tr>
+<tr><td>96</td><td>97.50%</td><td>24.38%</td><td>30.00%</td><td>2.39</td><td>128.75 N</td><td>1.58 cm</td></tr>
+</tbody></table></div>
+<div class="columns">
+<div><h3>为什么改动作头</h3><p>在旧方案里，地图错位或锁点延迟可能逐步影响执行。取消学生端的硬选点与 IK，让风险作为动作头可读的特征，再用纯直出组测它是否真的有用。后轮重碰的根因仍需配对实验验证。</p></div>
+<div><h3>怎样判断是否有用</h3><p>同一批地图下，按腿检查提前 80 ms 的重碰召回率和误报率。若两组到达和前速接近，再看碰撞 / 米、后轮重碰、平均峰力是否同步下降。按布局列出配对差值，避免用训练均值取代独立评估。</p></div>
+</div>
+<aside class="warn">两表的样本数与观测权限不同，不能直接把差值归因于网络。#24361 是本次建议。应核对原评估摘要、外形、航点和时钟配置。布局内复算检查的是当前代码的两条教师路径，仍需独立核实与原提交 8998c1b 的一致性。六组 K 暂无实测成绩。</aside>
 </section>
 <section id="full" class="experiment">
 <span class="kicker">01　/　GPU 1　·　FULL　·　480 → 512 → 256 → 128 → 12</span>
@@ -155,6 +217,7 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 <p>重点检查后轮重碰次数、每净前进米碰撞和平均峰力。若低速时有效、转向时恶化，按帧龄与偏航速度切分，查后足附近的历史证据是否已错位。对同一权重额外做遮蔽评估时，<code>--mask-k-input space</code> 只移除局部编码直连，地图仍可影响预测值。</p>
 <pre><code>CUDA_VISIBLE_DEVICES=1 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
   --toy-root . --device cuda:0 --fresh-k full --teacher "$TEACHER" \
+  --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
   --out "$OUT/full/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
 </section>
 <section id="lite" class="experiment">
@@ -199,6 +262,7 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 <p>在无接触后首次重碰前 80 ms，按腿统计报警召回和误报。若预警良好但左右轮反复碰撞，比较 K 的逐腿方向信息能否改善。若警报集中在已经接触之后，先复核时序与标签。全局预测率接近实测率不足以证明提前预警有效。</p>
 <pre><code>CUDA_VISIBLE_DEVICES=3 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
   --toy-root . --device cuda:0 --fresh-k lite --teacher "$TEACHER" \
+  --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
   --out "$OUT/lite/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
 </section>
 <section id="pure" class="experiment">
@@ -235,6 +299,7 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 <p>核对同一传感器与历史输入在只运行控制路径时的动作一致性。若 K-Pure 行走稳定但后轮重碰显著增加，显式预警可能有价值。若它在相同前速下与 K-Lite 接近，则优先核查实机端推理时延和失帧恢复。</p>
 <pre><code>CUDA_VISIBLE_DEVICES=4 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
   --toy-root . --device cuda:0 --fresh-k pure --teacher "$TEACHER" \
+  --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
   --out "$OUT/pure/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
 </section>
 <section id="space" class="experiment">
@@ -281,6 +346,7 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 <p>先配对 K-Pure 看位置线索的独立贡献，再与 K 和 K-Lead-Space 比较不同时间输入。按相近前速比较后轮重碰、支撑滑移、转向出界和跌倒。若只有低速档受益，应排查历史位置偏差随速度增长的问题。</p>
 <pre><code>CUDA_VISIBLE_DEVICES=5 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
   --toy-root . --device cuda:0 --fresh-k space --teacher "$TEACHER" \
+  --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
   --out "$OUT/space/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
 </section>
 <section id="lead" class="experiment">
@@ -325,6 +391,7 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 <p>与 K-Lite 比较首次重碰前 80 ms 的响应、短时重复冲击和实际峰力。若远期预警变好而近场冲击加重，说明舍去最初 40 ms 可能有代价。与 K-Pure 比较，检查这些时间增量是否值得保留整条预测路径。</p>
 <pre><code>CUDA_VISIBLE_DEVICES=6 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
   --toy-root . --device cuda:0 --fresh-k lead --teacher "$TEACHER" \
+  --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
   --out "$OUT/lead/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
 </section>
 <section id="lead-space" class="experiment">
@@ -374,6 +441,7 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 <p>在相同布局上算交互差值。以越低越好的碰撞 / 净前进米为例，计算 <code>(K-Lead-Space − K-Lead) − (K-Space − K-Pure)</code>。负值意味着加入位置线索在提供时间增量时收益更大。还要核对前速、到达与跌倒，并用多个训练种子复查。</p>
 <pre><code>CUDA_VISIBLE_DEVICES=7 PYTHONPATH=student:. "$PY" -m forget_me_not.t1.distill \
   --toy-root . --device cuda:0 --fresh-k lead-space --teacher "$TEACHER" \
+  --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
   --out "$OUT/lead-space/train" --until 50000 --num-envs 1024 --steps 128 --seed 31517 "${geom[@]}"</code></pre>
 </section>
 <section id="teacher" class="experiment">
@@ -460,34 +528,88 @@ footer{font-size:14px;color:var(--muted);padding:22px 0 48px}
 </details>
 </section>
 
-<section id="run">
-<span class="kicker">09　/　RUN &amp; EVALUATE</span>
-<h2>六卡启动与统一评估</h2>
-<p class="lead">在原 Toy 仓库中创建独立工作树。使用同一套 Isaac Lab 3.1 环境、已验证的私有 <code>assets/t1.xml</code>、同一份冻结 Trot Precision 教师与相同的机器人视觉几何。先确认 GPU 1、3、4、5、6、7 均空闲。下方命令使用 Bash。</p>
-<pre><code>set -euo pipefail
+<section id="run" class="record">
+<span class="kicker" id="dispatch">09　/　AGENT HANDOFF　·　4004 六卡</span>
+<h2>把这段任务交给训练机 Agent</h2>
+<p class="lead">先预检，再由操作者确认启动。保留现有实验。若卡位尚未释放，先回报占用，不终止任何旧任务。</p>
+<div class="task"><button type="button" class="copy" data-target="assignment" hidden>复制任务</button>
+<p id="assignment">在 4004 的 ChRis98Wang/toy 取 experiment/toy-distill-mix-k，独立检出并回报提交号。
+按 reports/Toy_K_Direct_Actors.html 的第 09 节执行。用原 480 局评估的 SHA-256 校验冻结 Trot Precision #24361，沿用原 XML 和视觉网格。缺文件、摘要不符或 GPU 有占用就停在预检，不改旧作业。
+依次将 full、lite、pure、space、lead、lead-space 放在 GPU 1、3、4、5、6、7。六组学生全部从零，种子 31517，每组 1024 × 128，保持 deploy 与 V25 全部随机化和原强度调度，连续训到 50000。保留存档，不插入阶段评估。
+按操作者指令启动一次，核实六路首轮和第 25 → 26 轮换图，回报模式、PID、输出目录、教师摘要、实控、随机域、耗时和显存。只在终点做纯学生固定评估。旧 E 另行安排。</p></div>
+<h3>01　准备独立工作树和可信教师</h3>
+<p>在原 Toy 工作树激活 Isaac Lab 3.1 的 Python 3.12，使用同一个 Bash 终端。将 <code>TEACHER</code> 设为 #24361 固定权重的绝对路径，<code>TEACHER_EVAL</code> 设为原本机评估复制来的根 <code>evaluation.json</code>。自遮挡用过网格时把 <code>MESH</code> 设为相同网格目录的绝对路径。不要从待测权重反算期望摘要。</p>
+<pre><code id="prepare">set -euo pipefail
 SRC="$(git rev-parse --show-toplevel)"
 cd "$SRC"
+PY="$(command -v "${PY:-python3}")"
+export PY
+: "${TEACHER:?请先指定原评估的教师文件}" "${TEACHER_EVAL:?请指定原评估 JSON}"
+test -s "$SRC/assets/t1.xml" &amp;&amp; test -s "$TEACHER_EVAL" || exit 1
+[[ "$TEACHER" = /* &amp;&amp; -s "$TEACHER" ]]
+EXPECTED_SHA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$TEACHER_EVAL")
+[[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+git remote get-url origin | grep -Ei '[:/]ChRis98Wang/toy(\.git)?$' &gt;/dev/null
 git fetch origin experiment/toy-distill-mix-k
-git worktree add --detach ../toy-k-direct FETCH_HEAD
-cd ../toy-k-direct
-if [[ ! -e assets/t1.xml &amp;&amp; -s "$SRC/assets/t1.xml" ]]; then
-  mkdir -p assets
-  ln -s "$SRC/assets/t1.xml" assets/t1.xml
-fi
-export PY="${PY:-python3}"
-export TEACHER="${TEACHER:?请设置冻结教师权重的绝对路径}"
-export OUT="$PWD/runs/k-direct-50000"
+CODE="$(dirname "$SRC")/toy-k-$(git rev-parse --short FETCH_HEAD)"
+git worktree add --detach "$CODE" FETCH_HEAD
+cd "$CODE"
+git rev-parse HEAD
+ln -s "$SRC/assets/t1.xml" assets/t1.xml
+OUT="$CODE/runs/k-direct-50000"
 geom=()
 if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
-test -s "$TEACHER"
-test -s assets/t1.xml</code></pre>
-<p>如果私有模型没有随 Git 工作树提供，请在该工作树配置好同一份 <code>assets/t1.xml</code> 后再继续。若原训练使用外部网格目录，先设置相同的 <code>MESH</code> 路径。OUT 指向全新实验目录。</p>
-<h3 style="margin-top:20px">先预检，再一次性启动</h3>
-<pre><code>args=(--teacher "$TEACHER" --out "$OUT" --gpus 1,3,4,5,6,7 --until 50000)
-"$PY" tools/mix_k_six.py "${args[@]}" "${geom[@]}"
-"$PY" tools/mix_k_six.py "${args[@]}" "${geom[@]}" --run</code></pre>
-<p>第一条 Python 命令仅在 CPU 上核对教师、输入参数与几何配置。第二条加 <code>--run</code>，检查卡位后在后台逐一启动。启动后仍需从各卡日志确认第一轮采样和更新完成。卡号按 <code>full, lite, pure, space, lead, lead-space</code> 顺序绑定。各组使用种子 31517，1,024 个环境，每轮采样 128 步。需换卡时保持命令中的分组顺序。</p>
-<p>查看 <code>$OUT/manifest.json</code> 和 <code>$OUT/&lt;模式&gt;/manifest.json</code>。每组有独立的 <code>train.log</code> 和 <code>train/</code>。在清单中查看 <code>variant</code>，对照训练指标的 <code>k_inputs</code> 确认实际模式。若只需一组，可使用该组章节的单卡命令，先在同一个 Bash 终端执行以上准备步骤，选择新的输出路径，避免与六卡入口重复启动。</p>
+args=(--teacher "$TEACHER" --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA"
+      --out "$OUT" --gpus 1,3,4,5,6,7 --until 50000 --seed 31517 "${geom[@]}")
+"$PY" tools/mix_k_six.py "${args[@]}"</code></pre>
+<h3>02　检查方案后启动一次</h3>
+<p>核对仓库归属、提交号、预检的 <code>Frozen teacher #24361</code>、六行卡号和输出路径。<code>--run</code> 会再次核对身份，逐卡检查可见性、物理 UUID、无计算进程且至少 90% 显存空闲，再持锁启动独立进程。禁用旧入口 <code>tools/mix_k.sh</code>，它读取旧学生权重。</p>
+<pre><code id="launch">"$PY" tools/mix_k_six.py "${args[@]}" --run</code></pre>
+</section>
+<section id="receipt" class="experiment record">
+<span class="kicker">09.1　/　VERIFY　·　启动回执</span>
+<h2>确认六个学生都完成了学习更新</h2>
+<p class="lead">先看 <code>$OUT/manifest.json</code> 的教师轮次、摘要、机器人 XML 摘要和视觉几何。逐组核对 <code>manifest.json</code> 中的模式、UUID 和 PID。<code>train.log</code> 记录启动异常，<code>train/metrics.jsonl</code> 记录完成的轮次。</p>
+<pre><code id="status">"$PY" - "$OUT" &lt;&lt;'PY'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+study = json.loads((out / 'manifest.json').read_text())
+print(study['teacher_iteration'], study['teacher_sha256'], study['robot_sha256'])
+print(study['vision_geometry'])
+keys = ('iteration', 'pid', 'k_inputs', 'k_scratch', 'toys', 'seed', 'student_updates',
+        'teacher_reference_max_rad', 'teacher_probability', 'teacher_fraction',
+        'ppo_action', 'ppo_samples', 'dr_physics_full_target', 'dr_vision_heavy_target',
+        'dr_physics_full_share', 'dr_vision_heavy_share', 'dr_vision_strength_mean',
+        'robot_occlusion', 'depth_renderer', 'sample_s', 'update_s', 'device_total_mib',
+        'device_sample_used_mib', 'device_update_used_mib')
+for job in study['jobs']:
+    path = out / job['variant'] / 'train' / 'metrics.jsonl'
+    print(job['gpu'], job['variant'], job.get('pid'), path)
+    if not path.is_file():
+        print('等待首轮，检查 train.log')
+        continue
+    with path.open() as f:
+        for line in f:
+            if not line.endswith('\n'):
+                continue
+            row = json.loads(line)
+            if row['iteration'] in (1, 25, 26, 251, 301, 1501, 6000):
+                print({k: row.get(k) for k in keys})
+            if row['iteration'] &gt;= 6000:
+                break
+PY</code></pre>
+<div class="table"><table><thead><tr><th>核验节点</th><th>应观察到的行为</th></tr></thead><tbody>
+<tr><td>第 1 轮</td><td>各卡模式与清单一致。<code>k_scratch=true</code>，<code>ppo_action=joint_only</code>，完成学生更新。16 玩具，教师目标 80%，PPO 探索样本 0。检查每个新布局第 9 个控制步的教师复算和随机化配置。</td></tr>
+<tr><td>第 25 → 26 轮</td><td>第一布局已有 <code>train/latest.pt</code>、<code>train/student.pt</code> 和冻结教师。下一轮同一 PID 继续，布局种子更新。首轮和换图后的时间分开报告。</td></tr>
+<tr><td>第 251 / 301 轮</td><td>前者开始 PPO 探索，后者进入首个全物理和强视觉均为 100% 的周期。对比实测占比与目标，确认画面遮挡、相机延迟与渲染配置。</td></tr>
+<tr><td>第 1,501 / 6,000 轮</td><td>教师实控目标归零后仍可给学生轨迹打标签。模仿系数在第 6,000 轮归零，PPO 与辅助监督继续。这些检查只读日志，不中断训练。</td></tr>
+</tbody></table></div>
+<aside class="warn">若启动只完成一部分，保留已经运行的组，检查缺失组的日志和存档。不要重跑整套入口。无断点且明确未启动的模式可用对应网络章节的单卡命令补开，沿用同一教师与校验值。</aside>
+</section>
+<section id="recovery" class="experiment record">
+<span class="kicker">09.2　/　RECOVERY &amp; EVALUATION</span>
+<h2>中断恢复与终点评估</h2>
 <h3 style="margin-top:20px">只恢复中断的那一组</h3>
 <p>示例恢复 GPU 1 的 K。先确认旧进程已退出、卡位空闲。回到首次运行的工作树，沿用 <code>PY</code>、<code>OUT</code> 和 <code>geom</code>。重新打开 Bash 时先重设这三个变量，外部网格沿用原目录。切换组别时把 <code>MODE</code> 改成对应目录名。</p>
 <pre><code>GPU=1
@@ -520,7 +642,51 @@ done</code></pre>
 </tbody></table></div>
 <aside class="warn"><strong>选择下一条主线。</strong> 六组优先比较稳定性，再看相近前速下的后轮重碰与峰力。如果简化路径表现相当，优先减少部署依赖。仿真验证和真机验证均待完成。实际部署前需核验相机外参与时间戳、IMU 坐标轴、UWB 航向、关节次序、限位和控制延迟。</aside>
 </section>
+<section id="legacy" class="experiment record">
+<span class="kicker">附录　/　可选对照　·　本机 GPU 0</span>
+<h2>旧 E 只恢复原实验，保持原来的教师与训练时钟</h2>
+<p class="lead">只有本机卡位空闲、原配置可追溯且有完整存档时才执行。它不占本轮 K 六卡名额。旧 E 用于单独检验增加训练时长的效果，无法单独衡量换动作头的收益。</p>
+<div class="task"><button type="button" class="copy" data-target="e-task" hidden>复制任务</button>
+<p id="e-task">在本机为旧 E 建独立恢复目录，来源是 4004 地图实验 GPU 1 的 train-12000。核对原提交、实验身份、原教师 #22408、XML 与视觉网格。只用完整断点副本，原进程在写时先等到有一致快照。条件不足就记录缺项，别改原实验。沿用原 50000 轮调度，恢复至累计 12000 轮，只在终点固定评估。回报恢复起始轮次、首次新更新、数据目录及教师摘要。不要将旧权重用于 K。</p></div>
+<div class="table"><table><thead><tr><th>核对顺序</th><th>证据和操作</th></tr></thead><tbody>
+<tr><td>1　识别实验</td><td>从原组 <code>timeline.json</code> 读取 <code>code</code>、<code>arm</code>、<code>trial</code>、<code>teacher</code>、<code>robot</code> 和 <code>mesh</code>。旧地图实验可能省略 <code>suite</code>。再对照 <code>events.jsonl</code> 的原启动参数和 <code>train-12000/provenance.json</code>。不能靠 GPU 编号认定旧图或新图。</td></tr>
+<tr><td>2　固定副本</td><td>用原代码提交独立检出。复制 <code>latest.pt</code>、<code>frozen_teacher.pt</code>、<code>student.pt</code>、<code>metrics.jsonl</code> 和 <code>provenance.json</code> 到本机新目录。核对源和副本摘要，保留原始记录。不能用推理导出文件 <code>student.pt</code> 恢复优化器。</td></tr>
+<tr><td>3　核对轮次</td><td>确认 <code>latest.pt</code> 有优化器，且 <code>iteration</code> 与 <code>mix_g.iteration</code> 相等。快照中日志到 #6109，保存到 #6100。实际从复制时核验的存档接续。日志如超前，先归档多出的记录，只在副本内对齐。</td></tr>
+<tr><td>4　保持同一条件</td><td>复用原 Python 环境、网格、种子和命令。原冻结教师文件摘要必须与清单和存档的 <code>teacher_sha256</code> 一致。若原记录与下面示例不同，以原记录为准，先排除身份或代码不一致。</td></tr>
+</tbody></table></div>
+<h3>本机恢复示例　仅在原命令匹配时执行</h3>
+<p>另开 Bash 终端，进入旧 E 的原提交工作树。<code>E</code> 指本机可写的独立训练目录副本，<code>TEACHER_SHA</code> 来自旧实验清单，<code>MESH</code> 沿用旧 E。仅在目标 GPU 空闲且没有同一副本进程时运行。</p>
+<pre><code id="old-e">set -euo pipefail
+: "${E:?请指定旧 E 的本机副本}" "${TEACHER_SHA:?请指定原教师摘要}"
+test -s "$E/latest.pt"
+[[ "$(sha256sum "$E/frozen_teacher.pt" | cut -d' ' -f1)" = "$TEACHER_SHA" ]]
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+CUDA_VISIBLE_DEVICES=0 bash distill.sh resume \
+  --resume "$E/latest.pt" --preset trot-precision-sync --fast-distill \
+  --vision-dr v25 --teacher-sha256 "$TEACHER_SHA" --layout-iters 25 \
+  --num-envs 1024 --batch-envs 32 --steps 128 --seed 31517 \
+  --until 50000 --stop-after 12000 "${geom[@]}"</code></pre>
+<aside><code>--until 50000</code> 保留原训练调度。<code>--stop-after 12000</code> 指累计轮次。直接恢复不会自动评估。按原旧实验的固定评估指令复测，并与相同任务、相同随机化的早期快照配对。</aside>
+</section>
 </main>
 <footer>TOY / T1　·　代码索引　<a href="../student/forget_me_not/t1/spatial_actor.py">动作输入</a>　<a href="../student/forget_me_not/t1/policy.py">前向路径</a>　<a href="../student/forget_me_not/t1/distill_policy.py">部署控制器</a>　<a href="../student/forget_me_not/t1/distill_loss.py">损失</a>　<a href="../student/forget_me_not/t1/distill_teacher.py">冻结教师</a>　<a href="../tools/mix_k_six.py">六卡入口</a></footer>
+<script>
+for (const button of document.querySelectorAll('button[data-target]')) {
+  button.hidden = false;
+  button.addEventListener('click', async () => {
+    const target = document.getElementById(button.dataset.target);
+    try {
+      await navigator.clipboard.writeText(target.innerText.trim());
+      button.textContent = '已复制';
+    } catch {
+      const selection = window.getSelection();
+      selection.selectAllChildren(target);
+      button.textContent = '已选中，请手动复制';
+    }
+    setTimeout(() => {button.textContent = '复制任务';}, 3500);
+  });
+}
+</script>
 </body>
 </html>
