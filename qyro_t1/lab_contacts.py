@@ -15,7 +15,9 @@ def _reduce(
     limit: float,
     n: int,
     num_toys: int,
+    assembly_ids: wp.vec4i,
     output: wp.array(dtype=float),
+    assembly_peak: wp.array(dtype=float),
 ):
     i = wp.tid()
     # Capacity can be much larger than the active prefix. Padded records may
@@ -50,6 +52,13 @@ def _reduce(
         wp.atomic_add(output, row * 4 + 3, 1.0)
     strength = wp.sqrt(sq)
     wp.atomic_max(output, 52 * n + row, strength)
+    if assembly_peak:
+        # A housing shares its body with the shank. Match the collider,
+        # not the whole body, and only on real toy contacts.
+        geom = pair[0] if a >= 0 else pair[1]
+        if (geom == assembly_ids[0] or geom == assembly_ids[1]
+                or geom == assembly_ids[2] or geom == assembly_ids[3]):
+            wp.atomic_max(assembly_peak, lane, strength)
     if strength > limit:
         toy = int(toy_ids[pair[0]])
         if b == -2:
@@ -76,6 +85,24 @@ class FastContacts:
         self.forces = storage[:52*n].view(n, 13, 4)
         self.body_peaks = storage[52*n:65*n].view(n, 13)
         self.toy_peaks = storage[65*n:].view(n, toys)
+        self.assembly_ids, self.assembly_peak = wp.vec4i(-1, -1, -1, -1), None
+
+    def begin_assembly_eval(self, model):
+        """One persistent peak per lane, for the evaluator's first traversal only.
+
+        Enable before solver capture. The evaluator snapshots first done before
+        subsequent episodes can contribute. Older assets may lack hub names.
+        """
+        if self.assembly_peak is None:
+            try:
+                ids = [model.geom(name).id for name in ("foot_RL", "foot_RR", "RL_knee_1", "RR_knee_1")]
+            except KeyError:
+                return None
+            self.assembly_ids = wp.vec4i(*ids)
+            self.assembly_peak = wp.zeros(self.n, dtype=float, device=self.raw.device)
+        else:
+            self.assembly_peak.zero_()
+        return wp.to_torch(self.assembly_peak)
 
     def sample(self):
         """Capture alongside the solver. No Torch dispatch or host count reads."""
@@ -86,8 +113,8 @@ class FastContacts:
         wp.launch(
             _reduce, dim=self.raw.size, device=self.raw.device,
             inputs=[self.data.nacon, c.worldid, c.geom, self.raw, self.groups,
-                    self.toy_ids, self.limit, self.n, self.num_toys],
-            outputs=[self.buffer],
+                    self.toy_ids, self.limit, self.n, self.num_toys, self.assembly_ids],
+            outputs=[self.buffer, self.assembly_peak],
         )
 
     def consume(self, substep, guard, episodes):

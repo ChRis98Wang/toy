@@ -15,6 +15,7 @@ from torch.nn import functional as F
 from . import robot
 from .compile_utils import compile_cuda
 from .course import Toy, scene_xml
+from .wheel_geometry import toy_mu_bounds
 
 SLOTS = 5
 # Per contact: clearance, unit normal and point velocity. Extra longitudinal
@@ -23,7 +24,7 @@ FEATURES = 2 * (SLOTS * 7 + 9 * 3)
 
 
 @cache
-def axle_properties():
+def axle_properties(*, with_material=False):
     """Read the diagonal of the compiled mass matrix, including any armature."""
     exemplar = Toy("box", 1., 0., .03, .03, .06, "1 1 1 1")
     model = mujoco.MjModel.from_xml_string(scene_xml(robot.robot_xml(), [exemplar]))
@@ -40,8 +41,8 @@ def axle_properties():
         result.append(float(column[dof]))
     if min(result) <= 0:
         raise ValueError("Both passive axles require positive inertia")
-    # All toy primitives use the same material. Respect MJCF priority, then
-    # use the larger sliding coefficient for equal-priority contacts.
+    # Legacy and inactive slots keep the nominal material. A varied scene
+    # overrides active toy slots in the geometry pass.
     def friction(wheel, surface):
         a, b = model.geom(wheel).id, model.geom(surface).id
         pa, pb = model.geom_priority[[a, b]]
@@ -49,6 +50,8 @@ def axle_properties():
         return float(max(ma, mb) if pa == pb else (ma if pa > pb else mb))
 
     mu = [(friction(w, "floor"),) + (friction(w, "toy_000"),) * 4 for w in robot.FOOT_GEOMS[2:]]
+    if with_material:
+        return tuple(result), tuple(mu), toy_mu_bounds(model, robot.FOOT_GEOMS[2:])
     return tuple(result), tuple(mu)
 
 
@@ -101,7 +104,7 @@ def wheel_inputs(task, state, soles, org, ax, heading):
     constants = robot._geometry(soles.device, soles.dtype)
     centers = soles[..., 2:, :] + constants.down[2:]
     axes = ax[..., constants.wheels, :]
-    gap, normal, point = task.wheel_geometry(centers, axes, heading[..., :, 0])
+    gap, normal, point, mu = task.wheel_geometry(centers, axes, heading[..., :, 0], nominal_mu=task.wheel_mu)
     velocity, spin_jac, omega = point_velocity(state, org, ax, point, return_omega=True)
     # Transform normals and velocities together, preserving the feature order.
     vectors = torch.cat((normal.flatten(-3, -2), velocity.flatten(-3, -2)), -2)
@@ -115,7 +118,7 @@ def wheel_inputs(task, state, soles, org, ax, heading):
     return torch.cat((features, profile), -1), dict(
         gap=gap, normal=normal, point=point, velocity=velocity, spin_jac=spin_jac,
         axle=axes, omega=omega, speed=state[5][..., constants.wheels], inertia=task.axle_inertia,
-        damping=task.wheel_kd, mu=task.wheel_mu,
+        damping=task.wheel_kd, mu=mu,
     )
 
 

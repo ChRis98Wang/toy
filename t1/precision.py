@@ -1,10 +1,14 @@
-"""Planar toy clearance for the four-beat precision gait, in metres."""
+"""Planar toy clearance for precision gaits, in metres."""
+
+import math
 
 import torch
 from torch.nn import functional as F
 
 from .eth.heightmap import HeightMap
 from .eth.rotations import yaw_mat
+from .course import collision_parts
+from .foothold_safety import HUB_HALF_WIDTH, HUB_OFFSET, HUB_RADIUS, PAD, TIRE_RADIUS
 
 
 class LandingClearance:
@@ -13,6 +17,7 @@ class LandingClearance:
     def __init__(self, task):
         device = task.home.device
         self.field = None
+        self.hub_field = None
         if not task.toys:
             return
         # Cache exact projected signed distances at 1 cm nodes once per layout.
@@ -25,8 +30,18 @@ class LandingClearance:
         x = torch.arange(451, device=device)[:, None] * res + ox
         y = torch.arange(2 * half_cells + 1, device=device)[None, :] * res + oy
         sdf = torch.full((451, y.shape[1]), 1., device=device)
-        for toy in task.toys:
-            dx, dy = (x - toy.x).abs(), (y - toy.y).abs()
+        parts = tuple(collision_parts(task.toys))
+        hub_sdf = None
+        hub_floor = TIRE_RADIUS - HUB_RADIUS - PAD
+        if getattr(task, "teacher_v2", False) and any(t.h >= hub_floor for t in parts):
+            hub_sdf = torch.ones_like(sdf)
+        for toy in parts:
+            dx, dy = x - toy.x, y - toy.y
+            yaw = getattr(toy, "yaw", 0.)
+            if yaw:
+                c, s = math.cos(yaw), math.sin(yaw)
+                dx, dy = c * dx + s * dy, c * dy - s * dx
+            dx, dy = dx.abs(), dy.abs()
             if toy.kind == "box":
                 dx, dy = dx - toy.a, dy - toy.b
                 distance = (dx.relu().square() + dy.relu().square()).sqrt()
@@ -38,7 +53,12 @@ class LandingClearance:
             else:
                 distance = (dx.square() + dy.square()).sqrt() - toy.a
             torch.minimum(sdf, distance, out=sdf)
+            if hub_sdf is not None and toy.h >= hub_floor:
+                torch.minimum(hub_sdf, distance, out=hub_sdf)
         self.field = HeightMap(sdf, (ox, oy), res)
+        if hub_sdf is not None:
+            self.hub_field = HeightMap(hub_sdf, (ox, oy), res)
+            self.hub_rim = torch.linspace(-.025, .025, 3, device=device)
         self.rim = torch.linspace(-0.055, 0.055, 5, device=device)
         self.along = torch.linspace(0., 1., 13, device=device)[:, None]
         self.lateral = torch.tensor([-0.03, -0.015, 0., 0.015, 0.03], device=device)[:, None]
@@ -49,6 +69,18 @@ class LandingClearance:
         rims = feet[..., 2:, None, :2] + self.rim[:, None] * forward
         return torch.cat((feet[..., :2, :2], rims.flatten(-3, -2)), -2)
 
+    def hub_gap(self, rear, axes):
+        """Soft margin for [..., RL/RR, K, XY], axes are forward and left rows.
+
+        Include only objects tall enough for the housing. Three discs per hub
+        provide smooth ranking and reward. The hard mask uses the projected
+        cylinder at each obstacle height instead of these approximate samples.
+        """
+        left = axes[..., 1, :] * HUB_OFFSET
+        centres = rear + torch.stack((-left, left), -2).unsqueeze(-2)
+        offsets = self.hub_rim[:, None] * axes[..., None, None, None, 0, :]
+        return self.hub_field.query(centres.unsqueeze(-2) + offsets).amin(-1) - HUB_HALF_WIDTH
+
     def gap(self, feet, R):
         """Signed XY margin per foot. Positive means the outline clears the toys."""
         if self.field is None:
@@ -56,6 +88,10 @@ class LandingClearance:
         distances = self.field.query(self.outline(feet, R))
         front = distances[..., :2] - 0.022
         rear = distances[..., 2:].unflatten(-1, (2, 5)).amin(-1) - 0.018
+        if self.hub_field is not None:
+            axes = yaw_mat(R)[..., :2, :2].transpose(-1, -2)
+            hub = self.hub_gap(feet[..., 2:, None, :2], axes).squeeze(-1)
+            rear = torch.minimum(rear, hub)
         return torch.cat((front, rear), -1)
 
     def cost(self, gap, contact, next_contact):

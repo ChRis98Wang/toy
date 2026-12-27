@@ -28,7 +28,9 @@ def teacher_options(parser):
                         help="Load-gated accuracy reward at touchdown (Trot C-DR 0.25, Cat 0)")
     parser.add_argument("--adaptive-speed", action=argparse.BooleanOptionalAction,
                         help="Modulate the next foothold lead and speed objective from heading and local room")
-    parser.add_argument("--toy-shapes", choices=("classic", "rich"),
+    parser.add_argument("--teacher-v2", action=argparse.BooleanOptionalAction,
+                        help="Use rear assembly touchdown and swing checks for the precision teacher")
+    parser.add_argument("--toy-shapes", choices=("classic", "rich", "varied", "mixed-v2"),
                         help="C-DR toy silhouettes. New runs default to rich, old eval checkpoints to classic")
     parser.add_argument("--finish-lead-m", type=float, choices=(0., FINISH_LEAD_M))
     parser.add_argument("--fan-fov-deg", type=int, choices=(60, FAN_FOV_DEG))
@@ -39,7 +41,7 @@ def configure_teacher(args, ck):
     saved = ck["record"] if ck else {}
     trot = args.lab_task == LAB_TROT_TASK
     fast = trot or (args.lab_task == LAB_C_TASK and (getattr(args, "teacher_speed", None) or 0.) > .5)
-    defaults = dict(teacher_speed=1. if trot else .20, speed_ramp_windows=3 if fast else 0,
+    defaults = dict(teacher_v2=False, teacher_speed=1. if trot else .20, speed_ramp_windows=3 if fast else 0,
                     adaptive_speed=fast, fan_fov_deg=FAN_FOV_DEG,
                     finish_lead_m=FINISH_LEAD_M,
                     toy_shapes="rich" if args.lab_task in PRECISION_TASKS and not ck else "classic")
@@ -52,6 +54,10 @@ def configure_teacher(args, ck):
         if ck and value is not None and value != previous:
             raise ValueError(f"Cannot change {flag} on resume. Use --init-from.")
         setattr(args, key, previous if value is None else value)
+    if (args.teacher_v2 or args.toy_shapes in ("varied", "mixed-v2")) and not trot:
+        raise ValueError("V2 transfer requires trot-waypoint-c-dr")
+    if args.toy_shapes == "unseen":
+        raise ValueError("unseen is for evaluation only")
     args.teacher_speed_cap = args.teacher_speed
     clocks = TROT_CLOCKS if trot else CAT_CLOCKS
     if args.teacher_speed_cap not in clocks:

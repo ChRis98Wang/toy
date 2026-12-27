@@ -11,6 +11,7 @@ import torch
 from torch.nn.functional import normalize
 
 from .compile_utils import compile_cuda
+from .course import collision_parts
 
 
 _RADIUS, _HALF_WIDTH = .070, .015
@@ -95,12 +96,36 @@ def _separation(delta, half, kind, axis, basis, capsules=False):
     return best, normal, witness, extent
 
 
+def _yaw_rotate(v, c, s):
+    x, y, z = v.unbind(-1)
+    return torch.stack((x * c - y * s, x * s + y * c, z.expand_as(c)), -1)
+
+
+def toy_mu_bounds(model, wheel_names):
+    """Bounds on each toy's slide coefficient after MuJoCo material mixing."""
+    toy_priority = model.geom_priority[model.geom("toy_000").id]
+    bounds = []
+    for name in wheel_names:
+        wheel = model.geom(name).id
+        priority = model.geom_priority[wheel]
+        mu = float(model.geom_friction[wheel, 0])
+        # Higher priority wins. At equal priority the larger mu wins.
+        bounds.append((mu if priority >= toy_priority else 0.,
+                       mu if priority > toy_priority else math.inf))
+    return tuple(bounds)
+
+
 class WheelGeometry:
     """Index toys once per layout. No wheel-spin phase or heightmap ceiling."""
 
-    def __init__(self, toys, device):
+    def __init__(self, toys, device, *, mu_bounds=None):
         self.basis = torch.eye(3, device=device)
         self.grid = None
+        toys = tuple(collision_parts(toys))
+        self.mu_bounds = None
+        if mu_bounds is not None and any(t.friction != .85 for t in toys):
+            self.mu_bounds = self.basis.new_tensor(mu_bounds)
+        self.oriented = any(t.yaw for t in toys)
         self.capsules = any(t.kind.startswith("capsule_") for t in toys)
         if not toys:
             return
@@ -108,8 +133,12 @@ class WheelGeometry:
         bounds = []
         for t in toys:
             width = t.b if t.kind in ("box", "capsule_y") else t.a
-            bounds.append((math.floor((t.x - t.a - reach) / _CELL),
-                           math.floor((t.x + t.a + reach) / _CELL),
+            length = t.a
+            if t.yaw:
+                c, s = abs(math.cos(t.yaw)), abs(math.sin(t.yaw))
+                length, width = c * length + s * width, s * length + c * width
+            bounds.append((math.floor((t.x - length - reach) / _CELL),
+                           math.floor((t.x + length + reach) / _CELL),
                            math.floor((t.y - width - reach) / _CELL),
                            math.floor((t.y + width + reach) / _CELL)))
         self.i0 = min(b[0] for b in bounds)
@@ -120,12 +149,17 @@ class WheelGeometry:
         for t, (i0, i1, j0, j1) in zip(toys, bounds):
             kind = 4 if t.kind.startswith("capsule_") else {"box": 1, "cylinder": 2, "sphere": 3}[t.kind]
             item = (t.x, t.y, t.h / 2, t.a, t.b, t.h / 2, kind)
+            if self.oriented:
+                item += (math.cos(t.yaw), math.sin(t.yaw))
+            if self.mu_bounds is not None:
+                item += (t.friction,)
             for i in range(i0, i1 + 1):
                 for j in range(j0, j1 + 1):
                     cells[(i - self.i0) * ny + j - self.j0].append(item)
         size = max(map(len, cells))
-        table = [row + [(0.,) * 7] * (size - len(row)) for row in cells]
-        self.grid = torch.tensor(table, dtype=torch.float32, device=device).view(nx, ny, size, 7)
+        columns = (9 if self.oriented else 7) + (self.mu_bounds is not None)
+        table = [row + [(0.,) * columns] * (size - len(row)) for row in cells]
+        self.grid = torch.tensor(table, dtype=torch.float32, device=device).view(nx, ny, size, columns)
 
     @torch.no_grad()
     def _select(self, centers, axes, forward):
@@ -134,14 +168,24 @@ class WheelGeometry:
         fallback = torch.stack((up, -up, -ahead, ahead), -2)
         if self.grid is None:
             empty = torch.zeros_like(fallback[..., 0])
-            return empty.bool(), empty, fallback, torch.zeros_like(fallback)
+            return empty.bool(), empty, fallback, torch.zeros_like(fallback), None
         i, j = (centers[..., :2] / _CELL).floor().long().unbind(-1)
         records = self.grid[(i - self.i0).clamp(0, self.grid.shape[0] - 1),
                             (j - self.j0).clamp(0, self.grid.shape[1] - 1)].to(centers)
-        origin, half, kind = records.split((3, 3, 1), -1)
+        origin, half, kind = records[..., :7].split((3, 3, 1), -1)
+        delta, axis = centers.unsqueeze(-2) - origin, axes.unsqueeze(-2)
+        if self.oriented:
+            # Narrow phase in each primitive's frame. Transform both witness
+            # and normal back before classifying wheel sectors in world axes.
+            c, s = records[..., 7:9].unbind(-1)
+            delta = _yaw_rotate(delta, c, -s)
+            axis = _yaw_rotate(axis, c, -s)
         gap, normal, witness, extent = _separation(
-            centers.unsqueeze(-2) - origin, half, kind, axes.unsqueeze(-2), self.basis.to(centers), self.capsules,
+            delta, half, kind, axis, self.basis.to(centers), self.capsules,
         )
+        if self.oriented:
+            normal = _yaw_rotate(normal, c, s)
+            witness = _yaw_rotate(witness, c, s)
         top = normal[..., 2] < 0.
         vertical = normal[..., 2].square() >= normal[..., :2].square().sum(-1)
         back = _dot(normal, ahead.unsqueeze(-2)).squeeze(-1) > 0.
@@ -149,15 +193,16 @@ class WheelGeometry:
         valid = mask & (kind[..., 0] != 0).unsqueeze(-2)
         best, index = gap.unsqueeze(-2).masked_fill(~valid, torch.inf).min(-1)
         plane = (_dot(origin, normal).squeeze(-1) + extent).gather(-1, index)
+        surface = records[..., -1].gather(-1, index) if self.mu_bounds is not None else None
         index = index[..., None].expand(*index.shape, 3)
         active = best <= _REACH
         return (active, plane,
                 torch.where(active[..., None], normal.gather(-2, index), fallback),
-                torch.where(active[..., None], witness.gather(-2, index), 0.))
+                torch.where(active[..., None], witness.gather(-2, index), 0.), surface)
 
-    def __call__(self, centers, axes, forward):
-        """Return signed gaps, normals and wheel points (floor, bottom, top, front, rear)."""
-        active, plane, normals, witness = self._select(centers, axes, forward)
+    def __call__(self, centers, axes, forward, *, nominal_mu=None):
+        """Return gaps, normals, points and optionally the WM's per-sector material."""
+        active, plane, normals, witness, surface = self._select(centers, axes, forward)
         up = self.basis[2].to(centers).expand_as(centers).unsqueeze(-2)
         normals = torch.cat((up, normals), -2)
         witness = torch.cat((torch.zeros_like(up), witness), -2)
@@ -175,4 +220,15 @@ class WheelGeometry:
         # and rotations of the wheel support point, never the discrete argmax.
         position = _dot(points[..., 1:, :], normals[..., 1:, :]).squeeze(-1)
         toy_gap = torch.where(active, position - plane, 1.)
-        return torch.cat((points[..., :1, 2], toy_gap), -1), normals, points
+        result = torch.cat((points[..., :1, 2], toy_gap), -1), normals, points
+        if nominal_mu is None:
+            return result
+        if surface is None:
+            return *result, nominal_mu
+        # Select friction from the same primitive as each nearest plane. Floor
+        # DR is installed separately by with_episode, after this geometry pass.
+        bounds = self.mu_bounds.to(surface)
+        mixed = surface.clamp(bounds[:, :1], bounds[:, 1:])
+        objects = torch.where(active, mixed, nominal_mu[..., 1:])
+        floor = nominal_mu[..., :1].expand_as(objects[..., :1])
+        return *result, torch.cat((floor, objects), -1)

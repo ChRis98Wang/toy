@@ -101,3 +101,46 @@ def test_iteration_guard(tmp_path, teacher):
     with pytest.raises(ValueError, match="23350"):
         trial.preflight(path, 23350)
     assert trial.preflight(path, 22408) == ("pyramidal", 2142)
+
+
+def test_v2_transfer_uses_precision_trot_and_preserves_head(tmp_path, teacher, monkeypatch, capsys):
+    from tools import teacher_v2
+    from t1.warmup import Warmup
+    teacher.update(iteration=24361)
+    teacher["contact_curriculum"].update(level=7)
+    teacher["task"].update(toys=96)
+    teacher["record"].update(toys=96, contact_cone="elliptic", hard_hit_model="closing", hard_hit_weight=1.)
+    teacher["learner"]["hard_risk"] = {"raw_speed": torch.zeros(1)}
+    path, out = tmp_path / "teacher.pt", tmp_path / "transfer"
+    torch.save(teacher, path)
+    teacher_v2.main(["check", "--checkpoint", str(path), "--out", str(out)])
+    assert not out.exists()
+    cmd = shlex.split(capsys.readouterr().out.splitlines()[-1])
+    configure = strict_timed.waypoint_trial.configure_teacher
+
+    def stop_after_parse(args, ck):
+        configure(args, ck)
+        assert not ck and args.init_from == path and args.backend == "isaaclab"
+        assert args.gait == "trot-precision" and args.lab_task == "trot-waypoint-c-dr"
+        assert args.teacher_v2 and args.toy_shapes == "mixed-v2" and args.adaptive_speed
+        assert args.teacher_speed == 1 and args.fan_fov_deg == 112 and args.finish_lead_m == .15
+        assert args.contact_cone == "elliptic" and args.hard_hit_model == "closing" and args.hard_hit_weight == 1
+        assert args.precision_weight == .25 and args.dr_profile == "deploy" and args.max_iters == 5000
+        assert args.fpm_bootstrap == 0 and Warmup.resolve(args, ck).wm_only_iters == 300
+        raise StopIteration
+
+    monkeypatch.setattr(sys, "argv", cmd[cmd.index("tools.strict_timed"):])
+    monkeypatch.setattr(strict_timed.waypoint_trial, "configure_teacher", stop_after_parse)
+    for k, v in teacher_v2.ENV.items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(StopIteration):
+        strict_timed.main()
+    for change in (dict(init_iteration=24361, iteration=1200, record=dict(teacher["record"], teacher_v2=True)),
+                   dict(iteration=22408), dict(task=dict(teacher["task"], gait="cat-smooth")),
+                   dict(lab_task="cat-waypoint-c-dr"), dict(task=dict(teacher["task"], duty=.5))):
+        torch.save(dict(teacher, **change), path)
+        with pytest.raises(ValueError):
+            teacher_v2.inspect(path, source=True)
+    torch.save(dict(teacher, iteration=5000, init_iteration=24361,
+                    record=dict(teacher["record"], teacher_v2=True, toy_shapes="mixed-v2")), path)
+    assert teacher_v2.inspect(path, source=False)["iteration"] == 5000

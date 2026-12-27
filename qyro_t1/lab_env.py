@@ -152,7 +152,7 @@ class LabEnv:
             legs.cfg = SimpleNamespace(
                 layout_seed=seed,
                 paired=False,
-                toy_shapes=toy_shapes,
+                toy_shapes=toy_shapes, teacher_v2=getattr(args, "teacher_v2", False),
                 adaptive_speed=getattr(args, "adaptive_speed", False),
                 finish_lead_m=getattr(args, "finish_lead_m", FINISH_LEAD_M),
                 fan_fov_deg=getattr(args, "fan_fov_deg", FAN_FOV_DEG),

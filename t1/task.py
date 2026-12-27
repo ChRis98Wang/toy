@@ -74,13 +74,17 @@ def deadline_delta(x0, x1, remaining, failed):
 
 
 class ToyFootprint:
-    """Exact XY projections of the same axis-aligned collision geoms used by MJCF."""
+    """Exact XY projections of the collision geoms used by MJCF."""
 
     def __init__(self, toys, device):
         toys = list(footprint_parts(toys))
         self.center = torch.tensor([(t.x, t.y) for t in toys], device=device).reshape(-1, 2)
         self.size = torch.tensor([(t.a, t.b) for t in toys], device=device).reshape(-1, 2)
         self.box = torch.tensor([t.kind == "box" for t in toys], device=device, dtype=torch.bool)
+        angles = [getattr(t, "yaw", 0.) if t.kind == "box" else 0. for t in toys]
+        self.orientation = None
+        if any(angles):
+            self.orientation = torch.tensor([(math.cos(a), math.sin(a)) for a in angles], device=device)
 
     def contains(self, xy):
         occupied = ~torch.isfinite(xy).all(-1)
@@ -89,8 +93,12 @@ class ToyFootprint:
         tolerance = 1e-6
         for start in range(0, len(self.center), 16):
             i = slice(start, start + 16)
-            delta = (xy.unsqueeze(-2) - self.center[i]).abs()
-            box = (delta <= self.size[i] + tolerance).all(-1)
+            delta = xy.unsqueeze(-2) - self.center[i]
+            if self.orientation is not None:
+                c, s = self.orientation[i].unbind(-1)
+                x, y = delta.unbind(-1)
+                delta = torch.stack((c * x + s * y, c * y - s * x), -1)
+            box = (delta.abs() <= self.size[i] + tolerance).all(-1)
             circle = delta.square().sum(-1) <= (self.size[i, 0] + tolerance).square()
             occupied = occupied | torch.where(self.box[i], box, circle).any(-1)
         return occupied
@@ -101,6 +109,7 @@ class Task:
         self, device="cpu", seed=7, toys=112, frequency=None, duty=None, speed=None, lift=None,
         *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, gait="trot",
         finish_lead_m=FINISH_LEAD_M, fan_fov_deg=FAN_FOV_DEG, toy_shapes="classic", adaptive_speed=False,
+        teacher_v2=False,
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
@@ -119,6 +128,7 @@ class Task:
         self.fan_fov_deg = fan_fov_deg
         self.half_width = course_half_width(waypoint_mode)
         self.toy_shapes = toy_shapes
+        self.teacher_v2 = teacher_v2
         self.toys = layout(seed, toys, dr_profile, self.half_width, toy_shapes)
         self.adaptive_speed = adaptive_speed
         self.toy_footprint = ToyFootprint(self.toys, device)
@@ -142,11 +152,11 @@ class Task:
             "shank:tolerated,thigh:forbidden",
         )
         self.wheel_kd = .5
-        inertia, friction = wheel_dynamics.axle_properties()
+        inertia, friction, mu_bounds = wheel_dynamics.axle_properties(with_material=True)
         self.axle_inertia = self.hm.h.new_tensor(inertia)
         self.wheel_mu = self.hm.h.new_tensor(friction)
         self.wheel_strip = self.features._rect((-.1, .1, 9), (-.015, .015, 3), device)
-        self.wheel_geometry = WheelGeometry(self.toys, device)
+        self.wheel_geometry = WheelGeometry(self.toys, device, mu_bounds=mu_bounds)
         self.wm_dim = self.features.wm_dim + wheel_dynamics.FEATURES
         self.joint_mask = torch.zeros(13, 14, device=device)
         for i, j in enumerate((0, 3, 6, 10)):
@@ -275,6 +285,9 @@ class Task:
             rear = candidates[..., 2:, :, :]
             along = 0.055 * rot[..., None, None, 0, :]
             rim = torch.minimum(self.landing_clearance.field.query(rear + along), self.landing_clearance.field.query(rear - along))
+            if self.landing_clearance.hub_field is not None:
+                # Express the housing margin on the tire's centre-line scale.
+                rim = torch.minimum(rim, self.landing_clearance.hub_gap(rear, rot) + .018)
             clearance[..., 2:, :] = torch.minimum(clearance[..., 2:, :], rim)
             score = score - 1.5 * ((0.036 - clearance) / 0.036).clamp(0., 1.)
         # Prefer natural width among legal footholds, never veto evasive offsets.

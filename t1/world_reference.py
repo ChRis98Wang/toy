@@ -10,6 +10,7 @@ import torch
 
 from . import leg_ik
 from .eth.rotations import yaw_mat
+from .swing_clearance import wheel_swing_lift
 
 CONTRACT = "world_ik_v1"
 WIDTH = 7
@@ -40,7 +41,10 @@ def extra_lift(task, start_xyz, goal_xy, R):
     clearance = getattr(task, "landing_clearance", None)
     start = start_xyz[..., :2]
     if clearance is not None and hasattr(clearance, "lift"):
-        return clearance.lift(task, start, goal_xy, R)
+        baseline = clearance.lift(task, start, goal_xy, R)
+        if getattr(task, "teacher_v2", False) and clearance.field is not None:
+            return wheel_swing_lift(task, start_xyz, goal_xy, R, baseline)
+        return baseline
     # Older gaits have no clearance field. Sweep a strip along the path.
     along = torch.linspace(0., 1., 13, device=R.device, dtype=R.dtype)[:, None]
     side = torch.arange(-2, 3, device=R.device, dtype=R.dtype)[:, None] * .015

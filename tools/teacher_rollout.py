@@ -12,7 +12,7 @@ import torch
 
 
 def _settings(ck, num_envs, device, backend, lab_graph, dr_profile, fmn_root, full_share,
-              *, episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None, contact_cone=None):
+              *, episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None, contact_cone=None, teacher_v2=None):
     from t1.domain import EVAL_PROFILES, check_checkpoint
 
     if ck.get("format") != "qyro_t1_tgi_v1":
@@ -44,7 +44,14 @@ def _settings(ck, num_envs, device, backend, lab_graph, dr_profile, fmn_root, fu
         raise ValueError("Elliptic checkpoints require the Isaac Lab backend")
     if toy_shapes is None:
         toy_shapes = record.get("toy_shapes", "classic")
-    if toy_shapes not in ("classic", "rich"):
+    if teacher_v2 is None:
+        teacher_v2 = record.get("teacher_v2", False)
+    if type(teacher_v2) is not bool:
+        raise ValueError("Invalid teacher_v2 flag")
+    if (teacher_v2 or toy_shapes in ("varied", "mixed-v2", "unseen")) and (
+            fmn_root or backend != "isaaclab" or task.get("gait") != "trot-precision"):
+        raise ValueError("V2 requires native Isaac Lab Trot Precision, without the legacy FMN adapter")
+    if toy_shapes not in ("classic", "rich", "varied", "mixed-v2", "unseen"):
         raise ValueError(f"Unsupported toy shapes {toy_shapes!r}")
     if backend == "mjlab" and toy_shapes != "classic":
         raise ValueError("Rich toy shapes require the Isaac Lab backend")
@@ -64,7 +71,7 @@ def _settings(ck, num_envs, device, backend, lab_graph, dr_profile, fmn_root, fu
         backend=backend, lab_graph=lab_graph and backend == "isaaclab" and device.startswith("cuda"),
         device=device, num_envs=num_envs, out=None, dr_profile=profile, full_share=full_share,
         teacher_speed=teacher_speed, adaptive_speed=record.get("adaptive_speed", False), lab_task=lab_task,
-        episode_seconds=episode_seconds, toy_shapes=toy_shapes, contact_cone=contact_cone,
+        episode_seconds=episode_seconds, toy_shapes=toy_shapes, contact_cone=contact_cone, teacher_v2=teacher_v2,
         finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg,
         gait=gait, limit_n=limit, waypoint_mode=ck.get("waypoint_mode", "straight"),
         continue_on_contact=ck.get("continue_on_contact", record.get("continue_on_contact", False)),
@@ -254,6 +261,12 @@ def _collect(env, act, args, steps):
 
     legs = env.action_manager.get_term("legs")
     rows = _snapshot(legs)
+    # Native Lab continuing scenes capture all five substeps. Other backends
+    # do not necessarily distinguish the housing from the shank.
+    assembly = None
+    if (getattr(args, "backend", None) == "isaaclab" and not getattr(args, "fmn_root", None)
+            and args.continue_on_contact and getattr(legs, "fast_contacts", None) is not None):
+        assembly = legs.fast_contacts.begin_assembly_eval(legs.model)
     start = legs.qpos[:, 0].clone()
     pending = torch.ones_like(start, dtype=torch.bool)
     first = torch.zeros_like(start)
@@ -283,6 +296,8 @@ def _collect(env, act, args, steps):
         stop = pending & (transition["done"] | (step == steps))
         fields = dict(steps=torch.full_like(events, step), dx_m=dx, toy_events=events,
                       peak_force_n=peak, first_time_s=first)
+        if assembly is not None:
+            fields["episode_wheel_assembly_peak_n"] = assembly
         for name, value in _foot_step(legs, transition, info).items():
             keep = pending[:, None] if value.ndim == 2 else pending
             foot[name] = foot.get(name, 0) + value.masked_fill(~keep, 0)
@@ -346,6 +361,8 @@ def _check_protocol(env, args):
                     "pyramidal": mujoco.mjtCone.mjCONE_PYRAMIDAL}[cone]
         if any(int(m.opt.cone) != int(expected) for m in (env.sim.mj_model, env.sim.wp_model)):
             raise ValueError("Lab contact cone does not match the MuJoCo and Warp models")
+    if getattr(legs.task, "teacher_v2", False) != getattr(args, "teacher_v2", False):
+        raise ValueError("Simulator and evaluation disagree on V2 planner")
     if getattr(legs.task, "toy_shapes", "classic") != args.toy_shapes:
         raise ValueError("Simulator and evaluation disagree on toy shapes. Update Toy and FMN.")
     if getattr(legs.task, "adaptive_speed", False) != args.adaptive_speed:
@@ -390,7 +407,7 @@ def _run(args, ck, checkpoint, toys, seed, steps):
                        backend=args.backend, lab_task=args.lab_task, execution="fmn" if args.fmn_root else "native",
                        contact_cone=args.contact_cone,
                        trained_contact_cone=ck.get("record", {}).get("contact_cone", "pyramidal"),
-                       adaptive_speed=args.adaptive_speed,
+                       adaptive_speed=args.adaptive_speed, teacher_v2=args.teacher_v2,
                        dr_profile=args.dr_profile, gait=args.gait, waypoint_mode=args.waypoint_mode,
                        teacher_speed=ck["task"].get("speed", .20), episode_seconds=args.episode_seconds,
                        finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg, toy_shapes=args.toy_shapes,
@@ -404,7 +421,7 @@ def _run(args, ck, checkpoint, toys, seed, steps):
 @torch.no_grad()
 def rollout(checkpoint, toys, seed, num_envs, device, lab_graph=True, *,
             dr_profile=None, steps=None, backend="auto", fmn_root=None, full_share=None,
-            episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None, contact_cone=None):
+            episode_seconds=18, finish_lead_m=.15, fan_fov_deg=112, toy_shapes=None, contact_cone=None, teacher_v2=None):
     """Score the first episode per lane. A smoke budget never changes the policy clock."""
     import warp as wp
     from .eval_teacher import step_budget
@@ -414,7 +431,7 @@ def rollout(checkpoint, toys, seed, num_envs, device, lab_graph=True, *,
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
     args = _settings(ck, num_envs, str(device), backend, lab_graph, dr_profile, fmn_root, full_share,
                      episode_seconds=episode_seconds, finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg,
-                     toy_shapes=toy_shapes, contact_cone=contact_cone)
+                     toy_shapes=toy_shapes, contact_cone=contact_cone, teacher_v2=teacher_v2)
     steps = step_budget(episode_seconds, finish_lead_m, fan_fov_deg, steps, args.backend)
     wp.init()
     torch.manual_seed(seed)

@@ -84,3 +84,20 @@ def test_batched_dense_scene_is_finite_and_preserves_leading_dimensions():
     assert torch.isfinite(gaps).all() and torch.isfinite(points).all()
     gradients = torch.autograd.grad(gaps.sum() + points.sum(), (c, axis))
     assert all(torch.isfinite(g).all() for g in gradients)
+
+
+@pytest.mark.parametrize("kind", ["box", "capsule_y"])
+def test_oriented_wm_geometry_covariant_and_differentiable(kind):
+    def measure(angle):
+        c, s = math.cos(angle), math.sin(angle)
+        R = torch.tensor([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]], dtype=torch.float64)
+        toy = Toy(kind, .09*c, .09*s, .02, .035, .04, "", yaw=angle)
+        xyz = (torch.tensor([[[0., 0., .07], [.008, .003, .072]]], dtype=R.dtype) @ R.T).requires_grad_()
+        gaps, normals, points = WheelGeometry([toy], "cpu")(xyz, R[:, 1].expand_as(xyz), R[:, 0][None])
+        assert (gaps[..., 3].abs() < .04).all()
+        grad, = torch.autograd.grad(gaps.sum(), xyz)
+        return gaps, normals @ R, points @ R, grad @ R
+    reference = measure(0.)
+    for angle in (.71, -1.32, 2.90):
+        for result, target in zip(measure(angle), reference, strict=True):
+            torch.testing.assert_close(result, target, atol=1e-5, rtol=1e-4)

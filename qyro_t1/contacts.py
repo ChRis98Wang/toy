@@ -2,9 +2,20 @@
 
 import math
 
+import numpy as np
 import torch
 
 DEFAULT_LIMIT_N = 0.5
+
+
+def toy_geometry_indices(model, toys):
+    """Collapse all collision components into their logical episode event."""
+    ids = np.full(model.ngeom, -1, dtype=np.int64)
+    for index, toy in enumerate(toys):
+        for part in range(len(getattr(toy, "parts", ())) or 1):
+            suffix = f"_{part}" if part else ""
+            ids[model.geom(f"toy_{index:03d}{suffix}").id] = index
+    return ids
 
 
 class ToyContacts:

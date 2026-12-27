@@ -31,7 +31,7 @@ def replay_waypoint_mode(checkpoint, override=None):
 
 def replay_task_config(ck):
     """Recover the scene and the policy's foothold preview from the same checkpoint."""
-    keys = ("finish_lead_m", "fan_fov_deg", "toy_shapes", "adaptive_speed")
+    keys = ("finish_lead_m", "fan_fov_deg", "toy_shapes", "adaptive_speed", "teacher_v2")
     saved = ck.get("record", {})
     return {**ck["task"], **{k: saved[k] for k in keys if k in saved}}
 

@@ -25,7 +25,8 @@ def options(argv=None):
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--seed", type=int)
     p.add_argument("--toys", type=int)
-    p.add_argument("--toy-shapes", choices=("classic", "rich"))
+    p.add_argument("--teacher-v2", action=argparse.BooleanOptionalAction, help="Override the saved planner")
+    p.add_argument("--toy-shapes", choices=("classic", "rich", "varied", "mixed-v2", "unseen"))
     p.add_argument("--dr-profile", help="Default uses the checkpoint profile")
     p.add_argument("--contact-cone", choices=("elliptic", "pyramidal", "checkpoint"), default="elliptic",
                    help="Elliptic by default. Use checkpoint to reproduce the original contact model")
@@ -64,7 +65,7 @@ def configuration(opts, ck):
     args = teacher._settings(
         ck, 1, opts.device, "lab", opts.lab_graph, opts.dr_profile, None, None,
         episode_seconds=setting("episode_seconds", 18), finish_lead_m=setting("finish_lead_m", .15),
-        fan_fov_deg=setting("fan_fov_deg", 112), toy_shapes=opts.toy_shapes,
+        fan_fov_deg=setting("fan_fov_deg", 112), toy_shapes=opts.toy_shapes, teacher_v2=getattr(opts, "teacher_v2", None),
         contact_cone=None if opts.contact_cone == "checkpoint" else opts.contact_cone,
     )
     steps = step_budget(args.episode_seconds, args.finish_lead_m, args.fan_fov_deg, opts.steps, args.backend)

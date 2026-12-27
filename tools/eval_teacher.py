@@ -47,7 +47,8 @@ def options(argv=None):
                    help="Final waypoint offset in metres. 0 reproduces the legacy target.")
     p.add_argument("--fan-fov-deg", type=int, choices=(60, 112), default=112,
                    help="Full angular extent of the waypoint fan, 60 for the legacy sampler")
-    p.add_argument("--toy-shapes", choices=("classic", "rich"),
+    p.add_argument("--teacher-v2", action=argparse.BooleanOptionalAction, help="Override the saved planner")
+    p.add_argument("--toy-shapes", choices=("classic", "rich", "varied", "mixed-v2", "unseen"),
                    help="Default uses the checkpoint's toy shapes, or classic for old checkpoints")
     p.add_argument("--steps", type=int, help="Optional smoke budget. Defaults to the entire episode")
     p.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
@@ -121,7 +122,13 @@ def summarize(rows):
     goals, clean, gentle = (sum(int(r[k]) for r in rows) for k in ("goal", "clean_goal", "gentle_goal"))
     def rate(count):
         return count / n if n and not truncated else None
+    assembly = {}
+    if n and all(r.get("wheel_assembly_peak_n") is not None for r in rows):
+        hard = sum(r["wheel_assembly_peak_n"] > 60. for r in rows)
+        assembly = dict(wheel_assembly_hard_episodes=hard, wheel_assembly_hard_rate=rate(hard),
+                        mean_wheel_assembly_peak_n=_mean(rows, "wheel_assembly_peak_n"))
     return dict(episodes=n, goals=goals, clean_goals=clean, gentle_goals=gentle,
+                **assembly,
                 goal_rate=rate(goals), clean_goal_rate=rate(clean), gentle_goal_rate=rate(gentle),
                 timeouts=len(timeout), timeout_rate=rate(len(timeout)), truncated=truncated,
                 timeout_no_contact=sum(r.get("toy_events") == 0 for r in timeout),
@@ -169,7 +176,7 @@ def _level(a, toys, pinned, sha, runner=None):
         for seed in range(a.seed, a.seed + a.layouts):
             rows = runner(pinned, toys, seed, a.num_envs, a.device, a.lab_graph,
                           episode_seconds=a.episode_seconds, finish_lead_m=a.finish_lead_m, fan_fov_deg=a.fan_fov_deg,
-                          steps=a.steps, backend=a.backend, dr_profile=a.dr_profile, toy_shapes=a.toy_shapes,
+                          steps=a.steps, backend=a.backend, dr_profile=a.dr_profile, toy_shapes=a.toy_shapes, teacher_v2=a.teacher_v2,
                           fmn_root=a.fmn_root, full_share=a.full_share, contact_cone=a.contact_cone)
             if (len(rows) != a.num_envs or {r["lane"] for r in rows} != set(range(a.num_envs))
                     or any(r["seed"] != seed or r["toys"] != toys for r in rows)):
@@ -184,6 +191,10 @@ def _level(a, toys, pinned, sha, runner=None):
     if len({r["continue_on_contact"] for r in all_rows}) != 1:
         raise ValueError("Inconsistent termination policy")
     first = all_rows[0]
+    planner = first.get("teacher_v2", False)
+    if ((a.teacher_v2 is not None and planner != a.teacher_v2)
+            or any(r.get("teacher_v2", False) != planner for r in all_rows)):
+        raise ValueError("Inconsistent V2 planner")
     shapes = first.get("toy_shapes", "classic")
     if ((a.toy_shapes is not None and shapes != a.toy_shapes)
             or any(r.get("toy_shapes", "classic") != shapes for r in all_rows)):
@@ -193,7 +204,7 @@ def _level(a, toys, pinned, sha, runner=None):
             or any(r.get("contact_cone", "pyramidal") != cone for r in all_rows)):
         raise ValueError("Inconsistent contact cone in the evaluation")
     meta = dict(toys=toys, trained_toys=first.get("trained_toys"), iteration=first.get("iteration"),
-                backend=first.get("backend"), execution=first.get("execution"), toy_shapes=shapes,
+                backend=first.get("backend"), execution=first.get("execution"), toy_shapes=shapes, teacher_v2=planner,
                 contact_cone=cone, trained_contact_cone=first.get("trained_contact_cone", "pyramidal"),
                 lab_task=first.get("lab_task"), adaptive_speed=first.get("adaptive_speed", False),
                 gait=first.get("gait"), teacher_speed=first.get("teacher_speed"), episode_seconds=a.episode_seconds,
@@ -247,6 +258,9 @@ def main(argv=None):
                 result = job.result()
                 reports[result["toys"]] = result
     ordered = [reports[t] for t in a.levels]
+    if len({r["teacher_v2"] for r in ordered}) != 1:
+        raise ValueError("Cannot combine different planners")
+    config["teacher_v2"] = ordered[0]["teacher_v2"]
     config["toy_shapes"] = ordered[0]["toy_shapes"]
     if len({r["contact_cone"] for r in ordered}) != 1:
         raise ValueError("Cannot combine levels evaluated with different contact cones")

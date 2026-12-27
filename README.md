@@ -2,6 +2,22 @@
 
 **Isaac Lab 3.1 精准落足教师** 支持 `cat-waypoint-c-dr` 和 `trot-waypoint-c-dr`。参见[训练和迁移](LAB_CAT_C_DR.md)、[教师评估](EVAL_TEACHER.md)和 [Lab Play](LAB_PLAY.md)。使用独立 Lab 环境和私有模型，训练由操作者手动启动。原 Lab 预设见[对照与梯度验证](ISAACLAB_31.md)，下方 mjlab 命令仅适用于旧后端。
 
+## Trot Precision Teacher V2
+
+[实验结构、网络图与复现说明](TEACHER_V2.html) · [原版训练代码 8998c1b](https://github.com/ChRis98Wang/toy/tree/8998c1b)
+
+此入口只接受第 24,361 轮、96 玩具的 `trot-waypoint-c-dr` 教师，步态 `trot-precision`，3.20 Hz，支撑 60%。在原 Isaac Lab 环境中使用私有 `assets/t1.xml`，指定空闲 GPU。把 `PT` 设为原教师的绝对路径。先用 check 核对步态与原版源码、XML 和训练入口指纹，再分步运行。
+
+```bash
+OUT="runs/trot-v2-$(date +%s)"
+python -m tools.teacher_v2 check --checkpoint "$PT"
+python -m tools.teacher_v2 compare --checkpoint "$PT" --out "$OUT/before"
+python -m tools.teacher_v2 train --checkpoint "$PT" --out "$OUT/train" --iters 5000
+python -m tools.teacher_v2 compare --checkpoint "$PT" --candidate "$OUT/train/latest.pt" --out "$OUT/after"
+```
+
+训练另开目录，不覆盖旧权重。比较结果见 `paired.html` 与 `paired.csv`。原版、扩展和留出形状分别计分。独立运行 `python -m tools.teacher_v2_scan` 可检查静态几何，无需机器人文件。移动玩具只在 `tools.mobile_teacher` 的 CPU 诊断中启用。学生训练与上机路径保持原状。
+
 ## 原有 mjlab 工作流
 
 [本轮 MuJoCo 五组实验与评估命令](MUJOCO_TRIALS.md)

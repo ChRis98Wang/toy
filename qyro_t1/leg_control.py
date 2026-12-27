@@ -11,7 +11,7 @@ from t1.wheel_dynamics import stumble_cost
 from t1.sim import DT, SUBSTEPS, Simulator, contact_groups, create_model
 from t1.task import DEFAULT_REWARD, Task
 from t1.world_reference import WIDTH, limit_action
-from .contacts import ToyContacts, ToyEpisodes
+from .contacts import ToyContacts, ToyEpisodes, toy_geometry_indices
 from .curriculum import GENTLE_PEAK_N
 from t1.contact_cost import collision_cost
 from t1.contact_geometry import grouped_gaps
@@ -28,6 +28,7 @@ class LegControl:
     def setup(self, cfg, env, settings, kd):
         self.settings, self.kd = settings, kd
         self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile, waypoint_mode=cfg.waypoint_mode,
+                         teacher_v2=getattr(cfg, "teacher_v2", False),
                          toy_shapes=getattr(cfg, "toy_shapes", "classic"),
                          adaptive_speed=getattr(cfg, "adaptive_speed", False),
                          finish_lead_m=getattr(cfg, "finish_lead_m", waypoints.FINISH_LEAD_M),
@@ -79,9 +80,7 @@ class LegControl:
             self.task.contact_cost_scale = 1.0
             self.episodes = ToyEpisodes(self.n, self.device, len(self.task.toys), DT / SUBSTEPS)
             # Geometry order was checked above. The floor and robot map to -1.
-            ids = np.full(self.model.ngeom, -1, dtype=np.int64)
-            for index in range(len(self.task.toys)):
-                ids[self.model.geom(f"toy_{index:03d}").id] = index
+            ids = toy_geometry_indices(self.model, self.task.toys)
             self.toy_indices = torch.as_tensor(ids, device=self.device)
         self.lo, self.hi = torch.tensor(
             self.model.actuator_ctrlrange.T, device=self.device, dtype=torch.float32

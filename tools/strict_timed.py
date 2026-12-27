@@ -17,6 +17,7 @@ from qyro_t1.curriculum import ContactCurriculum, penalty_scale
 from qyro_t1.episode_log import record_episodes
 from t1 import waypoints
 from t1.domain import add_option, check_checkpoint, pack_checkpoint, write_manifest
+from t1.course import scene_shapes
 from t1.gait import GAITS, TEACHER_CLOCKS, teacher_clock_matches, gait_key
 from t1.gait_cost import TrainingSchedule
 from t1.timing import StepTimer
@@ -125,7 +126,7 @@ def init_from(agent, legs, ck, *, transfer_c=False, change_clock=False):
         or ck["learner"]["policy"]["obs_norm.mean"].numel() != PROPRIO_DIM
         or ck["learner"]["policy"]["extra_norm.mean"].numel() != agent.policy.extra_norm.mean.numel()
     ):
-        raise ValueError("--init-from requires a T1 cat policy and matching gait and damping")
+        raise ValueError("--init-from requires a compatible T1 teacher, gait, scan width and wheel damping")
     version = ck["learner"].get("wheel_wm_version")
     if version not in (None, WHEEL_WM_VERSION):
         raise ValueError("Unknown wheel WM version")
@@ -397,6 +398,7 @@ def train(args, pub, ck, deadline):
             metrics["hard_hit_weight"] = args.hard_hit_weight
             metrics["hard_hit_model"] = args.hard_hit_model
             metrics.update(precision_weight=args.precision_weight, toy_shapes=legs.task.toy_shapes,
+                           teacher_v2=legs.task.teacher_v2, scene_shapes=scene_shapes(legs.task.toy_shapes, seed),
                            teacher_speed=legs.task.gait.speed, adaptive_speed=legs.task.adaptive_speed,
                            teacher_speed_cap=args.teacher_speed_cap, speed_ramp_windows=args.speed_ramp_windows,
                            speed_start_layout=start_layout, speed_start_mps=start_speed,
