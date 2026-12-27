@@ -140,6 +140,53 @@ def test_map_storage_cannot_change_visual_cache_or_consume_limb_forecasts():
     assert torch.equal(stored, right)
 
 
+def test_wheel_mask_requires_a_wheel_actor_and_isolated_full_dr_eval():
+    flags = ["--toy-root", ".", "--eval-student", "k.pt", "--mask-k-input", "wheel"]
+    with pytest.raises(SystemExit):
+        distill.options(flags)
+    args = distill.options(flags + ["--eval-full-dr", "--eval-mix-i-dr"])
+    with pytest.raises(ValueError, match="no wheel input"):
+        distill._apply_spatial_options(install(student(), 3.2, inputs="map-concat"), args)
+
+
+@torch.no_grad()
+def test_wheel_mask_preserves_generic_coverage_and_recorded_history():
+    torch.manual_seed(47)
+    model = install(student(), 3.2, inputs="wheel-risk")
+    model.actor.module[0].weight[:, -32:].normal_(0., .1)
+    obs, initial = _observation(), model.initial(3)
+    normal, state, aux = model.act(**obs, state=initial)
+    batch, _, _ = _collect(model, initial)
+    saved = batch["map_read"].clone()
+    generic = saved.clone()
+    generic.unflatten(-1, (4, -1))[..., 1:3, :].zero_()
+    reference = packed_replay(model, initial, dict(batch, map_read=generic))["mean"]
+
+    args = distill.options(["--toy-root", ".", "--eval-student", "k.pt", "--eval-full-dr",
+                            "--eval-mix-i-dr", "--mask-k-input", "wheel"])
+    distill._apply_spatial_options(model, args)
+    assert args.wheel_assembly
+    calls = []
+    hook = model.spatial_actor.map_encoder.register_forward_pre_hook(lambda m, x: calls.append(x[0]))
+    try:
+        masked, stored, diagnostics = model.act(**obs, state=initial)
+    finally:
+        hook.remove()
+    original = aux["map_read"].float().unflatten(-1, (4, -1))
+    actual = calls[0].unflatten(-1, (4, -1))
+    assert original.any(-1).any(0).all()
+    assert torch.equal(actual[:, [0, 3]], original[:, [0, 3]])
+    assert not actual[:, 1:3].any()
+    assert torch.equal(stored, state) and torch.equal(aux["map_read"], diagnostics["map_read"])
+    assert (normal - masked).abs().max() > 1.e-6
+    torch.testing.assert_close(packed_replay(model, initial, batch)["mean"], reference)
+    assert torch.equal(batch["map_read"], saved)
+
+    args.mask_k_input = "memory"
+    distill._apply_spatial_options(model, args)
+    assert (model.act(**obs, state=initial)[0] - masked).abs().max() > 1.e-6
+
+
 @torch.no_grad()
 @pytest.mark.parametrize("mode", ["map-concat", "wheel-risk"])
 def test_map_replay_uses_only_collected_read_and_clears_on_partial_reset(mode):

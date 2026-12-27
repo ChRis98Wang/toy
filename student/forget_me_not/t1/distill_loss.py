@@ -49,9 +49,7 @@ def _precision_batch(batch, samples):
     return dict(batch, precision_focus=focus, precontact=severity > 0., prehard=severity > 1.)
 
 
-def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
-               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False):
+def _replay_inputs(model, batch):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -72,6 +70,18 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     if "ppo_lane" in batch and getattr(model, "action_profile", None) != SPATIAL_ACTOR:
         from .mix_i import REPLAY
         inputs.update((key, batch[key]) for key in REPLAY)
+    return inputs
+
+
+def _check_mean(model, initial, batch, frames, cuts):
+    inputs = _replay_inputs(model, batch)
+    return packed_replay(model, initial, inputs, frames=frames, cuts=cuts, action_only=True)["mean"]
+
+
+def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
+               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False):
+    inputs = _replay_inputs(model, batch)
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     # Regress *before* joint limits so an overshooting prediction still gets a
@@ -190,6 +200,10 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         stats.update(metrics)
     if ppo is not None:
         cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo, out.get("point_logp"))
+        if "issued_mean" in batch:
+            from .k_guard import exact_sum
+            metrics["ppo_exact_kl_before"] = exact_sum(
+                out["mean"], batch["issued_mean"], batch["ppo_mask"], ppo.std)
         total = total + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
     if "candidate_logits" in out:
@@ -213,7 +227,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             stats.update(metrics)
             if early_warning:
                 from .lead_warning import WEIGHT as LEAD_WEIGHT, timing_sum
-                timing = timing_sum(out["risk_windows"], batch["wide_y"], batch["wide_valid"], window_scale)
+                timing = timing_sum(out["risk_windows"], batch["wide_y"], batch["wide_valid"], window_scale,
+                                    clean=batch.get("lead80_clean"))
                 total = total + LEAD_WEIGHT * timing
                 stats["lead80_loss"] = timing.detach()
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
@@ -253,7 +268,7 @@ def _pack_metrics(metrics):
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
-                   packed_odometry=False, early_warning=False):
+                   packed_odometry=False, early_warning=False, stable_k=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -355,6 +370,14 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         window_counts = {f"future_{tick * 20}ms_samples": 4 * n for tick, n in zip(STEPS, counts)}
         if any(counts):
             window_scale = initial.new_tensor([samples / n if n else 0. for n in counts], dtype=torch.float32)
+    if stable_k:
+        from .lead_warning import clean_weights
+        if (not predict or not early_warning or getattr(model, "action_profile", None) != SPATIAL_ACTOR
+                or not ppo or ppo.epochs != 1 or ppo.target_kl <= 0. or "issued_mean" not in batch):
+            raise ValueError("Stable K requires saved joint means, one PPO epoch and clean warning windows")
+        deterministic = student & ~batch["ppo_lane"]
+        batch = dict(batch, lead80_clean=clean_weights(batch["leg_toy_peak_n"], deterministic,
+                                                     batch["done"], samples))
     if precision_distill:
         batch = _precision_batch(batch, samples)
     if adaptive:
@@ -406,6 +429,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             for key, count in zip(("onsets", "detected", "quiet", "false"), row):
                 warnings[f"warn80_{ms}_{key}"] = count
 
+    guard = {}
     applied = 0
     stopped = False
     for _ in range(ppo.epochs if autonomous else 1):
@@ -430,15 +454,26 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         stats = dict(zip(keys, totals.unbind()))
         stats.update(warnings)
         result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
-        if autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
+        if stable_k and autonomous:
+            from .k_guard import guarded_step, measure
+            # The rollout policy must reproduce itself *before* learning.
+            before = result["ppo_exact_kl_before"] / samples
+            if before > min(1.e-4, .01 * ppo.target_kl) or result["ppo_approx_kl"] / samples > 1.e-4:
+                raise RuntimeError(f"K rollout/replay mismatch before Adam (exact KL {before:g})")
+            guard = guarded_step(optimizer, lambda: measure(model, initial, data, chunks, autonomous,
+                                                            ppo, _check_mean), ppo.target_kl)
+            result["ppo_approx_kl_before"] = result.pop("ppo_approx_kl")
+            result["ppo_clip_fraction_before"] = result.pop("ppo_clip_fraction")
+        elif autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
             optimizer.zero_grad(set_to_none=True)
             stopped = True
             break
-        optimizer.step()
+        else:
+            optimizer.step()
         applied += 1
 
     norm = result.pop("grad_norm")
-    extra = {}
+    extra = dict(guard)
     if predict and "issued_lead80" in batch:
         from .lead_warning import report
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student

@@ -79,7 +79,7 @@ def configuration(opts, ck):
             raise ValueError("Mix I checkpoint and playback schedule disagree")
         previous = dict(state, iteration=iteration - 1)
         mixed = MixI(cfg["seed"], cfg["layout_iters"], end, previous,
-                     k_scratch=cfg.get("k_scratch", False)).current(iteration)
+                     k_scratch=cfg.get("k_scratch", False), stable_k="stable_k" in cfg).current(iteration)
     elif "mixed_schedule" in cfg:
         from .distill_mix import schedule
         spec = cfg["mixed_schedule"]

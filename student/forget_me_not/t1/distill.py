@@ -101,6 +101,8 @@ def options(argv=None):
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
     parser.add_argument("--fresh-k", choices=K_INPUTS,
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
+    parser.add_argument("--stable-k", action="store_true",
+                        help="Fresh K with guarded Adam, longer demonstrations and clean warning windows")
     parser.add_argument("--early-warning", action="store_true",
                         help="Add first hard-impact timing supervision to fresh K or upgrade a K resume once.")
     parser.add_argument("--wide-risk", action="store_true",
@@ -138,8 +140,8 @@ def options(argv=None):
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     _spatial_options(parser)
-    parser.add_argument("--mask-k-input", choices=("time", "space", "memory"),
-                        help="Full-DR K eval only. Mask time, space, K-Memory writes or a separate history read")
+    parser.add_argument("--mask-k-input", choices=("time", "space", "memory", "wheel"),
+                        help="Full-DR K eval only. Mask time, space, K-Memory writes, a separate history read or just the two wheel risk maps")
     parser.add_argument("--ablate-foot-action", action="store_true",
                         help="Eval only. Suppress the foot-memory joint residual but keep spatial evidence")
     parser.add_argument("--ablate-risk", action="store_true",
@@ -215,6 +217,11 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.stable_k:
+        if not args.fresh_k or args.ppo_epochs not in (None, 1):
+            parser.error("--stable-k requires --fresh-k and one epoch. Resumes inherit their saved mode.")
+        args.early_warning = True
+        args.ppo_epochs = 1
     if args.early_warning and not (args.fresh_k or args.resume):
         parser.error("--early-warning requires --fresh-k or a K --resume")
     if args.fresh_k:
@@ -742,6 +749,7 @@ def _apply_spatial_options(model, args):
         inputs = model.spatial_actor.inputs
         spec = K_MODES[inputs]
         if ((args.mask_k_input == "memory" and not spec.has_risk_memory) or
+                (args.mask_k_input == "wheel" and not spec.wheel_risk) or
                 (args.mask_k_input == "space" and not spec.spatial) or
                 (args.mask_k_input == "time" and spec.temporal == "off")):
             raise ValueError(f"K-{inputs} has no {args.mask_k_input} input to mask")
@@ -1339,6 +1347,10 @@ def _objectives(args, saved):
         if saved.get("early_warning", LEAD_VERSION) != LEAD_VERSION:
             raise ValueError("Unsupported early warning objective in checkpoint")
         config["early_warning"] = LEAD_VERSION
+    if getattr(args, "stable_k", False) or "stable_k" in saved:
+        from .lead_warning import CLEAN_VERSION
+        from .mix_i import STABLE_K
+        config.update(stable_k=STABLE_K, k_clean_warning=CLEAN_VERSION)
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1452,7 +1464,9 @@ def _adaptive_schedule(args, ck, model):
                             or cfg.get("ppo_reward") not in ("impact_v2", "impact_v3")):
             raise ValueError("Mix I resume requires the original checkpoint, horizon and objectives")
         scratch = bool(getattr(args, "fresh_k", None) or cfg.get("k_scratch"))
-        return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state, k_scratch=scratch)
+        stable = bool(getattr(args, "stable_k", False) or cfg.get("stable_k"))
+        return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state,
+                                          k_scratch=scratch, stable_k=stable)
     # An upgrade from an old PPO checkpoint is a new distillation run.
     autonomous = bool(args.ppo_from or (args.resume and "ppo" in cfg))
     args.teacher_only_iters = 0 if autonomous else WARM_LAYOUTS * args.layout_iters
@@ -1796,6 +1810,7 @@ def train(args, root):
                 if args.mix_i:
                     stream.fade_distill = lock_fade
                     stream.wheel_impact = config["ppo_reward"] == "impact_v3"
+                    stream.stable_k = "stable_k" in config
                     stream.set_mix_i(active, seed)
                     if config.get("k_scratch"):
                         # Once per layout, after graph capture and several delayed feedback samples.
@@ -1843,12 +1858,14 @@ def train(args, root):
             model.train()
             if adaptive:
                 batch["adaptive_distill"] = batch["valid"]
-            scale = teacher_scale(iteration) if fade else 1.
+            stable = "stable_k" in config
+            scale = teacher_scale(iteration, stable_k=stable) if fade else 1.
             if config.get("k_scratch"):
                 for group in optimizer.param_groups:
-                    group["lr"] = scratch_lr(iteration, args.lr)
+                    factor = group.get("k_lr_factor", 1.) if stable else 1.
+                    group["lr"] = scratch_lr(iteration, args.lr) * factor
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
-                                     early_warning="early_warning" in config,
+                                     early_warning="early_warning" in config, stable_k=stable,
                                      imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
@@ -1960,6 +1977,8 @@ def train(args, root):
                 record["landing_target_source"] = "student_lock" if lock_fade else "teacher_plan"
                 if variant == "K":
                     record["k_inputs"] = model.spatial_actor.inputs
+                    if stable:
+                        record.update(stable_k=config["stable_k"], k_clean_warning=config["k_clean_warning"])
                     if "early_warning" in config:
                         from .lead_warning import WEIGHT as LEAD_WEIGHT
                         record.update(early_warning=config["early_warning"], lead80_weight=LEAD_WEIGHT)

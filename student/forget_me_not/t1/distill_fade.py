@@ -7,13 +7,14 @@ SPATIAL_VERSION = "spatial_joint_v1"
 KNOTS = ((500, 1.), (1500, .5), (3000, .1), (6000, 0.))
 
 
-def teacher_scale(iteration):
+def teacher_scale(iteration, *, stable_k=False):
     """Multiplier of teacher-target losses, independent of lane assignment."""
     if type(iteration) is not int or iteration < 0:
         raise ValueError("Expected a non-negative absolute training iteration")
-    if iteration <= KNOTS[0][0]:
-        return KNOTS[0][1]
-    for (a, left), (b, right) in zip(KNOTS, KNOTS[1:]):
+    knots = tuple((2 * step, weight) for step, weight in KNOTS) if stable_k else KNOTS
+    if iteration <= knots[0][0]:
+        return knots[0][1]
+    for (a, left), (b, right) in zip(knots, knots[1:]):
         if iteration <= b:
             return (left * (b - iteration) + right * (iteration - a)) / (b - a)
     return 0.
@@ -21,6 +22,14 @@ def teacher_scale(iteration):
 
 def validate(cfg):
     """Guard each treatment against reactivating a different policy or teacher objective."""
+    if "stable_k" in cfg or "k_clean_warning" in cfg:
+        from .lead_warning import CLEAN_VERSION, VERSION as LEAD_VERSION
+        from .mix_i import STABLE_K
+        if (cfg.get("stable_k") != STABLE_K or cfg.get("action_profile") != SPATIAL_ACTOR
+                or cfg.get("k_scratch") is not True or cfg.get("early_warning") != LEAD_VERSION
+                or cfg.get("k_clean_warning") != CLEAN_VERSION or cfg.get("ppo", {}).get("epochs") != 1
+                or not cfg.get("ppo", {}).get("target_kl", 0.) > 0.):
+            raise ValueError("Stable K requires its original PPO guard and clean warning objective")
     if cfg.get("action_profile") == SPATIAL_ACTOR:
         from .mix_i import VERSION as MIX_I
         from .risk_field import VERSION as ANCHORED

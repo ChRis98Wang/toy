@@ -11,6 +11,7 @@ LEVELS = (4, 8, 12, 16, 24, 32, 48, 64, 80)
 SHARES = {"warmup": (.80, .20, 0.), "early": (.30, .50, .20),
           "middle": (.10, .50, .40), "late": (0., .40, .60)}
 K_WARMUP = 250
+STABLE_K = "k_guarded_v1"
 PRACTICE = ((8, 12, 16), (16, 24, 32), (48, 64, 80))
 REPLAY = ("point_step", "point_index", "point_active", "point_lock")
 
@@ -18,9 +19,12 @@ REPLAY = ("point_step", "point_index", "point_active", "point_lock")
 class MixI:
     dr_floor_stage = 4
 
-    def __init__(self, seed, layout_iters, until, state=None, *, k_scratch=False):
+    def __init__(self, seed, layout_iters, until, state=None, *, k_scratch=False, stable_k=False):
         self.seed, self.layout_iters, self.until = seed, layout_iters, until
         self.k_scratch = k_scratch
+        if stable_k and not k_scratch:
+            raise ValueError("Stable K requires a fresh K run")
+        self.stable_k = stable_k
         if k_scratch and layout_iters != 25:
             raise ValueError("Fresh K requires 25-iteration layouts")
         self.iteration = 0 if state is None else state["iteration"]
@@ -33,6 +37,8 @@ class MixI:
                      until=self.until, iteration=self.iteration)
         if self.k_scratch:
             state["k_scratch"] = True
+        if self.stable_k:
+            state["stable_k"] = STABLE_K
         return state
 
     def current(self, iteration):
@@ -46,6 +52,10 @@ class MixI:
         phase = "early" if layout < span else "middle" if layout < 3 * span else "late"
         if self.k_scratch and iteration <= K_WARMUP:
             phase = "warmup"
+        if self.stable_k:
+            # Change only control ownership. Keep the layout and DR stream paired.
+            phase = ("warmup" if iteration <= 500 else "early" if iteration <= 1500
+                     else "middle" if iteration <= 3000 else "late")
         cycle, slot = divmod(layout, 12)
         # Freeze the entire permutation, including repeats, even at a phase boundary.
         extra = 0 if cycle * 12 < span else 1 if cycle * 12 < 3 * span else 2

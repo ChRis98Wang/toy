@@ -113,3 +113,73 @@ def test_real_timing_head_backprop_and_constant_baseline():
     constant = torch.full((12, 3, 4, 2), 5. / 28.)
     report = forecast_report(constant, peak, valid, done, ~valid)
     assert report["all"]["hard"]["bss"] == pytest.approx(0., abs=1.e-6)
+
+
+def test_clean_training_and_issued_report_agree_at_contact_and_terminal_boundaries():
+    score, peak, valid, done = _trace(6, 6)
+    deterministic = valid.clone()
+    peak[2, 0, 0] = .501  # Soft prefix on this leg only.
+    peak[3, 0, 1] = .5
+    peak[4, 0, :2] = 61.
+    peak[5, 0, 2:] = torch.tensor([61., 60.])
+    done[3, 1] = True
+    done[4, 2] = True
+    peak[4, 2, 0] = 61.  # Include this terminal action.
+    peak[5, 2] = 100.    # Never carry reset hits across it.
+    deterministic[:, 3] = False  # PPO.
+    deterministic[5, 4] = False  # Missing t+5 before a nonterminal tail.
+    peak[2, 5, 1] = float("nan")
+    weights = warning.clean_weights(peak, deterministic, done, valid.sum())
+    rows = warning.report(score, peak, deterministic, done)
+    targets, masks = future_labels(peak, valid, done, steps=STEPS)
+    first = targets[:, :, 2, :, 1] & ~targets[:, :, 1, :, 1]
+    assert weights.shape == peak.shape and weights.dtype == torch.float32
+    assert int((weights > 0).sum()) == rows["lead80_samples"] == 7
+    assert int((first & (weights > 0)).sum()) == rows["lead80_positives"] == 3
+    assert rows["lead80_negatives"] == 4 and not weights[1:].any()
+    assert weights.sum() == pytest.approx(float(valid.sum()))
+    assert not warning.clean_weights(peak[:4], valid[:4], done[:4], 24).any()
+    assert not warning.clean_weights(peak, ~valid, done, 36).any()
+
+
+def test_clean_onset_gradients_only_touch_quiet_deterministic_leg_windows():
+    _, peak, valid, done = _trace(12, 3)
+    deterministic = valid.clone()
+    deterministic[:, 1] = False
+    peak[1, 0, 0] = 1.
+    peak[4, :, :2] = 61.
+    targets, masks = future_labels(peak, valid, done, steps=STEPS)
+    weights = warning.clean_weights(peak, deterministic, done, valid.sum())
+    scale = valid.sum() / masks.sum((0, 1)).clamp_min(1)
+    prob = torch.zeros_like(targets, dtype=torch.float)
+    prob[..., 1] = torch.tensor([.01, .05, .15, .35])[:, None]
+    prob.requires_grad_()
+    legacy = warning.timing_sum(prob, targets, masks, scale)
+    loss = warning.timing_sum(prob, targets, masks, scale, clean=weights)
+    split = sum(warning.timing_sum(p, t, v, scale, clean=w) for p, t, v, w in
+                zip(*(x.chunk(3, 1) for x in (prob, targets, masks, weights))))
+    torch.testing.assert_close(loss, split)
+    old, = torch.autograd.grad(legacy, prob)
+    actual, = torch.autograd.grad(loss, prob)
+    assert old[0, 0, 1, 0, 1] > 0 and actual[0, 0, 1, 0, 1] == 0
+    assert actual[0, 0, 1, 1, 1] > 0 > actual[0, 0, 1, 2, 1]
+    assert not actual[:, 1, 1].any()
+    torch.testing.assert_close(actual[:, :, 3], old[:, :, 3])
+    assert torch.isfinite(warning.timing_sum(prob, targets, masks, scale, clean=weights * 0))
+
+
+def test_lower_thresholds_measure_issued_scores_without_changing_main_cutoff():
+    score, peak, valid, done = _trace()
+    score[0, 0] = torch.tensor([.01, .02, .049, .06])
+    peak[4, 0, 0], peak[5, 0, 2] = 61., 61.
+    rows = warning.report(score, peak, valid, done)
+    assert rows["lead80_base_rate"] == .5
+    assert rows["lead80_mean_pred"] == pytest.approx(.139 / 4.)
+    assert rows["lead80_threshold"] == .05
+    assert rows["lead80_tp"] == 0 and rows["lead80_fp"] == 1
+    assert rows["lead80_p01_recall"] == rows["lead80_p01_fpr"] == 1.
+    assert rows["lead80_p02_recall"] == .5 and rows["lead80_p02_fpr"] == 1.
+    assert rows["lead80_p02_precision"] == pytest.approx(1. / 3.)
+    rows = warning.report(score * 0, peak * 0, valid, done)
+    assert rows["lead80_p01_fpr"] == 0.
+    assert "lead80_p01_recall" not in rows and "lead80_p02_precision" not in rows

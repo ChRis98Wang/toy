@@ -361,6 +361,9 @@ class Stream:
         self.previous_pose = pose
         if self.ppo is not None:
             from .distill_ppo import sample_action
+            if getattr(self, "stable_k", False):
+                # Normalized, pre-noise policy mean. This is a training label only.
+                obs["issued_mean"] = mean.detach().clone()
             obs["action"], obs["logp"] = sample_action(mean, self.ppo.std, self.rng)
             if selection is not None:
                 obs["logp"] += selection.logp

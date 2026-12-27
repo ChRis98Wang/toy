@@ -57,6 +57,8 @@ def plan(args):
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
                  "--out", str(out / variant / "train"), "--until", str(args.until),
                  "--num-envs", "1024", "--steps", "128", "--seed", str(args.seed)]
+        if getattr(args, "stable_k", False):
+            flags.append("--stable-k")
         if args.early_warning:
             flags.append("--early-warning")
         if args.teacher_iteration is not None:
@@ -141,6 +143,7 @@ def main(argv=None):
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
                              + ". Use wheel-risk,map-concat for the rear assembly comparison.")
+    parser.add_argument("--stable-k", action="store_true", help="Guard K joint updates and extend demonstrations")
     parser.add_argument("--early-warning", action="store_true", help="Enable early warning for each fresh K student")
     parser.add_argument("--until", type=int, default=50000)
     parser.add_argument("--seed", type=int, default=31517)
@@ -155,7 +158,8 @@ def main(argv=None):
         study = plan(args)
         print(f"Frozen teacher #{study['teacher_iteration']} {study['teacher_sha256']} · "
               f"fresh students · seed {args.seed} · through {args.until}"
-              + (" · early warning enabled" if args.early_warning else ""))
+              + (" · stable K, clean early warning" if args.stable_k else
+                 " · early warning enabled" if args.early_warning else ""))
         for job in study["jobs"]:
             print(f"GPU {job['gpu']} {job['variant']} -> {job['log']}")
         if args.run:

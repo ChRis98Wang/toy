@@ -241,7 +241,14 @@ class T1Policy(nn.Module):
             return mean + result[1] / self.joint_scale, result
         if risk_read is not None:
             if self.spatial_actor.map_history:
-                risk_read = self.spatial_actor.map_encoder(risk_read.detach().float())
+                risk_read = risk_read.detach().float()
+                if self.spatial_actor.mask_input == "wheel":
+                    # Before projection, hide only the two assembly planes.
+                    # Preserve generic risk, coverage and the stored read.
+                    cells = map_history.H * map_history.W
+                    risk_read = risk_read.clone()
+                    risk_read[..., cells:3*cells] = 0.
+                risk_read = self.spatial_actor.map_encoder(risk_read)
             # Late fusion only. Masking this input also masks all past writes
             # immediately, without invalidating visual memory or diagnostics.
             if self.spatial_actor.mask_input == "memory":

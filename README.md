@@ -1,5 +1,19 @@
 # QYRO T1 在密集玩具间精准落足
 
+## Stable K · 限制联合更新后的动作偏移
+
+[两组网络与训练说明](docs/Toy_K_Stable.html) · [原有十组 K 网络](docs/Toy_T1_K_Overview.html)
+
+仅对新训练添加 `--stable-k`。第一组验证左右后轮总成风险，第二组验证通用风险地图。保持原 deploy 和视觉 V25 随机域。启动器先检查教师和空闲 GPU，旧训练不能靠拉取代码切换优化方式。续训使用原存档自动恢复模式，无需重复传开关。
+
+```bash
+python tools/mix_k_six.py --teacher "${TEACHER:?}" --teacher-iteration 24361 \
+  --out "runs/k-stable-$(date +%Y%m%d-%H%M%S)" --seed 31517 --until 50000 \
+  --gpus 5,7 --variants wheel-risk,map-concat --stable-k --run
+```
+
+使用原实验的网格目录时追加 `--robot-mesh-dir "$MESH"`。省略 `--run` 只做预检。运行 `python tools/audit_k_kl.py` 可用 CPU 合成回放复查步长控制，运行 `python -m tools.audit_tof_imu_alignment` 可检查合成时序偏差。
+
 ## K-Memory · 把学生预测写进 FMN
 
 [网络图、训练时序、单卡命令和配对评估](reports/Toy_K_Memory.html) · [写入层](student/forget_me_not/t1/policy.py) · [时序测试](student/forget_me_not/t1/test_k_memory.py)

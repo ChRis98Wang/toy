@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T1 · K 联合训练与复训对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#19343e;font:16px/1.7 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}main,.wrap{width:min(1040px,93%);margin:auto}header{background:#10333e;color:white;padding:44px 0 35px}header p{color:#d6e6ea;max-width:760px}h1,h2,h3{line-height:1.32;margin:.5em 0}h1{font-size:clamp(27px,5vw,43px);letter-spacing:-.025em}h2{font-size:25px}small,.tag{font-size:13px;letter-spacing:.07em;font-weight:700;color:#077361}header small{color:#94e7cc}nav{display:flex;flex-wrap:wrap;gap:10px 20px}nav a{color:#b7ebd9;font-size:14px;text-decoration:underline;text-underline-offset:4px}
+section{padding:24px 30px;margin:20px 0;background:white;border:1px solid #dce5e7;border-radius:14px}p{margin:10px 0}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:18px}.node{padding:14px 16px;border-top:4px solid #427a9b;background:#edf4f8;font-size:14px}.node:nth-child(2){border-color:#168670;background:#eaf6f2}.node:nth-child(3){border-color:#b47727;background:#fcf4e9}.node b{font-size:16px;display:block;margin-bottom:5px}.merge{padding:8px;text-align:center;font-size:14px;color:#08715f}.out{background:#173e4c;color:white;text-align:center;padding:13px;border-radius:7px}.table{overflow:auto}table{font-size:15px;border-collapse:collapse;width:100%;text-align:left;white-space:nowrap;margin:12px 0}th,td{padding:9px 12px;border-bottom:1px solid #deeaeb}th{background:#edf4f6}code,pre{font:14px/1.6 ui-monospace,monospace}code{overflow-wrap:anywhere;background:#ecf2f3;padding:1px 4px}pre{color:#eafff4;background:#12303d;padding:18px;border-radius:8px;overflow:auto}aside{border-left:4px solid #d59c46;padding:10px 16px;background:#fcf6ec;margin:15px 0}strong{color:#046c5b}.fine{color:#516775;font-size:14px}a{color:#086b61}footer{padding:0 8px 30px}li{margin:6px 0}
+@media(max-width:680px){section{padding:17px 14px}.grid{grid-template-columns:1fr}h2{font-size:22px}header{padding:25px 0}}@media print{body{background:white}header{background:white;color:#183945}header p,header small{color:#173e4c}nav{display:none}section{break-inside:avoid;padding:12px}pre{white-space:pre-wrap;color:#143b48}}
+</style>
+<header><div class="wrap"><small>T1　/　TOY　　·　　K 系列　　/　　联合训练 v1</small>
+<h1>把每次更新后的动作变化控制住</h1>
+<p>两组都从零学习。冻结教师负责前期示范和后续标注。学生的动作头独立输出 12 个关节目标。先验证 KL 保护能否稳定训练，再用同档结果判断整轮风险图的价值。</p>
+<nav><a href="#wheel">整轮风险</a><a href="#map">通用地图</a><a href="#phase">教师退出</a><a href="#kl">KL 检查</a><a href="#proof">复核数据</a><a href="#run">启动</a></nav></div></header>
+<main>
+<section id="wheel"><span class="tag">01　/　GPU 5　·　K-Wheel-Risk</span>
+<h2>轮胎和轴壳共用一个风险标签</h2>
+<p>轮轴壳比轮胎更靠内。轮胎能通过的空隙，仍可能让玩具碰到轴壳。对每一个假设轮心位置，各侧独立标注“轮胎或壳体相交”。左右轮结构镜像，因此保留两张侧别地图。</p>
+<div class="grid">
+<div class="node"><b>本体与任务 · 64 维</b>50 Hz 读取关节、姿态、上一指令和可部署任务输入。编码当前控制状态。</div>
+<div class="node"><b>视觉记忆 · 256 维</b>新 ToF 帧写入 FMN。用里程计估计的相对位姿读出历史视觉信息。近期注意力也用于空间图融合。</div>
+<div class="node"><b>地图读出 · 32 维</b>32 × 24 格的通用、左轮、右轮概率与覆盖量降采样至 16 × 12。最近 8 个地图槽按位姿对齐，融合后将 768 维投影至 32 维。</div></div>
+<div class="merge">↓　视觉 256 ＋ 本体 64 ＋ 整轮地图 32　↓</div>
+<div class="out">Actor　352 → 512 → 256 → 128 → 12　·　每 20 ms 输出关节指令</div>
+<p>地图独立存储。读取时从交付帧变换一次，转向超过 0.2 rad 的定向地图失效。风险图读数进入可训练投影前截断梯度。动作损失可以训练投影与动作头。风险标签训练地图解码器。</p>
+<p><strong>验证方法</strong>　固定同一权重、种子和双全强度随机域，比较正常评估和 <code>--mask-k-input wheel</code>。遮挡只在编码前清零两张轮图，保留通用图和覆盖量。再用 <code>--mask-k-input memory</code> 检查整个地图读出。只允许无教师的独立学生评估。检查后轮总成重碰、每米碰撞、峰力、跌倒与到达。静态相交标签仍无法保证摆动过程无碰撞。</p></section>
+<section id="map"><span class="tag">02　/　GPU 7　·　K-Map-Concat</span>
+<h2>只靠通用地图能学到多少</h2>
+<p>在相同训练条件下保留通用空间风险。模型通过本体信息和视觉历史，自行学习机器人不同部位应留出的距离。</p>
+<div class="grid">
+<div class="node"><b>本体与任务 · 64 维</b>读取与整轮组相同的控制输入，保持相同的 50 Hz 频率和指令限制。</div>
+<div class="node"><b>视觉记忆 · 256 维</b>用 ToF 编码和相对位姿读取 FMN，视觉特征与地图独立保存。在每个控制步重新查询。</div>
+<div class="node"><b>地图读出 · 32 维</b>每张地图只有通用风险和覆盖量两层。最近 8 个槽位对齐并按可见性归一，16 × 12 × 2 展平后经 384 → 32 无偏置投影和 ELU。</div></div>
+<div class="merge">↓　视觉 256 ＋ 本体 64 ＋ 通用地图 32　↓</div>
+<div class="out">Actor　352 → 512 → 256 → 128 → 12　·　每 20 ms 输出关节指令</div>
+<p><strong>验证方法</strong>　同权重比较开启地图和 <code>--mask-k-input memory</code>。与整轮组交叉比较时，地图通道数、方向有效期和后轮监督同时变化，单独归因要结合组内遮挡。两组都没有选点、IK 或教师修正环节。</p></section>
+<section id="phase"><span class="tag">03　/　全部 K 变体</span>
+<h2>教师多示范 1500 轮，标注权重降得更慢</h2>
+<div class="table"><table><thead><tr><th>训练轮次</th><th>教师示范</th><th>确定性学生</th><th>PPO 探索</th></tr></thead>
+<tbody><tr><td>1–500</td><td>80%</td><td>20%</td><td>0%</td></tr>
+<tr><td>501–1500</td><td>30%</td><td>50%</td><td>20%</td></tr>
+<tr><td>1501–3000</td><td>10%</td><td>50%</td><td>40%</td></tr>
+<tr><td>3001–50000</td><td>0%</td><td>40%</td><td>60%</td></tr></tbody></table></div>
+<p>按环境分配角色，每 25 轮换布局。教师固定为 #24361，示范不进入 PPO。学生状态仍可得到教师标签。模仿系数在 1000、3000、6000、12000 轮分别为 1、0.5、0.1、0，区间线性插值。第 3001 轮起所有实际动作都由学生发出。教师相关统计仍可记录。</p>
+<p>保留 deploy 和视觉 V25。每 12 个布局交替使用物理全强度占比 75% 与视觉强档 70%，以及两者 100%。同种子对照保留原布局顺序。原学习率在第 250 轮降至基础值，余下 250 轮预热也用基础值。之后按 KL 调节。</p>
+<aside>选择较长示范期，是为了让学生在碰撞预测尚不可靠时多接触稳定步态。这是可验证的假设。到达率、跌倒率、出界率仍需要固定布局复核。</aside></section>
+<section id="kl"><span class="tag">04　/　P0</span><h2>修复最后一次更新后没有再检查 KL 的问题</h2>
+<p>旧版每次在 Adam 前计算一次采样 KL。第二遍超限时，第一步已经生效。最后一次更新的变化也不会显示在该轮旧日志里。PPO 比率裁剪只作用在策略目标上，联合训练还会从模仿、动作跟踪和辅助损失更新共享参数。</p>
+<p>固定噪声标准差 σ，比较相同输入下 12 维归一化动作均值。每个 PPO 样本的 KL 等于 <code>Σ(μ新 − μ采集)² ÷ (2σ²)</code>。只对有效探索样本求平均。σ 为 0.02 时，各关节均方根偏移约 0.00115，就达到 0.02 的联合 KL。</p>
+<ol><li>采样保存加噪前均值。第一遍回放若精确 KL 或近似 KL 超过 0.0001，按默认目标在更新前报错。先排查时序、状态恢复和概率计算。</li>
+<li>做一次联合 Adam 更新，随后在同一批历史、缓存、重置标志下无梯度复算。记录提议值和最终接受值。</li>
+<li>提议值超限时按 √(0.5 × 目标 ÷ 实测 KL) 缩小参数位移，最多回退三次。只推进一次 Adam 动量。失败时恢复参数和优化器状态并报错。</li>
+<li>Actor 组包含风险头。它和里程计组一起回退并保存下一轮学习率倍率。独立 Critic 和辅助组在接受时完成全步更新。</li></ol>
+<p class="fine">该约束覆盖给定旧观测和缓存的平均动作分布。新权重长期运行时会产生新的观测、地图与记忆，仍需做闭环验证。预热期间没有 PPO 样本，日志不应出现更新后 KL。</p></section><section id="proof"><span class="tag">05　/　CPU 回放</span>
+<h2>旧版遇到超限后保留第一步，新版缩小并复查</h2>
+<p>五个环境，128 步，384 个 PPO 样本。固定网络和合成传感器，重复 180 N 接触，用同一个模仿权重隔离步长效果。三组都用 5 × 10⁻⁵ 的压力测试学习率，正常联合训练基础学习率为 10⁻⁵。</p>
+<div class="table"><table><thead><tr><th>实验</th><th>旧版实际 KL</th><th>新版首次提议</th><th>新版接受</th><th>回退次数</th></tr></thead>
+<tbody><tr><td>Wheel-Risk</td><td>0.10415</td><td>0.10416</td><td><strong>0.01454</strong></td><td>1</td></tr>
+<tr><td>Map-Concat</td><td>0.10415</td><td>0.10419</td><td><strong>0.01457</strong></td><td>1</td></tr>
+<tr><td>Full</td><td>0.10245</td><td>0.10259</td><td><strong>0.01441</strong></td><td>1</td></tr></tbody></table></div>
+<p>运行 <code>python tools/audit_k_kl.py</code> 可复核。使用基础学习率时，三组新版实际 KL 分别为 0.00605、0.00607 和 0.00590，均无回退。只说明该样本上的步长保护有效。</p>
+<h3>P1 · 重碰预警及传感器时序</h3>
+<p>80 至不足 120 ms 的额外训练项与看板采用同一筛选条件。只对确定性学生按腿计数，前四个 20 ms 时刻无超过 0.5 N 的接触，再看第 4 或第 5 步是否超过 60 N。第 4 步若终止，只用该步判断。绝不跨回合。保留原 5% 报警阈值，另记 1% 和 2% 作诊断。累积 120 ms 与后续时窗仍使用原有监督。</p>
+<p>运行 <code>python -m tools.audit_tof_imu_alignment</code>。合成探针采用 80 ms 帧龄，目标前向距离 0.84 m。静止时误差为零，俯仰角速度 2 rad/s、IMU 延迟 20 ms 时，9 个共有像素的额外前向偏移中位数为 12.55 mm。当前部署输入缺少独立 IMU 采样时间戳，未增加固定补偿。</p></section>
+<section id="run"><span class="tag">06　/　训练入口</span><h2>同教师、同种子、两个新目录</h2>
+<p>在已配置 T1 资产的仓库运行。将 TEACHER 指向原冻结教师。省略 --run 可先检查计划。若原实验指定视觉网格，继续传入相同的 --robot-mesh-dir。启动器对忙卡拒绝启动，不自动停进程。</p>
+<pre>python tools/mix_k_six.py --teacher "${TEACHER:?}" --teacher-iteration 24361 \
+  --out "runs/k-stable-$(date +%Y%m%d-%H%M%S)" --seed 31517 --until 50000 \
+  --gpus 5,7 --variants wheel-risk,map-concat --stable-k --run</pre>
+<p>六卡方案可把最后一行替换成下列参数。两种命令任选一条。六组保留完整、简化、预测记忆与无风险输入基线，便于区分风险输入和训练机制的贡献。</p>
+<pre>  --gpus 1,3,4,5,6,7 --variants full,lite,memory,wheel-risk,pure,map-concat --stable-k --run</pre>
+<p>检查 <code>metrics.jsonl</code> 中的 <code>stable_k</code>、<code>imitation_scale</code>、<code>ppo_exact_kl_before</code>、<code>ppo_kl_proposed</code>、<code>ppo_exact_kl_after</code>、<code>ppo_backtracks</code>、<code>actor_lr_effective</code>。大量回退或倍率长期接近下限时要复查学习速度。用同布局、同随机域、同轮次的纯学生表现来选模型。不要混合教师示范与探索回合。</p>
+<p class="fine">不必在中途插入评估断点。保留旧目录。恢复本版时按原 resume 入口读存档，训练模式和学习率倍率自动继承。旧存档续训继续沿用原算法。</p></section>
+<footer>TOY · T1　/　训练方法与合成测试　　<a href="Toy_T1_K_Overview.html">查看十组 K 网络</a></footer></main></html>
