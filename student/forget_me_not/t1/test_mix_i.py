@@ -111,12 +111,7 @@ class JointRollout(_Rollout):
         return initial, b, scores
 
 
-@pytest.mark.parametrize("single", [False, True])
-def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
-    if single:
-        # Match the conditioned H -> I decoder on the small CPU training fixture.
-        from . import distill_protocol
-        monkeypatch.setitem(distill_protocol.DEFAULT, "F", "conditioned")
+def _joint_source(monkeypatch, tmp_path):
     from . import distill_variant
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets/t1.xml").write_text("model fixture")
@@ -144,6 +139,16 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
     distill.train(distill.options(base + ["--fresh-mix", "--profile", profile, "--variant", variant,
                                           "--out", str(old), "--teacher", str(source), "--until", "1"]), tmp_path)
     flags = ["--risk-field", "--wide-risk"] if field else []
+    return source, old, new, base, profile, field, flags
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path, single):
+    if single:
+        # Match the conditioned H -> I decoder on the small CPU training fixture.
+        from . import distill_protocol
+        monkeypatch.setitem(distill_protocol.DEFAULT, "F", "conditioned")
+    source, old, new, base, profile, field, flags = _joint_source(monkeypatch, tmp_path)
     distill.train(distill.options(base + flags + ["--adaptive-mix", "--mix-i", "--init-student",
                                                  str(old/"latest.pt"), "--until", "4", "--stop-after", "2",
                                                  "--out", str(new)]), tmp_path)

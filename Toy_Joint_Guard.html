@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T1 · 联合策略复训</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#19343e;font:16px/1.7 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}main,.wrap{width:min(1040px,93%);margin:auto}header{background:#10333e;color:white;padding:44px 0 35px}header p{color:#d6e6ea;max-width:760px}h1,h2,h3{line-height:1.32;margin:.5em 0}h1{font-size:clamp(27px,5vw,43px);letter-spacing:-.025em}h2{font-size:25px}small,.tag{font-size:13px;letter-spacing:.07em;font-weight:700;color:#077361}header small{color:#94e7cc}nav{display:flex;flex-wrap:wrap;gap:10px 20px}nav a{color:#b7ebd9;font-size:14px;text-decoration:underline;text-underline-offset:4px}
+section{padding:24px 30px;margin:20px 0;background:white;border:1px solid #dce5e7;border-radius:14px}p{margin:10px 0}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:18px}.node{padding:14px 16px;border-top:4px solid #427a9b;background:#edf4f8;font-size:14px}.node:nth-child(2){border-color:#168670;background:#eaf6f2}.node:nth-child(3){border-color:#b47727;background:#fcf4e9}.node b{font-size:16px;display:block;margin-bottom:5px}.merge{padding:8px;text-align:center;font-size:14px;color:#08715f}.out{background:#173e4c;color:white;text-align:center;padding:13px;border-radius:7px}.table{overflow:auto}table{font-size:15px;border-collapse:collapse;width:100%;text-align:left;white-space:nowrap;margin:12px 0}th,td{padding:9px 12px;border-bottom:1px solid #deeaeb}th{background:#edf4f6}code,pre{font:14px/1.6 ui-monospace,monospace}code{overflow-wrap:anywhere;background:#ecf2f3;padding:1px 4px}pre{color:#eafff4;background:#12303d;padding:18px;border-radius:8px;overflow:auto}aside{border-left:4px solid #d59c46;padding:10px 16px;background:#fcf6ec;margin:15px 0}strong{color:#046c5b}.fine{color:#516775;font-size:14px}a{color:#086b61}footer{padding:0 8px 30px}li{margin:6px 0}
+@media(max-width:680px){section{padding:17px 14px}.grid{grid-template-columns:1fr}h2{font-size:22px}header{padding:25px 0}}@media print{body{background:white}header{background:white;color:#183945}header p,header small{color:#173e4c}nav{display:none}section{break-inside:avoid;padding:12px}pre{white-space:pre-wrap;color:#143b48}}
+</style>
+<header><div class="wrap"><small>T1　/　TOY　　·　　MIX I</small><h1>联合策略的 KL 检查和教师退出</h1>
+<p>用于既有关节与候选落点组成的混合动作空间。原训练目录、存档与默认入口保持兼容。</p></div></header><main>
+<section><span class="tag">01　/　MIX I · E</span><h2>关节、落点与摆动计划</h2>
+<div class="grid"><div class="node"><b>可部署输入</b>ToF、本体与任务指令经视觉记忆和里程计对齐。训练标签不送入控制器。</div>
+<div class="node"><b>离散动作</b>起摆时在可行候选中采样，保存当时的选择、有效标记和锁定计划。回放只对这次选择计概率。</div>
+<div class="node"><b>连续动作</b>计划和落足信息共同影响关节均值。共享预测头和映射器也可能改变动作，回退时计入。</div></div>
+<div class="merge">↓　原始动作条件保持一致　↓</div>
+<div class="out">12 维关节高斯对数概率 ＋ 各足有效起摆选择对数概率</div>
+<p>在同一批有效 PPO 样本汇总。确定性学生和教师示范均不进入概率比。旧版可能在超限前已经完成一次更新。新版在更新后检查已保存动作的联合概率变化。</p></section>
+<section><span class="tag">02　/　MIX I · F</span><h2>保留起摆选择，省去独立摆动计划头</h2>
+<div class="grid"><div class="node"><b>视觉与本体</b>保留原有记忆、部署随机域和视觉 V25。</div><div class="node"><b>候选读出</b>原轨迹的足部落点选择与可行集参与联合概率核查。</div><div class="node"><b>动作更新</b>在相同历史下重算关节分布。保留 Critic 的独立更新。</div></div>
+<div class="merge">↓　对主干、里程计及非 Critic 参数组统一缩步　↓</div><div class="out">一次 Adam 提议 → 无梯度复查 → 接受或缩步重试</div>
+<p>令 x 为新、旧联合对数概率之差。取有效 PPO 样本上 exp(x) − 1 − x 的平均值，得到采样近似 KL。该指标不能与只输出连续动作的 K 精确条件 KL 直接等同。</p></section>
+<section><span class="tag">03　/　两组共用</span><h2>训练时序</h2>
+<p>默认每 25 轮换图。教师、确定性学生、PPO 探索按环境分配。第 1–500 轮为 80% / 20% / 0%，第 501–1500 轮为 30% / 50% / 20%，第 1501–3000 轮为 10% / 50% / 40%，第 3001 轮起为 0% / 40% / 60%。保持布局和随机域抽样顺序。退出实控后，教师仍可提供监督标签。</p>
+<p>联合阶段先验证回放与采集的概率一致。每轮只更新一次。默认目标 0.02，若超限，最多缩步三次，重新检查同一批样本。无法接受时恢复参数和 Adam 状态，并报告错误。日志中查看 ppo_approx_kl_before、ppo_kl_proposed、ppo_approx_kl_after、ppo_backtracks、actor_lr_effective。</p>
+<pre>bash distill.sh mix-i "${PRE_PPO_STUDENT:?}" --stable-joint \
+  --out "runs/joint-$(date +%Y%m%d-%H%M%S)" --until 50000</pre>
+<p>使用具备原训练依赖和机器人资产的环境，沿用原命令其他参数。用原分支兼容的 PPO 前学生文件初始化。禁止用已经训练 PPO 的 latest.pt 切换模式。恢复新版时不重复传 --stable-joint。只做 CPU 合成验证，实测表现须用同密度、同随机域、同种子、纯学生控制结果确认。</p></section></main></html>

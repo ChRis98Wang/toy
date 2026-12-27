@@ -48,9 +48,7 @@ def _precision_batch(batch, samples):
     return dict(batch, precision_focus=focus, precontact=severity > 0., prehard=severity > 1.)
 
 
-def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
-               future_scale=1., window_scale=None, imitation_scale=1.):
+def _replay_inputs(model, batch):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -67,6 +65,18 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     if "ppo_lane" in batch:
         from .mix_i import REPLAY
         inputs.update((key, batch[key]) for key in REPLAY)
+    return inputs
+
+
+def _check_action(model, initial, batch, frames, cuts):
+    return packed_replay(model, initial, _replay_inputs(model, batch), frames=frames, cuts=cuts,
+                         action_only=True)
+
+
+def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
+               future_scale=1., window_scale=None, imitation_scale=1., stable_joint=False):
+    inputs = _replay_inputs(model, batch)
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     # Regress *before* joint limits so an overshooting prediction still gets a
@@ -182,7 +192,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         total = total + cost
         stats.update(metrics)
     if ppo is not None:
-        cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo, out.get("point_logp"))
+        cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo, out.get("point_logp"),
+                                               stable_joint=stable_joint)
         total = total + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
     if "candidate_logits" in out:
@@ -241,7 +252,7 @@ def _pack_metrics(metrics):
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
-                   packed_odometry=False):
+                   packed_odometry=False, stable_joint=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -250,6 +261,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     Mix C, D and F use uniform action MSE (rad²) on student rollouts. The FMN pose
     tags remain detached and the odometer has its own optimizer group.
     """
+    if stable_joint and (not ppo or not ppo.weight or ppo.epochs != 1
+                         or ppo.target_kl <= 0. or "ppo_lane" not in batch):
+        raise ValueError("Stable joint requires Mix I and one guarded PPO epoch")
     if batch_envs < 1:
         raise ValueError("batch_envs must be positive")
     shape = batch["valid"].shape
@@ -386,6 +400,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             for key, count in zip(("onsets", "detected", "quiet", "false"), row):
                 warnings[f"warn80_{ms}_{key}"] = count
 
+    guard = {}
     applied = 0
     stopped = False
     for _ in range(ppo.epochs if autonomous else 1):
@@ -398,7 +413,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
-                window_scale=window_scale, imitation_scale=imitation_scale)
+                window_scale=window_scale, imitation_scale=imitation_scale, stable_joint=stable_joint)
             (loss / samples).backward()
             names, values = _pack_metrics(metrics)
             if totals is None:
@@ -410,15 +425,25 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         stats = dict(zip(keys, totals.unbind()))
         stats.update(warnings)
         result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
-        if autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
+        if stable_joint and autonomous:
+            from .joint_guard import guarded_step, measure
+            before = result["ppo_approx_kl"] / samples
+            if before > min(1.e-4, .01 * ppo.target_kl):
+                raise RuntimeError(f"Joint rollout/replay mismatch before Adam (sample KL {before:g})")
+            guard = guarded_step(optimizer, lambda: measure(model, initial, data, chunks, autonomous,
+                                                            ppo, _check_action), ppo.target_kl)
+            result["ppo_approx_kl_before"] = result.pop("ppo_approx_kl")
+            result["ppo_clip_fraction_before"] = result.pop("ppo_clip_fraction")
+        elif autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
             optimizer.zero_grad(set_to_none=True)
             stopped = True
             break
-        optimizer.step()
+        else:
+            optimizer.step()
         applied += 1
 
     norm = result.pop("grad_norm")
-    extra = {}
+    extra = dict(guard)
     if precision_distill:
         extra["precontact_steps"] = int(result.pop("precontact_count"))
         extra["prehard_steps"] = int(result.pop("prehard_count"))

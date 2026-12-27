@@ -6,13 +6,14 @@ VERSION = "student_lock_v1"
 KNOTS = ((500, 1.), (1500, .5), (3000, .1), (6000, 0.))
 
 
-def teacher_scale(iteration):
+def teacher_scale(iteration, *, stable_joint=False):
     """Multiplier of teacher-target losses, independent of lane assignment."""
     if type(iteration) is not int or iteration < 0:
         raise ValueError("Expected a non-negative absolute training iteration")
-    if iteration <= KNOTS[0][0]:
-        return KNOTS[0][1]
-    for (a, left), (b, right) in zip(KNOTS, KNOTS[1:]):
+    knots = tuple((2 * step, weight) for step, weight in KNOTS) if stable_joint else KNOTS
+    if iteration <= knots[0][0]:
+        return knots[0][1]
+    for (a, left), (b, right) in zip(knots, knots[1:]):
         if iteration <= b:
             return (left * (b - iteration) + right * (iteration - a)) / (b - a)
     return 0.

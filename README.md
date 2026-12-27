@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+**[联合训练的 KL 检查与教师退出](Toy_Joint_Guard.html)**　新建 Mix I 联合训练可在原 `bash distill.sh mix-i` 命令末尾加 `--stable-joint`。必须使用兼容的 PPO 前学生存档和新输出目录。原存档续训沿用其保存的模式。
+
 **渐退蒸馏与自主落足**　[六卡启动和恢复](FADE_SIX.md) · [逐个实验的技术报告](Toy_Fade_Technical_Report.html)
 
 4 号 Single-Lock 和 7 号 I-Anchored 使用新目标，3 号与 6 号保留各自的原目标。默认入口仍按原协议运行。
