@@ -1,5 +1,5 @@
 """Opt-in joint-training objective. No actor state or simulator inputs."""
-from .distill_protocol import K_INPUTS, SINGLE_LOCK, SPATIAL_ACTOR, check_conditioned_mix_i
+from .distill_protocol import K_MODES, SINGLE_LOCK, SPATIAL_ACTOR, check_conditioned_mix_i
 
 VERSION = "student_lock_v1"
 SPATIAL_VERSION = "spatial_joint_v1"
@@ -24,10 +24,11 @@ def validate(cfg):
     if cfg.get("action_profile") == SPATIAL_ACTOR:
         from .mix_i import VERSION as MIX_I
         from .risk_field import VERSION as ANCHORED
-        if cfg.get("k_inputs", "full") not in K_INPUTS:
+        inputs = cfg.get("k_inputs", "full")
+        if not isinstance(inputs, str) or inputs not in K_MODES:
             raise ValueError("Unknown K actor inputs")
-        if cfg.get("k_inputs") in ("memory", "concat") and cfg.get("k_scratch") is not True:
-            raise ValueError(f"K-{cfg['k_inputs'].title()} requires a scratch K run or its own resume")
+        if K_MODES[inputs].has_risk_memory and cfg.get("k_scratch") is not True:
+            raise ValueError(f"K-{inputs.title()} requires a scratch K run or its own resume")
         if "k_scratch" in cfg and (cfg["k_scratch"] is not True or "initial_student" in cfg
                                   or "k_inputs" not in cfg or cfg.get("layout_iters") != 25
                                   or cfg.get("steps") != 128 or cfg.get("progressive_timeout") is not False):

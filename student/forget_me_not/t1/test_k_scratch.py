@@ -4,7 +4,7 @@ import json
 import pytest
 import torch
 
-from . import distill, gait
+from . import distill, distill_fade, gait
 from .deploy_check import check
 from .distill_policy import JointController, JointStudent
 from .distill_protocol import K_INPUTS
@@ -40,6 +40,12 @@ def test_schedule_matches_long_run_and_rejects_transferred_state():
 def test_new_student_rejects_transfer_and_incompatible_options(bad):
     with pytest.raises(SystemExit):
         distill.options(["--toy-root", ".", "--teacher", "t.pt", "--fresh-k", "full", *bad.split()])
+
+
+@pytest.mark.parametrize("mode", ["memory", "concat", "map-concat"])
+def test_separate_risk_modes_reject_non_scratch_contracts(mode):
+    with pytest.raises(ValueError, match="requires a scratch K run"):
+        distill_fade.validate({"action_profile": "spatial_actor", "k_inputs": mode})
 
 
 @pytest.mark.parametrize("mode", K_INPUTS)
@@ -87,11 +93,12 @@ def test_new_student_update_resume_and_export(tmp_path, monkeypatch, mode):
     assert robot.policy.spatial_actor.inputs == mode
     assert (robot.policy.future_risk is None) == (mode == "pure")
     assert check(robot, 10)["outputs"] == 12
-    if mode in ("lite", "concat"):
+    variants = {"lite", "concat", "map-concat"}
+    if mode in variants:
         # Equal input widths, different data contracts. Never guess from shape.
-        other = "lite" if mode == "concat" else "concat"
-        with pytest.raises(ValueError, match="Invalid spatial actor checkpoint marker"):
-            JointStudent.from_payload(dict(ck, config=dict(cfg, k_inputs=other)))
+        for other in variants - {mode}:
+            with pytest.raises(ValueError, match="Invalid spatial actor checkpoint marker"):
+                JointStudent.from_payload(dict(ck, config=dict(cfg, k_inputs=other)))
     if mode == "memory":
         assert robot.policy.risk_writer.weight.abs().sum() > 0
         assert row["risk_write_rms"] > 0

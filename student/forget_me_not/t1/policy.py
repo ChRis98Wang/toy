@@ -13,6 +13,7 @@ import torch
 from torch import nn
 import yaml
 
+from . import map_history
 from .depth import FAR, NEAR
 from .spatial_actor import WINDOW_WIDTH
 from .sync_read import HISTORY, RECENT, exposure_offset
@@ -137,7 +138,7 @@ class T1Policy(nn.Module):
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
-        extra += self._risk_history_size + getattr(self.plan_action, "state_size", 0)
+        extra += self._side_size + getattr(self.plan_action, "state_size", 0)
         extra += getattr(self.risk_field, "state_size", 0)
         extra += getattr(self.candidates, "state_size", 0)
         if self.foot_memory is not None:
@@ -149,6 +150,12 @@ class T1Policy(nn.Module):
         return RECENT * WINDOW_WIDTH if getattr(self.spatial_actor, "side_history", False) else 0
 
     @property
+    def _side_size(self):
+        if getattr(self.spatial_actor, "map_history", False):
+            return map_history.STATE_SIZE
+        return self._risk_history_size
+
+    @property
     def replay_forecasts(self):
         """Both delayed K variants reuse the forecasts issued during collection."""
         return self.risk_writer is not None or self._risk_history_size > 0
@@ -158,6 +165,13 @@ class T1Policy(nn.Module):
         if self._risk_history_size:
             start = self.actor.state_dim + self.depth_dim + HISTORY * 3
             return state.detach()[:, start:start + self._risk_history_size].view(-1, RECENT, WINDOW_WIDTH)
+        return None
+
+    def _map_history(self, state):
+        """Map-only side data. Its geometry is independent of the FMN exposure tags."""
+        if getattr(self.spatial_actor, "map_history", False):
+            start = self.actor.state_dim + self.depth_dim + HISTORY * 3
+            return state.detach()[:, start:start + map_history.STATE_SIZE].view(-1, RECENT, map_history.SLOT_SIZE)
         return None
 
     def _candidate_state(self, state):
@@ -181,7 +195,7 @@ class T1Policy(nn.Module):
         offset even when a rollout starts halfway through a swing.
         """
         if self.foot_memory is not None:
-            tail = (self.foot_memory.state_size + self._risk_history_size
+            tail = (self.foot_memory.state_size + self._side_size
                     + getattr(self.candidates, "state_size", 0)
                     + getattr(self.risk_field, "state_size", 0))
             state = state[:, :-tail]
@@ -226,6 +240,8 @@ class T1Policy(nn.Module):
         if self.spatial_actor is None:
             return mean + result[1] / self.joint_scale, result
         if risk_read is not None:
+            if self.spatial_actor.map_history:
+                risk_read = self.spatial_actor.map_encoder(risk_read.detach().float())
             # Late fusion only. Masking this input also masks all past writes
             # immediately, without invalidating visual memory or diagnostics.
             if self.spatial_actor.mask_input == "memory":
@@ -244,6 +260,7 @@ class T1Policy(nn.Module):
             raise ValueError("In-place sampling requires detached rollout state and no replay")
         storage = state
         risk_history = self._risk_history(storage)
+        maps = self._map_history(storage)
         state, lock = self._split_action_state(state)
         complete = state
         a = self.actor
@@ -345,8 +362,10 @@ class T1Policy(nn.Module):
                 else:
                     risk_history = shifted
             readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim],
-                                              depth_age_s, risk_history)
-            if risk_history is not None:
+                                              depth_age_s, risk_history, return_weights=maps is not None)
+            if maps is not None:
+                readout, map_weights = readout
+            elif risk_history is not None:
                 readout, risk_read = readout
                 if not inplace:
                     updated = torch.cat((updated, risk_history.flatten(1)), -1)
@@ -412,6 +431,14 @@ class T1Policy(nn.Module):
                 )
                 rf_logits = self.risk_field(rf_grid, memory_features)
                 rf_prob = rf_logits.detach().sigmoid()
+                if maps is not None:
+                    maps = map_history.update_history(maps, step, rf_prob, rf_grid[:, 3], ids, inplace=inplace)
+                    risk_read = map_history.read_history(
+                        maps, map_weights, self.spatial_actor.map_centres, current_seen=rf_grid[:, 3])
+                    self.risk_field._last_map_read = risk_read
+                    aux["map_read"] = risk_read
+                    if not inplace:
+                        updated = torch.cat((updated, maps.flatten(1)), -1)
                 rf_next = self.risk_field.pack_state(rf_prob, rf_grid, rf_history, out=rf_state if inplace else None)
                 if not inplace:
                     updated = torch.cat((updated, rf_next), -1)

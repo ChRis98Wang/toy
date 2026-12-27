@@ -284,10 +284,11 @@ class JointStudent(T1Policy):
         if spatial or cfg.get("action_profile") == SINGLE_LOCK:
             keys = [spatial_actor.MARKER if spatial else MARKER]
             if spatial:
-                if (spatial_actor.CONCAT_MARKER in ck["student"]) != model.spatial_actor.side_history:
-                    raise ValueError("Invalid spatial actor checkpoint marker for K-Concat")
-                if model.spatial_actor.side_history:
-                    keys.append(spatial_actor.CONCAT_MARKER)
+                for mode, key in spatial_actor.HISTORY_MARKERS.items():
+                    if (key in ck["student"]) != (mode == model.spatial_actor.inputs):
+                        raise ValueError(f"Invalid spatial actor checkpoint marker for K-{mode.title()}")
+                    if key in ck["student"]:
+                        keys.append(key)
             for key in keys:
                 marker = ck["student"].get(key)
                 if (not torch.is_tensor(marker) or marker.ndim or marker.dtype != torch.uint8

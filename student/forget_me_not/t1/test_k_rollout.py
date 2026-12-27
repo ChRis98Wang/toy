@@ -28,14 +28,14 @@ def collected(geometry, monkeypatch, request):
     model.enable_risk_windows()
     model.enable_risk_field("future")
     variant = getattr(request, "param", None)
-    mode = variant if variant in ("memory", "concat") else "full"
+    mode = variant if variant in ("memory", "concat", "map-concat") else "full"
     install(model, 3.2, mode)
     with torch.no_grad():
         # A fresh migration zeros these columns, hiding replay misalignment.
         if model.risk_writer is not None:
             model.risk_writer.weight.normal_(0., .1)
         else:
-            width = WINDOW_WIDTH if mode == "concat" else NEW_COLUMNS
+            width = NEW_COLUMNS if mode == "full" else WINDOW_WIDTH
             model.actor.module[0].weight[:, -width:].normal_(0., .02)
     model.eval()
     geometry.toys = []
@@ -111,7 +111,7 @@ def test_warmup_collects_deterministic_student_lanes_without_exploration(collect
     assert (~batch["takeover"]).sum() == 6
 
 
-@pytest.mark.parametrize("collected", ["late", "memory", "concat"], indirect=True)
+@pytest.mark.parametrize("collected", ["late", "memory", "concat", "map-concat"], indirect=True)
 def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     model, cfg, initial, b, stats = collected
     n = len(initial)
@@ -127,6 +127,9 @@ def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     if model.replay_forecasts:
         writes = b["risk_write_frames"]
         assert writes.shape == (2, n, 32) and not writes[0].any() and writes[1].any()
+    if model.spatial_actor.map_history:
+        assert b["map_read"].shape == (6, n, 384) and b["map_read"].isfinite().all()
+        assert "risk_write_frames" not in b
     replay = packed_replay(model, initial, b, frames=2, cuts=[])
     mean = replay["mean"]
     p = replay["risk_windows"]

@@ -345,6 +345,9 @@ class Stream:
                     obs["field_cost"] = self.model.risk_field._last_cost
                 if self.model.risk_field.control_mode == "future":
                     obs["field_features"] = self.model.risk_field._last_features.clone()
+                    if getattr(self.model.spatial_actor, "map_history", False):
+                        # The reader returns a fresh FP16 tensor each control tick.
+                        obs["map_read"] = self.model.risk_field._last_map_read
                 if "query_pose" not in obs:
                     obs["field_pose"] = torch.cat((p[:, :2], R[:, :2, 0]), -1)
         if self.clock:

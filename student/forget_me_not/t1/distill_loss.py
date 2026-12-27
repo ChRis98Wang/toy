@@ -67,6 +67,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             inputs["field_cost"] = batch["field_cost"]
         if "field_features" in batch:
             inputs["field_features"] = batch["field_features"]
+        if "map_read" in batch:
+            inputs["map_read"] = batch["map_read"]
     if "ppo_lane" in batch and getattr(model, "action_profile", None) != SPATIAL_ACTOR:
         from .mix_i import REPLAY
         inputs.update((key, batch[key]) for key in REPLAY)

@@ -110,6 +110,8 @@ class JointRollout(_Rollout):
             field = getattr(self.model, "risk_field", None)
             if field is not None:
                 row["field_features"] = field._last_features.clone()
+                if getattr(self.model.spatial_actor, "map_history", False):
+                    row["map_read"] = field._last_map_read.clone()
                 if field.sweep is not None:
                     row["field_cost"] = field._last_cost.clone()
             rows.append(row)

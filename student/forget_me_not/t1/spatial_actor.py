@@ -8,7 +8,10 @@ from .foot_memory import TTL
 
 MARKER = "_spatial_actor_v1"
 CONCAT_MARKER = "_k_concat_v1"
+MAP_CONCAT_MARKER = "_k_map_concat_v1"
+HISTORY_MARKERS = {"concat": CONCAT_MARKER, "map-concat": MAP_CONCAT_MARKER}
 WINDOW_WIDTH = 4 * 4 * 2
+MAP_READ_WIDTH = 32
 LEG_WIDTH = 32
 NEW_COLUMNS = WINDOW_WIDTH + 4 * LEG_WIDTH
 TIME_WIDTHS = {"cumulative": WINDOW_WIDTH, "lead": 3 * 4 * 2, "off": 0}
@@ -20,6 +23,10 @@ class _Readout:
     @property
     def side_history(self):
         return K_MODES[self.inputs].side_history
+
+    @property
+    def map_history(self):
+        return K_MODES[self.inputs].map_history
 
     def actor_input(self, head, windows, evidence, field):
         spec = K_MODES[self.inputs]
@@ -94,9 +101,17 @@ def install(model, frequency, inputs="full"):
     if spec.side_history:
         # The sync reader supplies a separate history read before actor_input.
         extra += WINDOW_WIDTH
+    if spec.map_history:
+        extra += MAP_READ_WIDTH
     with torch.random.fork_rng(devices=[]):
         # Initialize shared projections before any mode-dependent random draw.
         readout = SpatialReadout(inputs) if spec.spatial else ReducedReadout(inputs)
+        if spec.map_history:
+            from .map_history import MAP_WIDTH
+            from .risk_field import RES
+            # Use each pooled 2x2 cell's centre. No bias keeps empty reads silent.
+            readout.register_buffer("map_centres", field._centres[::2, ::2] + .5 * RES, persistent=False)
+            readout.map_encoder = nn.Sequential(nn.Linear(MAP_WIDTH, MAP_READ_WIDTH, bias=False), nn.ELU())
         new = nn.Linear(shared + extra, old.out_features).to(old.weight)
         model.spatial_actor = readout.to(old.weight).train(model.training)
         if spec.write_risk:
@@ -119,8 +134,8 @@ def install(model, frequency, inputs="full"):
     risk.correct = risk.field_correct = risk.windows.reaction = None
     model.action_profile = SPATIAL_ACTOR
     model.register_buffer(MARKER, model.home.new_ones((), dtype=torch.uint8))
-    if spec.side_history:
+    if inputs in HISTORY_MARKERS:
         # K-Lite has the same linear shape but consumes the current forecast.
         # A distinct key also prevents a raw strict state-dict interchange.
-        model.register_buffer(CONCAT_MARKER, model.home.new_ones((), dtype=torch.uint8))
+        model.register_buffer(HISTORY_MARKERS[inputs], model.home.new_ones((), dtype=torch.uint8))
     return model

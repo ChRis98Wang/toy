@@ -15,6 +15,11 @@ class ActorInputs:
     spatial: bool
     write_risk: bool = False
     side_history: bool = False
+    map_history: bool = False
+
+    @property
+    def has_risk_memory(self):
+        return self.write_risk or self.side_history or self.map_history
 
 
 # Stable order for TensorBoard and the six-card experiment.
@@ -28,6 +33,7 @@ K_MODES = {
     "lead-space": ActorInputs("lead", True),
     "memory": ActorInputs("off", False, write_risk=True),
     "concat": ActorInputs("off", False, side_history=True),
+    "map-concat": ActorInputs("off", False, map_history=True),
 }
 K_INPUTS = tuple(K_MODES)
 # The original launcher is a fixed six-arm study. Extra single-card variants
