@@ -481,6 +481,26 @@ def diagnosis(card, rows):
     return d
 
 
+def _experiment(card, row):
+    """Use the same path-free identity in text and CSV, even for duplicate run names."""
+    run_id = card.get("id")
+    result = {
+        "实验 ID": run_id if isinstance(run_id, str) and re.fullmatch(r"[0-9a-f]{20}", run_id) else None,
+        "日志格式": card.get("input") if card.get("input") in ("TensorBoard", "Toy JSONL") else None,
+    }
+    for label, key in (
+        ("Lab 任务", "lab_task"), ("课程类型", "curriculum"), ("混采变体", "mixed_variant"),
+        ("模型规格", "profile"), ("动作模式", "action_profile"), ("K 输入", "k_inputs"),
+        ("地图", "risk_map_mode"), ("风险图模式", "risk_field_mode"), ("扫掠评分", "field_rank"),
+        ("步态", "gait"), ("奖励配置", "reward_profile"), ("DR", "dr_profile"),
+        ("视觉 DR", "vision_dr"), ("目标模式", "waypoint_mode"), ("起步模式", "start_mode"),
+        ("玩具形状", "toy_shapes"), ("接触锥", "contact_cone"), ("风险模式", "toy_risk"),
+    ):
+        value = _label(row.get(key))
+        result[label] = value if value != "—" else None
+    return result
+
+
 def feedback_text(card, rows, details=None) -> str:
     """Export one run using observed devices and a contiguous, comparable tail."""
     observed = (card.get("allocation") or {}).get("observed") or []
@@ -493,13 +513,14 @@ def feedback_text(card, rows, details=None) -> str:
     if card.get("state") == "history":
         title = f"【历史 · 指定轮次】{_label(card.get('host'))} · {_label(card.get('name'))}"
         progress = f"日志 #{_fmt(r.get('iteration'))}"
+    identity = " · ".join(f"{key} {value}" for key, value in _experiment(card, r).items() if value)
     if not rows:
-        return f"{title}\n{progress}\n暂无训练记录"
+        return "\n".join(filter(None, (title, progress, identity, "暂无训练记录")))
     if distill.matches(r):
         d = details or distill.details(card, rows)
         if not _number(card.get("saved")):
             progress = f"日志 #{_fmt(r.get('iteration'))}" + (" · 保存轮次未记录" if card.get("state") != "history" else "")
-        return "\n".join(filter(None, [title, progress, *distill.lines(r, d)]))
+        return "\n".join(filter(None, [title, progress, identity, *distill.lines(r, d)]))
     if _number(r.get("policy_iteration")):
         progress += f" · 策略 #{_fmt(r['policy_iteration'])}"
     if _number(r.get("run_s")):
@@ -512,11 +533,6 @@ def feedback_text(card, rows, details=None) -> str:
     progress += f" · 阶段 {_phase(r)} · 课程 {_course(r)} · 玩具 {_fmt(r.get('toys'))} · 种子 {_fmt(r.get('seed'))}"
     config = []
     for key, label in (
-        ("gait", "步态"),
-        ("reward_profile", "奖励"),
-        ("dr_profile", "DR"),
-        ("waypoint_mode", "目标"),
-        ("toy_shapes", "玩具形状"),
         ("wheel_wm_version", "轮WM版本"),
         ("gait_reward_version", "步态奖励版本"),
         ("actor_lr", "学习率"),
@@ -530,12 +546,7 @@ def feedback_text(card, rows, details=None) -> str:
         ("imagination_microbatch", "微批"),
         ("bptt_steps", "BPTT"),
     ):
-        x = r.get(key)
-        value = (
-            _label(x)
-            if key in ("gait", "reward_profile", "dr_profile", "waypoint_mode", "toy_shapes")
-            else _fmt(x)
-        )
+        value = _fmt(r.get(key))
         if value != "—":
             config.append(label + " " + value)
     if "actor_graph" in r:
@@ -544,6 +555,7 @@ def feedback_text(card, rows, details=None) -> str:
     lines = [
         title,
         progress,
+        identity,
         *pace.lines(r),
         _current(r),
         "，".join(config),
@@ -584,6 +596,10 @@ def _result_row(card, row, details):
                       clean_goal_rate=row.get("block_clean_goal_rate"),
                       gentle_goal_rate=row.get("block_gentle_goal_rate"),
                       events_per_episode=row.get("block_mean_toy_events"), mean_peak_n=row.get("block_mean_peak_force_n"))
+    elif "episodes_completed" in row:
+        scope = "末轮完整回合"
+        scores = dict(episodes=row.get("episodes_completed"), goal_rate=row.get("episode_goal_rate"),
+                      clean_goal_rate=row.get("episode_clean_goal_rate"))
     else:
         scope, scores = "", {}
     n = scores.get("episodes")
@@ -603,13 +619,16 @@ def _result_row(card, row, details):
         "实测 GPU": ",".join(str(i) for i in observed if type(i) is int and i >= 0),
         "状态": _STATES.get(card.get("state")), "日志轮次": row.get("iteration"), "保存轮次": card.get("saved"),
         "实验/课程": distill._course(row) if student else _course(row),
-        "动作模式": row.get("action_profile"), "K 输入": row.get("k_inputs"),
+        **_experiment(card, row),
         "K 初始化": distill.k_origin(row), "混采阶段": row.get("mixed_phase"),
-        "训练阶段": distill._phase(row) if student else _phase(row), "末轮实际学习率": row.get("learning_rate"),
+        "训练阶段": distill._phase(row) if student else _phase(row),
+        "末轮实际学习率": _scalar(row, "learning_rate" if student else "actor_lr"),
+        "教师轮次": row.get("teacher_iteration"), "教师玩具数": row.get("teacher_toys"),
+        "环境数": row.get("num_envs"), "采样长度": row.get("rollout"),
+        "速度档位(m/s)": row.get("teacher_speed"), "步频(Hz)": row.get("gait_hz"),
         "末轮教师目标(%)": percent(row.get("teacher_probability")),
         "末轮确定性目标(%)": percent(row.get("mix_i_greedy_target")),
         "末轮 PPO 探索目标(%)": percent(row.get("mix_i_ppo_target")),
-        "地图": row.get("risk_map_mode"), "扫掠评分": row.get("field_rank"),
         "玩具数": row.get("toys"), "末轮种子": row.get("seed"),
         "回合口径": scope, "同档轮数": details.get("student", {}).get("iterations"), "回合数": n,
         "到达率(%)": percent(scores.get("goal_rate")), "轻碰达标率(%)": percent(scores.get("gentle_goal_rate")),
@@ -626,6 +645,18 @@ def _result_row(card, row, details):
         "末轮 PPO 奖励": row.get("ppo_reward"), "末轮 PPO 近似 KL": row.get("ppo_approx_kl"),
         "末轮 PPO 触发 KL 早停": int(kl_stop) if kl_stop in (0, 1) else None,
         "末轮关节 MAE(rad)": row.get("joint_mae_rad"), "末轮触地记录对计划误差(cm)": row.get("landing_observed_error_cm"),
+        "末轮风险图损失": row.get("risk_field_loss"), "末轮风险图 Brier": row.get("risk_field_brier"),
+        "末轮后轮总成风险图损失": row.get("wheel_field_loss"),
+        "末轮后轮总成风险图 Brier": row.get("wheel_field_brier"),
+        "末轮 PPO 样本数": row.get("ppo_samples"),
+        "末轮 PPO 全身重碰代价": row.get("mix_i_cost_impact_hard"),
+        "末轮 PPO 超力代价": row.get("mix_i_cost_impact_excess"),
+        "末轮 PPO 后部接触代价": row.get("mix_i_cost_rear_contact"),
+        "末轮 PPO 触地偏差代价": row.get("mix_i_cost_touchdown"),
+        **{f"首程{label}重碰回合数": row.get(key + "_hard_episodes")
+           for key, label in (("wheel_assembly", "后轮总成"), ("wheel", "轮胎"), ("rear", "后腿"))},
+        **{f"首程{label}重碰率(%)": percent(row.get(key + "_hard_rate"))
+           for key, label in (("wheel_assembly", "后轮总成"), ("wheel", "轮胎"), ("rear", "后腿"))},
         "末轮120ms重碰实测(%)": percent(row.get("future_hard_rate")),
         "末轮120ms重碰预测(%)": percent(row.get("future_hard_pred")),
         "末轮120ms重碰 Brier": row.get("future_hard_brier"),
@@ -650,6 +681,13 @@ def _result_row(card, row, details):
         **{f"末轮确定性[80,120)ms{leg}{label}(%)": percent(row.get(f"lead80_{leg.lower()}_{k}"))
            for leg in distill._LEGS for k, label in distill._LEAD_RATES},
         "末轮奖励": _scalar(row, "reward"), "末轮 WM 损失": row.get("wm_loss"),
+        "末轮净速(m/s)": row.get("net_forward_mps"), "末轮 X 前速(m/s)": row.get("forward_mps"),
+        "末轮有效落点数": row.get("field_landings"), "末轮落点误差(cm)": _scalar(row, "field_target_error_cm"),
+        "末轮精准落足率(%)": percent(_scalar(row, "field_precise_rate")),
+        "末轮落点踩玩具率(%)": percent(_scalar(row, "field_toy_rate")),
+        "末轮 FPM 误差(m)": _scalar(row, "fpm_xy_error_m"), "末轮轮力误差(N)": row.get("wheel_force_error_n"),
+        "末轮碰撞代价": row.get("toy_collision_cost"), "末轮接触风险代价": row.get("contact_risk_cost"),
         "末轮梯度范数": row.get("grad_norm" if student else "policy_grad"),
-        "末轮步/s": row.get("steps_per_s"), "末轮耗时(s)": row.get("elapsed_s"),
+        "末轮步/s": row.get("steps_per_s") if student else _scalar(row, "steps_per_s"),
+        "末轮耗时(s)": _scalar(row, "elapsed_s"),
     }

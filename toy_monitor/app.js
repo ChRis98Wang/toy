@@ -904,7 +904,7 @@
       }, 3500)
     }
   }
-  const col = (r) => colorMap.get(r.id),
+  const col = (r) => colorMap.get(r.id) || 'var(--blue)',
     attention = (r) =>
       ['stale', 'error', 'offline'].includes(r.state) ||
       r.alerts.length > 0 ||
@@ -1719,6 +1719,7 @@
     $('unverified').textContent = pending
     $('compareAll').disabled = !visible.length || selected.length === visible.length
     $('exportFeedback').disabled = !selected.length
+    $('exportAll').disabled = !!exportRequest
     $('exportBatch').disabled = !visible.length
     $('exportBatch').textContent = '批量导出筛选结果 · ' + visible.length
     $('addHistory').hidden = scope !== 'active'
@@ -1948,7 +1949,69 @@
     reportVersion = 0,
     reportTimer,
     reportMetric = '',
-    reportStamp = ''
+    reportStamp = '',
+    exportRequest = null,
+    exportSummary = '',
+    exportWarnings = []
+  function exportNotice(text, warning = false) {
+    $('exportNotice').hidden = !text
+    $('exportNotice').textContent = text
+    $('exportNotice').classList.toggle('caution', warning)
+  }
+  async function exportAll() {
+    if (exportRequest) return
+    const request = new AbortController()
+    exportRequest = request
+    $('exportAll').disabled = true
+    $('feedbackTitle').textContent = '全部 Toy 实验'
+    $('reportControls').hidden = true
+    $('feedbackHint').textContent = ''
+    $('scoreboard').replaceChildren()
+    $('feedbackText').value = ''
+    reportRows = []
+    statusReport('正在汇总…')
+    exportNotice('正在读取全部来源的在训和历史记录。可关闭窗口返回看板。')
+    $('feedbackDialog').showModal()
+    const timer = setTimeout(() => request.abort(), 120000)
+    try {
+      let snapshot
+      if (demoData) {
+        snapshot = { ...demoData.active, runs: [...demoData.active.runs, ...demoData.history.runs] }
+      } else {
+        const res = await fetch('/api/export-all', { cache: 'no-store', signal: request.signal })
+        if (!res.ok) throw Error('HTTP ' + res.status)
+        snapshot = await res.json()
+      }
+      if (request !== exportRequest || !$('feedbackDialog').open) return
+      const runs = [...new Map(snapshot.runs.map((r) => [r.id, r])).values()]
+      const hosts = snapshot.hosts || []
+      const active = runs.filter((r) => r.active).length
+      exportWarnings = hosts.flatMap((host) => {
+        const notes = [...(host.warnings || [])]
+        if (host.online === false) notes.unshift('来源离线，仅能使用已有缓存')
+        return notes.length ? [host.name + ' · ' + notes.join('，')] : []
+      })
+      exportSummary = hosts.length + ' 个来源 · 在训 ' + active + ' · 历史 ' + (runs.length - active) +
+        ' · 共 ' + runs.length + ' 项'
+      const warning = exportWarnings.length > 0
+      exportNotice([exportSummary, ...exportWarnings].join('\n'), warning)
+      if (!runs.length) {
+        statusReport('没有可导出的记录，请检查采集根目录或来源状态')
+        return
+      }
+      openReport(runs, undefined, '', '全部 Toy 实验')
+    } catch (err) {
+      if (request !== exportRequest) return
+      exportNotice(request.signal.aborted ? '读取超时，请稍后重试。' : '读取全部实验失败 · ' + err.message, true)
+      statusReport('本次未导出')
+    } finally {
+      clearTimeout(timer)
+      if (request === exportRequest) {
+        exportRequest = null
+        $('exportAll').disabled = false
+      }
+    }
+  }
   const reportTarget = () => reportRuns.find((r) => r.id === $('reportRun').value)
   function openReport(runs, step, metric = '', scopeLabel = '全部已选实验') {
     if (!runs.length) return
@@ -1962,14 +2025,17 @@
     if (runs.length > 1) choices.unshift(['', scopeLabel + ' · ' + runs.length + ' 项'])
     options('reportRun', choices, choices[0][0])
     $('reportRun').disabled = runs.length === 1
-    $('feedbackDialog').showModal()
+    $('reportControls').hidden = false
+    if (!$('feedbackDialog').open) $('feedbackDialog').showModal()
     setTarget(step)
   }
   function setTarget(step) {
     const r = reportTarget()
     $('stepControls').hidden = !r || !r.series.length
     $('reportStep').value = step ?? r?.latest.iteration ?? ''
-    $('feedbackHint').textContent = r
+    $('feedbackHint').textContent = exportSummary
+      ? '按各实验最新记录汇总，含已停止的任务。可切换查看单项，或直接下载全部 CSV / TXT。'
+      : r
       ? r.series.length
         ? '可选第 ' +
           fmt(r.series[0][0]) +
@@ -1991,6 +2057,8 @@
       'Toy 训练进度和效果' + (data.demo ? '（模拟数据，未连接训练机）' : ''),
       '生成时间 ' + reportStamp + ' 北京时间 · ' + records.length + ' 个任务',
     ]
+    if (exportSummary && !reportTarget()) parts.push(exportSummary)
+    if (exportWarnings.length) parts.push('采集提示', ...exportWarnings)
     const hasStudents = records.some(({ r, latest }) => r.distill && latest.curriculum !== 'mixed')
     const hasJoint = records.some(({ r, latest }) => r.distill && joint(latest))
     const hasMixed = records.some(({ r, latest }) => r.distill && latest.curriculum === 'mixed' && !adaptive(latest) && !joint(latest))
@@ -2125,11 +2193,19 @@
   $('reportRun').onchange = () => setTarget()
   $('reportStep').oninput = () => loadReport(true)
   $('feedbackDialog').onclose = () => {
+    exportRequest?.abort()
+    exportRequest = null
+    exportSummary = ''
+    exportWarnings = []
+    exportNotice('')
+    $('exportAll').disabled = false
+    $('feedbackTitle').textContent = '训练进度和效果'
     clearTimeout(reportTimer)
     reportVersion++
     reportRuns = []
     reportRows = []
   }
+  $('exportAll').onclick = exportAll
   $('exportBatch').onclick = () => openReport(visible, undefined, '', '全部筛选结果')
   $('exportFeedback').onclick = () => openReport(selected)
   $('copyReport').onclick = async () => {
@@ -2169,10 +2245,11 @@
     return '"' + text.replaceAll('"', '""') + '"'
   }
   $('saveCsv').onclick = () => {
-    const keys = Object.keys(reportRows[0])
+    const keys = [...new Set(reportRows.flatMap((row) => Object.keys(row)))]
+    if (exportWarnings.length) keys.push('采集提示')
     const rows = [
       ['导出时间(北京)', '数据来源', ...keys],
-      ...reportRows.map((row) => [reportStamp, data.demo ? '模拟' : '训练日志', ...keys.map((k) => row[k])]),
+      ...reportRows.map((row) => [reportStamp, data.demo ? '模拟' : '训练日志', ...keys.map((k) => k === '采集提示' ? exportWarnings.join(' / ') : row[k])]),
     ]
     const csv = rows.map((values) => values.map(csvCell).join(',')).join('\r\n') + '\r\n'
     const name = 'Toy-results-' + reportStamp.replace(/\D/g, '') + '-' + reportRows.length + '.csv'

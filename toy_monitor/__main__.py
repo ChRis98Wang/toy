@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .feedback import _label
-from .service import Source, asset, check_problems, feedback_at, view
+from .service import Source, asset, check_problems, export_all, feedback_at, view
 from .tb import Mirror
 
 
@@ -157,7 +157,8 @@ def report_text(state):
     return "\n".join(lines) + "\n"
 
 
-def handler(get_view, get_feedback=None):
+def handler(get_view, get_feedback=None, get_export=None):
+    export_lock = threading.Lock()
     files = {
         "/": ("text/html", asset("index.html").encode()),
         "/app.css": ("text/css", asset("app.css").encode()),
@@ -197,7 +198,7 @@ def handler(get_view, get_feedback=None):
                 data = json.dumps(
                     item, ensure_ascii=False, allow_nan=False, separators=(",", ":")
                 ).encode()
-            elif url.path in ("/api/state", "/summary.txt"):
+            elif url.path in ("/api/state", "/summary.txt", "/api/export-all"):
                 params = parse_qs(url.query, keep_blank_values=True)
                 scopes = params.get("scope", [""])
                 if len(scopes) != 1 or scopes[0] not in (
@@ -218,7 +219,18 @@ def handler(get_view, get_feedback=None):
                     or (scope == "catalog" and url.path != "/api/state")
                 ):
                     return self.send_error(400, "Invalid comparison")
-                if include:
+                if url.path == "/api/export-all":
+                    if get_export is None:
+                        return self.send_error(404)
+                    if url.query:
+                        return self.send_error(400, "Full export takes no parameters")
+                    if not export_lock.acquire(blocking=False):
+                        return self.send_error(409, "Full export already in progress")
+                    try:
+                        state = get_export()
+                    finally:
+                        export_lock.release()
+                elif include:
                     state = get_view(metric, scope=scope, include=include)
                 else:
                     state = get_view(metric, scope=scope) if scope else get_view(metric)
@@ -236,7 +248,7 @@ def handler(get_view, get_feedback=None):
                         self.headers.get("Accept-Encoding", "").lower().split(",")
                     )
                     if (
-                        scope
+                        (scope or url.path == "/api/export-all")
                         and len(data) > 4096
                         and any(e.strip() == "gzip" for e in encodings)
                     ):
@@ -247,7 +259,7 @@ def handler(get_view, get_feedback=None):
             self.send_response(200)
             if compress:
                 self.send_header("Content-Encoding", "gzip")
-            if url.path == "/api/state":
+            if url.path in ("/api/state", "/api/export-all"):
                 self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Type", mime + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
@@ -300,7 +312,8 @@ def main(argv=None):
             )
         with ThreadingHTTPServer(
             ("127.0.0.1", a.port),
-            handler(current, lambda rid, step: feedback_at(sources, rid, step)),
+            handler(current, lambda rid, step: feedback_at(sources, rid, step),
+                    get_export=lambda: export_all(sources, a)),
         ) as web:
             if not a.demo:
                 for source in sources:

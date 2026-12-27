@@ -10,7 +10,7 @@ from http.server import ThreadingHTTPServer
 
 from toy_monitor.__main__ import handler, options
 from toy_monitor.demo import examples
-from toy_monitor.service import Source, feedback_at, view
+from toy_monitor.service import Source, export_all, feedback_at, view
 
 
 @unittest.skipUnless(
@@ -29,7 +29,8 @@ class DashboardTest(unittest.TestCase):
 
         server = ThreadingHTTPServer(
             ("127.0.0.1", 0),
-            handler(snapshot, lambda rid, step: feedback_at(sources, rid, step)),
+            handler(snapshot, lambda rid, step: feedback_at(sources, rid, step),
+                    get_export=lambda: export_all(sources, args)),
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cls.addClassCleanup(server.server_close)
@@ -137,6 +138,53 @@ class DashboardTest(unittest.TestCase):
         self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
         self.assertTrue(raw.endswith(b"\r\n"))
         return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+
+    def test_all_export_ignores_filters_and_selection_and_keeps_the_view(self):
+        from playwright.sync_api import expect
+
+        p = self.page
+        p.fill("#search", "none-visible")
+        self.assertTrue(p.is_disabled("#exportBatch"))
+        p.click("#exportAll")
+        expect(p.locator("#scoreboard h3")).to_have_count(7)
+        self.assertIn("在训 5 · 历史 2", p.inner_text("#exportNotice"))
+        self.assertIn("Trot · 早期基线", p.input_value("#feedbackText"))
+        rows = self._download_csv()
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(len({row["任务"] for row in rows}), 7)
+        self.assertTrue({"Waypoint Cat", "Trot · 早期基线"}.issubset({r["任务"] for r in rows}))
+        p.keyboard.press("Escape")
+        self.assertEqual(p.input_value("#search"), "none-visible")
+        self.assertTrue(p.is_disabled("#exportBatch"))
+        p.fill("#search", "Waypoint")
+        p.click("#exportBatch")
+        self.assertTrue(p.is_hidden("#exportNotice"))
+        self.assertEqual(len(self._download_csv()), 2)
+
+    def test_all_export_discloses_cache_and_recovers_from_error(self):
+        from playwright.sync_api import expect
+
+        p = self.page
+        p.route("**/api/export-all", lambda route: route.fulfill(status=503))
+        p.click("#exportAll")
+        expect(p.locator("#exportNotice")).to_contain_text("HTTP 503")
+        self.assertTrue(p.is_disabled("#saveCsv"))
+        self.assertTrue(p.is_disabled("#saveReport"))
+        p.keyboard.press("Escape")
+        p.unroute("**/api/export-all")
+        args, _ = options(["--demo"])
+        state = export_all(examples(args), args)
+        state["hosts"][0].update(online=False, warnings=["缓存不完整"])
+        state["runs"].append(state["runs"][0])
+        p.route("**/api/export-all", lambda route: route.fulfill(json=state))
+        p.set_viewport_size(dict(width=390, height=844))
+        p.click("#exportAll")
+        expect(p.locator("#exportNotice")).to_contain_text("缓存不完整")
+        self.assertIn("来源离线", p.input_value("#feedbackText"))
+        rows = self._download_csv()
+        self.assertEqual(len(rows), 7)
+        self.assertIn("缓存不完整", rows[0]["采集提示"])
+        self.assertTrue(p.evaluate("document.body.scrollWidth <= innerWidth"))
 
     def test_filtered_batch_and_csv_safety(self):
         p = self.page

@@ -52,9 +52,13 @@ def _distill_scalars(row):
         if group in _DISTILL_GROUPS and field in _DISTILL_SCORES:
             scores.setdefault(group, {})[field] = int(number) if int(number) == number else number
     row.update(scores)
+    # Native K reuses the H code in earlier mirrors. Require a recognized
+    # input mode in this step, including when only metadata has been flushed.
+    if row.get("ToyState/mixed_variant") == 6 and row.get("k_inputs") in _DISTILL_STATES["k_inputs"]:
+        row["mixed_variant"] = "K"
     # Do not turn other tasks' generic train/loss etc. into FMN training data.
     student = (row.get("task") == "toys-distill" or scores or "train/student_updates" in row
-               or "train/joint_mae_rad" in row)
+               or "train/joint_mae_rad" in row or row.get("mixed_variant") == "K")
     # Decode only after the full step. In reverse scans a gait tag can arrive
     # before task, scores or the scalar namespace identifying the writer.
     if "ToyState/gait" in row:
@@ -62,10 +66,6 @@ def _distill_scalars(row):
         code = row["ToyState/gait"]
         if 0 <= code < len(names) and code == int(code):
             row["gait"] = names[int(code)]
-    # Native K reuses legacy H's index 6. Only disambiguate with the new
-    # input-mode tag. Do not guess from a path, step or incomplete event.
-    if row.get("ToyState/mixed_variant") == 6 and "k_inputs" in row:
-        row["mixed_variant"] = "K"
     if student:
         for tag, number in list(row.items()):
             group, _, field = tag.partition("/")

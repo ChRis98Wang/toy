@@ -26,7 +26,7 @@ _DR_COUNTS = ("episodes", "goals", "gentle_goals")
 _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
           "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
           "mixed_variant", "k_inputs", "k_scratch", "lead80_weight", "action_profile", "risk_map_mode", "field_rank",
-          "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase",
+          "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase", "risk_field_mode", "contact_cone",
           "gait", "gait_hz", "teacher_speed", "adaptive_speed", "start_mode",
           "mix_v2_dr_stage", "mix_v2_full_exam", "mix_i_full_dr", "mix_i", "profile")
 _OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
@@ -56,7 +56,9 @@ CURVES = tuple("""
     student_forward_mps teacher_forward_mps delta_mae_rad delta_loss
     foothold_plan_error_cm foothold_loss foothold_labels
     plan_joint_mae_gain_rad plan_residual_abs_rad plan_locked_error_cm foot_history_share foot_rear_history_share
-    risk_field_loss risk_field_brier wide_risk_loss future_hard_bss
+    risk_field_loss risk_field_brier wheel_field_loss wheel_field_brier wide_risk_loss future_hard_bss
+    mix_i_cost_impact_hard mix_i_cost_impact_excess mix_i_cost_rear_contact mix_i_cost_touchdown
+    wheel_assembly_hard_rate wheel_hard_rate rear_hard_rate
     foot_correction_abs_rad risk_correction_abs_rad future_risk_loss
     mix_g_extra_demo_episodes landing_observed_count landing_observed_error_cm landing_plan_loss
     mix_g_stage mix_g_gentle_gap mix_g_event_ratio mix_g_peak_gap_n mix_g_assist mix_g_base_beta
@@ -77,7 +79,8 @@ FIELDS = set(CURVES) | set("""
     terrain_weight risk_weight numeric_reset excluded_lanes steps rolling_episodes
     vision_seed_mode course_reference_applied course_reference_rejected
     teacher_speed gait gait_hz adaptive_speed stance_duty delta_weight delta_pairs foothold_weight
-    k_inputs k_scratch lead80_weight action_profile risk_map_mode imitation_scale
+    k_inputs k_scratch lead80_weight action_profile risk_map_mode risk_field_mode contact_cone imitation_scale
+    wheel_assembly_hard_episodes wheel_hard_episodes rear_hard_episodes
     mixed_variant mixed_phase mixed_progress mixed_layout mixed_layout_step mixed_until mixed_start
     foot_read_support_cells foot_read_veto_cells foot_support_share plan_locked_labels
     future_risk_samples future_risk_weight future_risk_steps mix_v2_student_led field_rank
@@ -91,8 +94,7 @@ FIELDS = set(CURVES) | set("""
 FIELDS.update(_LEG_RATES)
 # Keep each rate's denominators when a filtered latest row is normalized again.
 FIELDS.update(f"lead80_{leg.lower()}_{k}" for leg in _LEGS for k in _LEAD_LEG_FIELDS)
-FIELDS.update(("mix_i", "mix_i_ppo_target", "mix_i_greedy_target", "mix_i_full_dr",
-               "mix_i_cost_impact_excess", "mix_i_cost_rear_contact", "mix_i_cost_touchdown"))
+FIELDS.update(("mix_i", "mix_i_ppo_target", "mix_i_greedy_target", "mix_i_full_dr"))
 FIELDS.update(f"mix_i_{role}_{key}" for role in ("greedy", "ppo") for key in _DISTILL_SCORES)
 FIELDS.update(f"mix_v2_stage_{n}" for n in _TOY_COUNTS)
 FIELDS.update(_DR_SNAPSHOT)
@@ -120,6 +122,7 @@ DECISIONS = {"hold": "维持", "pass": "通过一窗", "promote": "升级", "com
 
 def matches(r):
     return (r.get("task") == "toys-distill" or isinstance(r.get("student_only"), dict)
+            or r.get("mixed_variant") == "K"
             or ("teacher_fraction" in r or "teacher_probability" in r)
             and any(k in r for k in ("joint_mae_rad", "joint_loss", "window_episodes", "student_updates")))
 
@@ -220,6 +223,9 @@ def normalize(r):
         ("candidate_plan_count", ("candidate_rank_loss", "candidate_plan_error_cm")),
         ("liftoff_count", ("liftoff_plan_error_cm",)),
         ("precontact_steps", ("precontact_joint_mae_rad", "fk_pre_xy_error_cm")),
+        # Warmup may log zeros after clamping an empty exploration denominator.
+        ("ppo_samples", ("mix_i_cost_impact_hard", "mix_i_cost_impact_excess",
+                         "mix_i_cost_rear_contact", "mix_i_cost_touchdown")),
     ):
         if r.get(count) == 0:
             for field in fields:
@@ -285,7 +291,8 @@ def _course(r):
         name = {
             "full": "Mix K", "lite": "Mix K-Lite", "pure": "Mix K-Pure",
             "space": "Mix K-Space", "lead": "Mix K-Lead", "lead-space": "Mix K-Lead-Space",
-            "memory": "Mix K-Memory",
+            "memory": "Mix K-Memory", "concat": "Mix K-Concat",
+            "map-concat": "Mix K-Map-Concat", "wheel-risk": "Mix K-Wheel-Risk",
         }.get(str(r.get("k_inputs")), "Mix K（未记录输入模式）")
         return " · ".join(filter(None, (name, k_origin(r))))
     if _joint(r):
@@ -758,8 +765,10 @@ def details(card, rows):
                          ("fk_measured_xy_error_cm", "XY 误差 cm"))),
         ("碰撞前跟踪", (("precontact_steps", "接触前步数"), ("prehard_steps", "重碰前步数"),
                          ("precontact_joint_mae_rad", "关节 MAE rad"), ("fk_pre_xy_error_cm", "指令 XY 误差 cm"))),
-        ("探索选点", (("mix_i_point_draws", "有效起摆采样数"), ("mix_i_cost_impact_excess", "超力代价"),
-                      ("mix_i_cost_rear_contact", "后轮代价"), ("mix_i_cost_touchdown", "触地偏差代价"))),
+        ("PPO 探索", (("mix_i_point_draws", "有效起摆采样数"), ("mix_i_cost_impact_hard", "全身重碰代价"),
+                      ("mix_i_cost_impact_excess", "超力代价"),
+                      ("mix_i_cost_rear_contact", "后轮总成接触代价" if r.get("k_inputs") == "wheel-risk" else "后轮代价"),
+                      ("mix_i_cost_touchdown", "触地偏差代价"))),
         ("联合 PPO" if _joint(r) else "PPO 微调", (("ppo_samples", "探索样本" if _joint(r) else "自主样本"), ("ppo_epochs", "更新轮数"), ("ppo_reward", "奖励"),
                        ("ppo_approx_kl", "近似 KL"), ("ppo_policy_loss", "策略损失"), ("ppo_value_loss", "价值损失"))),
         ("摆动足计划辅助头", (("foothold_plan_error_cm", "计划偏移误差 cm"),
@@ -779,6 +788,11 @@ def details(card, rows):
                      ("risk_bce", "风险 BCE"), ("risk_contact_rate", "实际接触率"),
                      ("risk_predicted_rate", "预测接触率"), ("risk_brier", "Brier"))),
         ("Risk Field", (("risk_field_loss", "损失"), ("risk_field_brier", "Brier"))),
+        ("后轮总成风险图（轮胎与轴壳合并）", (("wheel_field_loss", "损失"), ("wheel_field_brier", "Brier"))),
+        ("首程重碰（>60 N）", (("wheel_assembly_hard_episodes", "后轮总成回合数"),
+                       ("wheel_assembly_hard_rate", "后轮总成重碰率"),
+                       ("wheel_hard_episodes", "轮胎回合数"), ("wheel_hard_rate", "轮胎重碰率"),
+                       ("rear_hard_episodes", "后腿回合数"), ("rear_hard_rate", "后腿重碰率"))),
         ("末轮确定性学生 · 80 至不足 120 ms 首次重碰（>60 N，120 ms 减 80 ms 累积概率）", (
             ("lead80_threshold", "阈值"), ("lead80_samples", "有效腿窗"), ("lead80_positives", "正例"),
             ("lead80_tp", "命中"), ("lead80_fp", "误报"), ("lead80_recall", "召回率"),

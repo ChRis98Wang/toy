@@ -1208,6 +1208,20 @@ dialog#historyPicker {
 #reportStep::-webkit-inner-spin-button {
   appearance: none;
 }
+#exportNotice {
+  color: var(--ink);
+  background: #edf4ff;
+  border-left: 3px solid var(--blue);
+  padding: 10px 12px;
+  font-size: 13px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+#exportNotice.caution {
+  background: #fff5e6;
+  color: var(--warning);
+  border-color: currentColor;
+}
 #feedbackHint {
   margin: 8px 0 14px;
   font-size: 12px;

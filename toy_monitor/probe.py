@@ -40,9 +40,12 @@ _DISTILL_STATES = {
     "task": ("toys-distill",),
     "curriculum": ("fixed", "progressive", "mixed"),
     "mixed_variant": ("A", "B", "C", "D", "E", "F", "H", "K"),
-    "k_inputs": ("full", "lite", "pure", "space", "lead", "lead-space", "memory"),
+    "k_inputs": ("full", "lite", "pure", "space", "lead", "lead-space", "memory",
+                 "concat", "map-concat", "wheel-risk"),
     "action_profile": ("base", "latest", "history", "full", "conditioned", "single_lock", "spatial_actor"),
     "risk_map_mode": ("legacy", "anchored"),
+    "risk_field_mode": ("observe", "future"),
+    "contact_cone": ("pyramidal", "elliptic"),
     "field_rank": ("swept_v1", "off"),
     "mixed_phase": ("early", "middle", "late", "warmup"),
     "student_phase": ("distill", "ppo", "joint"),
@@ -214,7 +217,7 @@ def _discover(pattern, depth, limit, warnings, exclude=None):
             for d in children
             if not repo or d in ("runs", "logs", "outputs", "tensorboard")
         )
-    if len(found) > limit:
+    if limit is not None and len(found) > limit:
         warnings.append("发现 %d 个任务，只列出最近 %d 个" % (len(found), limit))
     return sorted(found, reverse=True)[:limit]
 
@@ -486,7 +489,11 @@ def collect(config):
     """Use remote time for freshness, even with unsynchronized host clocks."""
     root = config["root"]
     depth = max(0, min(int(config.get("depth", 3)), 12))
-    limit = max(1, int(config.get("limit", 30)))
+    # Only a one-off full export sends None. Keep the directory, depth,
+    # symlink, exclusion and per-file read safeguards for every scan.
+    limit = config.get("limit", 30)
+    if limit is not None:
+        limit = max(1, int(limit))
     tail = max(1, int(config.get("tail", 500)))
     cursors = config.get("cursors", {})
     runs, warnings = {}, []

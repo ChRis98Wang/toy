@@ -1,5 +1,7 @@
 """Poll each trusted, operator-configured source independently of page views."""
 
+import concurrent.futures
+import copy
 import fnmatch
 import hashlib
 import json
@@ -8,6 +10,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from bisect import bisect_left
 from importlib import resources
@@ -450,6 +453,7 @@ class Source:
         ):
             raise ValueError("请将 --tb-dir 指定为独立于训练日志的目录")
         self.mirror = mirror
+        self._publish_lock = threading.Lock()
         self.cursors = {}
         self.events = {}
         self.batches = {}
@@ -560,13 +564,12 @@ class Source:
                 }
             )
             pairs.append((card, rows, keys))
-        self.batches, self.cursors, self.events, self.decisions = (
-            batches,
-            cursors,
-            events,
-            decisions,
-        )
-        self.public = (host, tuple(pairs))
+        # Publish the new tails together with their matching offsets. An
+        # export can then take a shallow copy without locking either scan.
+        with self._publish_lock:
+            self.batches, self.cursors = batches, cursors
+            self.events, self.decisions = events, decisions
+            self.public = (host, tuple(pairs))
 
     def loop(self, stop):
         while not stop.is_set():
@@ -692,6 +695,72 @@ def feedback_at(sources, run_id, step):
     return None
 
 
+def _bound_cards(source, now, demo):
+    host, group = source.public
+    host = dict(host)
+    local_cards = [
+        dict(card, state=run_state(card, host["checked"] if demo else now, host["online"]))
+        for card, _, _ in group
+    ]
+    _bind(host, local_cards, source.spec.get("gpu_map", {}))
+    for card in local_cards:
+        card["active"] = _active(card)
+    return host, zip(local_cards, group)
+
+
+def _export_source(source, demo):
+    if not demo:
+        # Published rows and cursors are immutable. Read just the deltas for
+        # known runs and a normal tail for each additional archive. Never
+        # advance the dashboard's cursors or append to its TensorBoard mirror.
+        with source._publish_lock:
+            source = copy.copy(source)
+        source.args = copy.copy(source.args)
+        source.args.limit = None
+        source.mirror = None
+        cached_host, cached_rows = source.public
+        source.poll()
+        host, group = source.public
+        if not host["online"] or (not group and host["warnings"]):
+            note = f"全量采集失败，仅有缓存的 {len(cached_rows)} 项，历史任务可能不完整"
+            host = dict(cached_host, online=False, warnings=[note, *host["warnings"]])
+            source.public = (host, cached_rows)
+
+    # Compact each host before joining. Neither chart series nor raw training
+    # paths, process lists or arbitrary log fields are needed by the report.
+    host, pairs = _bound_cards(source, time.time(), demo)
+    reports = []
+    for card, (_, rows, _) in pairs:
+        latest = safe(card["latest"])
+        _mask_empty_rates(latest)
+        reports.append(dict(
+            id=card["id"], name=card["name"], host=card["host"],
+            active=card["active"], state=card["state"], distill=bool(card.get("distill")),
+            allocation=card["allocation"], latest=latest, series=[], curves={},
+            **export_snapshot(card, rows),
+        ))
+    return safe(host), reports
+
+
+def export_all(sources, args, demo=False):
+    """One read-only scan of all configured sources, independent of UI filters."""
+    demo = demo or args.demo
+    hosts, cards = [], {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for host, reports in pool.map(lambda source: _export_source(source, demo), sources):
+            hosts.append(host)
+            for report in reports:
+                cards.setdefault(report["id"], report)
+    runs = list(cards.values())
+    active = sum(r["active"] for r in runs)
+    return dict(
+        hosts=hosts, runs=runs, scope="export", demo=demo, tail=args.tail,
+        active_count=active, history_count=len(runs) - active,
+        student_count=sum(r["distill"] for r in runs),
+        now=hosts[-1]["checked"] if demo and hosts else time.time(),
+    )
+
+
 def view(sources, args, metric="", demo=False, scope="", include=()):
     if scope not in ("", "active", "history", "catalog", "student"):
         raise ValueError("未知任务范围")
@@ -706,19 +775,9 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
     hosts, pairs, keys = [], [], set()
     active_count = history_count = student_count = 0
     for source in sources:
-        host, group = source.public
-        host = dict(host)
+        host, bound = _bound_cards(source, now, demo)
         hosts.append(host)
-        local_cards = []
-        for card, _, _ in group:
-            visible = dict(
-                card,
-                state=run_state(card, host["checked"] if demo else now, host["online"]),
-            )
-            local_cards.append(visible)
-        _bind(host, local_cards, source.spec.get("gpu_map", {}))
-        for card, (_, rows, names) in zip(local_cards, group):
-            card["active"] = _active(card)
+        for card, (_, rows, names) in bound:
             if card["active"]:
                 active_count += 1
             else:

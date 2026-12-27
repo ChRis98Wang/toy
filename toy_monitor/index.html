@@ -61,6 +61,10 @@
             </button>
             <button data-panel="devices">全部设备</button>
             <button id="addHistory" disabled>＋ 历史对比</button>
+            <button id="exportAll" class="btn" disabled title="跨主机汇总在训和历史任务，忽略筛选和勾选">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5" /></svg>
+              批量导出全部 Toy 实验
+            </button>
             <button id="exportBatch" disabled title="导出当前筛选结果，包含未勾选的可见任务">批量导出筛选结果</button>
             <label class="find">
               <svg viewBox="0 0 24 24">
@@ -248,7 +252,8 @@
         <button data-close aria-label="关闭">×</button>
       </div>
       <div class="reportBody">
-        <div class="targetControls">
+        <p id="exportNotice" hidden role="status"></p>
+        <div class="targetControls" id="reportControls">
           <label>导出任务<select id="reportRun"></select></label>
           <div id="stepControls">
             <label for="reportStep">训练轮次</label>
