@@ -59,6 +59,12 @@ class ScopeTest(unittest.TestCase):
         expected = feedback_at([self.src], rid, 5)
         self.assertIsNone(expected["latest"]["block_goal_rate"])
         self.assertEqual(expected["latest"]["wm_loss"], 0.12)
+        result = expected["result_row"]
+        self.assertEqual(result["日志轮次"], 5)
+        self.assertEqual(result["末轮奖励"], 2)
+        self.assertIsNone(result["到达率(%)"])
+        self.assertIsNone(result["保存轮次"])
+        self.assertFalse(result["实测 GPU"])
         later = self.run_data(
             "job",
             [dict(iteration=6, reward=91, toys=64, block_decision="promote", block_next_toys=96)],
@@ -79,7 +85,7 @@ class ScopeTest(unittest.TestCase):
         )
         with (
             patch("toy_monitor.service._series", side_effect=AssertionError("catalog read series")),
-            patch("toy_monitor.service.feedback_text", side_effect=AssertionError("catalog made feedback")),
+            patch("toy_monitor.service.export_snapshot", side_effect=AssertionError("catalog made feedback")),
         ):
             catalog = self.snapshot(scope="catalog")
         self.assertEqual((catalog["active_count"], catalog["history_count"]), (1, 2))
@@ -91,7 +97,7 @@ class ScopeTest(unittest.TestCase):
             self.assertFalse(run["active"])
             self.assertEqual(run["latest"]["iteration"], 1)
             self.assertTrue(run["id"])
-            self.assertFalse({"series", "curves", "feedback"}.intersection(run))
+            self.assertFalse({"series", "curves", "feedback", "result_row"}.intersection(run))
 
     def test_selected_history_appended_in_order_with_no_leaked_metrics(self):
         self.ingest(

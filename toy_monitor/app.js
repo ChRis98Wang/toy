@@ -92,6 +92,7 @@
     fk_pre_xy_error_cm: '接触前指令 XY 误差 / cm',
     support_weight: '落足支持权重',
     support_bce: '落足支持 BCE',
+    learning_rate: '实际学习率',
     ppo_samples: 'PPO 自主样本',
     ppo_epochs: 'PPO 更新轮数',
     ppo_reward: 'PPO 奖励',
@@ -338,7 +339,7 @@
   const futureRate = (k) => warningRates.includes(k) || /^future_(?:(?:40|80|200)ms_)?(contact|hard)_(rate|pred)(_(FL|FR|RL|RR))?$/.test(k)
   const isRate = (k) =>
     futureRate(k) ||
-    /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo|mix_i_ppo)_fraction$/.test(k) ||
+    (k !== 'learning_rate' && /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo|mix_i_ppo)_fraction$/.test(k)) ||
     ['mix_g_base_beta', 'mix_g_assist', 'ppo_clip_fraction', 'foot_query_coverage'].includes(k) ||
     k === 'stance_duty' ||
     k === 'dr_vision_ramp' ||
@@ -717,6 +718,7 @@
       .join('')
     const supervision = [
       ['教师实控', pct(x.teacher_fraction)],
+      ...readings(x, ['learning_rate']),
       ...(joint(x) ? readings(x, ['mix_i_ppo_fraction', 'mix_i_ppo_goal_rate', 'mix_i_ppo_gentle_goal_rate',
         'mix_i_point_draws', 'candidate_top1_safe_rate', 'landing_observed_error_cm', 'dr_tof_stress_share',
         'dr_tof_age_ms_mean']) : []),
@@ -1699,6 +1701,8 @@
     $('unverified').textContent = pending
     $('compareAll').disabled = !visible.length || selected.length === visible.length
     $('exportFeedback').disabled = !selected.length
+    $('exportBatch').disabled = !visible.length
+    $('exportBatch').textContent = '批量导出筛选结果 · ' + visible.length
     $('addHistory').hidden = scope !== 'active'
     $('addHistory').disabled = !data.history_count && !pinned.size
     $('clear').disabled = !selected.length
@@ -1922,12 +1926,13 @@
 
   // Freeze the chosen snapshot while the board continues to poll.
   let reportRuns = [],
+    reportRows = [],
     reportVersion = 0,
     reportTimer,
     reportMetric = '',
     reportStamp = ''
   const reportTarget = () => reportRuns.find((r) => r.id === $('reportRun').value)
-  function openReport(runs, step, metric = '') {
+  function openReport(runs, step, metric = '', scopeLabel = '全部已选实验') {
     if (!runs.length) return
     reportRuns = runs.slice()
     reportMetric = metric
@@ -1936,7 +1941,7 @@
       r.id,
       (r.active ? '' : '历史 · ') + r.name + ' / ' + r.host + ' · ' + gpu(r),
     ])
-    if (runs.length > 1) choices.unshift(['', '全部已选实验 · ' + runs.length + ' 项'])
+    if (runs.length > 1) choices.unshift(['', scopeLabel + ' · ' + runs.length + ' 项'])
     options('reportRun', choices, choices[0][0])
     $('reportRun').disabled = runs.length === 1
     $('feedbackDialog').showModal()
@@ -1960,8 +1965,10 @@
   function statusReport(message) {
     $('feedbackStatus').textContent = message
     $('copyReport').disabled = $('saveReport').disabled = !$('feedbackText').value
+    $('saveCsv').disabled = !reportRows.length || !reportRows.every(Boolean)
   }
   function showReport(records) {
+    reportRows = records.map((record) => record.result_row)
     const parts = [
       'Toy 训练进度和效果' + (data.demo ? '（模拟数据，未连接训练机）' : ''),
       '生成时间 ' + reportStamp + ' 北京时间 · ' + records.length + ' 个任务',
@@ -1974,7 +1981,7 @@
     const hasTraining = records.some(({ r }) => !r.distill)
     if (records.length > 1 && hasTraining)
       parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
-    if (hasJoint) parts.push('Mix I 按布局退出教师，保留逐步标注。主指标仅统计确定性学生，PPO 探索另计。')
+    if (hasJoint) parts.push('联合训练的主指标仅统计确定性学生，PPO 探索另计。')
     if (hasStudents)
       parts.push(
         '蒸馏升档只统计学生自主完成的回合。请结合教师接管比例、关节模仿误差和课程门槛，分析学生瓶颈并建议下一轮验证。',
@@ -2040,6 +2047,7 @@
   async function loadReport(debounce = false) {
     clearTimeout(reportTimer)
     const id = ++reportVersion
+    reportRows = []
     $('feedbackText').value = ''
     $('scoreboard').replaceChildren()
     statusReport('正在生成…')
@@ -2050,7 +2058,7 @@
         const end = points.at(-1)
         if (end && end[0] === latest.iteration) latest[k] = end[1]
       }
-      return { r, feedback: r.feedback, latest }
+      return { r, feedback: r.feedback, result_row: r.result_row, latest }
     }
     if (!r || !r.series.length) return showReport((r ? [r] : reportRuns).map(current))
     const step = $('reportStep').valueAsNumber
@@ -2101,7 +2109,9 @@
     clearTimeout(reportTimer)
     reportVersion++
     reportRuns = []
+    reportRows = []
   }
+  $('exportBatch').onclick = () => openReport(visible, undefined, '', '全部筛选结果')
   $('exportFeedback').onclick = () => openReport(selected)
   $('copyReport').onclick = async () => {
     const field = $('feedbackText'),
@@ -2120,16 +2130,34 @@
       statusReport(ok ? '已复制，可直接粘贴' : '已选中文本，请手动复制')
     }
   }
-  $('saveReport').onclick = () => {
-    const blob = new Blob(['\ufeff', $('feedbackText').value], { type: 'text/plain;charset=utf-8' })
+  function downloadReport(text, mime, filename) {
+    const blob = new Blob(['\ufeff', text], { type: mime + ';charset=utf-8' })
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
-    a.download =
-      'Toy-feedback-' +
-      (reportTarget() ? reportTarget().id + '-' + $('reportStep').value : 'compare-' + reportRuns.length) +
-      '.txt'
+    a.download = filename
     a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 30000)
+  }
+  $('saveReport').onclick = () => {
+    const suffix = reportTarget() ? reportTarget().id + '-' + $('reportStep').value : 'compare-' + reportRuns.length
+    downloadReport($('feedbackText').value, 'text/plain', 'Toy-feedback-' + suffix + '.txt')
+  }
+  function csvCell(value) {
+    if (num(value)) return String(value)
+    if (typeof value !== 'string') return ''
+    // Quoting alone does not prevent formulas in spreadsheet applications.
+    const text = /^[\s\u0000-\u001f]*[=+@\-＝＋＠－]/u.test(value) ? "'" + value : value
+    return '"' + text.replaceAll('"', '""') + '"'
+  }
+  $('saveCsv').onclick = () => {
+    const keys = Object.keys(reportRows[0])
+    const rows = [
+      ['导出时间(北京)', '数据来源', ...keys],
+      ...reportRows.map((row) => [reportStamp, data.demo ? '模拟' : '训练日志', ...keys.map((k) => row[k])]),
+    ]
+    const csv = rows.map((values) => values.map(csvCell).join(',')).join('\r\n') + '\r\n'
+    const name = 'Toy-results-' + reportStamp.replace(/\D/g, '') + '-' + reportRows.length + '.csv'
+    downloadReport(csv, 'text/csv', name)
   }
   for (const button of document.querySelectorAll('[data-close]'))
     button.onclick = () => button.closest('dialog').close()

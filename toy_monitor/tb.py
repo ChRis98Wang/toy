@@ -62,6 +62,10 @@ def _distill_scalars(row):
         code = row["ToyState/gait"]
         if 0 <= code < len(names) and code == int(code):
             row["gait"] = names[int(code)]
+    # Native K reuses legacy H's index 6. Only disambiguate with the new
+    # input-mode tag. Do not guess from a path, step or incomplete event.
+    if row.get("ToyState/mixed_variant") == 6 and "k_inputs" in row:
+        row["mixed_variant"] = "K"
     if student:
         for tag, number in list(row.items()):
             group, _, field = tag.partition("/")

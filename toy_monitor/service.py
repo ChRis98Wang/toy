@@ -14,7 +14,7 @@ from importlib import resources
 from pathlib import Path
 
 from . import distill
-from .feedback import diagnosis, feedback_text, valid_sample
+from .feedback import diagnosis, export_snapshot, valid_sample
 from .insights import summarize
 from .pace import pace
 from .probe import _WINDOW_FIELDS, recent_decisions
@@ -684,7 +684,7 @@ def feedback_at(sources, run_id, step):
                 ],
             )
             return dict(
-                feedback=feedback_text(identity, rows[: index + 1]),
+                **export_snapshot(identity, rows[: index + 1]),
                 iteration=step,
                 latest=latest,
                 pace=identity["pace"],
@@ -765,7 +765,7 @@ def view(sources, args, metric="", demo=False, scope="", include=()):
         if scope or card["active"] or card.get("distill"):
             public["diagnosis"] = diagnosis(card, rows)
         if scope:
-            public["feedback"] = feedback_text(public, rows, public["diagnosis"])
+            public.update(export_snapshot(public, rows, public["diagnosis"]))
         public["series"] = _series(rows, metric, scope)
         if scope:
             curves = {metric: public["series"]}

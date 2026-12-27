@@ -25,7 +25,8 @@ _DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
 _DR_COUNTS = ("episodes", "goals", "gentle_goals")
 _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
           "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
-          "mixed_variant", "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase",
+          "mixed_variant", "k_inputs", "k_scratch", "action_profile", "risk_map_mode", "field_rank",
+          "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase",
           "gait", "gait_hz", "teacher_speed", "adaptive_speed", "start_mode",
           "mix_v2_dr_stage", "mix_v2_full_exam", "mix_i_full_dr", "mix_i", "profile")
 _OUTCOMES = ("goal", "gentle_goal", "clean_goal", "timeout")
@@ -45,7 +46,7 @@ CURVES = tuple("""
     mix_i_ppo_fraction mix_i_ppo_goal_rate mix_i_ppo_gentle_goal_rate mix_i_point_draws
     window_goal_rate window_gentle_rate joint_mae_rad joint_rmse_rad teacher_fraction
     student_goal_rate student_clean_goal_rate student_gentle_goal_rate teacher_probability
-    joint_loss loss odometer_loss risk_brier risk_contact_rate risk_predicted_rate terrain_mae_cm
+    learning_rate joint_loss loss odometer_loss risk_brier risk_contact_rate risk_predicted_rate terrain_mae_cm
     swing_mae_rad stance_mae_rad copy_mae_rad student_mae_rad teacher_mae_rad
     student_forward_mps teacher_forward_mps delta_mae_rad delta_loss
     foothold_plan_error_cm foothold_loss foothold_labels
@@ -71,6 +72,7 @@ FIELDS = set(CURVES) | set("""
     terrain_weight risk_weight numeric_reset excluded_lanes steps rolling_episodes
     vision_seed_mode course_reference_applied course_reference_rejected
     teacher_speed gait gait_hz adaptive_speed stance_duty delta_weight delta_pairs foothold_weight
+    k_inputs k_scratch action_profile risk_map_mode imitation_scale
     mixed_variant mixed_phase mixed_progress mixed_layout mixed_layout_step mixed_until mixed_start
     foot_read_support_cells foot_read_veto_cells foot_support_share plan_locked_labels
     future_risk_samples future_risk_weight future_risk_steps mix_v2_student_led field_rank
@@ -215,7 +217,11 @@ def _adaptive(r):
 
 
 def _phase(r):
+    if r.get("mixed_phase") == "warmup":
+        return "蒸馏预热"
     if _joint(r):
+        if r.get("teacher_fraction") == 0 and r.get("imitation_scale") == 0:
+            return "学生实控 · PPO · 模仿权重为零"
         return "联合蒸馏 · 教师仅标注" if r.get("teacher_fraction") == 0 else "联合蒸馏 · PPO"
     if r.get("student_phase") == "ppo":
         return "PPO 微调"
@@ -229,7 +235,19 @@ def _phase(r):
     return "混合采样" if number(actual) and 0 < actual < 1 else "学生蒸馏"
 
 
+def k_origin(r):
+    if r.get("mixed_variant") == "K" and r.get("k_scratch") in (0, 1):
+        return "从零训练" if r["k_scratch"] else "迁移训练"
+    return ""
+
+
 def _course(r):
+    if r.get("mixed_variant") == "K":
+        name = {
+            "full": "Mix K", "lite": "Mix K-Lite", "pure": "Mix K-Pure",
+            "space": "Mix K-Space", "lead": "Mix K-Lead", "lead-space": "Mix K-Lead-Space",
+        }.get(str(r.get("k_inputs")), "Mix K（未记录输入模式）")
+        return " · ".join(filter(None, (name, k_origin(r))))
     if _joint(r):
         arch = "Memory M" if r.get("profile") == "m" else r.get("mixed_variant")
         return "Mix I" + (f" · {arch}" if arch else "")
@@ -414,7 +432,10 @@ def _decision(r):
 
 def _gate(r):
     if _joint(r):
-        return ("按布局退出教师，全程保留标注 · 布局 #" + fmt(r.get("mixed_layout"))
+        scale = r.get("imitation_scale")
+        teacher = "模仿权重系数 " + fmt(scale) if number(scale) else "全程保留标注"
+        schedule = "蒸馏预热" if r.get("mixed_phase") == "warmup" else "按布局退出教师"
+        return (schedule + " · " + teacher + " · 布局 #" + fmt(r.get("mixed_layout"))
                 + " · 确定性目标 " + fmt(r.get("mix_i_greedy_target"), True)
                 + " · PPO 探索目标 " + fmt(r.get("mix_i_ppo_target"), True)
                 + " · 探索实控 " + fmt(r.get("mix_i_ppo_fraction"), True)), "", None
@@ -451,7 +472,7 @@ def _gate(r):
         return " · ".join(parts), "", None
     if r.get("curriculum") == "mixed":
         parts = ["按训练进度抽样布局，无逐档晋级门槛"]
-        phase = {"early": "前期", "middle": "中期", "late": "后期"}.get(r.get("mixed_phase"))
+        phase = {"early": "前期", "middle": "中期", "late": "后期", "warmup": "预热"}.get(r.get("mixed_phase"))
         if phase:
             parts.append(phase)
         if number(r.get("mixed_progress")):
@@ -639,8 +660,10 @@ def details(card, rows):
     if _joint(r):
         exploration = _aggregate([{"explore": _role_scores(row, "ppo")} for row in recent], "explore")
         signals.append(_outcomes(exploration, "同档 PPO 探索"))
-        signals.append("主指标仅统计确定性学生。速度、风险与随机域分组含两组学生。")
-    speed = _values(r, (("student_forward_mps", "两组学生" if _joint(r) else "纯学生"), ("teacher_forward_mps", "教师实控")))
+        signals.append("主指标仅统计确定性学生。速度、风险与随机域分组统计所有学生实控样本。")
+    if r.get("ppo_kl_stop") in (0, 1):
+        signals.append("本轮 PPO 因 KL 提前停止更新 · " + ("是" if r["ppo_kl_stop"] else "否"))
+    speed = _values(r, (("student_forward_mps", "学生实控" if _joint(r) else "纯学生"), ("teacher_forward_mps", "教师实控")))
     if speed:
         signals.append("本轮有效步世界 X 平均速度 m/s · " + speed)
     signals.extend(_domain_signals(recent))
@@ -774,6 +797,8 @@ def details(card, rows):
                          ("support_weight", "落足支持权重")))
     if config:
         settings += " · " + config
+    if number(r.get("learning_rate")):
+        settings += " · 实际学习率 " + fmt(r["learning_rate"])
     clock = _teacher_clock(r)
     if clock:
         settings = clock + " · " + settings

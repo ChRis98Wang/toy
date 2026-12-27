@@ -1,5 +1,7 @@
 """Optional browser regression tests. Set TOY_TEST_CHROMIUM to a Chromium executable."""
 
+import csv
+import io
 import os
 import re
 import threading
@@ -128,6 +130,41 @@ class DashboardTest(unittest.TestCase):
             )
             self.assertEqual(p.evaluate("document.documentElement.scrollWidth"), width)
 
+    def _download_csv(self):
+        with self.page.expect_download() as capture:
+            self.page.click("#saveCsv")
+        raw = capture.value.path().read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(raw.endswith(b"\r\n"))
+        return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+
+    def test_filtered_batch_and_csv_safety(self):
+        p = self.page
+        p.fill("#search", "Waypoint")
+        p.click("#clear")
+        self.assertTrue(p.is_disabled("#exportFeedback"))
+        p.click("#exportBatch")
+        self.assertEqual(p.locator("#scoreboard h3").count(), 2)
+        self.assertNotIn("Trot · Risk", p.input_value("#feedbackText"))
+        batch = self._download_csv()
+        self.assertEqual({r["任务"] for r in batch}, {"Waypoint Trot", "Waypoint Cat"})
+        self.assertTrue(all(r["数据来源"] == "模拟" for r in batch))
+        self.assertEqual({r["日志轮次"] for r in batch}, {"2260", "2108"})
+        p.keyboard.press("Escape")
+        self.assertEqual(p.locator("#deck :checked").count(), 0)
+        p.fill("#search", "nothing-matches-this")
+        self.assertTrue(p.is_disabled("#exportBatch"))
+        # Exercise CSV quoting and formula protection at the browser boundary.
+        args, _ = options(["--demo"])
+        state = view(examples(args), args, scope="active")
+        state["runs"][0]["result_row"].update({"任务": ' =1+1,"test"', "末轮奖励": -.2})
+        p.route("**/api/state?*", lambda route: route.fulfill(json=state))
+        p.reload()
+        p.click("#exportBatch")
+        rows = self._download_csv()
+        self.assertEqual(rows[0]["任务"], "'" + ' =1+1,"test"')
+        self.assertEqual(rows[0]["末轮奖励"], "-0.2")
+
     def test_active_history_and_selected_export(self):
         p = self.page
         p.locator("#addHistory").click()
@@ -148,6 +185,7 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("Trot · 早期基线", text)
         self.assertNotIn("Waypoint Cat", text)
         self.assertEqual(p.locator("#scoreboard h3").count(), 2)
+        self.assertEqual({r["任务"] for r in self._download_csv()}, {"Trot · Risk", "Trot · 早期基线"})
         with p.expect_download() as capture:
             p.locator("#saveReport").click()
         self.assertEqual(capture.value.path().read_text(encoding="utf-8-sig"), text)
@@ -174,10 +212,14 @@ class DashboardTest(unittest.TestCase):
         expect(p.locator("#feedbackText")).to_have_value(re.compile("日志 #2300"))
         self.assertIn("3.8246", p.input_value("#feedbackText"))
         self.assertNotIn("2352", p.input_value("#feedbackText"))
+        row, = self._download_csv()
+        self.assertEqual(row["日志轮次"], "2300")
+        self.assertFalse(row["保存轮次"] or row["实测 GPU"])
         p.click("#prevStep")
         expect(p.locator("#feedbackText")).to_have_value(re.compile("日志 #2299"))
         p.fill("#reportStep", "1")
         self.assertTrue(p.is_disabled("#saveReport"))
+        self.assertTrue(p.is_disabled("#saveCsv"))
         self.assertTrue(p.is_disabled("#copyReport"))
         self.assertEqual(p.input_value("#feedbackText"), "")
         p.click("#lastStep")
@@ -201,6 +243,29 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("Trot · Risk", p.input_value("#feedbackText"))
         p.keyboard.press("Escape")
         self.assertTrue(p.locator("#zoom").is_visible())
+
+    def test_scratch_warmup_focus_and_csv(self):
+        from playwright.sync_api import expect
+        args, _ = options(["--demo"])
+        src = Source({"name": "4004", "root": "/runs"}, args)
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="K", mixed_phase="warmup",
+                   k_inputs="lead-space", k_scratch=True, learning_rate=.00003, student_phase="joint",
+                   iteration=1, toys=48, teacher_fraction=.79, teacher_probability=.8,
+                   mix_i_ppo_target=0., mix_i_greedy_target=.2, mix_i_ppo_fraction=0.,
+                   mix_i_greedy_episodes=5, mix_i_greedy_goals=4)
+        src.ingest(dict(time=100, gpus=[], runs=[dict(path="/runs/K", mtime=99, events=False, rows=[row])]))
+        state = view([src], args, scope="active")
+        p = self.page
+        p.route("**/api/state?*", lambda route: route.fulfill(json=state))
+        p.reload()
+        expect(p.locator("#studentFocus")).to_contain_text("Mix K-Lead-Space · 从零训练")
+        self.assertIn("蒸馏预热", p.inner_text("#studentFocus"))
+        self.assertIn("3.00e-5", p.inner_text("#studentFocus"))
+        p.click("#exportBatch")
+        record, = self._download_csv()
+        self.assertEqual(record["训练阶段"], "蒸馏预热")
+        self.assertEqual(record["K 初始化"], "从零训练")
+        self.assertEqual(float(record["末轮实际学习率"]), .00003)
 
     def test_adaptive_distill_focus_and_export(self):
         from playwright.sync_api import expect

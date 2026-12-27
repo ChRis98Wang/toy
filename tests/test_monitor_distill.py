@@ -36,7 +36,84 @@ def old_row(step, **overrides):
     return dict(row, **overrides)
 
 
+_K_MODES = (
+    ("full", "Mix K"), ("lite", "Mix K-Lite"), ("pure", "Mix K-Pure"),
+    ("space", "Mix K-Space"), ("lead", "Mix K-Lead"), ("lead-space", "Mix K-Lead-Space"),
+)
+
+
 class DistillMonitorTest(unittest.TestCase):
+    def test_batch_export_k_uses_weighted_greedy_counts_and_explicit_input_mode(self):
+        common = dict(task="toys-distill", curriculum="mixed", mixed_variant="K", student_phase="joint",
+                      teacher_fraction=0., imitation_scale=0., action_profile="spatial_actor",
+                      risk_map_mode="anchored", field_rank="off", student_only=scores(100, 98, 97),
+                      mix_i_ppo_goal_rate=.87, mix_i_ppo_episodes=100, ppo_reward=-.2, ppo_kl_stop=True,
+                      dr_physics_full_share=.75, dr_vision_heavy_share=.7, teacher_path="/secret/path")
+        self.log(dict(common, iteration=1, mix_i_greedy_episodes=2, mix_i_greedy_goals=2))
+        self.assertEqual(self.card()["course"], "Mix K（未记录输入模式）")
+        for step, (mode, name) in enumerate(_K_MODES):
+            first = 2 * step + 2
+            self.log(dict(common, iteration=first, k_inputs=mode, mix_i_greedy_episodes=1,
+                          mix_i_greedy_goals=1, mix_i_greedy_gentle_goals=0, mix_i_greedy_mean_peak_n=70),
+                     dict(common, iteration=first+1, k_inputs=mode, mix_i_greedy_episodes=9,
+                          mix_i_greedy_goals=4, mix_i_greedy_gentle_goals=0, mix_i_greedy_mean_peak_n=170))
+            card = self.card()
+            row = card["result_row"]
+            self.assertEqual(row["实验/课程"], name)
+            self.assertEqual(row["K 输入"], mode)
+            self.assertEqual(row["动作模式"], "spatial_actor")
+            self.assertEqual(row["末轮全物理(%)"], 75)
+            self.assertEqual(row["末轮强视觉(%)"], 70)
+            self.assertEqual(row["末轮 PPO 探索到达率(%)"], 87)
+            self.assertEqual(row["回合数"], 10)
+            self.assertEqual(row["到达率(%)"], 50)
+            self.assertEqual(row["平均峰力(N)"], 160)
+            self.assertEqual(row["轻碰达标率(%)"], 0)
+            self.assertIsNone(row["无碰撞到达率(%)"])
+            self.assertEqual(row["末轮 PPO 触发 KL 早停"], 1)
+            self.assertIn(name, card["feedback"])
+            self.assertIn("因 KL 提前停止更新 · 是", card["feedback"])
+            self.assertNotIn("secret", str(row))
+
+    def test_k_scratch_warmup_uses_logged_targets_and_actual_learning_rate(self):
+        common = dict(task="toys-distill", curriculum="mixed", mixed_variant="K", k_inputs="full",
+                      student_phase="joint", mixed_phase="warmup", learning_rate=.00003,
+                      teacher_probability=.8, teacher_fraction=.79, mix_i_greedy_target=.2, mix_i_ppo_target=0,
+                      mix_i_ppo_fraction=0, mix_i_greedy_episodes=9, mix_i_greedy_goals=2)
+        self.log(dict(common, iteration=1, k_scratch=False))
+        self.assertEqual(self.card()["result_row"]["K 初始化"], "迁移训练")
+        self.log(dict(common, iteration=2, k_scratch=True))
+        card = self.card()
+        self.assertIn("Mix K · 从零训练", card["feedback"])
+        self.assertIn("蒸馏预热", card["feedback"])
+        self.assertIn("实际学习率 3e-05", card["feedback"])
+        self.assertIn("教师示范目标 80.00%", card["feedback"])
+        self.assertIn("确定性目标 20.00%", card["feedback"])
+        self.assertIn("PPO 探索目标 0.00%", card["feedback"])
+        row = card["result_row"]
+        self.assertEqual(row["回合数"], 9)
+        self.assertEqual(row["混采阶段"], "warmup")
+        self.assertEqual(row["训练阶段"], "蒸馏预热")
+        self.assertEqual(row["末轮实际学习率"], .00003)
+        self.assertEqual(row["末轮教师实控(%)"], 79)
+        self.assertEqual(row["末轮教师目标(%)"], 80)
+        self.assertEqual(row["末轮确定性目标(%)"], 20)
+        self.assertEqual(row["末轮 PPO 探索目标(%)"], 0)
+        self.log(dict(common, iteration=3, k_scratch=True, mixed_phase="early"))
+        self.assertNotIn("蒸馏预热", self.card()["feedback"])
+        self.assertEqual(self.card()["result_row"]["回合数"], 9)
+
+    def test_k_native_tensorboard_keeps_older_mirror_indices(self):
+        from toy_monitor.tb import _distill_scalars, _tb_values
+        self.assertEqual(dict(_tb_values(dict(mixed_variant="H")))["ToyState/mixed_variant"], 6)
+        self.assertEqual(dict(_tb_values(dict(mixed_variant="K")))["ToyState/mixed_variant"], 7)
+        row = {"ToyState/mixed_variant": 6, "mixed_variant": "H"}
+        _distill_scalars(row)
+        self.assertEqual(row["mixed_variant"], "H")
+        row["k_inputs"] = "pure"
+        _distill_scalars(row)
+        self.assertEqual(row["mixed_variant"], "K")
+
     def test_joint_policy_excludes_exploration_from_the_deployment_score(self):
         row = dict(task="toys-distill", curriculum="mixed", mixed_variant="H", profile="m",
                    adaptive_distill="adaptive_v2", student_phase="joint", mix_i="mix_i_v1",
@@ -319,6 +396,21 @@ class DistillMonitorTest(unittest.TestCase):
             self.assertIn("后期", card["feedback"])
         self.assertIn("FR 实测 25.00%，FR 预测 12.50%", card["feedback"])
         self.assertIn("RR 预测 1.00%", card["feedback"])
+        for index, (mode, name) in enumerate(_K_MODES):
+            tags = {"ToyState/task": 0, "ToyState/mixed_variant": 6, "ToyState/k_inputs": index,
+                    "ToyState/student_phase": 2, "train/joint_mae_rad": .02, "train/ppo_kl_stop": 1,
+                    "ToyState/mixed_phase": 3, "train/k_scratch": 1, "train/learning_rate": .00003,
+                    "train/future_risk_samples": 16, "train/future_hard_rate_RR": .125}
+            summary = Summary(value=[Summary.Value(tag=k, simple_value=v) for k, v in tags.items()])
+            writer.add_event(Event(step=7+index, summary=summary))
+            writer.flush()
+            row = self.card()["result_row"]
+            self.assertEqual(row["实验/课程"], name + " · 从零训练")
+            self.assertEqual(row["训练阶段"], "蒸馏预热")
+            self.assertAlmostEqual(row["末轮实际学习率"], .00003)
+            self.assertEqual(row["K 输入"], mode)
+            self.assertEqual(row["末轮 PPO 触发 KL 早停"], 1)
+            self.assertEqual(row["末轮120ms右后重碰实测(%)"], 12.5)
 
     def test_rolling_curves_use_student_episodes_not_teacher_or_window(self):
         self.log(old_row(1, student_only=scores(1, 1, 1, 1)),

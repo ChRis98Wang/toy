@@ -558,3 +558,82 @@ def feedback_text(card, rows, details=None) -> str:
         _feet(r),
     ]
     return "\n".join(line for line in lines if line)
+
+
+def export_snapshot(card, rows, details=None):
+    """Freeze both formats from the same observations, including a historical cutoff."""
+    row = rows[-1] if rows else {}
+    if details is None:
+        details = distill.details(card, rows) if distill.matches(row) else _details(card, rows)
+    return dict(feedback=feedback_text(card, rows, details), result_row=_result_row(card, row, details))
+
+
+def _result_row(card, row, details):
+    """A bounded export projection of the same evidence as the text report."""
+    student = "student" in details
+    strict = details.get("strict")
+    if student:
+        scope = "同档确定性学生" if row.get("student_phase") == "joint" else "同档自主学生"
+        scores = details["student"]
+    elif strict:
+        scope = "严格窗"
+        scores = dict(episodes=row.get("strict_episodes"), goal_rate=row.get("strict_success_rate"))
+    elif "block_episodes" in row:
+        scope = "碰后继续窗"
+        scores = dict(episodes=row.get("block_episodes"), goal_rate=row.get("block_goal_rate"),
+                      clean_goal_rate=row.get("block_clean_goal_rate"),
+                      gentle_goal_rate=row.get("block_gentle_goal_rate"),
+                      events_per_episode=row.get("block_mean_toy_events"), mean_peak_n=row.get("block_mean_peak_force_n"))
+    else:
+        scope, scores = "", {}
+    n = scores.get("episodes")
+    if not _number(n) or n <= 0:
+        scores = {}
+    observed = (card.get("allocation") or {}).get("observed") or ()
+    kl_stop = row.get("ppo_kl_stop")
+    ppo_n = row.get("mix_i_ppo_episodes")
+    explored = _number(ppo_n) and ppo_n > 0
+
+    def percent(value):
+        return round(value * 100, 6) if _number(value) and 0 <= value <= 1 else None
+
+    # Fixed keys only. Never forward raw metric names, paths, error text or process metadata.
+    return {
+        "任务": _label(card.get("name")), "主机": _label(card.get("host")),
+        "实测 GPU": ",".join(str(i) for i in observed if type(i) is int and i >= 0),
+        "状态": _STATES.get(card.get("state")), "日志轮次": row.get("iteration"), "保存轮次": card.get("saved"),
+        "实验/课程": distill._course(row) if student else _course(row),
+        "动作模式": row.get("action_profile"), "K 输入": row.get("k_inputs"),
+        "K 初始化": distill.k_origin(row), "混采阶段": row.get("mixed_phase"),
+        "训练阶段": distill._phase(row) if student else _phase(row), "末轮实际学习率": row.get("learning_rate"),
+        "末轮教师目标(%)": percent(row.get("teacher_probability")),
+        "末轮确定性目标(%)": percent(row.get("mix_i_greedy_target")),
+        "末轮 PPO 探索目标(%)": percent(row.get("mix_i_ppo_target")),
+        "地图": row.get("risk_map_mode"), "扫掠评分": row.get("field_rank"),
+        "玩具数": row.get("toys"), "末轮种子": row.get("seed"),
+        "回合口径": scope, "同档轮数": details.get("student", {}).get("iterations"), "回合数": n,
+        "到达率(%)": percent(scores.get("goal_rate")), "轻碰达标率(%)": percent(scores.get("gentle_goal_rate")),
+        "无碰撞到达率(%)": percent(scores.get("clean_goal_rate")),
+        "事件/局": scores.get("events_per_episode"), "平均峰力(N)": scores.get("mean_peak_n"),
+        "跌倒数": scores.get("falls"), "出界数": scores.get("outside"), "超时数": scores.get("timeouts"),
+        "末轮学生 X 前速(m/s)": row.get("student_forward_mps"),
+        "末轮教师实控(%)": percent(row.get("teacher_fraction")), "末轮模仿权重系数": row.get("imitation_scale"),
+        "末轮全物理(%)": percent(row.get("dr_physics_full_share")),
+        "末轮强视觉(%)": percent(row.get("dr_vision_heavy_share")),
+        "末轮 PPO 实控(%)": percent(row.get("mix_i_ppo_fraction")), "末轮 PPO 探索回合": ppo_n,
+        "末轮 PPO 探索到达率(%)": percent(row.get("mix_i_ppo_goal_rate")) if explored else None,
+        "末轮 PPO 探索轻碰达标率(%)": percent(row.get("mix_i_ppo_gentle_goal_rate")) if explored else None,
+        "末轮 PPO 奖励": row.get("ppo_reward"), "末轮 PPO 近似 KL": row.get("ppo_approx_kl"),
+        "末轮 PPO 触发 KL 早停": int(kl_stop) if kl_stop in (0, 1) else None,
+        "末轮关节 MAE(rad)": row.get("joint_mae_rad"), "末轮触地记录对计划误差(cm)": row.get("landing_observed_error_cm"),
+        "末轮120ms重碰实测(%)": percent(row.get("future_hard_rate")),
+        "末轮120ms重碰预测(%)": percent(row.get("future_hard_pred")),
+        "末轮120ms重碰 Brier": row.get("future_hard_brier"),
+        "末轮120ms左后重碰实测(%)": percent(row.get("future_hard_rate_RL")),
+        "末轮120ms右后重碰实测(%)": percent(row.get("future_hard_rate_RR")),
+        "末轮120ms窗提前80ms召回率(%)": percent(row.get("warn80_120_recall")),
+        "末轮120ms窗提前80ms误报率(%)": percent(row.get("warn80_120_fpr")),
+        "末轮奖励": _scalar(row, "reward"), "末轮 WM 损失": row.get("wm_loss"),
+        "末轮梯度范数": row.get("grad_norm" if student else "policy_grad"),
+        "末轮步/s": row.get("steps_per_s"), "末轮耗时(s)": row.get("elapsed_s"),
+    }

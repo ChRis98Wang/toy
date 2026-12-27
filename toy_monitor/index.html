@@ -41,7 +41,7 @@
             <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2 7M4 4v7h7" /></svg>
           </button>
           <button class="btn" id="exportFeedback" disabled>
-            <svg viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5" /></svg>导出进度和效果
+            <svg viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5" /></svg>导出勾选结果
           </button>
         </div>
       </div>
@@ -61,6 +61,7 @@
             </button>
             <button data-panel="devices">全部设备</button>
             <button id="addHistory" disabled>＋ 历史对比</button>
+            <button id="exportBatch" disabled title="导出当前筛选结果，包含未勾选的可见任务">批量导出筛选结果</button>
             <label class="find">
               <svg viewBox="0 0 24 24">
                 <circle cx="10" cy="10" r="7" />
@@ -268,7 +269,8 @@
         <textarea id="feedbackText" readonly spellcheck="false" aria-label="训练反馈文本"></textarea>
       </div>
       <div class="bar dialogActions">
-        <small id="feedbackStatus" role="status"></small> <button id="saveReport">下载 TXT</button
+        <small id="feedbackStatus" role="status"></small> <button id="saveCsv" disabled>下载 CSV</button>
+        <button id="saveReport">下载 TXT</button
         ><button id="copyReport" class="btn">复制文本</button>
       </div>
     </dialog>
