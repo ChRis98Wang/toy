@@ -1,5 +1,34 @@
 # QYRO T1 在密集玩具间精准落足
 
+## K-Memory · 把学生预测写进 FMN
+
+[网络图、训练时序、单卡命令和配对评估](reports/Toy_K_Memory.html) · [写入层](student/forget_me_not/t1/policy.py) · [时序测试](student/forget_me_not/t1/test_k_memory.py)
+
+本分支 `experiment/toy-distill-k-memory` 新增独立的 `fresh-k memory`。原六卡入口、K-Pure、随机域和已训练的存档均保留。只需另选一张空闲卡，使用和 K-Pure 同一份冻结教师 #24361 及视觉网格。学生从零开始，连续训练 50,000 轮，训练中无需停下来评估。
+
+- 每当 ToF 新帧到达，把上一个 20 ms 控制步的 32 个预测概率经无偏置投影后加进视觉记忆。每条腿各有 40、80、120、200 ms 的接触和重碰概率。没有新帧时只更新预测、读取已有记忆。回合结束后清空该环境的记忆和暂存预测。
+- paper 配置增加 8,192 个参数，保持 200 个 FMN 槽位。控制端保留预测头和它依赖的感知模块。唯一的动作头仍读取 320 维特征，直接输出 12 个目标关节角。预测里没有仿真标签或教师动作指令作为特权输入。
+- 检查 `metrics.jsonl` 的 `risk_write_count` 和 `risk_write_rms`。第一轮投影为零，更新后观察是否学出非零写入。固定相同的学生存档和布局，使用双 100% 随机域分别评估正常模式与 `--mask-k-input memory`。比较后轮重碰、每米碰撞、峰力、到达率和跌倒率。写入幅度本身无法证明避碰收益。
+
+在已准备好 T1 资产与 Isaac Lab 环境的本分支根目录，指定空闲卡 `GPU`、教师绝对路径 `TEACHER`、原评估根文件 `TEACHER_EVAL`、新目录 `OUT`。原实验使用视觉网格时传入相同的 `MESH`。
+
+```bash
+set -euo pipefail
+export PY="$(command -v "${PY:-python3}")"
+: "${GPU:?}" "${TEACHER:?}" "${TEACHER_EVAL:?}" "${OUT:?}"
+test -s assets/t1.xml
+test -s "$TEACHER"
+test ! -e "$OUT"
+EXPECTED_SHA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$TEACHER_EVAL")
+[[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+CUDA_VISIBLE_DEVICES="$GPU" bash distill.sh fresh-k memory \
+  --teacher "$TEACHER" --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
+  --out "$OUT" --until 50000 --num-envs 1024 --steps 128 \
+  --profile paper --seed 31517 --device cuda:0 "${geom[@]}"
+```
+
 ## Mix K · 六组关节直出，从零训练
 
 [技术报告 v2 与六张网络图](reports/Toy_K_Direct_Actors.html) · [旧组取舍](reports/Toy_K_Direct_Actors.html#records) · [Agent 训练指令](reports/Toy_K_Direct_Actors.html#dispatch) · [六卡入口](tools/mix_k_six.py) · [动作头](student/forget_me_not/t1/spatial_actor.py) · [教师核对](student/forget_me_not/t1/test_k_teacher.py)

@@ -26,6 +26,8 @@ def validate(cfg):
         from .risk_field import VERSION as ANCHORED
         if cfg.get("k_inputs", "full") not in K_INPUTS:
             raise ValueError("Unknown K actor inputs")
+        if cfg.get("k_inputs") == "memory" and cfg.get("k_scratch") is not True:
+            raise ValueError("K-Memory requires a scratch K run or its own resume")
         if "k_scratch" in cfg and (cfg["k_scratch"] is not True or "initial_student" in cfg
                                   or "k_inputs" not in cfg or cfg.get("layout_iters") != 25
                                   or cfg.get("steps") != 128 or cfg.get("progressive_timeout") is not False):

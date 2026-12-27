@@ -27,10 +27,14 @@ def collected(geometry, monkeypatch, request):
     model = JointStudent(sync_read=True, foot_memory=True, future_risk=True, adaptive_distill=True)
     model.enable_risk_windows()
     model.enable_risk_field("future")
-    install(model, 3.2)
+    mode = "memory" if getattr(request, "param", None) == "memory" else "full"
+    install(model, 3.2, mode)
     with torch.no_grad():
         # A fresh migration zeros these columns, hiding replay misalignment.
-        model.actor.module[0].weight[:, -NEW_COLUMNS:].normal_(0., .02)
+        if model.risk_writer is not None:
+            model.risk_writer.weight.normal_(0., .1)
+        else:
+            model.actor.module[0].weight[:, -NEW_COLUMNS:].normal_(0., .02)
     model.eval()
     geometry.toys = []
     geometry.hm = SimpleNamespace(query=geometry.hm.query, toy_margin=torch.ones(2, 2),
@@ -85,7 +89,7 @@ def collected(geometry, monkeypatch, request):
                                     ppo=cfg, precision_distill=True, fast_distill=True, heavy_probability=.7)
     stream._sensors = sensors
     stream.wheel_impact = True
-    phase = getattr(request, "param", "late")
+    phase = "warmup" if getattr(request, "param", None) == "warmup" else "late"
     beta = .8 if phase == "warmup" else 0.
     stream.set_mix_i(SimpleNamespace(phase=phase, beta=beta), 2)
     assert camera.stationary_history and isinstance(stream.navigation, NavigationPackets)
@@ -105,6 +109,7 @@ def test_warmup_collects_deterministic_student_lanes_without_exploration(collect
     assert (~batch["takeover"]).sum() == 6
 
 
+@pytest.mark.parametrize("collected", ["late", "memory"], indirect=True)
 def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     model, cfg, initial, b, stats = collected
     n = len(initial)
@@ -117,6 +122,9 @@ def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     assert b["landing_observed"].any()
     assert "mix_i_point_draws" not in stats["domain"]
     torch.testing.assert_close(b["reward"], torch.full_like(b["reward"], -.005 - .1 - .05 - .1))
+    if model.risk_writer is not None:
+        writes = b["risk_write_frames"]
+        assert writes.shape == (2, n, 32) and not writes[0].any() and writes[1].any()
     mean = packed_replay(model, initial, b, frames=2, cuts=[])["mean"]
     mask = distill_ppo.policy_mask(b)
     torch.testing.assert_close(mean[~mask], b["action"][~mask], rtol=1.e-4, atol=5.e-6)

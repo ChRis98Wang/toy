@@ -13,7 +13,7 @@ if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(root / "student"), str(root)]
 
-from forget_me_not.t1.distill_protocol import K_INPUTS
+from forget_me_not.t1.distill_protocol import K_SIX
 from tools import mix_i_batch as batch
 
 ROOT = batch.ROOT
@@ -21,8 +21,8 @@ ROOT = batch.ROOT
 
 def gpu_list(value):
     ids = [item.strip() for item in value.split(",")]
-    if (len(ids) != len(K_INPUTS) or not all(item.isdecimal() for item in ids)
-            or len(set(map(int, ids))) != len(K_INPUTS)):
+    if (len(ids) != len(K_SIX) or not all(item.isdecimal() for item in ids)
+            or len(set(map(int, ids))) != len(K_SIX)):
         raise argparse.ArgumentTypeError("Specify six distinct, non-negative GPU indices")
     return list(map(int, ids))
 
@@ -44,7 +44,7 @@ def plan(args):
     mesh = args.robot_mesh_dir.expanduser().resolve(strict=True) if args.robot_mesh_dir else None
     geometry = distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh))
     jobs = []
-    for variant, gpu in zip(K_INPUTS, args.gpus, strict=True):
+    for variant, gpu in zip(K_SIX, args.gpus, strict=True):
         flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", variant,
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
                  "--out", str(out / variant / "train"), "--until", str(args.until),
@@ -127,7 +127,7 @@ def main(argv=None):
     parser.add_argument("--teacher-iteration", type=int, help="Require this frozen teacher iteration")
     parser.add_argument("--teacher-sha256", type=str.lower, help="Require the SHA256 from the teacher evaluation")
     parser.add_argument("--out", required=True, type=Path, help="New study directory")
-    parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated in order: " + ", ".join(K_INPUTS))
+    parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated in order: " + ", ".join(K_SIX))
     parser.add_argument("--until", type=int, default=50000)
     parser.add_argument("--seed", type=int, default=31517)
     parser.add_argument("--robot-mesh-dir", type=Path)

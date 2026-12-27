@@ -91,6 +91,12 @@ def install(model, frequency, inputs="full"):
         readout = SpatialReadout(inputs) if spec.spatial else ReducedReadout(inputs)
         new = nn.Linear(shared + extra, old.out_features).to(old.weight)
         model.spatial_actor = readout.to(old.weight).train(model.training)
+        if spec.write_risk:
+            # Same initial actions as Pure. A zero forecast after reset must
+            # remain a no-op even after the projection has learned.
+            writer = nn.Linear(WINDOW_WIDTH, a.embedding.in_features, bias=False)
+            nn.init.zeros_(writer.weight)
+            model.risk_writer = writer.to(old.weight).train(model.training)
     new.weight[:, :shared].copy_(old.weight[:, :shared])
     new.weight[:, shared:].zero_()
     new.bias.copy_(old.bias)

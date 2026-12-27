@@ -93,7 +93,8 @@ class JointStudent(T1Policy):
             with torch.random.fork_rng(devices=[]):
                 self.future_risk = FutureRisk(self.actor.memory_dim).to(self.home)
             # Prepend probabilities to D's negative-indexed read/bank tail.
-            # They are telemetry only and never feed back into the next tick.
+            # K-Memory reads the preceding forecast from this tail before
+            # a fresh insertion. All other variants use it only for telemetry.
             self.foot_memory.state_size += 8
         if locked_plan and plan_frequency is None:
             raise ValueError("Locked plans require a Trot clock")

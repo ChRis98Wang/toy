@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Toy · K-Memory | 把碰撞预测写入 FMN 记忆</title>
+<style>
+:root{--ink:#153340;--sub:#46606b;--teal:#076c60;--mint:#e2f3ed;--orange:#9d4b15;--sand:#fff1df;--line:#cedcd9;--paper:#f7f8f4}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.78 system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}main,nav,footer{max-width:1160px;margin:auto;padding:0 32px}nav{display:flex;align-items:center;flex-wrap:wrap;gap:8px 24px;padding-block:16px;font-size:14px}nav strong{margin-right:auto;letter-spacing:1.6px}a{color:var(--teal);text-underline-offset:5px}header{background:#133744;color:white;padding:46px 0 40px}header>div{max-width:1160px;margin:auto;padding:0 32px}.tag,small{font:600 13px/1.6 ui-monospace,monospace;letter-spacing:1.6px;color:var(--teal)}header .tag{color:#98e2cf}h1{font-size:clamp(28px,4.5vw,48px);line-height:1.25;letter-spacing:-1px;margin:16px 0}header p{max-width:880px;color:#deefec;font-size:18px}header .branch{font:14px/1.6 ui-monospace,monospace;color:#f4c99b;overflow-wrap:anywhere}section{padding:40px 0;border-bottom:1px solid var(--line)}h2{font-size:clamp(22px,3.4vw,31px);line-height:1.4;margin:6px 0 15px}h3{font-size:19px;margin:10px 0 6px}p{margin:8px 0 14px}figure{border:1px solid var(--line);border-radius:14px;padding:18px;background:white;margin:20px 0}.scroll{overflow-x:auto}svg{display:block;width:100%;height:auto;min-width:845px}svg text{font:15px system-ui,"PingFang SC","Microsoft YaHei",sans-serif;fill:var(--ink);text-anchor:middle}svg .ttl{font-size:18px;font-weight:700}svg .aux{font-size:14px;fill:var(--sub)}svg .teal{fill:var(--teal)}svg .rust{fill:var(--orange)}.unit{fill:#f1f5f6;stroke:#c0d2d6}.mem{fill:var(--mint);stroke:#86c7b8}.pred{fill:var(--sand);stroke:#e2ab75}.line,.path,.loop{fill:none;stroke-width:2.2;stroke-linejoin:round;stroke-linecap:round}.line{stroke:#416170;marker-end:url(#arrow)}.path{stroke:#067364;marker-end:url(#green)}.loop{stroke:#b15a1a;marker-end:url(#amber)}figcaption{font-size:14px;color:var(--sub);margin-top:14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px 32px}.grid p{color:var(--sub)}aside{border-left:4px solid var(--teal);background:var(--mint);padding:14px 18px;margin:18px 0}aside.alert{background:var(--sand);border-color:var(--orange)}table{width:100%;min-width:610px;border-collapse:collapse;font-size:15px}th,td{padding:11px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--sub);background:#edf2f0}td:first-child{font-weight:700;white-space:nowrap}code,pre{font:14px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace}code{overflow-wrap:anywhere}pre{overflow-x:auto;padding:19px;border-radius:10px;color:#e7fff7;background:#143641}footer{padding-block:22px 38px;color:var(--sub);font-size:14px}
+@media(max-width:730px){main,nav,footer,header>div{padding-inline:16px}header{padding-block:30px}section{padding:28px 0}.grid{grid-template-columns:1fr;gap:0}figure{padding:10px}nav strong{width:100%}nav{gap:6px 17px}header p{font-size:16px}}
+@media print{body{background:#fff;font-size:11pt}nav{display:none}header{background:white;color:var(--ink);padding:5px 0}header p,header .tag,header .branch{color:var(--ink)}main,header>div{padding:0}figure,aside,tr,pre,.grid>div{break-inside:avoid}svg,table{min-width:0}h2,h3{break-after:avoid}section{padding:14px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#153340;background:var(--paper);font-size:9pt}*{print-color-adjust:exact}}
+</style>
+</head>
+<body>
+<nav aria-label="报告目录"><strong>TOY / QYRO T1</strong><a href="#model">网络</a><a href="#timing">时序</a><a href="#train">训练</a><a href="#test">验证</a><a href="#run">命令</a></nav>
+<header><div>
+<div class="tag">MIX K　/　MEMORY　　独立实验 · 待实测</div>
+<h1>把上一步的碰撞预测写进记忆</h1>
+<p>每当一帧新 ToF 到达，学生把上个控制周期预测的四腿风险融入这一帧的特征。FMN 保存融合后的信息，动作头读取记忆和当前观测，直接输出 12 个关节目标。</p>
+<div class="branch">experiment/toy-distill-k-memory　·　paper　·　从零训练</div>
+</div></header>
+<main>
+<section id="model">
+<small>01　/　STUDENT</small>
+<h2>风险通过哪条路径改变动作？</h2>
+<p>例如前足经过玩具后，后轮即将驶入相同区域。若学生曾预判右后轮有重碰风险，后续读记忆时就有机会结合当前步态修正动作。这个实验检验模型会不会利用这段历史。预测本身没有给出避让方向，也不会强制改变关节角。</p>
+<figure>
+<div class="scroll" tabindex="0" aria-label="学生网络图，可横向滚动">
+<svg viewBox="0 0 1040 545" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="nettitle netdesc">
+<title id="nettitle">K-Memory 学生网络的传感、记忆、预测与动作路径</title>
+<desc id="netdesc">当前观测并行送入当前编码器和记忆编码器。新帧到达时，前一步风险投影与记忆编码相加。动作头接收 256 维当前特征及 64 维 FMN 读出。当步的风险在下一步才可用于写入。</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#416170"/></marker>
+<marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#067364"/></marker>
+<marker id="amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#b15a1a"/></marker>
+</defs>
+<rect class="unit" x="12" y="24" width="222" height="188" rx="11"/>
+<text x="123" y="55" class="ttl">学生可用观测 · 113</text>
+<text x="123" y="87">ToF 经 CNN 编码 · 64</text><text x="123" y="115">本体与上次动作 · 44</text><text x="123" y="143">航点与倒计时 · 5</text>
+<path d="M32 161H214" stroke="#c0d2d6"/><text x="123" y="189" class="aux">无新帧时沿用视觉特征</text>
+<path class="line" d="M234 65H301"/><path class="path" d="M234 173H301"/>
+<rect class="unit" x="302" y="24" width="224" height="82" rx="11"/>
+<text x="414" y="57" class="ttl">当前观测编码</text><text x="414" y="83">113 → 256 · 每步计算</text>
+<path class="line" d="M526 65H767"/><text x="645" y="53" class="aux">当前特征 256 维</text>
+<rect class="mem" x="302" y="132" width="224" height="82" rx="11"/>
+<text x="414" y="165" class="ttl teal">记忆编码</text><text x="414" y="191">113 → 256 · 仅新帧</text>
+<path class="path" d="M526 173H575"/><circle cx="596" cy="173" r="20" class="mem"/>
+<path d="M585 173H607M596 162V184" stroke="#076c60" stroke-width="2.5"/>
+<text x="596" y="137" class="aux">逐维相加</text>
+<path class="path" d="M596 193V256"/>
+<rect x="407" y="257" width="318" height="141" rx="11" class="mem"/>
+<text x="566" y="286" class="ttl teal">嵌入 → FMN 记忆库</text>
+<text x="566" y="311">Transformer-XL · 6 层 × 8 头</text>
+<rect x="432" y="328" width="211" height="11" rx="2" fill="#167e6c"/><rect x="646" y="328" width="53" height="11" rx="2" fill="#72b9a8"/>
+<text x="566" y="365">长期 160 槽　＋　近期 40 槽</text>
+<text x="566" y="386" class="aux">每 20 ms 同步读出 64 维</text>
+<path class="path" d="M725 294H894V215"/><text x="813" y="281" class="teal">记忆 64 维</text>
+<rect x="768" y="24" width="254" height="190" rx="11" fill="#153b49"/>
+<g style="fill:#fff"><text x="895" y="57" class="ttl" style="fill:#fff">单一动作头 · 50 Hz</text>
+<text x="895" y="91" style="fill:#b6e8dd">256 + 64 = 320 维</text><text x="895" y="119" style="fill:#fff">512 → 256 → 128</text>
+<path d="M789 140H1001" stroke="#6f939c"/><text x="895" y="175" class="ttl" style="fill:#fff">12 个关节目标</text>
+<text x="895" y="197" style="fill:#b6e8dd" class="aux">确定性执行时直接下发</text></g>
+<rect x="12" y="266" width="332" height="118" rx="11" class="pred"/>
+<text x="178" y="296" class="ttl rust">上一控制步的预测 p(t−1)</text>
+<text x="178" y="325">32 → 256 · 无偏置线性投影</text>
+<text x="178" y="351">输入停止梯度，投影可训练</text>
+<text x="178" y="373" class="aux">初始权重全零 · 每回合清空预测</text>
+<path class="loop" d="M178 266V237H365V225H558Q577 225 581 191"/>
+<text x="271" y="257" class="aux rust">仅在新帧写入</text>
+<rect x="768" y="336" width="254" height="152" rx="11" class="pred"/>
+<text x="895" y="362" class="ttl rust">当步风险预测 p(t)</text>
+<text x="895" y="389">记忆读出、本体与任务量</text>
+<text x="895" y="412">逐腿证据、Risk Field</text>
+<text x="895" y="440">4 个时窗 × 4 条腿 × 2 类</text>
+<text x="895" y="468" class="aux">每个控制步更新 32 个概率</text>
+<path class="path" d="M725 367H767"/>
+<path class="loop" stroke-dasharray="7 5" d="M895 488V519H178V385"/>
+<text x="502" y="504" class="rust">跨过一个控制周期，留给下一步使用</text>
+<text x="429" y="448" class="aux">预测头还读取传感器与空间证据，图中省略重复连线</text>
+</svg></div>
+<figcaption>图 1　绿色为 FMN 路径，橙色为风险回写。先读记忆、再预测当步风险、再计算动作。当前预测没有通向当前动作头的捷径。图示维度对应 paper 配置。</figcaption>
+</figure>
+<div class="grid">
+<div><h3>学生需要哪些传感器？</h3><p>ToF 提供深度图和曝光时间。44 维本体包含角速度与重力方向、12 个主动关节的位置和速度、上次动作、步态相位。导航端把 UWB 与航向估计转换成机身相对 XY、航向差的正弦和余弦，再加倒计时。原始测距不能直接代替这 5 个量。</p></div>
+<div><h3>记忆库具体保存什么？</h3><p>设当前观测为 x，记忆编码为 E，新帧输入为 <code>E(xₜ) + W·stopgrad(pₜ₋₁)</code>。FMN 对融合后的向量做嵌入和历史缓存。W 新增 8,192 个权重。槽位仍是 200 个，每个槽携带融合特征，无法从槽位直接读取一张概率图。</p></div>
+<div><h3>概率代表什么？</h3><p>对 FL、FR、RL、RR 各自估计未来 40、80、120、200 ms 内至少一次玩具接触（&gt;0.5 N）和重碰（&gt;60 N）的概率。各窗含本次动作对应区间，分别覆盖 2、4、6、10 步。时窗越长累计概率越高或相等，同窗重碰概率不超过接触概率。</p></div>
+<div><h3>直出有哪些约束？</h3><p>风险头读取 FMN、当前传感器与任务量、逐腿 ToF 历史证据和局部风险场。机上需保留这些计算。唯一动作头将 320 维输入映射为 12 个目标，学生路径无候选排序、锁点、IK 或额外关节修正。教师只为训练提供示范与标签。</p></div>
+</div>
+</section>
+<section id="timing">
+<small>02　/　CAUSALITY</small>
+<h2>20 ms 是控制间隔，ToF 图像可能更早曝光</h2>
+<figure>
+<div class="scroll" tabindex="0" aria-label="控制周期和新帧到达示意图，可横向滚动">
+<svg viewBox="0 0 1040 245" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="ttitle tdesc">
+<title id="ttitle">从重置后的第一次写入到第二次写入</title><desc id="tdesc">假设零与一百毫秒各到一帧。第一个写入带零风险，第二个写入带八十毫秒的预测。中间各步仍更新风险、读取记忆和生成动作。</desc>
+<rect x="152" y="6" width="130" height="230" rx="12" fill="#e2f3ed"/><rect x="883" y="6" width="141" height="230" rx="12" fill="#e2f3ed"/>
+<g class="aux"><text x="75" y="33">控制时间</text><text x="75" y="81">ToF 新帧</text><text x="75" y="122">写入的风险</text><text x="75" y="172">当步预测</text><text x="75" y="218">关节动作</text></g>
+<g stroke="#cedcd9"><path d="M12 48H1025M12 93H1025M12 140H1025M12 188H1025"/></g>
+<g><text x="217" y="33">0 ms</text><text x="365" y="33">20 ms</text><text x="512" y="33">40 ms</text><text x="658" y="33">60 ms</text><text x="804" y="33">80 ms</text><text x="953" y="33">100 ms</text></g>
+<g><text x="217" y="81" class="teal">第 1 帧到达</text><text x="365" y="81">—</text><text x="512" y="81">—</text><text x="658" y="81">—</text><text x="804" y="81">—</text><text x="953" y="81" class="teal">第 2 帧到达</text></g>
+<text x="217" y="122">重置后为零</text><text x="585" y="122" class="aux">未收新帧，保持已有记忆</text>
+<rect x="905" y="100" width="96" height="32" rx="8" fill="#ffdcad"/><text x="953" y="122" class="ttl rust">p(80)</text>
+<g><text x="217" y="172">p(0)</text><text x="365" y="172">p(20)</text><text x="512" y="172">p(40)</text><text x="658" y="172">p(60)</text><text x="804" y="172" class="ttl rust">p(80)</text><text x="953" y="172">p(100)</text></g>
+<path d="M838 165Q881 165 884 117H904" fill="none" stroke="#a65314" stroke-width="2.6"/><path d="M892 111L904 117L892 123Z" fill="#a65314"/>
+<g><text x="217" y="218">a(0)</text><text x="365" y="218">a(20)</text><text x="512" y="218">a(40)</text><text x="658" y="218">a(60)</text><text x="804" y="218">a(80)</text><text x="953" y="218">a(100)</text></g>
+</svg></div>
+<figcaption>图 2　示例假定新帧恰好相隔 100 ms。实际按各环境的到帧标记写入。100 ms 这一帧使用 80 ms 发出的预测，100 ms 新产生的预测要等到以后才有机会进入记忆。</figcaption>
+</figure>
+<p>每个控制步都更新暂存的概率。没有新帧时，下一次预测覆盖前一次，历史记忆照常读出。图中 p(0) 至 p(60) 都没有写入 FMN。回合结束后清空暂存和历史，避免把上一局的危险带进下一局。</p>
+<aside class="alert"><strong>两个需要验证的局限</strong>　短促报警可能恰好落在两帧之间，旧报警也可能在危险解除后继续影响动作。里程计按曝光时间对齐视觉，风险仍对应上一个控制步。二者没有逐像素的时间和空间对应关系。比较 K-Lite 时应单独检查高延迟、转弯和后轮经过障碍的样本。</aside>
+</section>
+<section id="train">
+<small>03　/　TRAINING</small>
+<h2>教师何时退出，学生怎样学会读风险？</h2>
+<p><strong>冻结教师目标为 Trot Precision #24361。</strong> 启动时核对原评估权重摘要。教师以 56 维状态和任务量预测四个足端中心，查询四块 9×9 真值高程，结合中心与计划偏移形成 340 维额外输入。教师策略使用 396 维输入及原有规划和 IK 路径生成示范。训练保留教师的反馈延迟、步态与航点设置，每个布局第 9 步检查加速路径与原教师的一致性。教师高程和真值接触力仅在训练侧使用。</p>
+<figure>
+<div class="scroll" tabindex="0" aria-label="四段训练安排，可横向滚动">
+<svg viewBox="0 0 1040 290" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="trainTitle trainDesc">
+<title id="trainTitle">K-Memory 训练分工与蒸馏权重变化</title><desc id="trainDesc">控制权按阶段固定。教师在一千五百轮之后退出控制，模仿系数直到六千轮才降至零。</desc>
+<rect x="177" y="9" width="16" height="16" rx="3" fill="#a95a22"/><text x="244" y="23">教师示范</text>
+<rect x="324" y="9" width="16" height="16" rx="3" fill="#097263"/><text x="406" y="23">确定性学生</text>
+<rect x="505" y="9" width="16" height="16" rx="3" fill="#344f79"/><text x="571" y="23">PPO 探索</text>
+<text x="84" y="23" class="aux">绝对轮次</text><text x="900" y="23" class="aux">模仿系数 α</text>
+<g fill="#a95a22"><rect x="177" y="43" width="480" height="40"/><rect x="177" y="97" width="180" height="40"/><rect x="177" y="151" width="60" height="40"/></g>
+<g fill="#097263"><rect x="657" y="43" width="120" height="40"/><rect x="357" y="97" width="300" height="40"/><rect x="237" y="151" width="300" height="40"/><rect x="177" y="205" width="240" height="40"/></g>
+<g fill="#344f79"><rect x="657" y="97" width="120" height="40"/><rect x="537" y="151" width="240" height="40"/><rect x="417" y="205" width="360" height="40"/></g>
+<g><text x="84" y="69">1 – 250</text><text x="84" y="123">251 – 500</text><text x="84" y="177">501 – 1,500</text><text x="84" y="231">1,501 – 50,000</text></g>
+<g><text x="417" y="69" style="fill:white">80%</text><text x="717" y="69" style="fill:white">20%</text>
+<text x="267" y="123" style="fill:white">30%</text><text x="507" y="123" style="fill:white">50%</text><text x="717" y="123" style="fill:white">20%</text>
+<text x="207" y="177" style="fill:white">10%</text><text x="387" y="177" style="fill:white">50%</text><text x="657" y="177" style="fill:white">40%</text>
+<text x="297" y="231" style="fill:white">40%</text><text x="597" y="231" style="fill:white">60%</text></g>
+<text x="900" y="69">1.0</text><text x="900" y="123">1.0</text><text x="900" y="177">1.0 → 0.5</text>
+<text x="900" y="221">3,000 轮降至 0.1</text><text x="900" y="243">6,000 轮降至 0</text>
+<text x="520" y="279" class="aux">每行宽度代表 100% 采样配额。α 在指定轮次之间线性变化。</text>
+</svg></div>
+<figcaption>图 3　按布局分配控制权，整回合保持同一角色。教师退出控制后，学生轨迹仍可获得动作与计划模仿信号，直至 α 归零。训练无需中途停止评估。</figcaption>
+</figure>
+<div class="grid">
+<div><h3>风险头怎样训练</h3><p>仿真中逐腿测量玩具接触力，生成各时窗标签。标签截止于回合结束，排除跨回合、教师控制及截断后无法判定的样本。风险概率由专门的预测损失监督。未来力值不会写进记忆。</p></div>
+<div><h3>写入层怎样训练</h3><p>采样时记录当时真实发出的预测。批量回放按到帧位置取出上一控制步的预测，重新计算 W 的投影。动作损失可以调整 W 和 FMN，梯度在历史概率处截断，避免通过这条回路改写风险头。</p></div>
+<div><h3>动作怎样训练</h3><p>初期模仿教师的关节目标、摆动轨迹与计划。探索通道在仿真执行学生动作，PPO 依据实际进展、碰撞与冲击学习。后期取消教师动作和计划模仿，保留风险、地形等预测监督。选择其他可行落点的收益需要用闭环结果检验。</p></div>
+<div><h3>随机域保持不变</h3><p>使用 deploy 物理与 V25 视觉扰动。每 25 轮切换布局，每 12 张布局在全物理 75% / 强视觉 70% 和双 100% 两种配置间交替。4 至 80 玩具混采，当前玩具数只描述此轮场景。</p></div>
+</div>
+</section>
+<section id="test">
+<small>04　/　EVIDENCE</small>
+<h2>怎样证明记忆中的预测真的有用？</h2>
+<div class="scroll"><table>
+<thead><tr><th>条件</th><th>风险进入动作的路径</th><th>动作头宽度</th><th>要回答的问题</th></tr></thead>
+<tbody>
+<tr><td>K-Memory</td><td>上步预测随新帧写入 FMN</td><td>320</td><td>历史风险能否减少后轮重碰？</td></tr>
+<tr><td>同权重屏蔽写入</td><td>只将风险投影输入置零，视觉与预测保持运行</td><td>320</td><td>训练后的策略是否依赖这条路径？</td></tr>
+<tr><td>K-Pure</td><td>风险只作训练监督，从零独立训练</td><td>320</td><td>新增记忆写入是否优于共享表征？</td></tr>
+<tr><td>K-Lite</td><td>直接把当前 32 维预测送入动作头</td><td>352</td><td>风险直达动作头能否更及时响应？</td></tr>
+</tbody></table></div>
+<p>对每个条件使用相同教师、训练预算与配置，固定 48、80 玩具各 10 张图，每图 128 局，双 100% 随机域。评估从空记忆开始，动作只由确定性学生网络输出。按布局配对比较，分别列出各档结果。</p>
+<aside><strong>先看后轮重碰、碰撞次数和峰力，再检查到达、跌倒与净前速。</strong> 轻碰达标要求到达、碰撞不超过 2 次、玩具接触峰力不超过 60 N。若各组轻碰率仍接近零，保留连续量区分差异。若屏蔽写入后表现下降，只能说明网络依赖这一路径，还需在独立训练的 Pure、Lite 上确认净收益。</aside>
+<p><strong>上机前仍需实测。</strong> 验证确定性推理与仿真回放一致、回合重置无残留、ToF 丢帧与时钟漂移可控，并在目标硬件测量新帧到达时的端到端时延是否满足 20 ms 控制周期。本报告没有实机或训练效果结论。</p>
+</section>
+<section id="run">
+<small>05　/　REPRODUCE</small>
+<h2>单卡从零训练，终点做配对评估</h2>
+<p>在 <code>experiment/toy-distill-k-memory</code> 工作树根目录激活原 Isaac Lab 3.1 环境，准备同一份 <code>assets/t1.xml</code>。设置空闲卡号 <code>GPU</code>、教师权重绝对路径 <code>TEACHER</code>、原 480 局评估根文件 <code>TEACHER_EVAL</code> 和全新输出目录 <code>OUT</code>。如原实验使用视觉网格，<code>MESH</code> 指向同一目录。</p>
+<h3>启动 K-Memory</h3>
+<pre><code>set -euo pipefail
+export PY="$(command -v "${PY:-python3}")"
+
+test -s assets/t1.xml
+test -s "$TEACHER"
+test -s "$TEACHER_EVAL"
+test -n "$GPU"
+test -n "$OUT"
+test ! -e "$OUT"
+EXPECTED_SHA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$TEACHER_EVAL")
+[[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+
+CUDA_VISIBLE_DEVICES="$GPU" bash distill.sh fresh-k memory \
+  --teacher "$TEACHER" --teacher-iteration 24361 --teacher-sha256 "$EXPECTED_SHA" \
+  --out "$OUT" --until 50000 --num-envs 1024 --steps 128 \
+  --profile paper --seed 31517 --device cuda:0 "${geom[@]}"</code></pre>
+<p>每轮采集 131,072 个控制步。学生、价值网络与优化器全部新建。首轮核对教师身份和 <code>teacher_reference_max_rad</code>，观察第 25 → 26 轮换图时的显存峰值和吞吐。训练期间保留检查点，下面的评估单独执行。</p>
+<aside><strong>如何检查写入</strong>　每轮在 <code>metrics.jsonl</code> 查看 <code>risk_write_count</code> 和 <code>risk_write_rms</code>。前者统计实际收到的帧，剔除补齐批次的空位。后者统计这些帧上的投影均方根。投影权重从零开始，首轮为零是预期行为。后续出现非零值只说明有信息进入记忆，是否影响避障要靠下面的配对评估。</aside>
+<h3>同一学生权重，分别保留与屏蔽风险写入</h3>
+<pre><code>set -euo pipefail
+test -s "$OUT/student.pt"
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom=(--robot-mesh-dir "$MESH"); fi
+for toys in 48 80; do
+  for mode in normal masked; do
+    mask=()
+    if [[ "$mode" == masked ]]; then mask=(--mask-k-input memory); fi
+    dest="$OUT/eval-$toys-$mode"
+    test ! -e "$dest"
+    CUDA_VISIBLE_DEVICES="$GPU" bash distill.sh eval "$OUT/student.pt" \
+      --eval-full-dr --eval-mix-i-dr --toys "$toys" --layouts 10 \
+      --num-envs 128 --seed 890001 --out "$dest" \
+      "${geom[@]}" "${mask[@]}"
+  done
+done</code></pre>
+<p>核对两次 <code>evaluation.json</code> 中的学生权重摘要、布局种子、<code>student_only</code> 和各布局 <code>control_audit</code>。只有屏蔽组应在 <code>policy_overrides</code> 记录 <code>mask_k_input = memory</code>。若两组动作没有可测差异，先检查投影权重和到帧写入，再判断历史风险的价值。</p>
+</section>
+</main>
+<footer>TOY　/　K-MEMORY　·　独立实验设计与复现说明　·　文中时间轴为机制示意，训练结果待记录。</footer>
+</body>
+</html>

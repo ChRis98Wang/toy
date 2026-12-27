@@ -96,6 +96,7 @@ class T1Policy(nn.Module):
         self.candidates = None
         self.risk_field = None
         self.spatial_actor = None
+        self.risk_writer = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -189,6 +190,16 @@ class T1Policy(nn.Module):
         return self._actor_tick(proprio, command, depth, fresh, state, replay_choice=replay_choice,
                                 fresh_ids=fresh_ids, depth_age_s=depth_age_s)
 
+    def risk_token_delta(self, previous):
+        """Project issued forecasts, never labels or a prediction from this token.
+
+        The projection learns from the action path. Its input is fixed for
+        each rollout, so PPO cannot backpropagate into the probability head.
+        """
+        if self.spatial_actor.mask_input == "memory":
+            previous = torch.zeros_like(previous)
+        return self.risk_writer(previous.detach())
+
     def _risk_action(self, mean, head, memory, sensors, evidence, field):
         """One inference/replay contract for the forecast and its action path."""
         # K forecasts before acting. Reuse the normalized previous command
@@ -248,6 +259,12 @@ class T1Policy(nn.Module):
         residual = a.residual_encoder(features)
         if count:
             token = a.memory_encoder(features if full else features.index_select(0, ids))
+            if self.risk_writer is not None:
+                # At this point the state still holds the t-1 forecast. The
+                # current forecast depends on the FMN read below. No new ToF
+                # delivery means no write, regardless of the control rate.
+                previous = self.window_probabilities(storage).flatten(1)
+                token = token + self.risk_token_delta(previous if full else previous.index_select(0, ids))
             # Only rollout owns the full input. Gather from contiguous rows
             # to avoid materializing a contiguous bank for a sparse arrival.
             if full:

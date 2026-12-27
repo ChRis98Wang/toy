@@ -14,7 +14,7 @@ from .test_foot_action_ablation import student
 
 @torch.no_grad()
 @pytest.mark.parametrize("profile,width", [("small", 320), ("paper", 480)])
-@pytest.mark.parametrize("mode,extra", [("full", NEW_COLUMNS), ("lite", WINDOW_WIDTH), ("pure", 0),
+@pytest.mark.parametrize("mode,extra", [("full", NEW_COLUMNS), ("lite", WINDOW_WIDTH), ("pure", 0), ("memory", 0),
                                         ("space", 128), ("lead", 24), ("lead-space", 152)])
 def test_migrate_base_motor_head_and_remove_correction_parameters(profile, width, mode, extra):
     model = JointStudent(profile, sync_read=True, foot_memory=True, future_risk=True,
@@ -71,7 +71,7 @@ def _collect(model):
     initial = model.initial(3)
     state, fast = initial.clone(), initial.clone()
     outputs, forecasts, reads, choices, fields = [], [], [], [], []
-    grids = DepthFrames()
+    grids, writes = DepthFrames(), DepthFrames()
     calls = []
     risk_hook = model.future_risk.register_forward_pre_hook(lambda module, args: calls.append(args[3]))
     motor_hook = model.actor.module.register_forward_pre_hook(lambda module, args: calls.append(args[0]))
@@ -79,12 +79,14 @@ def _collect(model):
         for tick, done in enumerate(batch["done"]):
             obs = {k: v[tick] for k, v in batch.items() if k != "done"}
             ids = obs["fresh"].nonzero(as_tuple=True)[0]
+            if model.risk_writer is not None:
+                writes.append(model.window_probabilities(state).flatten(1), ids, ids.tolist())
             mean, state, aux = model.act(**obs, state=state)
             assert len(calls) == 2
             torch.testing.assert_close(calls[0], obs["proprio"][:, 30:42])
             shared = model.actor.residual_encoder[0].out_features + model.actor.memory_dim
             mode = model.spatial_actor.inputs
-            if mode == "pure":
+            if mode in ("pure", "memory"):
                 assert calls[1].shape[-1] == shared
             elif mode in ("full", "lite"):
                 torch.testing.assert_close(calls[1][:, shared:shared+WINDOW_WIDTH], aux["risk_windows"].flatten(1))
@@ -110,6 +112,8 @@ def _collect(model):
     finally:
         motor_hook.remove()
         risk_hook.remove()
+    if model.risk_writer is not None:
+        batch["risk_write_frames"] = writes.pack()
     batch.update(foot_read=torch.stack(reads), field_grid_frames=grids.pack(),
                  field_features=torch.stack(fields), choice=torch.stack(choices))
     return batch, torch.stack(outputs), torch.stack(forecasts)
@@ -124,10 +128,14 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset(mod
     with torch.no_grad():
         model.actor.module[0].weight[:, shared:].normal_(0., .05)
         model.future_risk.field_predict.weight.normal_(0., .01)
+        if model.risk_writer is not None:
+            model.risk_writer.weight.normal_(0., .1)
     batch, expected, forecasts = _collect(model)
     batch["teacher"] = torch.full_like(expected, float("nan"))
     batch["field_features"].requires_grad_()
     batch["foot_read"].requires_grad_()
+    if model.risk_writer is not None:
+        batch["risk_write_frames"].requires_grad_()
     out = packed_replay(model, model.initial(3), batch)
     assert "point_logp" not in out and "candidate_scores" not in out
     assert not out["risk_delta"].any() and not out["foot_delta"].any()
@@ -143,6 +151,9 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset(mod
     if K_MODES[mode].temporal != "off":
         width = 24 if mode.startswith("lead") else WINDOW_WIDTH
         assert grad[:, shared:shared+width].abs().sum() > 0.
+    if model.risk_writer is not None:
+        assert model.risk_writer.weight.grad.abs().sum() > 0.
+        assert batch["risk_write_frames"].grad is None
     assert batch["foot_read"].grad is None and batch["field_features"].grad is None
     assert all(p.grad is None for p in model.future_risk.parameters())
     assert all(p.grad is None for p in model.risk_field.parameters())

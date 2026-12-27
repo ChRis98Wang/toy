@@ -59,6 +59,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         inputs["depth_age_s"] = batch["depth_age_s"]
     if getattr(model, "foot_memory", None) is not None:
         inputs["foot_read"] = batch["foot_read"]
+    if getattr(model, "risk_writer", None) is not None:
+        inputs["risk_write_frames"] = batch["risk_write_frames"]
     if getattr(model, "risk_field", None) is not None:
         inputs["field_grid_frames"] = batch["field_grid_frames"]
         if model.risk_field.sweep is not None:
@@ -156,6 +158,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
     total = imitation_scale * joint + odometer if imitation_scale else odometer
     stats = dict(joint_loss=joint.detach(), odometer_loss=odometer.detach(), joint_mae_rad=mae, mse=mse, **diagnostics)
+    if "risk_write_power" in out:
+        stats.update(risk_write_power=out["risk_write_power"], risk_write_count=out["risk_write_count"])
     if focus is not None or trajectory is not None:
         from .distill_fk import foot_loss
 
@@ -425,6 +429,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
 
     norm = result.pop("grad_norm")
     extra = {}
+    if "risk_write_count" in result:
+        n = extra["risk_write_count"] = int(result.pop("risk_write_count"))
+        extra["risk_write_rms"] = math.sqrt(result.pop("risk_write_power") / max(1, n))
     if precision_distill:
         extra["precontact_steps"] = int(result.pop("precontact_count"))
         extra["prehard_steps"] = int(result.pop("prehard_count"))

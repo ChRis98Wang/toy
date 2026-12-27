@@ -9,6 +9,7 @@ import torch
 from . import distill, distill_ppo, distill_teacher, gait
 from .distill_policy import JointController, JointStudent
 from .mix_i import LEVELS, MixI, PointPolicy, impact_costs, roles
+from .distill_frames import DepthFrames
 from .test_mix_g_train import _Rollout
 
 
@@ -88,10 +89,14 @@ class JointRollout(_Rollout):
             return initial, b, scores
         state = initial.clone()
         rows = []
+        writes = DepthFrames() if self.model.risk_writer is not None else None
         rng = torch.Generator().manual_seed(8)
         for t, done in enumerate(b["done"]):
             obs = {k: b[k][t] for k in ("proprio", "command", "fresh", "depth", "depth_age_s")}
             select = PointPolicy(lanes=self.explore, rng=rng) if self.model.candidates is not None else None
+            if writes is not None:
+                ids = obs["fresh"].nonzero().flatten()
+                writes.append(self.model.window_probabilities(state).flatten(1), ids, ids.tolist())
             mean, state, choice = self.model.sample_inplace(
                 obs, state, obs["fresh"].nonzero().flatten(), selection=select)
             action, logp = distill_ppo.sample_action(mean, self.ppo.std, rng)
@@ -110,6 +115,8 @@ class JointRollout(_Rollout):
             rows.append(row)
             state[done] = 0.
         b.update({name: torch.stack([row[name] for row in rows]) for name in rows[0]})
+        if writes is not None:
+            b["risk_write_frames"] = writes.pack()
         b.update(reward=torch.rand(9, 3), bootstrap=torch.zeros(3))
         if self.model.spatial_actor is not None:
             b.update(candidate_clear=torch.ones(9, 3, 4, 49, dtype=torch.bool),

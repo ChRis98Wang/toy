@@ -304,6 +304,11 @@ class Stream:
         if self._student_commands is not None:
             # This exit also excludes true motion and all other training labels.
             return self._student_commands.predict(self, obs, self.camera.fresh_ids)
+        if self.teacher is not None and getattr(self.model, "risk_writer", None) is not None:
+            # Own just the delivered rows before the in-place student step
+            # overwrites the previous forecast. Never cache the learned projection.
+            prior = self.model.window_probabilities(self.state).flatten(1)
+            obs["risk_write"] = prior.index_select(0, self.camera.fresh_device_ids)
         selection = None
         lanes = getattr(self, "ppo_lanes", None)
         if lanes is not None and self.locked_candidates:
@@ -504,6 +509,8 @@ class Stream:
         initial = self.state.detach().clone() if self.fast else self.state.detach()
         rows = []
         frames = DepthFrames() if self.fast else None
+        risk_writes = (DepthFrames() if self.teacher is not None
+                       and getattr(self.model, "risk_writer", None) is not None else None)
         field_grids = (DepthFrames()
                        if getattr(self.model, "risk_field", None) is not None and self.teacher is not None
                        else None)
@@ -521,6 +528,8 @@ class Stream:
             rows.append(self._step(control_steps + tick, beta))
             if frames is not None:
                 frames.append(rows[-1].pop("depth"), self.camera.fresh_device_ids, self.camera.fresh_ids)
+            if risk_writes is not None:
+                risk_writes.append_selected(rows[-1].pop("risk_write"), len(self.reset), self.camera.fresh_ids)
             if field_grids is not None:
                 field_grids.append_selected(rows[-1].pop("field_grid"), len(self.reset), self.camera.fresh_ids)
             if tick == 0:
@@ -545,6 +554,8 @@ class Stream:
         if frames is not None:
             rows.clear()
             batch["depth_frames"] = frames.pack()
+        if risk_writes is not None:
+            batch["risk_write_frames"] = risk_writes.pack()
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
         if self.clock:

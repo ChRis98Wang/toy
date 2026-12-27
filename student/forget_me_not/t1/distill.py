@@ -136,8 +136,8 @@ def options(argv=None):
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     _spatial_options(parser)
-    parser.add_argument("--mask-k-input", choices=("time", "space"),
-                        help="Full-DR K eval only. Mask one direct motor input, preserving all predictions")
+    parser.add_argument("--mask-k-input", choices=("time", "space", "memory"),
+                        help="Full-DR K eval only. Mask one motor input or the forecast write to FMN")
     parser.add_argument("--ablate-foot-action", action="store_true",
                         help="Eval only. Suppress the foot-memory joint residual but keep spatial evidence")
     parser.add_argument("--ablate-risk", action="store_true",
@@ -736,7 +736,8 @@ def _apply_spatial_options(model, args):
             raise ValueError("--mask-k-input requires a K spatial actor")
         inputs = model.spatial_actor.inputs
         spec = K_MODES[inputs]
-        if ((args.mask_k_input == "space" and not spec.spatial) or
+        if ((args.mask_k_input == "memory" and not spec.write_risk) or
+                (args.mask_k_input == "space" and not spec.spatial) or
                 (args.mask_k_input == "time" and spec.temporal == "off")):
             raise ValueError(f"K-{inputs} has no {args.mask_k_input} input to mask")
         model.spatial_actor.mask_input = args.mask_k_input

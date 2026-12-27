@@ -214,7 +214,19 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     image = image.flatten(2)
     latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
     features = torch.cat((p, model.encode_command(batch["command"]), hold(vision, latent)), -1)
-    h = a.embedding(a.memory_encoder(features[frame_t, b[:, None]]))
+    tokens = a.memory_encoder(features[frame_t, b[:, None]])
+    write = None
+    if getattr(model, "risk_writer", None) is not None:
+        # Recompute the projection, not the old forecaster. This keeps the
+        # packed transformer parallel and the PPO input fixed across epochs.
+        prior = batch.get("risk_write_frames")
+        if (prior is None or prior.ndim != 3 or prior.shape[0] < frames
+                or prior.shape[1:] != (count, model.risk_writer.in_features)):
+            raise ValueError("K-Memory needs the recorded risk_write_frames [frames, lanes, 32]")
+        prior = prior[:frames].transpose(0, 1).masked_fill(~valid[..., None], 0.)
+        write = model.risk_token_delta(prior)
+        tokens = tokens + write
+    h = a.embedding(tokens)
     motion = integrated_steps(increment.detach(), done)
     optical = None
     if reader is not None:
@@ -249,6 +261,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     out = dict(mean=mean, height=a.aux_terrain_prediction,
                velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
                step=increment, choice=batch["choice"])
+    if write is not None:
+        power = write.detach().float().square().mean(-1)
+        out["risk_write_power"] = power.masked_fill(~valid, 0.).sum()
+        out["risk_write_count"] = valid.sum()
     if return_memory or model.plan_action is not None or model.future_risk is not None:
         # K's validated concat suffix already contains normalized FMN.
         memory_features = (hidden[..., -a.memory_dim:] if model.spatial_actor is not None
