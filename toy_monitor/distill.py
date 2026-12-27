@@ -25,7 +25,7 @@ _DR_DOMAINS = {"full": "全强度", "weak": "弱随机"}
 _DR_COUNTS = ("episodes", "goals", "gentle_goals")
 _SCOPE = ("level", "toys", "teacher_iteration", "teacher_toys", "course_max_toys",
           "dr_profile", "vision_dr", "vision_seed_mode", "curriculum",
-          "mixed_variant", "k_inputs", "k_scratch", "action_profile", "risk_map_mode", "field_rank",
+          "mixed_variant", "k_inputs", "k_scratch", "lead80_weight", "action_profile", "risk_map_mode", "field_rank",
           "mixed_phase", "adaptive_distill", "mix_g_stage", "student_phase",
           "gait", "gait_hz", "teacher_speed", "adaptive_speed", "start_mode",
           "mix_v2_dr_stage", "mix_v2_full_exam", "mix_i_full_dr", "mix_i", "profile")
@@ -41,6 +41,11 @@ _LEG_RATES = tuple(f"{key}_{leg}" for key in _FUTURE if not key.endswith("_brier
 
 _WARN = tuple(f"warn80_{ms}_{key}" for ms in (120, 200)
               for key in ("recall", "fpr", "onsets", "detected", "quiet", "false"))
+_LEAD_COUNTS = ("samples", "positives", "tp", "fp")
+_LEAD_RATES = (("recall", "召回率"), ("precision", "精确率"), ("fpr", "误报率"))
+_LEAD_LEG_FIELDS = (*_LEAD_COUNTS, *(k for k, _ in _LEAD_RATES))
+_LEAD_FIELDS = (*_LEAD_LEG_FIELDS, "brier", "bss", "threshold", "ap")
+_LEAD = tuple("lead80_" + k for k in _LEAD_FIELDS) + ("lead80_loss",)
 _WIDE = tuple(f"future_{ms}ms_hard_{key}" for ms in (40, 80, 200) for key in ("rate", "pred", "brier"))
 CURVES = tuple("""
     mix_i_ppo_fraction mix_i_ppo_goal_rate mix_i_ppo_gentle_goal_rate mix_i_point_draws
@@ -51,7 +56,7 @@ CURVES = tuple("""
     student_forward_mps teacher_forward_mps delta_mae_rad delta_loss
     foothold_plan_error_cm foothold_loss foothold_labels
     plan_joint_mae_gain_rad plan_residual_abs_rad plan_locked_error_cm foot_history_share foot_rear_history_share
-    risk_field_loss risk_field_brier wide_risk_loss
+    risk_field_loss risk_field_brier wide_risk_loss future_hard_bss
     foot_correction_abs_rad risk_correction_abs_rad future_risk_loss
     mix_g_extra_demo_episodes landing_observed_count landing_observed_error_cm landing_plan_loss
     mix_g_stage mix_g_gentle_gap mix_g_event_ratio mix_g_peak_gap_n mix_g_assist mix_g_base_beta
@@ -63,7 +68,7 @@ CURVES = tuple("""
     liftoff_plan_error_cm foot_query_coverage
     fk_touchdown_xy_error_cm fk_touchdown_vz_mae_mps fk_measured_xy_error_cm fk_swing_xyz_error_cm
     fk_pre_xy_error_cm precontact_joint_mae_rad ppo_reward ppo_approx_kl
-""".split()) + _ROLLING + _FUTURE + _WARN + _WIDE
+""".split()) + _ROLLING + _FUTURE + _WARN + _LEAD + _WIDE
 FIELDS = set(CURVES) | set("""
     teacher_only student_only steps_per_second steps_per_s elapsed_s physics_graph_replays
     physics_replays_this_iter sample_s update_s terrain_raised_mae_cm terrain_raised_cells
@@ -72,7 +77,7 @@ FIELDS = set(CURVES) | set("""
     terrain_weight risk_weight numeric_reset excluded_lanes steps rolling_episodes
     vision_seed_mode course_reference_applied course_reference_rejected
     teacher_speed gait gait_hz adaptive_speed stance_duty delta_weight delta_pairs foothold_weight
-    k_inputs k_scratch action_profile risk_map_mode imitation_scale
+    k_inputs k_scratch lead80_weight action_profile risk_map_mode imitation_scale
     mixed_variant mixed_phase mixed_progress mixed_layout mixed_layout_step mixed_until mixed_start
     foot_read_support_cells foot_read_veto_cells foot_support_share plan_locked_labels
     future_risk_samples future_risk_weight future_risk_steps mix_v2_student_led field_rank
@@ -84,6 +89,8 @@ FIELDS = set(CURVES) | set("""
     ppo_samples ppo_epochs ppo_kl_stop ppo_policy_loss ppo_value_loss ppo_clip_fraction
 """.split()) | {group.split("_")[0] + "_" + k for group in _DISTILL_GROUPS for k in _DISTILL_SCORES}
 FIELDS.update(_LEG_RATES)
+# Keep each rate's denominators when a filtered latest row is normalized again.
+FIELDS.update(f"lead80_{leg.lower()}_{k}" for leg in _LEGS for k in _LEAD_LEG_FIELDS)
 FIELDS.update(("mix_i", "mix_i_ppo_target", "mix_i_greedy_target", "mix_i_full_dr",
                "mix_i_cost_impact_excess", "mix_i_cost_rear_contact", "mix_i_cost_touchdown"))
 FIELDS.update(f"mix_i_{role}_{key}" for role in ("greedy", "ppo") for key in _DISTILL_SCORES)
@@ -130,6 +137,29 @@ def _role_scores(r, role):
     return {k: r[prefix + k] for k in _DISTILL_SCORES if number(r.get(prefix + k))}
 
 
+def _normalize_lead80(r, prefix):
+    """Only complete same-step counts define the deterministic leg-window rates."""
+    counts = [r.get(prefix + k) for k in _LEAD_COUNTS]
+    n, pos, tp, fp = counts
+    if (not all(number(v) and v >= 0 and int(v) == v for v in counts)
+            or tp > pos or fp > n - pos):
+        # A partial TensorBoard flush must not carry a rate from another step.
+        for k in _LEAD_FIELDS:
+            r.pop(prefix + k, None)
+        return
+    for key, num, den in (("recall", tp, pos), ("fpr", fp, n - pos), ("precision", tp, tp + fp)):
+        if den:
+            r[prefix + key] = num / den
+        else:
+            r.pop(prefix + key, None)
+    if not pos:
+        r.pop(prefix + "ap", None)
+    if not pos or pos == n:
+        r.pop(prefix + "bss", None)
+    if not n:
+        r.pop(prefix + "brier", None)
+
+
 def normalize(r):
     if _joint(r):
         # The source log combines both autonomous roles in student_only.
@@ -160,6 +190,10 @@ def normalize(r):
         r.pop("plan_locked_error_cm", None)
     if r.get("delta_pairs") == 0:
         r.pop("delta_mae_rad", None)
+    if "lead80_samples" in r or any(k.startswith("lead80_") for k in r):
+        _normalize_lead80(r, "lead80_")
+        for leg in _LEGS:
+            _normalize_lead80(r, f"lead80_{leg.lower()}_")
     for ms in (120, 200):
         prefix = f"warn80_{ms}_"
         for key, num, den in (("recall", "detected", "onsets"), ("fpr", "false", "quiet")):
@@ -172,6 +206,11 @@ def normalize(r):
     if r.get("future_risk_samples") == 0:
         for key in (*_FUTURE, *_LEG_RATES, "future_risk_loss"):
             r.pop(key, None)
+    rate, brier = r.get("future_hard_rate"), r.get("future_hard_brier")
+    if number(rate) and 0 < rate < 1 and number(brier) and 0 <= brier <= 1:
+        r["future_hard_bss"] = 1 - brier / (rate * (1 - rate))
+    else:
+        r.pop("future_hard_bss", None)
     for count, fields in (
         ("fk_touchdown_count", ("fk_touchdown_xy_error_cm", "fk_touchdown_vz_mae_mps", "fk_touchdown_loss")),
         ("fk_measured_count", ("fk_measured_xy_error_cm",)),
@@ -246,6 +285,7 @@ def _course(r):
         name = {
             "full": "Mix K", "lite": "Mix K-Lite", "pure": "Mix K-Pure",
             "space": "Mix K-Space", "lead": "Mix K-Lead", "lead-space": "Mix K-Lead-Space",
+            "memory": "Mix K-Memory",
         }.get(str(r.get("k_inputs")), "Mix K（未记录输入模式）")
         return " · ".join(filter(None, (name, k_origin(r))))
     if _joint(r):
@@ -362,7 +402,7 @@ def fmt(x, percent=False):
 
 def _values(r, items):
     return "，".join(label + " " + fmt(r[k], label.endswith("率") or k.endswith("_share")
-                                     or k == "teacher_fraction" or k in _LEG_RATES)
+                                     or k in ("teacher_fraction", "lead80_threshold", "lead80_ap") or k in _LEG_RATES)
                      for k, label in items if number(r.get(k)))
 
 
@@ -735,10 +775,18 @@ def details(card, rows):
         ("学习", (("valid_samples", "有效样本"), ("loss", "总损失"), ("joint_loss", "关节损失"),
                  ("odometer_loss", "里程计损失"), ("grad_norm", "梯度范数"))),
         ("辅助监督", (("support_bce", "落足支持 BCE"), ("terrain_mae_cm", "地形 MAE cm"), ("terrain_raised_mae_cm", "凸起 MAE cm"),
+                     ("lead80_loss", "分窗重碰训练损失"),
                      ("risk_bce", "风险 BCE"), ("risk_contact_rate", "实际接触率"),
                      ("risk_predicted_rate", "预测接触率"), ("risk_brier", "Brier"))),
         ("Risk Field", (("risk_field_loss", "损失"), ("risk_field_brier", "Brier"))),
-        *((f"提前 80 ms 重碰预警（{ms} ms 窗，阈值 10%）", [
+        ("末轮确定性学生 · 80 至不足 120 ms 首次重碰（>60 N，120 ms 减 80 ms 累积概率）", (
+            ("lead80_threshold", "阈值"), ("lead80_samples", "有效腿窗"), ("lead80_positives", "正例"),
+            ("lead80_tp", "命中"), ("lead80_fp", "误报"), ("lead80_recall", "召回率"),
+            ("lead80_fpr", "误报率"), ("lead80_precision", "精确率"), ("lead80_ap", "分箱近似 AP"),
+            ("lead80_brier", "Brier"), ("lead80_bss", "BSS"))),
+        ("[80,120) ms 分足重碰预警", ((f"lead80_{leg.lower()}_{k}", f"{leg} {label}")
+                                    for leg in _LEGS for k, label in _LEAD_RATES)),
+        *((f"提前 80 ms 重碰预警（恰好 +80 ms，{ms} ms 累积概率，阈值 10%）", [
             (f"warn80_{ms}_{key}", label) for key, label in (
                 ("onsets", "突发重碰"), ("detected", "命中"), ("recall", "召回率"),
                 ("quiet", "无重碰腿窗"), ("false", "误报"), ("fpr", "误报率"))])
@@ -747,7 +795,8 @@ def details(card, rows):
             ("future_risk_samples", "有效腿时刻"), ("future_contact_rate", "接触实测率"),
             ("future_contact_pred", "接触预测率"), ("future_contact_brier", "接触 Brier"),
             ("future_hard_rate", "重碰实测率"), ("future_hard_pred", "重碰预测率"),
-            ("future_hard_brier", "重碰 Brier"), ("future_risk_loss", "预测损失"),
+            ("future_hard_brier", "重碰 Brier"), ("future_hard_bss", "重碰 BSS"),
+            ("future_risk_loss", "预测损失"),
             ("risk_correction_abs_rad", "风险修正 rad"))),
         ("120 ms 分足接触", ((f"future_contact_{key}_{leg}", f"{leg} {label}") for leg in _LEGS
                            for key, label in (("rate", "实测"), ("pred", "预测")))),
@@ -793,6 +842,7 @@ def details(card, rows):
                          ("teacher_demo_lanes", "示范环境"), ("swing_weight", "摆动权重"),
                          ("delta_weight", "增量权重"), ("foothold_weight", "落足计划权重"),
                          ("risk_weight", "单步风险权重"), ("future_risk_weight", "前瞻风险权重"),
+                         ("lead80_weight", "分窗重碰预警权重"),
                          ("future_risk_steps", "风险预测步数"), ("terrain_weight", "地形权重"),
                          ("support_weight", "落足支持权重")))
     if config:

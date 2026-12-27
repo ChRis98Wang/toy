@@ -40,7 +40,7 @@ _DISTILL_STATES = {
     "task": ("toys-distill",),
     "curriculum": ("fixed", "progressive", "mixed"),
     "mixed_variant": ("A", "B", "C", "D", "E", "F", "H", "K"),
-    "k_inputs": ("full", "lite", "pure", "space", "lead", "lead-space"),
+    "k_inputs": ("full", "lite", "pure", "space", "lead", "lead-space", "memory"),
     "action_profile": ("base", "latest", "history", "full", "conditioned", "single_lock", "spatial_actor"),
     "risk_map_mode": ("legacy", "anchored"),
     "field_rank": ("swept_v1", "off"),

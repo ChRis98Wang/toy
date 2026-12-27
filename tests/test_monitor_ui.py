@@ -267,6 +267,36 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(record["K 初始化"], "从零训练")
         self.assertEqual(float(record["末轮实际学习率"]), .00003)
 
+    def test_k_memory_lead_window_focus_and_export(self):
+        from playwright.sync_api import expect
+        args, _ = options(["--demo"])
+        src = Source({"name": "4004", "root": "/runs"}, args)
+        row = dict(task="toys-distill", curriculum="mixed", mixed_variant="K", k_inputs="memory",
+                   student_phase="joint", lead80_threshold=.05, lead80_samples=100, lead80_positives=20,
+                   lead80_tp=10, lead80_fp=2, lead80_bss=-.12, lead80_ap=.25,
+                   lead80_rl_samples=25, lead80_rl_positives=8, lead80_rl_tp=6, lead80_rl_fp=1,
+                   lead80_rr_samples=25, lead80_rr_positives=0, lead80_rr_tp=0, lead80_rr_fp=1,
+                   warn80_120_onsets=10, warn80_120_detected=7)
+        src.ingest(dict(time=100, gpus=[], runs=[dict(path="/runs/K", mtime=99, events=False,
+                                                       rows=[dict(row, iteration=i) for i in (1, 2)])]))
+        state = view([src], args, scope="active")
+        p = self.page
+        p.route("**/api/state?*", lambda route: route.fulfill(json=state))
+        p.reload()
+        expect(p.locator("#studentFocus")).to_contain_text("Mix K-Memory")
+        focus = p.inner_text("#studentFocus")
+        for label in ("[80,120) ms 首次重碰 · 召回率", "分箱近似 AP", "50%", "2.5%", "+80 ms 单点", "70%"):
+            self.assertIn(label, focus)
+        self.assertTrue(p.is_visible('#charts [data-key="lead80_precision"]'))
+        self.assertIn("RL · [80,120) ms 重碰召回率", p.inner_text("#measurements"))
+        self.assertNotIn("RR · [80,120) ms 重碰召回率", p.inner_text("#measurements"))
+        p.click("#exportBatch")
+        record, = self._download_csv()
+        self.assertEqual(float(record["末轮确定性[80,120)ms BSS"]), -.12)
+        self.assertEqual(float(record["末轮确定性[80,120)ms精确率(%)"]), 83.333333)
+        self.assertEqual(float(record["末轮确定性[80,120)msRL召回率(%)"]), 75)
+        self.assertEqual(record["末轮确定性[80,120)msRR召回率(%)"], "")
+
     def test_adaptive_distill_focus_and_export(self):
         from playwright.sync_api import expect
         args, _ = options(["--demo"])

@@ -39,6 +39,7 @@ def old_row(step, **overrides):
 _K_MODES = (
     ("full", "Mix K"), ("lite", "Mix K-Lite"), ("pure", "Mix K-Pure"),
     ("space", "Mix K-Space"), ("lead", "Mix K-Lead"), ("lead-space", "Mix K-Lead-Space"),
+    ("memory", "Mix K-Memory"),
 )
 
 
@@ -351,6 +352,67 @@ class DistillMonitorTest(unittest.TestCase):
         for line in ("提前 80 ms 重碰预警", "召回率 80.00%", "误报率 6.00%", "Risk Field"):
             self.assertIn(line, card["feedback"])
 
+    def test_lead_window_counts_are_distinct_from_exact_warning_and_never_carried(self):
+        from toy_monitor import distill
+
+        row = dict(task="toys-distill", mixed_variant="K", k_inputs="memory", student_phase="joint",
+                   lead80_samples=100, lead80_positives=20, lead80_tp=10, lead80_fp=2,
+                   lead80_rl_samples=25, lead80_rl_positives=8, lead80_rl_tp=6, lead80_rl_fp=1,
+                   lead80_rr_samples=25, lead80_rr_positives=0, lead80_rr_tp=0, lead80_rr_fp=1,
+                   lead80_recall=1, lead80_fpr=1, lead80_precision=1, lead80_threshold=.05,
+                   lead80_brier=.12, lead80_bss=.25, lead80_ap=.58, lead80_loss=.1, lead80_weight=.01,
+                   warn80_120_onsets=5, warn80_120_detected=4)
+        self.log(dict(row, iteration=1, lead80_tp=0), dict(row, iteration=2))
+        card = self.card()
+        self.assertEqual(card["curves"]["lead80_recall"], [[1, 0], [2, .5]])
+        self.assertEqual(card["latest"]["lead80_precision"], 10 / 12)
+        self.assertEqual(card["latest"]["lead80_fpr"], .025)
+        filtered = distill.normalize(dict(card["latest"]))
+        self.assertEqual(filtered["lead80_rl_recall"], .75)
+        self.assertEqual(filtered["lead80_rl_precision"], 6 / 7)
+        self.assertEqual(filtered["lead80_rl_fpr"], 1 / 17)
+        self.assertNotIn("lead80_rr_recall", filtered)
+        self.assertIn("RL 召回率 75.00%", card["feedback"])
+        self.assertEqual(card["result_row"]["末轮确定性[80,120)ms召回率(%)"], 50)
+        self.assertEqual(card["result_row"]["末轮确定性[80,120)msRL召回率(%)"], 75)
+        self.assertIsNone(card["result_row"]["末轮确定性[80,120)msRR召回率(%)"])
+        self.assertEqual(card["result_row"]["分窗重碰预警权重"], .01)
+        self.assertEqual(card["result_row"]["末轮120ms窗提前80ms召回率(%)"], 80)
+        for label in ("阈值 5.00%", "精确率 83.33%", "分箱近似 AP 58.00%", "恰好 +80 ms"):
+            self.assertIn(label, card["feedback"])
+        row = {k: v for k, v in row.items() if not k.startswith(("lead80_rl_", "lead80_rr_"))}
+        self.log(dict(row, iteration=3, lead80_tp=0, lead80_fp=0, lead80_positives=0))
+        card = self.card()
+        self.assertEqual(card["latest"]["lead80_fpr"], 0)
+        for key in ("lead80_recall", "lead80_precision", "lead80_bss", "lead80_ap"):
+            self.assertNotIn(key, card["latest"])
+        self.assertIsNone(card["result_row"]["末轮确定性[80,120)ms召回率(%)"])
+        self.log(dict(row, iteration=4, lead80_samples=0, lead80_tp=0, lead80_fp=0, lead80_positives=0))
+        card = self.card()
+        for key in ("lead80_fpr", "lead80_brier", "lead80_rl_recall"):
+            self.assertNotIn(key, card["latest"])
+        self.assertEqual(card["latest"]["lead80_loss"], .1)
+        self.log(dict(row, iteration=5, lead80_samples=20, lead80_fp=0))
+        card = self.card()
+        self.assertNotIn("lead80_fpr", card["latest"])
+        self.assertNotIn("lead80_bss", card["latest"])
+        self.log(dict(iteration=6, task="toys-distill", lead80_recall=.95))
+        card = self.card()
+        self.assertNotIn("lead80_recall", card["latest"])
+        self.assertNotIn("首次重碰", card["feedback"])
+
+    def test_legacy_brier_skill_uses_same_row_and_needs_both_classes(self):
+        row = dict(task="toys-distill", future_risk_samples=120, future_hard_brier=.12)
+        self.log(dict(row, iteration=1, future_hard_rate=.2))
+        card = self.card()
+        self.assertAlmostEqual(card["result_row"]["末轮120ms重碰 BSS"], .25)
+        self.assertIn("重碰 BSS 0.25", card["feedback"])
+        self.log(dict(row, iteration=2, future_hard_rate=.1))
+        self.assertLess(self.card()["latest"]["future_hard_bss"], 0)
+        for i, rate in enumerate((0, 1, None), 3):
+            self.log(dict(row, iteration=i, future_hard_rate=rate, future_hard_bss=0))
+            self.assertNotIn("future_hard_bss", self.card()["latest"])
+
     def test_future_risk_and_arrival_breakdown(self):
         self.log(dict(iteration=42, task="toys-distill", curriculum="mixed", mixed_variant="F",
                       toys=16, next_toys=80, future_risk_samples=80, future_risk_loss=.16,
@@ -400,17 +462,27 @@ class DistillMonitorTest(unittest.TestCase):
             tags = {"ToyState/task": 0, "ToyState/mixed_variant": 6, "ToyState/k_inputs": index,
                     "ToyState/student_phase": 2, "train/joint_mae_rad": .02, "train/ppo_kl_stop": 1,
                     "ToyState/mixed_phase": 3, "train/k_scratch": 1, "train/learning_rate": .00003,
+                    "train/lead80_samples": 200, "train/lead80_positives": 10,
+                    "train/lead80_tp": 1, "train/lead80_fp": 3, "train/lead80_threshold": .05,
+                    "train/lead80_rr_samples": 50, "train/lead80_rr_positives": 4,
+                    "train/lead80_rr_tp": 1, "train/lead80_rr_fp": 1,
                     "train/future_risk_samples": 16, "train/future_hard_rate_RR": .125}
             summary = Summary(value=[Summary.Value(tag=k, simple_value=v) for k, v in tags.items()])
             writer.add_event(Event(step=7+index, summary=summary))
             writer.flush()
-            row = self.card()["result_row"]
+            card = self.card()
+            row = card["result_row"]
             self.assertEqual(row["实验/课程"], name + " · 从零训练")
             self.assertEqual(row["训练阶段"], "蒸馏预热")
             self.assertAlmostEqual(row["末轮实际学习率"], .00003)
             self.assertEqual(row["K 输入"], mode)
             self.assertEqual(row["末轮 PPO 触发 KL 早停"], 1)
             self.assertEqual(row["末轮120ms右后重碰实测(%)"], 12.5)
+            self.assertEqual(row["末轮确定性[80,120)ms精确率(%)"], 25)
+            self.assertEqual(card["latest"]["lead80_rr_tp"], 1)
+            self.assertEqual(card["latest"]["lead80_rr_recall"], .25)
+            self.assertEqual(row["末轮确定性[80,120)msRR精确率(%)"], 50)
+            self.assertIn("RR 召回率 25.00%", card["feedback"])
 
     def test_rolling_curves_use_student_episodes_not_teacher_or_window(self):
         self.log(old_row(1, student_only=scores(1, 1, 1, 1)),
