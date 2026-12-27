@@ -140,7 +140,7 @@ def main(argv=None):
     parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated indices in --variants order")
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
-                             + ". Use pure,memory,concat,map-concat,lite to compare forecast paths.")
+                             + ". Use wheel-risk,map-concat for the rear assembly comparison.")
     parser.add_argument("--early-warning", action="store_true", help="Enable early warning for each fresh K student")
     parser.add_argument("--until", type=int, default=50000)
     parser.add_argument("--seed", type=int, default=31517)

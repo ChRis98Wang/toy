@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Toy T1 · K 系列技术总报告｜两种独立风险记忆</title>
-<meta name="description" content="对照 K-Map-Concat 与 K-Concat 的记忆写入、风险读出和动作网络。">
+<title>Toy T1 · K 系列技术总报告｜整轮风险与独立风险记忆</title>
+<meta name="description" content="对照 K-Wheel-Risk、K-Map-Concat 与 K-Concat 的记忆写入、风险读出和动作网络。">
 <style>
 :root{--fg:#152f3a;--muted:#49626d;--base:#f8f8f4;--green:#076e5e;--line:#cfdcd9;--obs:#466d9d;--hist:#18806c;--risk:#7c56a4;--space:#bf6c21;--mono:ui-monospace,Consolas,"Liberation Mono",monospace}
 *{box-sizing:border-box}
@@ -314,7 +314,78 @@ select{font:650 15px var(--mono);border:1px solid #99bbb2;padding:8px 12px;borde
 @media screen and (max-width:549px){#actors .selector{grid-template-columns:repeat(2,minmax(0,1fr))}#actors .selector b{font-size:13px}}
 @media screen and (max-width:690px){.kxtwin{grid-template-columns:1fr}.kxtwin>div,.kxplan{padding:14px}#twins .kxtwin h3{font-size:19px}.kxtag{font-size:14px}}
 @media print{.kxtwin>div{padding:10px}.kxtwin{margin:9px 0}#twins .kxtwin h3{font-size:13pt}.kxtwin a{display:none}.kxplan{padding:11px}.kxplan li,.kxwhy b,.kxtag{font-size:9pt}}
-</style><style>.kxdeck .kxpane{display:block}#actors .experiment{break-before:auto}#actors .experiment .kxpanel:before{content:attr(data-panel);display:block;color:#076e5e;padding:12px 20px 0;font-weight:700}</style></head><body><header id="top"><div><div class="top">TOY　/　T1　　K 系列技术报告</div><h1>两种独立的<span>风险记忆</span></h1><p>视觉与风险分开存，动作头分别读。两个版本都只由学生网络输出关节指令。</p></div></header><nav><div><a href="#map-concat">风险图</a><a href="#concat">逐腿预测</a><a href="#field">可通行区域</a><a href="#twojobs">双卡启动</a></div></nav><main><section id="twins"><span class="kicker">新实验　/　两个 CONCAT</span>
+</style><style>.kxdeck .kxpane{display:block}#actors .experiment{break-before:auto}#actors .experiment .kxpanel:before{content:attr(data-panel);display:block;color:#076e5e;padding:12px 20px 0;font-weight:700}</style><style>
+#wheel-risk{scroll-margin-top:90px}
+#wheel-risk p{margin:8px 0 12px}
+#wheel-risk h3{margin-top:18px}
+.wr-evidence,.wr-detail,.wr-net{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}
+.wr-evidence{align-items:center;background:#fff;border:1px solid var(--line);border-radius:14px;padding:8px 22px 14px}
+.wr-evidence svg{display:block;width:100%;max-width:450px;margin:auto}
+.wr-net{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:0}
+.wr-lane{display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-top:4px solid #466d9d;padding:18px;border-radius:10px}
+.wr-lane:nth-child(2){border-top-color:#18806c}.wr-lane:last-child{border-top-color:#a96221}
+.wr-lane strong{margin-top:auto}.wr-lane small{color:#506975}
+.wr-join,.wr-output{text-align:center;padding:14px}.wr-join{font-weight:700;color:#076e5e}
+.wr-output{background:#163945;color:#fff;border-radius:10px}.wr-output b{color:#95edce}
+.wr-detail>div{border-top:1px solid #b1c8c4;padding-right:10px}
+#wheel-risk pre{overflow:auto;background:#163945;color:#e4fff8;border-radius:10px;padding:16px}
+#wheel-risk code{background:transparent;color:inherit}
+@media(max-width:760px){.wr-evidence,.wr-detail,.wr-net{grid-template-columns:1fr}.wr-lane{padding:12px}.wr-evidence{padding:10px}}
+</style>
+</head><body><header id="top"><div><div class="top">TOY　/　T1　　K 系列技术报告</div><h1>整轮风险与<span>独立风险记忆</span></h1><p>视觉与风险分开存，动作头分别读。K 系列均由学生网络直接输出关节指令。</p></div></header><nav><div><a href="#wheel-risk">整轮风险</a><a href="#map-concat">风险图</a><a href="#concat">逐腿预测</a><a href="#field">可通行区域</a><a href="#twojobs">双卡启动</a></div></nav><main>
+<section id="wheel-risk">
+<span class="kicker">K-WHEEL-RISK　/　整轮风险 · 新实验</span>
+<h2>轮胎绕开玩具时，轴壳也要留出空间</h2>
+<p class="lead">每个栅格代表一个假设的轮心位置。沿当前航向放入后轮，只要轮胎或轮轴壳碰到玩具，这一侧就记为有风险。每侧只学一个联合概率。左、右后轮的壳体朝向相反，因此同一位置可以有不同风险。</p>
+<div class="wr-evidence">
+<figure>
+<svg viewBox="0 0 440 212" role="img" aria-label="左后轮正视示意，轮胎与高45毫米的玩具错开，向内的轴壳与玩具重叠">
+<g font-family="inherit" font-size="14" fill="#203d47" text-anchor="middle">
+<path d="M24 180H416" stroke="#657d80" stroke-width="2"/>
+<rect x="120" y="29" width="34" height="151" rx="6" fill="#295879"/>
+<rect x="154" y="95" width="46" height="17" fill="#829da3"/>
+<rect x="173" y="61" width="54" height="86" rx="4" fill="#127260"/>
+<rect x="182" y="131.5" width="38" height="48.5" fill="#f2b565"/>
+<rect x="182" y="131.5" width="38" height="15.5" fill="#b94326"/>
+<path d="M137 20H200M137 15V25M200 15V25M227 83H270M220 139H270M220 164H270M68 99H120" fill="none" stroke="#58757f"/>
+<text x="280" y="24">向内 58.4 mm →</text>
+<text x="45" y="104">轮胎</text>
+<text x="322" y="88">轴壳 Ø80 mm</text>
+<text x="313" y="144" fill="#a93015">几何重叠</text>
+<text x="325" y="169">45 mm 玩具</text>
+<text x="216" y="202">后轮正视投影　·　水平地面</text>
+</g></svg>
+</figure>
+<div><h3>先核对两个边界样例</h3><p>轮心高 70 mm，轴壳半径 40 mm，底面离地约 30 mm。轮胎宽 30 mm，轴壳宽 50 mm。保持玩具仅位于轴壳正下方，25 mm 高的玩具可从下方通过，换成 45 mm 就应命中。几何标签另留约 2 mm 余量。</p>
+<p>这是静态投影。转向、腿部倾斜、滑移和摆动都会改变真实净空。图上命中不代表一定产生超过 60 N 的撞击。</p></div>
+</div>
+<h3>学生网络及控制路径</h3>
+<div class="wr-net" role="group" aria-label="上排为输入与记忆，中排为三路读出，最后拼接送入动作头">
+<div class="wr-lane"><b>本体与任务</b><small>50 Hz · 当前控制步</small><p>关节、姿态、指令等可部署观测。学生里程计同时为历史地图提供相对运动。</p><strong>本体特征　256 维</strong></div>
+<div class="wr-lane"><b>ToF 与视觉记忆</b><small>新帧写入 · 每步查询</small><p>深度编码进入 FMN。读取视觉上下文，向风险图分支提供条件特征与最近 8 槽的注意力权重。</p><strong>视觉读出　64 维</strong></div>
+<div class="wr-lane"><b>独立风险图记忆</b><small>ToF 投影 + FMN 条件</small><p>三张风险图与覆盖量分开保存。按里程计对齐、配对融合，展平后经无偏置线性层和 ELU。</p><strong>768 → 32 维</strong></div>
+</div>
+<div class="wr-join">↓　拼接　256 + 64 + 32 = 352</div>
+<div class="wr-output"><b>Actor　352 → 512 → 256 → 128 → 12</b><br>每 20 ms 直接输出关节目标。控制路径不做候选选点、IK 或额外风险动作修正。</div>
+<div class="wr-detail">
+<div><h3>01　风险图怎么学</h3><p>前向范围 −0.36 至 0.92 m，左右各 0.48 m，格距 4 cm。地形起伏、支撑置信度、年龄和已观测标记进入三层 3×3 卷积，通道为 4 → 32 → 32 → 16，中间层膨胀率为 2。视觉记忆通过 FiLM 调制，最后的 1×1 卷积输出 3×32×24。</p>
+<p>第一张图保留玩具邻近度。另两张图分别学习左、右整轮的几何并集。训练用仿真高度生成标签，按玩具高度裁剪圆柱的纵向投影。每帧只对有效可见格监督，左右 BCE 取均值，与原图损失相加后乘 0.02。49 个辅助候选的后轮支持标签也增加轮组净空检查。</p></div>
+<div><h3>02　预测怎样改变动作</h3><p>新帧将风险最大池化、覆盖率平均池化成 4×16×12，并保存相对位姿与年龄。每步从原图采样，按对应视觉注意力和可见度融合，不把插值结果反复写回。超过 0.2 rad 的相对转角或达到 2.4 s 的历史被屏蔽。</p>
+<p>地图以独立输入进入动作头。初始新增列为零，随后由动作监督与 PPO 学习使用。采样时地图概率停止梯度，回放重算 768 → 32 投影。地图分支通过几何监督学习。原逐腿时窗预测仍按整腿统计，不能用它代替整轮图指标。</p></div>
+<div><h3>03　碰撞代价怎么记</h3><p>每侧在控制步内取轮胎与轴壳的玩具接触峰值最大值，再取左右最大值。后轮专项代价在超过 0.5 N 时加 0.04，超过 60 N 再加 0.06。同一步多处命中也只计算一次专项代价，原有全身代价保留。</p>
+<p>例如测试注入轮胎 0 N、轴壳 89.74 N，整轮重碰成立，后轮专项代价为 0.10。这个力值用于检查统计和奖励，未重新运行原物理场景。</p></div>
+<div><h3>04　怎样判断有效</h3><p>用同一冻结教师、相同种子与随机域从零训练 K-Map-Concat 和 K-Wheel-Risk。在相同的 48、80、96 玩具布局上用纯学生确定性控制。关注轻碰达标率、每米碰撞、峰力、跌倒、出界和速度。轮胎、整轮和整条后腿的重碰率分列，旧日志缺少整轮值时留空。</p>
+<p>在新模型上遮蔽地图读出，观察控制变化。此版本同时修改了地图、支持标签和 PPO 代价。整组对照只能检验组合效果。几何单测通过后，仍需实测动态避碰和训练吞吐。</p></div>
+</div>
+<h3>两卡对照 · 从零训练</h3>
+<p>在新分支使用原训练环境、机器人资产和相机网格。先设置 TEACHER、GPUS 和未使用的 OUT 路径。两张空闲卡的顺序为整轮版、地图对照版。单卡只传一个卡号，模式只留 wheel-risk。预检通过后再执行带 --run 的命令。</p>
+<pre><code>opts=(--teacher "$TEACHER" --teacher-iteration 24361 --seed 31517
+      --gpus "$GPUS" --variants wheel-risk,map-concat --until 50000 --out "$OUT")
+if [[ -n "${MESH:-}" ]]; then opts+=(--robot-mesh-dir "$MESH"); fi
+python tools/mix_k_six.py "${opts[@]}" &amp;&amp;
+python tools/mix_k_six.py "${opts[@]}" --run</code></pre>
+</section>
+<section id="twins"><span class="kicker">新实验　/　两个 CONCAT</span>
 <h2>同一帧有两种信息，分开保存，配对读取</h2>
 <p class="lead">同一个玩具，风险图回答「它在哪里」，逐腿预测回答「哪条腿在多长时间内可能碰到它」。两组共享视觉主干，每组只把其中一种历史摘要拼进动作头。模型的输入宽度相等，最后 32 维的含义不同。</p>
 <div class="kxtwin">

@@ -135,6 +135,8 @@ def _exposure_stats(age, fresh, dt):
 class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
+    wheel_risk = False
+
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
                  heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
                  precision_distill=False, dagger_mse=False):
@@ -148,6 +150,7 @@ class Stream:
             env.legs.collect_leg_peaks = True
         self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
         self.spatial_actor = getattr(model, "action_profile", None) == SPATIAL_ACTOR
+        self.wheel_risk = getattr(getattr(model, "spatial_actor", None), "wheel_risk", False)
         if self.spatial_actor and getattr(model, "candidates", None) is not None:
             raise ValueError("Spatial Actor requires continuous joint actions only")
         if self.adaptive:
@@ -467,6 +470,8 @@ class Stream:
             if wheel_impact:
                 # impact_costs applies the all-body threshold once, after stacking.
                 row.update(wheel_peak_n=legs.wheel_peak_n, body_peak_n=legs.body_peak_n)
+                if self.wheel_risk:
+                    row["wheel_assembly_peak_n"] = legs.wheel_assembly_peak_n
             row["reward"] = traversal_reward(
                 legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False))
         if self.model is not None and self.teacher is not None:
@@ -572,7 +577,8 @@ class Stream:
             batch["field_grid_frames"] = field_grids.pack()
             pose_src = batch["query_pose"] if "query_pose" in batch else batch.pop("field_pose")
             batch["field_target_frames"], batch["field_valid_frames"] = pack_field_labels(
-                pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"])
+                pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"]),
+                wheel_risk=self.wheel_risk,
             )
             if self.clock:
                 self.clock.end("field_labels")
@@ -588,7 +594,8 @@ class Stream:
             if self.clock:
                 self.clock.end("other")
             label_rows = label_rollout(batch, self.env.legs.task, self.model.foot_memory.frequency,
-                                       locked=self.locked_candidates, support_only=self.spatial_actor)
+                                       locked=self.locked_candidates, support_only=self.spatial_actor,
+                                       wheel_risk=self.wheel_risk)
             if "plan_consistent" in batch and not self.spatial_actor:
                 planned = batch["liftoff"] & batch["foothold_valid"]
                 physical["plan_lock_count"] = planned.float().sum()
@@ -699,7 +706,7 @@ class Stream:
 
         pending = torch.ones_like(self.reset)
         results = []
-        impact_peaks = {"rear": [], "wheel": []}
+        impact_peaks = {"rear": [], "wheel": [], "wheel_assembly": []}
         impact_valid = []
         motion = []
         self.measure_forecast = getattr(self.model, "future_risk", None) is not None
@@ -726,6 +733,8 @@ class Stream:
                 impact_peaks["rear"].append(rear[:, 2:].amax(-1))
             if wheels is not None:
                 impact_peaks["wheel"].append(wheels.amax(-1))
+            if self.wheel_risk:
+                impact_peaks["wheel_assembly"].append(self.env.legs.wheel_assembly_peak_n.amax(-1))
             if observer is not None:
                 observer.record(info, pending)
             if self.measure_forecast:

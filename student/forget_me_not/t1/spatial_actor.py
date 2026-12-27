@@ -9,7 +9,11 @@ from .foot_memory import TTL
 MARKER = "_spatial_actor_v1"
 CONCAT_MARKER = "_k_concat_v1"
 MAP_CONCAT_MARKER = "_k_map_concat_v1"
-HISTORY_MARKERS = {"concat": CONCAT_MARKER, "map-concat": MAP_CONCAT_MARKER}
+HISTORY_MARKERS = {
+    "concat": CONCAT_MARKER,
+    "map-concat": MAP_CONCAT_MARKER,
+    "wheel-risk": "_k_wheel_risk_v1",
+}
 WINDOW_WIDTH = 4 * 4 * 2
 MAP_READ_WIDTH = 32
 LEG_WIDTH = 32
@@ -27,6 +31,15 @@ class _Readout:
     @property
     def map_history(self):
         return K_MODES[self.inputs].map_history
+
+    @property
+    def wheel_risk(self):
+        return K_MODES[self.inputs].wheel_risk
+
+    @property
+    def map_width(self):
+        from .map_history import MAP_WIDTH, WHEEL_MAP_WIDTH
+        return WHEEL_MAP_WIDTH if self.wheel_risk else MAP_WIDTH
 
     def actor_input(self, head, windows, evidence, field):
         spec = K_MODES[self.inputs]
@@ -107,11 +120,12 @@ def install(model, frequency, inputs="full"):
         # Initialize shared projections before any mode-dependent random draw.
         readout = SpatialReadout(inputs) if spec.spatial else ReducedReadout(inputs)
         if spec.map_history:
-            from .map_history import MAP_WIDTH
             from .risk_field import RES
             # Use each pooled 2x2 cell's centre. No bias keeps empty reads silent.
             readout.register_buffer("map_centres", field._centres[::2, ::2] + .5 * RES, persistent=False)
-            readout.map_encoder = nn.Sequential(nn.Linear(MAP_WIDTH, MAP_READ_WIDTH, bias=False), nn.ELU())
+            readout.map_encoder = nn.Sequential(nn.Linear(readout.map_width, MAP_READ_WIDTH, bias=False), nn.ELU())
+            if spec.wheel_risk:
+                field.enable_wheel_risk()
         new = nn.Linear(shared + extra, old.out_features).to(old.weight)
         model.spatial_actor = readout.to(old.weight).train(model.training)
         if spec.write_risk:

@@ -31,7 +31,7 @@ def _rotation(heading):
 
 
 @torch.no_grad()
-def label_rollout(batch, task, frequency, *, locked=False, support_only=False):
+def label_rollout(batch, task, frequency, *, locked=False, support_only=False, wheel_risk=False):
     """Build labels on camera ticks and lift-off, before changing layout.
 
     True pose only transforms queries to world coordinates for the simulator.
@@ -70,7 +70,12 @@ def label_rollout(batch, task, frequency, *, locked=False, support_only=False):
         local = touchdown_centres(batch["proprio"].flatten(0, 1)[ids], step, frequency)
         world = p[:, None] + local @ yaw.mT
         points = world[:, :, None] + (task.candidates @ yaw.mT)[:, None]
-        clear[ids] = footprint_safe(task, points, rotation)
+        support = footprint_safe(task, points, rotation)
+        if wheel_risk:
+            from .wheel_geometry import wheel_clear
+            # Retain the original tire margin as a conservative support gate.
+            support[:, 2:] &= wheel_clear(task, points[:, 2:], rotation)
+        clear[ids] = support
         patch = world[:, :, None] + (task.patch @ yaw.mT)[:, None]
         terrain[ids] = task.hm.query(patch).flatten(-2)
         if not support_only:

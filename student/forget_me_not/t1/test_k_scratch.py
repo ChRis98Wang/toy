@@ -42,7 +42,7 @@ def test_new_student_rejects_transfer_and_incompatible_options(bad):
         distill.options(["--toy-root", ".", "--teacher", "t.pt", "--fresh-k", "full", *bad.split()])
 
 
-@pytest.mark.parametrize("mode", ["memory", "concat", "map-concat"])
+@pytest.mark.parametrize("mode", ["memory", "concat", "map-concat", "wheel-risk"])
 def test_separate_risk_modes_reject_non_scratch_contracts(mode):
     with pytest.raises(ValueError, match="requires a scratch K run"):
         distill_fade.validate({"action_profile": "spatial_actor", "k_inputs": mode})
@@ -93,7 +93,7 @@ def test_new_student_update_resume_and_export(tmp_path, monkeypatch, mode):
     assert robot.policy.spatial_actor.inputs == mode
     assert (robot.policy.future_risk is None) == (mode == "pure")
     assert check(robot, 10)["outputs"] == 12
-    variants = {"lite", "concat", "map-concat"}
+    variants = {"lite", "concat", "map-concat", "wheel-risk"}
     if mode in variants:
         # Equal input widths, different data contracts. Never guess from shape.
         for other in variants - {mode}:

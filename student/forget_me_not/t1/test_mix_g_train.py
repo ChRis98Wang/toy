@@ -79,6 +79,8 @@ class _Rollout:
             b.update(field_grid_frames=grids.half(),
                      field_features=torch.stack(features), field_valid_frames=ids < 9,
                      field_target_frames=torch.zeros_like(grids[:, :, 0]))
+            if getattr(self.model.spatial_actor, "wheel_risk", False):
+                b["field_target_frames"] = torch.zeros_like(grids[:, :, :3])
         valid = torch.ones_like(b["done"])
         z = torch.zeros_like(valid, dtype=torch.float)
         teacher = self.model.home + torch.randn(9, 3, 12) * .02

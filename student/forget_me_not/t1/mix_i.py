@@ -119,7 +119,10 @@ def impact_costs(batch, *, track_landing=True):
     if not track_landing and not {"wheel_peak_n", "body_peak_n"} <= batch.keys():
         raise ValueError("Joint-only PPO requires measured body and wheel peaks")
     if "wheel_peak_n" in batch:
-        peak, wheels = batch["body_peak_n"], batch["wheel_peak_n"]
+        peak = batch["body_peak_n"]
+        # Use a single rear cost on the union. Keep tire-only diagnostics
+        # comparable to older runs, including on simultaneous contact.
+        wheels = batch.get("wheel_assembly_peak_n", batch["wheel_peak_n"])
         shape = batch["landing_observed"].shape[:-1] if track_landing else batch["valid"].shape
         if wheels.shape != (*peak.shape, 2) or peak.shape != shape:
             raise ValueError("Expected one all-body peak and two rear wheel peaks per tick and lane")

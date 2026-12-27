@@ -96,6 +96,7 @@ class JointControl(LegControl):
     sensor_history = None
     collect_leg_peaks = False
     collect_body_peaks = False
+    _housing_peaks = None
     start_mode = "standard"
     rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
@@ -208,6 +209,8 @@ class JointControl(LegControl):
         self._commands = self.feedback.command_sequence(self.target)
         self.episodes.begin_step()
         self._leg_peaks = LegToyPeaks() if self.collect_leg_peaks or self.collect_body_peaks else None
+        if self._housing_peaks is not None:
+            self._housing_peaks.zero_()
         self.wheel_labels.begin_step()
         self.substep = 0
         self.accum = 0.
@@ -277,6 +280,9 @@ class JointControl(LegControl):
             if self.collect_body_peaks:
                 # Final substep has been sampled. Keep peaks through Lab autoreset.
                 peaks, self.wheel_peak_n, self.body_peak_n = self._leg_peaks.finish_step(include_body=True)
+                if self._housing_peaks is not None:
+                    # Keep tire-only metrics unchanged and own the combined snapshot.
+                    self.wheel_assembly_peak_n = torch.maximum(self.wheel_peak_n, self._housing_peaks)
             else:
                 peaks = self._leg_peaks.finish_step()
             self.info["leg_toy_peak_n"] = peaks
@@ -375,7 +381,12 @@ def scene(args, seed, toys, teacher, *, resident=None):
                 teacher.bind(env.legs)
         # Physical motion and new ToF frames consume the original episode budget.
         env.legs.configure_starts(cfg.start_mode, seed)
-        env.legs.collect_body_peaks = args.eval or getattr(args, "mix_i", False)
+        wheel_assembly = getattr(args, "wheel_assembly", False)
+        if wheel_assembly and resident is None:
+            env.legs._housing_peaks = env.legs.fast_contacts.enable_wheel_assembly(env.sim.mj_model)
+        if wheel_assembly != (env.legs._housing_peaks is not None):
+            raise ValueError("Cannot change wheel assembly collection on a resident Lab graph")
+        env.legs.collect_body_peaks = args.eval or getattr(args, "mix_i", False) or wheel_assembly
         if getattr(args, "mix_i", False):
             from . import mix_i_dr
             dynamics = env.legs.dynamics

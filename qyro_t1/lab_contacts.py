@@ -15,7 +15,9 @@ def _reduce(
     limit: float,
     n: int,
     num_toys: int,
+    housing_ids: wp.vec2i,
     output: wp.array(dtype=float),
+    housing_peaks: wp.array2d(dtype=float),
 ):
     i = wp.tid()
     # Capacity can be much larger than the active prefix. Padded records may
@@ -50,6 +52,14 @@ def _reduce(
         wp.atomic_add(output, row * 4 + 3, 1.0)
     strength = wp.sqrt(sq)
     wp.atomic_max(output, 52 * n + row, strength)
+    if housing_peaks:
+        # Both cylinders share their shank's body ID. Match only the
+        # inboard housing by geometry, before any per-toy thresholding.
+        geom = pair[0] if a >= 0 else pair[1]
+        if geom == housing_ids[0]:
+            wp.atomic_max(housing_peaks, lane, 0, strength)
+        elif geom == housing_ids[1]:
+            wp.atomic_max(housing_peaks, lane, 1, strength)
     if strength > limit:
         toy = int(toy_ids[pair[0]])
         if b == -2:
@@ -76,6 +86,14 @@ class FastContacts:
         self.forces = storage[:52*n].view(n, 13, 4)
         self.body_peaks = storage[52*n:65*n].view(n, 13)
         self.toy_peaks = storage[65*n:].view(n, toys)
+        self.housing_ids, self.housing_peaks = wp.vec2i(-1, -1), None
+
+    def enable_wheel_assembly(self, model):
+        """Before graph capture, opt into housing maxima cleared once per control step."""
+        if self.housing_peaks is None:
+            self.housing_ids = wp.vec2i(model.geom("RL_knee_1").id, model.geom("RR_knee_1").id)
+            self.housing_peaks = wp.zeros((self.n, 2), dtype=float, device=self.raw.device)
+        return wp.to_torch(self.housing_peaks)
 
     def sample(self):
         """Capture alongside the solver. No Torch dispatch or host count reads."""
@@ -86,8 +104,8 @@ class FastContacts:
         wp.launch(
             _reduce, dim=self.raw.size, device=self.raw.device,
             inputs=[self.data.nacon, c.worldid, c.geom, self.raw, self.groups,
-                    self.toy_ids, self.limit, self.n, self.num_toys],
-            outputs=[self.buffer],
+                    self.toy_ids, self.limit, self.n, self.num_toys, self.housing_ids],
+            outputs=[self.buffer, self.housing_peaks],
         )
 
     def consume(self, substep, guard, episodes):

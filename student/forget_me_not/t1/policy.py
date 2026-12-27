@@ -152,7 +152,7 @@ class T1Policy(nn.Module):
     @property
     def _side_size(self):
         if getattr(self.spatial_actor, "map_history", False):
-            return map_history.STATE_SIZE
+            return RECENT * (self.spatial_actor.map_width + 4)
         return self._risk_history_size
 
     @property
@@ -171,7 +171,7 @@ class T1Policy(nn.Module):
         """Map-only side data. Its geometry is independent of the FMN exposure tags."""
         if getattr(self.spatial_actor, "map_history", False):
             start = self.actor.state_dim + self.depth_dim + HISTORY * 3
-            return state.detach()[:, start:start + map_history.STATE_SIZE].view(-1, RECENT, map_history.SLOT_SIZE)
+            return state.detach()[:, start:start + self._side_size].view(len(state), RECENT, -1)
         return None
 
     def _candidate_state(self, state):
@@ -430,9 +430,12 @@ class T1Policy(nn.Module):
                     rf_state, step.detach(), depth, g_hist, window, depth_age_s, ids, projection=projection
                 )
                 rf_logits = self.risk_field(rf_grid, memory_features)
-                rf_prob = rf_logits.detach().sigmoid()
+                map_prob = rf_logits.detach().sigmoid()
+                # Keep the generic terrain telemetry and whole-leg forecast
+                # inputs unchanged. Only the K wheel FIFO sees extra planes.
+                rf_prob = map_prob[:, 0] if map_prob.ndim == 4 else map_prob
                 if maps is not None:
-                    maps = map_history.update_history(maps, step, rf_prob, rf_grid[:, 3], ids, inplace=inplace)
+                    maps = map_history.update_history(maps, step, map_prob, rf_grid[:, 3], ids, inplace=inplace)
                     risk_read = map_history.read_history(
                         maps, map_weights, self.spatial_actor.map_centres, current_seen=rf_grid[:, 3])
                     self.risk_field._last_map_read = risk_read

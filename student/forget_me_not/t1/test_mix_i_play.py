@@ -17,8 +17,9 @@ def _play(ck, *overrides, filename="student.pt"):
     (1, (.75, .70)), (300, (.75, .70)), (301, (1., 1.)),
     (1500, (.75, .70)), (1501, (1., 1.)),
 ])
-def test_mix_i_playback_keeps_saved_layout_and_dr(iteration, shares):
-    course = MixI(31517, 25, 50_000)
+@pytest.mark.parametrize("scratch", [False, True])
+def test_mix_i_playback_keeps_saved_layout_and_dr(iteration, shares, scratch):
+    course = MixI(31517, 25, 50_000, k_scratch=scratch)
     for i in range(1, iteration):
         course.advance(i, {}, {})
     active = course.current(iteration)
@@ -28,6 +29,9 @@ def test_mix_i_playback_keeps_saved_layout_and_dr(iteration, shares):
                layout_iters=course.layout_iters, mixed_schedule=dict(end=course.until, adaptive=VERSION),
                sync_read=True, vision_geometry=dict(renderer="warp_toy_mesh"),
                gait="trot-precision", vision_dr="v25", progressive_dr=True)
+    if scratch:
+        cfg.update(k_scratch=True, k_inputs="wheel-risk")
+        shares = active.full, active.heavy
     ck = dict(config=cfg, iteration=iteration, mix_g=course.state_dict())
     default = _play(ck)
     assert default.mix_i and (default.toys, default.seed) == (active.toys, expected_seed)

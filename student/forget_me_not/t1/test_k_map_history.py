@@ -141,8 +141,9 @@ def test_map_storage_cannot_change_visual_cache_or_consume_limb_forecasts():
 
 
 @torch.no_grad()
-def test_map_replay_uses_only_collected_read_and_clears_on_partial_reset():
-    model = install(student(), 3.2, inputs="map-concat")
+@pytest.mark.parametrize("mode", ["map-concat", "wheel-risk"])
+def test_map_replay_uses_only_collected_read_and_clears_on_partial_reset(mode):
+    model = install(student(), 3.2, inputs=mode)
     model.actor.module[0].weight[:, -32:].normal_(0., .1)
     _, initial, _ = model.act(**_observation(), state=model.initial(3))
     batch, expected, _ = _collect(model, initial)

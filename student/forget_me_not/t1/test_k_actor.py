@@ -15,7 +15,7 @@ from .test_foot_action_ablation import student
 @torch.no_grad()
 @pytest.mark.parametrize("profile,width", [("small", 320), ("paper", 480)])
 @pytest.mark.parametrize("mode,extra", [("full", NEW_COLUMNS), ("lite", WINDOW_WIDTH), ("concat", WINDOW_WIDTH),
-                                        ("map-concat", 32), ("pure", 0), ("memory", 0),
+                                        ("map-concat", 32), ("wheel-risk", 32), ("pure", 0), ("memory", 0),
                                         ("space", 128), ("lead", 24), ("lead-space", 152)])
 def test_migrate_base_motor_head_and_remove_correction_parameters(profile, width, mode, extra):
     model = JointStudent(profile, sync_read=True, foot_memory=True, future_risk=True,
@@ -92,7 +92,7 @@ def _collect(model, initial=None):
                 assert calls[1].shape[-1] == shared
             elif mode == "concat":
                 assert calls[1].shape[-1] == shared + WINDOW_WIDTH
-            elif mode == "map-concat":
+            elif K_MODES[mode].map_history:
                 expected = model.spatial_actor.map_encoder(aux["map_read"].float())
                 torch.testing.assert_close(calls[1][:, shared:], expected)
             elif mode in ("full", "lite"):
@@ -103,7 +103,7 @@ def _collect(model, initial=None):
             else:
                 assert calls[1].shape[-1] == shared + 128
             actual, fast, choice = model.sample_inplace(obs, fast, ids)
-            if mode == "map-concat":
+            if K_MODES[mode].map_history:
                 maps.append(model.risk_field._last_map_read.clone())
                 torch.testing.assert_close(maps[-1], aux["map_read"], atol=5e-6, rtol=1e-4)
             assert len(calls) == 4
@@ -148,7 +148,7 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset(mod
     batch["foot_read"].requires_grad_()
     if "risk_write_frames" in batch:
         batch["risk_write_frames"].requires_grad_()
-    if mode == "map-concat":
+    if K_MODES[mode].map_history:
         assert "risk_write_frames" not in batch
         batch["map_read"].requires_grad_()
     out = packed_replay(model, model.initial(3), batch)
@@ -159,16 +159,16 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset(mod
     out["mean"].square().sum().backward(retain_graph=True)
     if K_MODES[mode].spatial:
         assert model.spatial_actor.weight.grad.abs().sum() > 0.
-    elif mode == "map-concat":
+    elif K_MODES[mode].map_history:
         projection = model.spatial_actor.map_encoder[0]
-        assert projection.bias is None and projection.weight.shape == (32, 384)
+        assert projection.bias is None and projection.weight.shape == (32, 768 if mode == "wheel-risk" else 384)
         assert projection.weight.grad.abs().sum() > 0.
         assert batch["map_read"].grad is None
     else:
         assert not list(model.spatial_actor.parameters())
     grad = model.actor.module[0].weight.grad
     assert grad[:, :shared].abs().sum() > 0.
-    if K_MODES[mode].temporal != "off" or K_MODES[mode].side_history or mode == "map-concat":
+    if K_MODES[mode].temporal != "off" or K_MODES[mode].side_history or K_MODES[mode].map_history:
         width = 24 if mode.startswith("lead") else WINDOW_WIDTH
         assert grad[:, shared:shared+width].abs().sum() > 0.
     if model.risk_writer is not None:

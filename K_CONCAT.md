@@ -1,6 +1,16 @@
-# T1 K 系列 · 两种独立风险记忆
+# T1 K 系列 · 整轮风险与两种独立风险记忆
 
 [分层网络图和实验方法](docs/Toy_T1_K_Overview.html) · [可选的提前预警目标](K_WARNING.md)
+
+## K-Wheel-Risk · wheel-risk
+
+在 `experiment/toy-distill-k-wheel-risk` 上，按下文两卡命令把 `--variants map-concat,concat` 改为 `--variants wheel-risk,map-concat`。单卡只指定一张空闲卡和 `--variants wheel-risk`。使用新目录，从零训练学生，保留原 deploy 物理、V25 视觉和纯学生评估。默认六组保持原样。
+
+每个后轮各有一张风险图，训练标签为轮胎或向内偏移的轴壳与玩具相交。新图与通用风险图、覆盖量配对存储，动作头拼接 768 → 32 维摘要。几何标签描述平放净空，时序预警仍统计整腿。PPO 对轮胎和轴壳取最大实测峰力，后轮专项代价每步只计一次。评估用 `wheel_assembly_hard_rate` 查看整轮，用 `wheel_hard_rate` 查看轮胎。旧实验缺失的整轮值不能当成零。
+
+网络图、标签、训练命令与验证设计见[整轮风险章节](docs/Toy_T1_K_Overview.html#wheel-risk)。
+
+## 两种记忆对照
 
 只要比较两种历史信息，就选下面两组。两者都保留视觉 FMN，只在动作头前拼接一种额外特征。直接输出 12 个关节目标。训练保留原冻结教师、deploy 物理和 V25 视觉随机域，评估只用学生自身观测与记忆。
 
@@ -21,7 +31,7 @@
 
 ## 同一分支，两张空闲卡
 
-从 experiment/toy-distill-k-concat 分支的独立工作树运行。使用训练机已验证的 Isaac Lab 环境、私有 assets/t1.xml 和原视觉网格。设置 TEACHER、GPUS，沿用原网格时设置 MESH。可用 EXPECTED_SHA 指定原评估教师的 SHA-256。首条 Python 命令只预检，第二条启动两组。卡序依次对应风险图和逐腿预测。不要同时运行联启和单卡命令。
+从当前分支的独立工作树运行。使用训练机已验证的 Isaac Lab 环境、私有 assets/t1.xml 和原视觉网格。设置 TEACHER、GPUS，沿用原网格时设置 MESH。可用 EXPECTED_SHA 指定原评估教师的 SHA-256。首条 Python 命令只预检，第二条启动两组。卡序依次对应风险图和逐腿预测。不要同时运行联启和单卡命令。
 
 ```bash
 set -euo pipefail

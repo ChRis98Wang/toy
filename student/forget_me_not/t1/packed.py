@@ -9,7 +9,6 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from .map_history import MAP_WIDTH
 from .spatial_actor import WINDOW_WIDTH
 from .sync_read import HISTORY, exposure_poses
 
@@ -266,8 +265,9 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         # Reuse the exact issued sensor summary. Only the map encoder and
         # action layers are replayed on this path, never the past warps.
         risk_read = batch.get("map_read")
-        if risk_read is None or risk_read.shape != (steps, count, MAP_WIDTH):
-            raise ValueError("K-Map-Concat needs the recorded map_read [steps, lanes, 384]")
+        width = model.spatial_actor.map_width
+        if risk_read is None or risk_read.shape != (steps, count, width):
+            raise ValueError(f"K map memory needs the recorded map_read [steps, lanes, {width}]")
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     mean = None

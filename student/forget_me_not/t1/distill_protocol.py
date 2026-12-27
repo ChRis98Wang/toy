@@ -16,6 +16,7 @@ class ActorInputs:
     write_risk: bool = False
     side_history: bool = False
     map_history: bool = False
+    wheel_risk: bool = False
 
     @property
     def has_risk_memory(self):
@@ -34,6 +35,7 @@ K_MODES = {
     "memory": ActorInputs("off", False, write_risk=True),
     "concat": ActorInputs("off", False, side_history=True),
     "map-concat": ActorInputs("off", False, map_history=True),
+    "wheel-risk": ActorInputs("off", False, map_history=True, wheel_risk=True),
 }
 K_INPUTS = tuple(K_MODES)
 # The original launcher is a fixed six-arm study. Extra single-card variants

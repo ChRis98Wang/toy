@@ -735,6 +735,7 @@ def _evaluate_full_dr(stream, env, count):
 def _apply_spatial_options(model, args):
     """Use identical memory and candidate ablations in evaluation and play."""
     memory = model.foot_memory
+    args.wheel_assembly = getattr(getattr(model, "spatial_actor", None), "wheel_risk", False)
     if getattr(args, "mask_k_input", None):
         if getattr(model, "spatial_actor", None) is None:
             raise ValueError("--mask-k-input requires a K spatial actor")
@@ -829,7 +830,7 @@ def evaluate(args):
             distance = sum(row["first_dx_m"] for row in rows)
             metrics.update(first_dx_m=distance, first_seconds=seconds,
                            first_forward_mps=distance / seconds if seconds else None)
-        for group in ("rear", "wheel"):
+        for group in ("rear", "wheel", "wheel_assembly"):
             key = f"{group}_hard_episodes"
             if all(key in row for row in rows):
                 metrics[key] = sum(row[key] for row in rows)
@@ -1759,6 +1760,7 @@ def train(args, root):
                 if course:
                     _calibrate(args, course, teacher, calibrate)
                 torch.manual_seed(seed)
+                args.wheel_assembly = config.get("k_inputs") == "wheel-risk"
                 env = scene(args, seed, toys, teacher, resident=env)
                 if model is None:
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read,

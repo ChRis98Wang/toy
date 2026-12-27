@@ -298,6 +298,18 @@ class RiskFieldHead(nn.Module):
             nn.init.zeros_(self.film.bias)
             nn.init.constant_(self.out.bias, -2.5)
 
+    @torch.no_grad()
+    def enable_wheel_risk(self):
+        """Share one trunk. Each rear channel predicts its whole assembly."""
+        old = self.out
+        if old.out_channels != 1:
+            raise ValueError("Unexpected risk field output width")
+        out = nn.Conv2d(old.in_channels, 3, kernel_size=1).to(old.weight)
+        out.weight[:1].copy_(old.weight)
+        out.bias[:1].copy_(old.bias)
+        nn.init.constant_(out.bias[1:], -2.5)
+        self.out = out.train(old.training)
+
     @property
     def state_size(self):
         if self.map_mode not in MAP_VERSIONS:
@@ -334,7 +346,7 @@ class RiskFieldHead(nn.Module):
                            projection=projection), history
 
     def forward(self, grid, memory):
-        """Predict toy risk logits [..., H, W] from [..., 4, H, W] grid and [..., D] memory."""
+        """Return [..., H, W] or [..., 3, H, W] for the K wheel assembly study."""
         lead = grid.shape[:-3]
         g = grid.detach().float().reshape(-1, GRID_CHANNELS, H, W)
         mem = (memory.detach() if self.detach_memory else memory).float().reshape(-1, memory.shape[-1])
@@ -343,8 +355,10 @@ class RiskFieldHead(nn.Module):
         h = h * (1.0 + 0.1 * gamma.tanh())[..., None, None] + beta[..., None, None]
         h = F.elu(self.conv2(h))
         h = F.elu(self.conv3(h))
-        logits = self.out(h).squeeze(1)
-        return logits.reshape(*lead, H, W)
+        logits = self.out(h)
+        if self.out.out_channels == 1:
+            return logits.reshape(*lead, H, W)
+        return logits.reshape(*lead, 3, H, W)
 
 
 def _query_margin(hm, xy):
@@ -389,7 +403,7 @@ def field_labels_for_poses(poses, task):
 
 
 @torch.no_grad()
-def pack_field_labels(pose, valid, fresh, task, frames):
+def pack_field_labels(pose, valid, fresh, task, frames, *, wheel_risk=False):
     """Pack [frames, N, H, W] FP16 ground-truth risk fields aligned with DepthFrames."""
     steps, count = fresh.shape
     dev = fresh.device
@@ -403,12 +417,19 @@ def pack_field_labels(pose, valid, fresh, task, frames):
 
     flat_valid = frame_valid.flatten()
     rows = flat_valid.nonzero().flatten()
-    targets = pose.new_zeros((count * frames, H, W), dtype=torch.float16)
+    shape = (3, H, W) if wheel_risk else (H, W)
+    targets = pose.new_zeros((count * frames, *shape), dtype=torch.float16)
     if rows.numel():
-        t_vals = field_labels_for_poses(frame_pose.flatten(0, 1)[rows], task)
-        targets[rows] = t_vals.to(torch.float16)
+        queries = frame_pose.flatten(0, 1)[rows]
+        generic = field_labels_for_poses(queries, task).half()
+        if wheel_risk:
+            from .wheel_field import wheel_field_labels
+            targets[rows, 0] = generic
+            targets[rows, 1:] = wheel_field_labels(queries, task).half()
+        else:
+            targets[rows] = generic
     return (
-        targets.view(count, frames, H, W).transpose(0, 1).contiguous(),
+        targets.view(count, frames, *shape).transpose(0, 1).contiguous(),
         frame_valid.T.contiguous(),
     )
 
@@ -421,6 +442,23 @@ def field_sums(logits, target, grid, valid_frames, frame_scale):
     valid_frames: [frames, count] bool
     """
     obs = (grid[:, :, 3] > 0.5) & valid_frames[..., None, None]
+    if logits.ndim == 5:
+        if logits.shape != target.shape or logits.shape[2] != 3:
+            raise ValueError("Expected generic, left and right assembly targets")
+        base, metrics = field_sums(logits[:, :, 0], target[:, :, 0], grid, valid_frames, frame_scale)
+        # One unweighted Bernoulli target per wheel centre. Do not duplicate
+        # positive supervision when both parts hit or change generic loss.
+        mask = obs.unsqueeze(2)
+        z = torch.where(mask, logits[:, :, 1:].float(), 0.)
+        y = torch.where(mask, target[:, :, 1:].float(), 0.)
+        n = (2 * obs.sum((-2, -1))).clamp_min(1)
+        def reduce(values):
+            per_frame = (values * mask).sum((-3, -2, -1)) / n
+            return per_frame.sum() * frame_scale
+        wheel = reduce(F.binary_cross_entropy_with_logits(z, y, reduction="none"))
+        metrics["wheel_field_loss"] = wheel.detach()
+        metrics["wheel_field_brier"] = reduce((z.detach().sigmoid() - y).square())
+        return base + wheel, metrics
     safe_logits = torch.where(obs, logits.float(), 0.0)
     y = torch.where(obs, target.float(), 0.0)
     bce = F.binary_cross_entropy_with_logits(safe_logits, y, reduction="none")

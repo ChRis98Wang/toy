@@ -28,7 +28,7 @@ def collected(geometry, monkeypatch, request):
     model.enable_risk_windows()
     model.enable_risk_field("future")
     variant = getattr(request, "param", None)
-    mode = variant if variant in ("memory", "concat", "map-concat") else "full"
+    mode = variant if variant in ("memory", "concat", "map-concat", "wheel-risk") else "full"
     install(model, 3.2, mode)
     with torch.no_grad():
         # A fresh migration zeros these columns, hiding replay misalignment.
@@ -39,7 +39,7 @@ def collected(geometry, monkeypatch, request):
             model.actor.module[0].weight[:, -width:].normal_(0., .02)
     model.eval()
     geometry.toys = []
-    geometry.hm = SimpleNamespace(query=geometry.hm.query, toy_margin=torch.ones(2, 2),
+    geometry.hm = SimpleNamespace(query=geometry.hm.query, toy_margin=torch.ones(2, 2), h=torch.zeros(2, 2),
                                   ox=-1., oy=-1., res=2., nx=2, ny=2)
     position = torch.zeros(n, 3)
     pose = (position, torch.eye(3).repeat(n, 1, 1), position)
@@ -72,6 +72,11 @@ def collected(geometry, monkeypatch, request):
                            feedback=SimpleNamespace(cmd_ticks=off.long()), transition={"done": off},
                            wheel_peak_n=torch.full((n, 2), 180.), body_peak_n=z + 180., info=info,
                            external_block=off)
+
+    if mode == "wheel-risk":
+        # Isolated housing strike. Tire-only telemetry must remain zero.
+        legs.wheel_peak_n.zero_()
+        legs.wheel_assembly_peak_n = torch.tensor([[180., 0.]]).expand(n, 2)
 
     def step(command):
         legs.target = command
@@ -111,7 +116,7 @@ def test_warmup_collects_deterministic_student_lanes_without_exploration(collect
     assert (~batch["takeover"]).sum() == 6
 
 
-@pytest.mark.parametrize("collected", ["late", "memory", "concat", "map-concat"], indirect=True)
+@pytest.mark.parametrize("collected", ["late", "memory", "concat", "map-concat", "wheel-risk"], indirect=True)
 def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     model, cfg, initial, b, stats = collected
     n = len(initial)
@@ -128,7 +133,10 @@ def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
         writes = b["risk_write_frames"]
         assert writes.shape == (2, n, 32) and not writes[0].any() and writes[1].any()
     if model.spatial_actor.map_history:
-        assert b["map_read"].shape == (6, n, 384) and b["map_read"].isfinite().all()
+        assert b["map_read"].shape == (6, n, model.spatial_actor.map_width) and b["map_read"].isfinite().all()
+        if model.spatial_actor.wheel_risk:
+            assert b["field_target_frames"].shape == (2, n, 3, 32, 24)
+            assert not b["wheel_peak_n"].any() and b["wheel_assembly_peak_n"].max() == 180.
         assert "risk_write_frames" not in b
     replay = packed_replay(model, initial, b, frames=2, cuts=[])
     mean = replay["mean"]
