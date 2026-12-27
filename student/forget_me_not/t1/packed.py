@@ -113,7 +113,7 @@ def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion, optical=N
     return age, visible, poses
 
 
-def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memory=False):
+def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memory=False, action_only=False):
     """Replay all new tokens and optional control-rate reads without future keys."""
     a = model.actor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
@@ -232,7 +232,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
                 logits, scores, index, correction = model.candidates(*inputs)
             out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)
             out["mean"] = out["mean"] + correction / model.joint_scale
-        if getattr(model, "risk_field", None) is not None:
+        if not action_only and getattr(model, "risk_field", None) is not None:
             if "field_grid_frames" not in batch:
                 raise ValueError("Risk field replay requires cached fresh field_grid_frames")
             mem_all = a._memory_features(readout)

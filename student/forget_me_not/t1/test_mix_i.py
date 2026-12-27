@@ -108,7 +108,7 @@ class JointRollout(_Rollout):
         return initial, b, scores
 
 
-def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
+def _joint_source(monkeypatch, tmp_path, variant=None):
     from . import distill_variant
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets/t1.xml").write_text("model fixture")
@@ -132,10 +132,15 @@ def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
             "--fast-distill", "--num-envs", "3", "--batch-envs", "2"]
     field = hasattr(JointStudent, "enable_sweep")
     profile = "m" if hasattr(JointStudent, "near_probabilities") else "small"
-    variant = distill_variant.VARIANT
+    variant = variant or distill_variant.VARIANT
     distill.train(distill.options(base + ["--fresh-mix", "--profile", profile, "--variant", variant,
                                           "--out", str(old), "--teacher", str(source), "--until", "1"]), tmp_path)
     flags = ["--risk-field", "--wide-risk"] if field else []
+    return source, old, new, base, field, profile, flags
+
+
+def test_joint_learner_resume_and_standalone(monkeypatch, tmp_path):
+    source, old, new, base, field, profile, flags = _joint_source(monkeypatch, tmp_path)
     distill.train(distill.options(base + flags + ["--adaptive-mix", "--mix-i", "--init-student",
                                                  str(old/"latest.pt"), "--until", "4", "--stop-after", "2",
                                                  "--out", str(new)]), tmp_path)

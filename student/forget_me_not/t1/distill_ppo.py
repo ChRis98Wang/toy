@@ -103,8 +103,8 @@ def policy_mask(batch):
     return mask
 
 
-def loss_sums(model, mean, batch, config, point_logp=None):
-    """Sum over this lane slice. The caller normalizes over all autonomous ticks."""
+def log_ratio_of_action(mean, batch, config, point_logp=None):
+    """Use both the sampled joint angles and the original active lift choices."""
     mask = batch["ppo_mask"]
     action = torch.where(mask[..., None], batch["action"], 0.)
     new = _log_prob(torch.where(mask[..., None], mean, 0.), action, config.std)
@@ -112,15 +112,22 @@ def loss_sums(model, mean, batch, config, point_logp=None):
         if point_logp is None or point_logp.shape != mask.shape:
             raise ValueError("Mix I requires the replayed categorical likelihood")
         new = new + point_logp
-    log_ratio = torch.where(mask, new - batch["logp"], 0.)
+    return torch.where(mask, new - batch["logp"], 0.)
+
+
+def loss_sums(model, mean, batch, config, point_logp=None, *, stable_joint=False):
+    """Sum over this lane slice. The caller normalizes over all autonomous ticks."""
+    mask = batch["ppo_mask"]
+    log_ratio = log_ratio_of_action(mean, batch, config, point_logp)
     ratio = log_ratio.exp()
     adv = batch["ppo_adv"]
     policy = -torch.minimum(ratio * adv, ratio.clamp(1 - config.clip, 1 + config.clip) * adv).sum()
     v = value(model, batch["proprio"], batch["command"])
     critic = .5 * torch.where(mask, v - batch["ppo_returns"], 0.).square().sum()
     with torch.no_grad():
+        delta = torch.expm1(log_ratio) if stable_joint else ratio - 1
         metrics = dict(ppo_policy_loss=policy.detach(), ppo_value_loss=critic.detach(),
-                       ppo_approx_kl=(ratio - 1 - log_ratio).sum(),
-                       ppo_clip_fraction=((ratio - 1).abs() > config.clip).float().sum(),
+                       ppo_approx_kl=(delta - log_ratio).sum(),
+                       ppo_clip_fraction=(delta.abs() > config.clip).float().sum(),
                        ppo_reward=torch.where(mask, batch["reward"], 0.).sum())
     return config.weight * policy + config.value_weight * critic, metrics

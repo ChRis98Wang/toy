@@ -23,7 +23,7 @@ VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(field_rank=("swept_v1", "off"), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
-                 mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late"),
+                 mixed_variant=("A", "B", "C", "D", "E", "F"), mixed_phase=("early", "middle", "late", "warmup"),
                  student_phase=("distill", "ppo", "joint"), adaptive_distill=("adaptive_v1", "adaptive_v2"),
                  start_mode=("mixed", "standard", "approach"),
                  mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
@@ -90,6 +90,8 @@ def _spatial_options(parser, *, play=False):
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="bash distill.sh resume", description=__doc__)
     parser.add_argument("--legacy-mix", action="store_true", help="Reproduce the original mixed experiment")
+    parser.add_argument("--stable-joint", action="store_true",
+                        help="New Mix I only. Delay teacher exit and check the joint PPO step by replay")
     parser.add_argument("--mix-i", action="store_true", help="Joint DAgger and PPO from H/E/F")
     parser.add_argument("--adaptive-mix", action="store_true",
                         help="Gate teacher exit, density and DR on student episodes. Use with --fresh-mix, --init-student or --ppo-from")
@@ -200,6 +202,10 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.stable_joint:
+        if not args.mix_i or args.resume or args.ppo_epochs not in (None, 1):
+            parser.error("--stable-joint requires a new --mix-i and one PPO epoch. Resumes inherit it.")
+        args.ppo_epochs = 1
     if args.eval_student and (args.demo_fraction or args.teacher_only_iters or args.anneal_iters is not None
                               or args.teacher_iteration is not None or args.teacher_sha256 is not None):
         parser.error("--eval-student accepts no teacher schedule, demonstrations or teacher checkpoint pins")
@@ -1247,6 +1253,12 @@ def _objectives(args, saved):
         if reward not in ("traversal_v1", "impact_v2", "impact_v3"):
             raise ValueError("Unknown PPO reward")
         config.update(ppo=asdict(ppo), ppo_reward=reward)
+    if getattr(args, "stable_joint", False) or "stable_joint" in saved:
+        from .mix_i import STABLE_JOINT
+        if (saved.get("stable_joint", STABLE_JOINT) != STABLE_JOINT or not args.mix_i
+                or not ppo or ppo.epochs != 1 or ppo.target_kl <= 0.):
+            raise ValueError("Stable joint requires Mix I and one guarded PPO epoch")
+        config["stable_joint"] = STABLE_JOINT
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1315,8 +1327,8 @@ def _adaptive_schedule(args, ck, model):
             raise ValueError("Fresh risk-field training requires Mix E or F")
     if getattr(args, "wide_risk", False):
         from .distill_variant import VARIANT
-        if args.mix_i and variant == "E":
-            VARIANT = "E"  # preserve the separate locked plan head
+        if args.mix_i and (variant == "E" or (getattr(args, "stable_joint", False) and variant == "F")):
+            VARIANT = variant  # E retains its separate locked plan head. F has none.
         if (VARIANT not in ("E", "F") or variant not in (VARIANT, "H")
                 or cfg.get("adaptive_distill") != "adaptive_v2" or "ppo" in cfg
                 or cfg.get("action_profile") not in ("full", "conditioned")
@@ -1359,7 +1371,9 @@ def _adaptive_schedule(args, ck, model):
                             or cfg.get("field_rank") not in TB_STATES["field_rank"]
                             or cfg.get("ppo_reward") not in ("impact_v2", "impact_v3")):
             raise ValueError("Mix I resume requires the original checkpoint, horizon and objectives")
-        return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state)
+        stable = getattr(args, "stable_joint", False) or "stable_joint" in cfg
+        return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state,
+                                          stable_joint=stable)
     # An upgrade from an old PPO checkpoint is a new distillation run.
     autonomous = bool(args.ppo_from or (args.resume and "ppo" in cfg))
     args.teacher_only_iters = 0 if autonomous else WARM_LAYOUTS * args.layout_iters
@@ -1719,7 +1733,11 @@ def train(args, root):
             model.train()
             if adaptive:
                 batch["adaptive_distill"] = batch["valid"]
-            metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
+            stable = "stable_joint" in config
+            if stable:
+                for group in optimizer.param_groups:
+                    group["lr"] = args.lr * group.get("joint_lr_factor", 1.)
+            metrics = update_student(model, optimizer, initial, batch, args.batch_envs, stable_joint=stable,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
                                      precision_distill=args.precision_distill, dagger_mse=dagger_mse)
@@ -1821,6 +1839,8 @@ def train(args, root):
                           **env.fault_stats(), **metrics)
             if args.mix_i:
                 record["impact_version"] = config["ppo_reward"]
+                if stable:
+                    record.update(stable_joint=config["stable_joint"], learning_rate=optimizer.param_groups[0]["lr"])
             if "future_risk" in config:
                 for key in ("future_risk", "future_risk_steps", "future_risk_weight"):
                     record[key] = config[key]

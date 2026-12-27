@@ -1,5 +1,7 @@
 # QYRO T1 在密集玩具间精准落足
 
+**[联合训练的 KL 检查与教师退出](Toy_Joint_Guard.html)**　新建 Mix I 联合训练可在原 `bash distill.sh mix-i` 命令末尾加 `--stable-joint`。必须使用兼容的 PPO 前学生存档和新输出目录。原存档续训沿用其保存的模式。
+
 [Trot 学生混合难度蒸馏 · A/B 分支训练与回放](STUDENT_MIX.md)
 
 **Isaac Lab 3.1 精准落足教师** 支持 `cat-waypoint-c-dr` 和 `trot-waypoint-c-dr`。参见[训练和迁移](LAB_CAT_C_DR.md)、[教师评估](EVAL_TEACHER.md)和 [Lab Play](LAB_PLAY.md)。使用独立 Lab 环境和私有模型，训练由操作者手动启动。原 Lab 预设见[对照与梯度验证](ISAACLAB_31.md)，下方 mjlab 命令仅适用于旧后端。

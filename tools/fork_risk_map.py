@@ -51,7 +51,8 @@ def fork(source, out, mesh=None, batch_envs=32, *, map_mode="anchored", extra_it
             and ck.get("precision_distill") and ck.get("optimizer") and ck.get("auxiliary")
             and ck.get("steps_collected") and ck.get("mix_g"), "Need a complete E/I joint latest.pt")
     end = cfg["mixed_schedule"]["end"]
-    schedule = MixI(cfg["seed"], cfg["layout_iters"], end, ck["mix_g"])
+    schedule = MixI(cfg["seed"], cfg["layout_iters"], end, ck["mix_g"],
+                    stable_joint="stable_joint" in cfg)
     require(0 < ck["iteration"] == schedule.iteration < end and not schedule.iteration % schedule.layout_iters,
             "Pause at a layout boundary with training budget left")
     stop_after = None

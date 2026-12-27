@@ -8,7 +8,8 @@ from .distill_mix import MixedLayout
 VERSION = "mix_i_v1"
 LEVELS = (4, 8, 12, 16, 24, 32, 48, 64, 80)
 # Teacher, deterministic DAgger, stochastic PPO. Counts only change at map resets.
-SHARES = {"early": (.30, .50, .20), "middle": (.10, .50, .40), "late": (0., .40, .60)}
+STABLE_JOINT = "mix_i_guarded_v1"
+SHARES = {"warmup": (.80, .20, 0.), "early": (.30, .50, .20), "middle": (.10, .50, .40), "late": (0., .40, .60)}
 PRACTICE = ((8, 12, 16), (16, 24, 32), (48, 64, 80))
 REPLAY = ("point_step", "point_index", "point_active", "point_lock")
 
@@ -16,7 +17,8 @@ REPLAY = ("point_step", "point_index", "point_active", "point_lock")
 class MixI:
     dr_floor_stage = 4
 
-    def __init__(self, seed, layout_iters, until, state=None):
+    def __init__(self, seed, layout_iters, until, state=None, *, stable_joint=False):
+        self.stable_joint = stable_joint
         self.seed, self.layout_iters, self.until = seed, layout_iters, until
         self.iteration = 0 if state is None else state["iteration"]
         if (min(layout_iters, until) < 1 or not 0 <= self.iteration <= until
@@ -24,8 +26,11 @@ class MixI:
             raise ValueError("Mix I checkpoint and schedule disagree")
 
     def state_dict(self):
-        return dict(version=VERSION, seed=self.seed, layout_iters=self.layout_iters,
-                    until=self.until, iteration=self.iteration)
+        state = dict(version=VERSION, seed=self.seed, layout_iters=self.layout_iters,
+                     until=self.until, iteration=self.iteration)
+        if self.stable_joint:
+            state["stable_joint"] = STABLE_JOINT
+        return state
 
     def current(self, iteration):
         if iteration != self.iteration + 1:
@@ -34,6 +39,12 @@ class MixI:
         # Cap teacher authority by elapsed layouts, never by a pass streak.
         span = max(1, min(20, (self.until + 10 * self.layout_iters - 1) // (10 * self.layout_iters)))
         phase = "early" if layout < span else "middle" if layout < 3 * span else "late"
+        if self.stable_joint:
+            # Change ownership only at layout boundaries, without changing the
+            # original layout permutation, toy density or physical/optical DR.
+            start = layout * self.layout_iters
+            phase = ("warmup" if start < 500 else "early" if start < 1500
+                     else "middle" if start < 3000 else "late")
         cycle, slot = divmod(layout, 12)
         # Freeze the entire permutation, including repeats, even at a phase boundary.
         extra = 0 if cycle * 12 < span else 1 if cycle * 12 < 3 * span else 2
@@ -59,8 +70,8 @@ def roles(n, phase, seed, device):
         raise ValueError("Mix I needs at least three lanes")
     teacher, _, explore = SHARES[phase]
     order = torch.randperm(n, device=device, generator=torch.Generator(device=device).manual_seed(seed))
-    demos = max(int(teacher > 0.), round(teacher * n))
-    samples = min(n - demos - 1, max(1, round(explore * n)))
+    demos = min(n - 1, max(int(teacher > 0.), round(teacher * n)))
+    samples = min(n - demos - 1, max(int(explore > 0.), round(explore * n)))
     return order < demos, order >= n - samples
 
 
