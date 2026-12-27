@@ -19,7 +19,7 @@ from .test_footprint_tof import _scene
 
 @pytest.fixture
 def collected(geometry, monkeypatch, request):
-    from .spatial_actor import NEW_COLUMNS, install
+    from .spatial_actor import NEW_COLUMNS, WINDOW_WIDTH, install
 
     torch.manual_seed(27)
     n = 5
@@ -27,14 +27,16 @@ def collected(geometry, monkeypatch, request):
     model = JointStudent(sync_read=True, foot_memory=True, future_risk=True, adaptive_distill=True)
     model.enable_risk_windows()
     model.enable_risk_field("future")
-    mode = "memory" if getattr(request, "param", None) == "memory" else "full"
+    variant = getattr(request, "param", None)
+    mode = variant if variant in ("memory", "concat") else "full"
     install(model, 3.2, mode)
     with torch.no_grad():
         # A fresh migration zeros these columns, hiding replay misalignment.
         if model.risk_writer is not None:
             model.risk_writer.weight.normal_(0., .1)
         else:
-            model.actor.module[0].weight[:, -NEW_COLUMNS:].normal_(0., .02)
+            width = WINDOW_WIDTH if mode == "concat" else NEW_COLUMNS
+            model.actor.module[0].weight[:, -width:].normal_(0., .02)
     model.eval()
     geometry.toys = []
     geometry.hm = SimpleNamespace(query=geometry.hm.query, toy_margin=torch.ones(2, 2),
@@ -109,7 +111,7 @@ def test_warmup_collects_deterministic_student_lanes_without_exploration(collect
     assert (~batch["takeover"]).sum() == 6
 
 
-@pytest.mark.parametrize("collected", ["late", "memory"], indirect=True)
+@pytest.mark.parametrize("collected", ["late", "memory", "concat"], indirect=True)
 def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     model, cfg, initial, b, stats = collected
     n = len(initial)
@@ -122,7 +124,7 @@ def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     assert b["landing_observed"].any()
     assert "mix_i_point_draws" not in stats["domain"]
     torch.testing.assert_close(b["reward"], torch.full_like(b["reward"], -.005 - .1 - .05 - .1))
-    if model.risk_writer is not None:
+    if model.replay_forecasts:
         writes = b["risk_write_frames"]
         assert writes.shape == (2, n, 32) and not writes[0].any() and writes[1].any()
     replay = packed_replay(model, initial, b, frames=2, cuts=[])

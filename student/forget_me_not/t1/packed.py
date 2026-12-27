@@ -9,6 +9,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
+from .spatial_actor import WINDOW_WIDTH
 from .sync_read import HISTORY, exposure_poses
 
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
@@ -174,6 +175,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
     candidate_lock = model._candidate_state(initial)
+    risk_history = model._risk_history(initial)
     initial, lock = model._split_action_state(initial)
     foot = getattr(model, "foot_memory", None)
     if foot is not None and "foot_read" not in batch:
@@ -216,16 +218,20 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     features = torch.cat((p, model.encode_command(batch["command"]), hold(vision, latent)), -1)
     tokens = a.memory_encoder(features[frame_t, b[:, None]])
     write = None
-    if getattr(model, "risk_writer", None) is not None:
-        # Recompute the projection, not the old forecaster. This keeps the
-        # packed transformer parallel and the PPO input fixed across epochs.
+    if model.replay_forecasts:
+        # Reuse the issued forecast, never a prediction from updated weights.
         prior = batch.get("risk_write_frames")
         if (prior is None or prior.ndim != 3 or prior.shape[0] < frames
-                or prior.shape[1:] != (count, model.risk_writer.in_features)):
-            raise ValueError("K-Memory needs the recorded risk_write_frames [frames, lanes, 32]")
-        prior = prior[:frames].transpose(0, 1).masked_fill(~valid[..., None], 0.)
-        write = model.risk_token_delta(prior)
-        tokens = tokens + write
+                or prior.shape[1:] != (count, WINDOW_WIDTH)):
+            raise ValueError("Delayed K actors need recorded risk_write_frames [frames, lanes, 32]")
+        prior = prior[:frames].detach().transpose(0, 1).masked_fill(~valid[..., None], 0.)
+        if risk_history is not None:
+            # SyncReader indexes this stream with the exact same lane, slot
+            # and episode mask as the last-layer keys. Never touch the token.
+            risk_history = torch.cat((risk_history, prior), 1)
+        else:
+            write = model.risk_token_delta(prior)
+            tokens = tokens + write
     h = a.embedding(tokens)
     motion = integrated_steps(increment.detach(), done)
     optical = None
@@ -248,10 +254,13 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             rel=(rel, a.age_rel_map[layer]),
         )
     readout = hold(held, a.down_projection(a.final_norm(h)))
+    risk_read = None
     if reader is not None:
         readout = reader.replay(readout, features[..., :-model.depth_dim], batch["depth_age_s"],
                                 cache, flags, a._split_pose(memory).transpose(1, 2), new_tokens,
-                                optical, valid, frame_ep, index, episode, motion)
+                                optical, valid, frame_ep, index, episode, motion, risk_history)
+        if risk_history is not None:
+            readout, risk_read = readout
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     mean = None
@@ -317,7 +326,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         if model.future_risk is not None:
             out["mean"], result = model._risk_action(
                 out["mean"], hidden, memory_features, features[..., :49],
-                batch["foot_read"], batch.get("field_features"))
+                batch["foot_read"], batch.get("field_features"), risk_read=risk_read)
             logits, correction = result[:2]
             if len(result) == 3:
                 out["risk_windows"] = result[2]

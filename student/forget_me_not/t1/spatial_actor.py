@@ -7,6 +7,7 @@ from .distill_protocol import K_MODES
 from .foot_memory import TTL
 
 MARKER = "_spatial_actor_v1"
+CONCAT_MARKER = "_k_concat_v1"
 WINDOW_WIDTH = 4 * 4 * 2
 LEG_WIDTH = 32
 NEW_COLUMNS = WINDOW_WIDTH + 4 * LEG_WIDTH
@@ -15,6 +16,10 @@ TIME_WIDTHS = {"cumulative": WINDOW_WIDTH, "lead": 3 * 4 * 2, "off": 0}
 
 class _Readout:
     """Build exactly the same actor features during sampling and replay."""
+
+    @property
+    def side_history(self):
+        return K_MODES[self.inputs].side_history
 
     def actor_input(self, head, windows, evidence, field):
         spec = K_MODES[self.inputs]
@@ -86,6 +91,9 @@ def install(model, frequency, inputs="full"):
         raise ValueError("K needs a concatenated FMN head with masked odometry")
     spec = K_MODES[inputs]
     extra = TIME_WIDTHS[spec.temporal] + (4 * LEG_WIDTH if spec.spatial else 0)
+    if spec.side_history:
+        # The sync reader supplies a separate history read before actor_input.
+        extra += WINDOW_WIDTH
     with torch.random.fork_rng(devices=[]):
         # Initialize shared projections before any mode-dependent random draw.
         readout = SpatialReadout(inputs) if spec.spatial else ReducedReadout(inputs)
@@ -111,4 +119,8 @@ def install(model, frequency, inputs="full"):
     risk.correct = risk.field_correct = risk.windows.reaction = None
     model.action_profile = SPATIAL_ACTOR
     model.register_buffer(MARKER, model.home.new_ones((), dtype=torch.uint8))
+    if spec.side_history:
+        # K-Lite has the same linear shape but consumes the current forecast.
+        # A distinct key also prevents a raw strict state-dict interchange.
+        model.register_buffer(CONCAT_MARKER, model.home.new_ones((), dtype=torch.uint8))
     return model

@@ -89,7 +89,7 @@ class JointRollout(_Rollout):
             return initial, b, scores
         state = initial.clone()
         rows = []
-        writes = DepthFrames() if self.model.risk_writer is not None else None
+        writes = DepthFrames() if self.model.replay_forecasts else None
         rng = torch.Generator().manual_seed(8)
         for t, done in enumerate(b["done"]):
             obs = {k: b[k][t] for k in ("proprio", "command", "fresh", "depth", "depth_age_s")}

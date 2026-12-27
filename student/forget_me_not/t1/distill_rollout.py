@@ -304,7 +304,7 @@ class Stream:
         if self._student_commands is not None:
             # This exit also excludes true motion and all other training labels.
             return self._student_commands.predict(self, obs, self.camera.fresh_ids)
-        if self.teacher is not None and getattr(self.model, "risk_writer", None) is not None:
+        if self.teacher is not None and getattr(self.model, "replay_forecasts", False):
             # Own just the delivered rows before the in-place student step
             # overwrites the previous forecast. Never cache the learned projection.
             prior = self.model.window_probabilities(self.state).flatten(1)
@@ -514,7 +514,7 @@ class Stream:
         rows = []
         frames = DepthFrames() if self.fast else None
         risk_writes = (DepthFrames() if self.teacher is not None
-                       and getattr(self.model, "risk_writer", None) is not None else None)
+                       and getattr(self.model, "replay_forecasts", False) else None)
         field_grids = (DepthFrames()
                        if getattr(self.model, "risk_field", None) is not None and self.teacher is not None
                        else None)

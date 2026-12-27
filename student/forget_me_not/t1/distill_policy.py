@@ -93,8 +93,8 @@ class JointStudent(T1Policy):
             with torch.random.fork_rng(devices=[]):
                 self.future_risk = FutureRisk(self.actor.memory_dim).to(self.home)
             # Prepend probabilities to D's negative-indexed read/bank tail.
-            # K-Memory reads the preceding forecast from this tail before
-            # a fresh insertion. All other variants use it only for telemetry.
+            # K-Memory and K-Concat read the preceding forecast here on
+            # fresh frames. Other variants use this tail only for telemetry.
             self.foot_memory.state_size += 8
         if locked_plan and plan_frequency is None:
             raise ValueError("Locked plans require a Trot clock")
@@ -282,10 +282,18 @@ class JointStudent(T1Policy):
         if not spatial:
             restore_actions(model, cfg)
         if spatial or cfg.get("action_profile") == SINGLE_LOCK:
-            marker = ck["student"].get(spatial_actor.MARKER if spatial else MARKER)
-            if (not torch.is_tensor(marker) or marker.ndim or marker.dtype != torch.uint8
-                    or marker.item() != 1):
-                raise ValueError("Invalid spatial actor checkpoint marker" if spatial else "Invalid single-lock checkpoint marker")
+            keys = [spatial_actor.MARKER if spatial else MARKER]
+            if spatial:
+                if (spatial_actor.CONCAT_MARKER in ck["student"]) != model.spatial_actor.side_history:
+                    raise ValueError("Invalid spatial actor checkpoint marker for K-Concat")
+                if model.spatial_actor.side_history:
+                    keys.append(spatial_actor.CONCAT_MARKER)
+            for key in keys:
+                marker = ck["student"].get(key)
+                if (not torch.is_tensor(marker) or marker.ndim or marker.dtype != torch.uint8
+                        or marker.item() != 1):
+                    label = "spatial actor" if spatial else "single-lock"
+                    raise ValueError(f"Invalid {label} checkpoint marker")
         model.load_state_dict(ck["student"], strict=True)
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():

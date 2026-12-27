@@ -14,7 +14,8 @@ from .test_foot_action_ablation import student
 
 @torch.no_grad()
 @pytest.mark.parametrize("profile,width", [("small", 320), ("paper", 480)])
-@pytest.mark.parametrize("mode,extra", [("full", NEW_COLUMNS), ("lite", WINDOW_WIDTH), ("pure", 0), ("memory", 0),
+@pytest.mark.parametrize("mode,extra", [("full", NEW_COLUMNS), ("lite", WINDOW_WIDTH), ("concat", WINDOW_WIDTH),
+                                        ("pure", 0), ("memory", 0),
                                         ("space", 128), ("lead", 24), ("lead-space", 152)])
 def test_migrate_base_motor_head_and_remove_correction_parameters(profile, width, mode, extra):
     model = JointStudent(profile, sync_read=True, foot_memory=True, future_risk=True,
@@ -64,11 +65,12 @@ def test_sparse_signs_and_field_values_match_the_same_leg():
 
 
 @torch.no_grad()
-def _collect(model):
+def _collect(model, initial=None):
     seed = fixture.FootMemoryReplayTest()
     seed.setUp()
     batch = seed.batch
-    initial = model.initial(3)
+    if initial is None:
+        initial = model.initial(3)
     state, fast = initial.clone(), initial.clone()
     outputs, forecasts, reads, choices, fields = [], [], [], [], []
     grids, writes = DepthFrames(), DepthFrames()
@@ -79,7 +81,7 @@ def _collect(model):
         for tick, done in enumerate(batch["done"]):
             obs = {k: v[tick] for k, v in batch.items() if k != "done"}
             ids = obs["fresh"].nonzero(as_tuple=True)[0]
-            if model.risk_writer is not None:
+            if model.replay_forecasts:
                 writes.append(model.window_probabilities(state).flatten(1), ids, ids.tolist())
             mean, state, aux = model.act(**obs, state=state)
             assert len(calls) == 2
@@ -88,6 +90,8 @@ def _collect(model):
             mode = model.spatial_actor.inputs
             if mode in ("pure", "memory"):
                 assert calls[1].shape[-1] == shared
+            elif mode == "concat":
+                assert calls[1].shape[-1] == shared + WINDOW_WIDTH
             elif mode in ("full", "lite"):
                 torch.testing.assert_close(calls[1][:, shared:shared+WINDOW_WIDTH], aux["risk_windows"].flatten(1))
             elif mode in ("lead", "lead-space"):
@@ -112,7 +116,7 @@ def _collect(model):
     finally:
         motor_hook.remove()
         risk_hook.remove()
-    if model.risk_writer is not None:
+    if model.replay_forecasts:
         batch["risk_write_frames"] = writes.pack()
     batch.update(foot_read=torch.stack(reads), field_grid_frames=grids.pack(),
                  field_features=torch.stack(fields), choice=torch.stack(choices))
@@ -134,7 +138,7 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset(mod
     batch["teacher"] = torch.full_like(expected, float("nan"))
     batch["field_features"].requires_grad_()
     batch["foot_read"].requires_grad_()
-    if model.risk_writer is not None:
+    if "risk_write_frames" in batch:
         batch["risk_write_frames"].requires_grad_()
     out = packed_replay(model, model.initial(3), batch)
     assert "point_logp" not in out and "candidate_scores" not in out
@@ -148,11 +152,12 @@ def test_packed_matches_deploy_and_sampling_with_active_inputs_through_reset(mod
         assert not list(model.spatial_actor.parameters())
     grad = model.actor.module[0].weight.grad
     assert grad[:, :shared].abs().sum() > 0.
-    if K_MODES[mode].temporal != "off":
+    if K_MODES[mode].temporal != "off" or K_MODES[mode].side_history:
         width = 24 if mode.startswith("lead") else WINDOW_WIDTH
         assert grad[:, shared:shared+width].abs().sum() > 0.
     if model.risk_writer is not None:
         assert model.risk_writer.weight.grad.abs().sum() > 0.
+    if "risk_write_frames" in batch:
         assert batch["risk_write_frames"].grad is None
     assert batch["foot_read"].grad is None and batch["field_features"].grad is None
     assert all(p.grad is None for p in model.future_risk.parameters())

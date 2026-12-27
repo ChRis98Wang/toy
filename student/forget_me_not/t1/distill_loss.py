@@ -59,7 +59,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         inputs["depth_age_s"] = batch["depth_age_s"]
     if getattr(model, "foot_memory", None) is not None:
         inputs["foot_read"] = batch["foot_read"]
-    if getattr(model, "risk_writer", None) is not None:
+    if getattr(model, "replay_forecasts", False):
         inputs["risk_write_frames"] = batch["risk_write_frames"]
     if getattr(model, "risk_field", None) is not None:
         inputs["field_grid_frames"] = batch["field_grid_frames"]

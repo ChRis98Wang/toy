@@ -14,7 +14,8 @@ from torch import nn
 import yaml
 
 from .depth import FAR, NEAR
-from .sync_read import HISTORY, exposure_offset
+from .spatial_actor import WINDOW_WIDTH
+from .sync_read import HISTORY, RECENT, exposure_offset
 
 from forget_me_not.algorithms.modules.memory import AuxTerrainTarget
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
@@ -136,12 +137,28 @@ class T1Policy(nn.Module):
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
-        extra += getattr(self.plan_action, "state_size", 0)
+        extra += self._risk_history_size + getattr(self.plan_action, "state_size", 0)
         extra += getattr(self.risk_field, "state_size", 0)
         extra += getattr(self.candidates, "state_size", 0)
         if self.foot_memory is not None:
             extra += self.foot_memory.state_size
         return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim + extra))
+
+    @property
+    def _risk_history_size(self):
+        return RECENT * WINDOW_WIDTH if getattr(self.spatial_actor, "side_history", False) else 0
+
+    @property
+    def replay_forecasts(self):
+        """Both delayed K variants reuse the forecasts issued during collection."""
+        return self.risk_writer is not None or self._risk_history_size > 0
+
+    def _risk_history(self, state):
+        """K-Concat's separate FIFO, aligned with the eight newest visual keys."""
+        if self._risk_history_size:
+            start = self.actor.state_dim + self.depth_dim + HISTORY * 3
+            return state.detach()[:, start:start + self._risk_history_size].view(-1, RECENT, WINDOW_WIDTH)
+        return None
 
     def _candidate_state(self, state):
         width = getattr(self.candidates, "state_size", 0)
@@ -158,13 +175,13 @@ class T1Policy(nn.Module):
         return None
 
     def _split_action_state(self, state):
-        """Base FMN, optional plan lock, risk field, candidate lock, then ToF memory.
+        """Base FMN, optional plan lock or risk FIFO, field, candidate lock, then ToF memory.
 
         Collection writes the lock view in place. Packed replay reads the same
         offset even when a rollout starts halfway through a swing.
         """
         if self.foot_memory is not None:
-            tail = (self.foot_memory.state_size
+            tail = (self.foot_memory.state_size + self._risk_history_size
                     + getattr(self.candidates, "state_size", 0)
                     + getattr(self.risk_field, "state_size", 0))
             state = state[:, :-tail]
@@ -200,7 +217,7 @@ class T1Policy(nn.Module):
             previous = torch.zeros_like(previous)
         return self.risk_writer(previous.detach())
 
-    def _risk_action(self, mean, head, memory, sensors, evidence, field):
+    def _risk_action(self, mean, head, memory, sensors, evidence, field, *, risk_read=None):
         """One inference/replay contract for the forecast and its action path."""
         # K forecasts before acting. Reuse the normalized previous command
         # (part of real proprioception) in the old proposal input columns.
@@ -208,6 +225,12 @@ class T1Policy(nn.Module):
         result = self.future_risk(memory, sensors, evidence, context, field_features=field)
         if self.spatial_actor is None:
             return mean + result[1] / self.joint_scale, result
+        if risk_read is not None:
+            # Late fusion only. Masking this input also masks all past writes
+            # immediately, without invalidating visual memory or diagnostics.
+            if self.spatial_actor.mask_input == "memory":
+                risk_read = torch.zeros_like(risk_read)
+            head = torch.cat((head, risk_read), -1)
         # Gradients through the probability values would let PPO reshape
         # their semantics. Keep the per-leg encoder trainable independently.
         inputs = self.spatial_actor.actor_input(head, result[2], evidence, field)
@@ -220,6 +243,7 @@ class T1Policy(nn.Module):
         if inplace and (torch.is_grad_enabled() or state.requires_grad or replay_choice is not None):
             raise ValueError("In-place sampling requires detached rollout state and no replay")
         storage = state
+        risk_history = self._risk_history(storage)
         state, lock = self._split_action_state(state)
         complete = state
         a = self.actor
@@ -307,8 +331,25 @@ class T1Policy(nn.Module):
         readout = updated[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
         if torch.is_grad_enabled():
             readout = readout.clone()
+        risk_read = None
         if self.sync_reader is not None:
-            readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim], depth_age_s)
+            if risk_history is not None and count:
+                # Advance alongside a delivered visual key, before the forecast
+                # for this tick has been computed. Leave held lanes untouched.
+                prior = self.window_probabilities(storage).detach().flatten(1)
+                shifted = torch.cat((risk_history[:, 1:], prior[:, None]), 1)
+                if not full:
+                    shifted = torch.where(fresh[:, None, None], shifted, risk_history)
+                if inplace:
+                    risk_history.copy_(shifted)
+                else:
+                    risk_history = shifted
+            readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim],
+                                              depth_age_s, risk_history)
+            if risk_history is not None:
+                readout, risk_read = readout
+                if not inplace:
+                    updated = torch.cat((updated, risk_history.flatten(1)), -1)
         # All online heads read the same normalized memory for this tick.
         if inplace:
             memory_features = a._memory_features(readout)
@@ -410,7 +451,8 @@ class T1Policy(nn.Module):
             if self.future_risk is not None:
                 from .future_risk import probabilities
                 mean, result = self._risk_action(
-                    mean, head, memory_features, features[..., :49], evidence, field_features)
+                    mean, head, memory_features, features[..., :49], evidence, field_features,
+                    risk_read=risk_read)
                 if len(result) == 3:
                     aux["risk_windows"] = result[2]
                     aux["future_prob"] = result[2][..., 2, :, :]  # 120 ms reference

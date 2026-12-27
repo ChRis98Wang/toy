@@ -64,7 +64,7 @@ class SyncReader(nn.Module):
         self.out = nn.Linear(width, actor.memory_dim, bias=False)
         nn.init.normal_(self.out.weight, std=.01)
 
-    def forward(self, held, sensors, age_s, tokens, pose, valid):
+    def forward(self, held, sensors, age_s, tokens, pose, valid, risk_history=None):
         """Query with current scaled proprioception, clock, waypoint and frame age."""
         query = self.query(torch.cat((sensors, age_s[..., None] * 10.), -1))
         x, y, yaw = pose.unbind(-1)
@@ -76,9 +76,15 @@ class SyncReader(nn.Module):
         scores = (query.unsqueeze(-2) * key).sum(-1) * key.shape[-1]**-.5
         # An empty bank contributes exactly zero, including before the first exposure.
         weights = scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1) * valid
-        return held + self.out((weights[..., None] * value).sum(-2))
+        readout = held + self.out((weights[..., None] * value).sum(-2))
+        if risk_history is None:
+            return readout
+        # K-Concat reuses the visual lookup, never its content stream. The
+        # extra actor columns cannot train attention via this separate read.
+        risk = risk_history.detach().masked_fill(~valid[..., None], 0.)
+        return readout, (weights.detach()[..., None] * risk).sum(-2)
 
-    def online(self, actor, state, held, sensors, age_s):
+    def online(self, actor, state, held, sensors, age_s, risk_history=None):
         # Flat state starts with [layer, slot, channel] followed by flags.
         # View only the last layer's recent slots. _unpack would also run
         # round/clamp on the camera counter, unused in a read-only query.
@@ -86,10 +92,10 @@ class SyncReader(nn.Module):
         recent = state[:, end - RECENT * actor.d_model:end].view(-1, RECENT, actor.d_model)
         flags = state[:, actor.cache_state_dim - RECENT:actor.cache_state_dim]
         pose = actor._split_pose(state)[:, :, -RECENT:].transpose(1, 2)
-        return self(held, sensors, age_s, recent, pose, flags > .5)
+        return self(held, sensors, age_s, recent, pose, flags > .5, risk_history)
 
     def replay(self, held, sensors, age_s, cache, flags, tags, new_tokens, optical,
-               valid, frame_ep, index, episode, motion):
+               valid, frame_ep, index, episode, motion, risk_history=None):
         """Gather each tick's eight newest keys, including a frame arriving now."""
         keys = torch.cat((cache[:, -1, -RECENT:], new_tokens), 1)
         poses = torch.cat((tags[:, -RECENT:], optical), 1)
@@ -101,4 +107,5 @@ class SyncReader(nn.Module):
         lane = torch.arange(len(keys), device=index.device)[:, None]
         mask = ok[lane, slots] & (episodes[lane, slots] == episode[..., None])
         relative = relative_pose(poses[lane, slots], motion)
-        return self(held, sensors, age_s, keys[lane, slots], relative, mask)
+        risk = None if risk_history is None else risk_history[lane, slots]
+        return self(held, sensors, age_s, keys[lane, slots], relative, mask, risk)

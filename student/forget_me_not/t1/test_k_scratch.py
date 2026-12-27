@@ -87,6 +87,11 @@ def test_new_student_update_resume_and_export(tmp_path, monkeypatch, mode):
     assert robot.policy.spatial_actor.inputs == mode
     assert (robot.policy.future_risk is None) == (mode == "pure")
     assert check(robot, 10)["outputs"] == 12
+    if mode in ("lite", "concat"):
+        # Equal input widths, different data contracts. Never guess from shape.
+        other = "lite" if mode == "concat" else "concat"
+        with pytest.raises(ValueError, match="Invalid spatial actor checkpoint marker"):
+            JointStudent.from_payload(dict(ck, config=dict(cfg, k_inputs=other)))
     if mode == "memory":
         assert robot.policy.risk_writer.weight.abs().sum() > 0
         assert row["risk_write_rms"] > 0

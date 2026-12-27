@@ -14,6 +14,7 @@ class ActorInputs:
     temporal: str
     spatial: bool
     write_risk: bool = False
+    side_history: bool = False
 
 
 # Stable order for TensorBoard and the six-card experiment.
@@ -26,6 +27,7 @@ K_MODES = {
     "lead": ActorInputs("lead", False),
     "lead-space": ActorInputs("lead", True),
     "memory": ActorInputs("off", False, write_risk=True),
+    "concat": ActorInputs("off", False, side_history=True),
 }
 K_INPUTS = tuple(K_MODES)
 # The original launcher is a fixed six-arm study. Extra single-card variants
