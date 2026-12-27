@@ -1,5 +1,7 @@
 # Toy 学生联合训练 · Mix I
 
+**K 学生首次重碰预警**　[旧存档续训、六卡启动和效果验证](K_WARNING.md) · [逐组技术说明](docs/K_Early_Warning.html)
+
 **渐退蒸馏与自主落足**　[六卡启动和恢复](FADE_SIX.md) · [逐个实验的技术报告](Toy_Fade_Technical_Report.html)
 
 4 号 Single-Lock 和 7 号 I-Anchored 使用新目标，3 号与 6 号保留各自的原目标。默认入口仍按原协议运行。

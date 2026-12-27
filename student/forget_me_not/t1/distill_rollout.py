@@ -428,7 +428,11 @@ class Stream:
             self.clock.end("other")
         if self.collect_leg_peaks and self.model.future_risk.windows is not None:
             # Keep the actual issued alarms, independent of replay and PPO epochs.
-            row["issued_alarms"] = self.model.window_probabilities(self.state)[:, 2:, :, 1] >= .10
+            forecasts = self.model.window_probabilities(self.state)
+            row["issued_alarms"] = forecasts[:, 2:, :, 1] >= .10
+            if self.spatial_actor:
+                from .lead_warning import first_hard
+                row["issued_lead80"] = first_hard(forecasts)
         if self.measure_forecast:
             # Capture the issued prediction before any terminal reset.
             read = (self.model.window_probabilities if self.model.future_risk.windows is not None
@@ -764,6 +768,10 @@ class Stream:
                 }
                 self.forecast = self.window_reports.pop("forecast_120ms")
                 self.window_reports["hard_warning"] = warning_report(prob, *actual)
+                if self.spatial_actor:
+                    from .lead_warning import first_hard, report
+                    peaks, active, done, fault = actual
+                    self.window_reports["lead80"] = report(first_hard(prob), peaks, active & ~fault, done)
         if self.measure_field and field_obs:
             from .risk_field import field_report
             f_probs, f_obs, f_poses, f_valid = (torch.stack(items) for items in zip(*field_obs))

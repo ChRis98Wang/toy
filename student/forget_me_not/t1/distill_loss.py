@@ -51,7 +51,7 @@ def _precision_batch(batch, samples):
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
                *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
-               future_scale=1., window_scale=None, imitation_scale=1.):
+               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False):
     # Keep privileged tensors outside the actor, including during replay.
     depth = "depth_frames" if "depth_frames" in batch else "depth"
     inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
@@ -209,6 +209,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                                               batch["wide_valid"], window_scale)
             total = total + AUX_WEIGHT * extra_loss
             stats.update(metrics)
+            if early_warning:
+                from .lead_warning import WEIGHT as LEAD_WEIGHT, timing_sum
+                timing = timing_sum(out["risk_windows"], batch["wide_y"], batch["wide_valid"], window_scale)
+                total = total + LEAD_WEIGHT * timing
+                stats["lead80_loss"] = timing.detach()
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
     if "field_logits" in out:
         from .risk_field import FIELD_WEIGHT, field_sums
@@ -246,7 +251,7 @@ def _pack_metrics(metrics):
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
-                   packed_odometry=False):
+                   packed_odometry=False, early_warning=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -294,6 +299,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if ppo is not None and not ppo.weight:
         ppo = None
     predict = getattr(model, "future_risk", None) is not None
+    if early_warning and (getattr(model, "action_profile", None) != SPATIAL_ACTOR
+                          or not predict or model.future_risk.windows is None):
+        raise ValueError("Early warning requires K and its nested risk forecasts")
     if "takeover" in batch or ppo is not None or dagger_mse or adaptive or predict:
         if "takeover" not in batch or batch["takeover"].shape != shape or batch["takeover"].dtype != torch.bool:
             raise ValueError("Expected a boolean takeover mask per time and lane")
@@ -358,7 +366,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo))
     # Only the final bootstrap is lane-major. It has already been consumed.
-    data = {k: v.detach() for k, v in batch.items() if k != "bootstrap"}
+    data = {k: v.detach() for k, v in batch.items() if k not in ("bootstrap", "issued_lead80", "issued_alarms")}
     arrivals = fresh.sum(0)
     if "depth_frames" in batch and len(batch["depth_frames"]) < max(1, int(arrivals.max())):
         raise ValueError("ToF buffer does not contain every fresh frame")
@@ -408,7 +416,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
-                window_scale=window_scale, imitation_scale=imitation_scale)
+                window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning)
             (loss / samples).backward()
             names, values = _pack_metrics(metrics)
             if totals is None:
@@ -429,6 +437,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
 
     norm = result.pop("grad_norm")
     extra = {}
+    if predict and "issued_lead80" in batch:
+        from .lead_warning import report
+        deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student
+        extra.update(report(batch["issued_lead80"], batch["leg_toy_peak_n"], deterministic, batch["done"]))
     if "risk_write_count" in result:
         n = extra["risk_write_count"] = int(result.pop("risk_write_count"))
         extra["risk_write_rms"] = math.sqrt(result.pop("risk_write_power") / max(1, n))
@@ -523,6 +535,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                     if extra[prefix + den]:
                         extra[prefix + metric] = extra[prefix + num] / extra[prefix + den]
     result = {name: value / samples for name, value in result.items()}
+    hard_rate = result.get("future_hard_rate", 0.)
+    if 0. < hard_rate < 1.:
+        result["future_hard_bss"] = 1. - result["future_hard_brier"] / (hard_rate * (1. - hard_rate))
     if "risk_bce" in result:
         result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.
     rmse = math.sqrt(result.pop("mse"))

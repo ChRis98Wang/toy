@@ -1,4 +1,4 @@
-"""Plan six fresh K students. Only --run starts processes, one per idle GPU."""
+"""Plan up to six fresh K students. Only --run starts processes, one per idle GPU."""
 import argparse
 from contextlib import ExitStack
 import fcntl
@@ -13,7 +13,7 @@ if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(root / "student"), str(root)]
 
-from forget_me_not.t1.distill_protocol import K_SIX
+from forget_me_not.t1.distill_protocol import K_INPUTS, K_SIX
 from tools import mix_i_batch as batch
 
 ROOT = batch.ROOT
@@ -21,10 +21,18 @@ ROOT = batch.ROOT
 
 def gpu_list(value):
     ids = [item.strip() for item in value.split(",")]
-    if (len(ids) != len(K_SIX) or not all(item.isdecimal() for item in ids)
-            or len(set(map(int, ids))) != len(K_SIX)):
-        raise argparse.ArgumentTypeError("Specify six distinct, non-negative GPU indices")
+    if (len(ids) > len(K_SIX) or not all(item.isdecimal() for item in ids)
+            or len(set(map(int, ids))) != len(ids)):
+        raise argparse.ArgumentTypeError("Specify one to six distinct, non-negative GPU indices")
     return list(map(int, ids))
+
+
+def variant_list(value):
+    variants = tuple(item.strip() for item in value.split(","))
+    if (len(variants) > len(K_SIX) or len(set(variants)) != len(variants)
+            or any(mode not in K_INPUTS for mode in variants)):
+        raise argparse.ArgumentTypeError("Choose one to six distinct modes from " + ", ".join(K_INPUTS))
+    return variants
 
 
 def plan(args):
@@ -44,11 +52,13 @@ def plan(args):
     mesh = args.robot_mesh_dir.expanduser().resolve(strict=True) if args.robot_mesh_dir else None
     geometry = distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh))
     jobs = []
-    for variant, gpu in zip(K_SIX, args.gpus, strict=True):
+    for variant, gpu in zip(args.variants, args.gpus, strict=True):
         flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", variant,
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
                  "--out", str(out / variant / "train"), "--until", str(args.until),
                  "--num-envs", "1024", "--steps", "128", "--seed", str(args.seed)]
+        if args.early_warning:
+            flags.append("--early-warning")
         if args.teacher_iteration is not None:
             flags.extend(["--teacher-iteration", str(args.teacher_iteration)])
         if mesh:
@@ -127,18 +137,25 @@ def main(argv=None):
     parser.add_argument("--teacher-iteration", type=int, help="Require this frozen teacher iteration")
     parser.add_argument("--teacher-sha256", type=str.lower, help="Require the SHA256 from the teacher evaluation")
     parser.add_argument("--out", required=True, type=Path, help="New study directory")
-    parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated in order: " + ", ".join(K_SIX))
+    parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated indices in --variants order")
+    parser.add_argument("--variants", type=variant_list, default=K_SIX,
+                        help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
+                             + ". Use full,lite,memory,space,lead,lead-space to include risk memory.")
+    parser.add_argument("--early-warning", action="store_true", help="Enable early warning for each fresh K student")
     parser.add_argument("--until", type=int, default=50000)
     parser.add_argument("--seed", type=int, default=31517)
     parser.add_argument("--robot-mesh-dir", type=Path)
-    parser.add_argument("--run", action="store_true", help="Check GPU availability and start all six in background")
+    parser.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
+    if len(args.variants) != len(args.gpus):
+        parser.error("Provide exactly one --gpus index per variant, in the same order")
     if args.until <= 0 or args.until % 25:
         parser.error("--until must end on a complete 25-iteration layout")
     try:
         study = plan(args)
         print(f"Frozen teacher #{study['teacher_iteration']} {study['teacher_sha256']} · "
-              f"fresh students · seed {args.seed} · through {args.until}")
+              f"fresh students · seed {args.seed} · through {args.until}"
+              + (" · early warning enabled" if args.early_warning else ""))
         for job in study["jobs"]:
             print(f"GPU {job['gpu']} {job['variant']} -> {job['log']}")
         if args.run:

@@ -173,5 +173,7 @@ def forecast_report(prob, peaks, pending, done, fault, *, steps=HORIZON):
                                     constant_brier=rate * (1. - rate),
                                     bins=[dict(lower=k / 10, count=int(count), predicted=pr / count, actual=a / count)
                                           for k, (count, pr, a, _) in enumerate(sums.tolist()) if count])
+                if 0. < rate < 1.:
+                    result[name]["bss"] = 1. - result[name]["brier"] / result[name]["constant_brier"]
         report[key] = result
     return report

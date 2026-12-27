@@ -125,7 +125,11 @@ def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
     if model.risk_writer is not None:
         writes = b["risk_write_frames"]
         assert writes.shape == (2, n, 32) and not writes[0].any() and writes[1].any()
-    mean = packed_replay(model, initial, b, frames=2, cuts=[])["mean"]
+    replay = packed_replay(model, initial, b, frames=2, cuts=[])
+    mean = replay["mean"]
+    p = replay["risk_windows"]
+    torch.testing.assert_close(b["issued_lead80"], p[:, :, 2, :, 1] - p[:, :, 1, :, 1],
+                               rtol=1.e-4, atol=5.e-6)
     mask = distill_ppo.policy_mask(b)
     torch.testing.assert_close(mean[~mask], b["action"][~mask], rtol=1.e-4, atol=5.e-6)
     assert (mean[mask] - b["action"][mask]).abs().max() > .01
@@ -136,7 +140,8 @@ def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
         distill_ppo.loss_sums(model, mean, b, cfg, torch.zeros_like(b["logp"]))
 
 
-def test_final_k_update_ignores_teacher_motion_and_touchdown_but_still_trains(collected):
+@pytest.mark.parametrize("early_warning", [False, True])
+def test_final_k_update_ignores_teacher_motion_and_touchdown_but_still_trains(collected, early_warning):
     model, cfg, initial, batch, _ = collected
     batch["adaptive_distill"] = batch["valid"]
     moved = dict(batch, teacher=batch["teacher"] + .2, foothold_delta=batch["foothold_delta"] + .05,
@@ -149,7 +154,10 @@ def test_final_k_update_ignores_teacher_motion_and_touchdown_but_still_trains(co
         optimizer, heads = distill._training_modules(trial, opts, SimpleNamespace(risk_mix=0.))
         result = distill_loss.update_student(
             trial, optimizer, initial, b, 2, heads=heads, swing_weight=2., delta_weight=.3,
-            ppo=cfg, precision_distill=True, imitation_scale=scale)
+            ppo=cfg, precision_distill=True, imitation_scale=scale, early_warning=early_warning)
+        assert ("lead80_loss" in result) == early_warning
+        # No clean lead in this fixture. All limbs already have 180 N peaks.
+        assert result["lead80_samples"] == 0 and "lead80_recall" not in result
         assert result["student_updates"] == 1 and result["ppo_samples"] == 18
         assert abs(result["ppo_approx_kl"]) < 1.e-5 and result["risk_field_loss"] > 0.
         assert trial.spatial_actor.weight.grad.norm() > 0.

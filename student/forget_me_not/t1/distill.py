@@ -101,6 +101,8 @@ def options(argv=None):
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
     parser.add_argument("--fresh-k", choices=K_INPUTS,
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
+    parser.add_argument("--early-warning", action="store_true",
+                        help="Add first hard-impact timing supervision to fresh K or upgrade a K resume once.")
     parser.add_argument("--wide-risk", action="store_true",
                         help="Transfer a synchronized H or matching E/F checkpoint into this E/F branch")
     parser.add_argument("--risk-field", action="store_true",
@@ -213,6 +215,8 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.early_warning and not (args.fresh_k or args.resume):
+        parser.error("--early-warning requires --fresh-k or a K --resume")
     if args.fresh_k:
         if args.progressive_timeout:
             parser.error("--fresh-k uses the frozen teacher's 18 s waypoint countdown")
@@ -1236,8 +1240,8 @@ def _mixed_resume(args, saved, ck, model):
     return spec
 
 
-def _resume_size(ck, config, resize_from):
-    """Only rollout width may change. Count past samples at their actual width."""
+def _resume_size(ck, config, resize_from, *, early_warning=False):
+    """Check the entire saved configuration, except explicit compatible upgrades."""
     from .distill_mix import VERSION
 
     saved = ck["config"]
@@ -1253,6 +1257,9 @@ def _resume_size(ck, config, resize_from):
             raise ValueError("Can only shrink a mixed student from its actual saved lane count")
         initial = initial or previous
         expected = dict(saved, num_envs=config["num_envs"])
+    if early_warning and "early_warning" not in saved and saved.get("mixed_variant") == "K":
+        from .lead_warning import VERSION as LEAD_VERSION
+        expected = dict(expected, early_warning=LEAD_VERSION)
     if config != expected:
         raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
     steps = ck.get("steps_collected", ck["iteration"] * previous * saved["steps"])
@@ -1324,6 +1331,13 @@ def _objectives(args, saved):
         from . import distill_fade
         distill_fade.validate(saved)
         config["fade_distill"] = saved["fade_distill"]
+    if getattr(args, "early_warning", False) or "early_warning" in saved:
+        from .lead_warning import VERSION as LEAD_VERSION
+        if not getattr(args, "fresh_k", None) and not (args.resume and saved.get("mixed_variant") == "K"):
+            raise ValueError("--early-warning supports K students only")
+        if saved.get("early_warning", LEAD_VERSION) != LEAD_VERSION:
+            raise ValueError("Unsupported early warning objective in checkpoint")
+        config["early_warning"] = LEAD_VERSION
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1658,7 +1672,8 @@ def train(args, root):
         if config["curriculum"] == "student_v2":
             config["course_max_toys"] = course.levels[-1]
     if args.resume:
-        mixed_initial_envs, previously_collected = _resume_size(ck, config, args.resize_mixed_from)
+        mixed_initial_envs, previously_collected = _resume_size(
+            ck, config, args.resize_mixed_from, early_warning=args.early_warning)
         start = ck["iteration"]
         if args.resize_mixed_from:
             print(f"Mixed resume #{start}: {args.resize_mixed_from} -> {args.num_envs} lanes, "
@@ -1831,6 +1846,7 @@ def train(args, root):
                 for group in optimizer.param_groups:
                     group["lr"] = scratch_lr(iteration, args.lr)
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
+                                     early_warning="early_warning" in config,
                                      imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
@@ -1942,6 +1958,9 @@ def train(args, root):
                 record["landing_target_source"] = "student_lock" if lock_fade else "teacher_plan"
                 if variant == "K":
                     record["k_inputs"] = model.spatial_actor.inputs
+                    if "early_warning" in config:
+                        from .lead_warning import WEIGHT as LEAD_WEIGHT
+                        record.update(early_warning=config["early_warning"], lead80_weight=LEAD_WEIGHT)
                     record.update(k_scratch=bool(config.get("k_scratch")), learning_rate=optimizer.param_groups[0]["lr"])
                     if getattr(stream, "teacher_reference_max_rad", None) is not None:
                         record["teacher_reference_max_rad"] = stream.teacher_reference_max_rad

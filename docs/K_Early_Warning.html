@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Toy T1 · K 系列首次重碰预警</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#192f42;background:#f3f6f7;font:16px/1.7 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(1080px,94%);margin:auto;padding:34px 0 60px}header,section{padding:clamp(18px,4vw,40px);background:white;border:1px solid #dae4e6;border-radius:18px;margin-bottom:18px}
+header{color:white;background:#112d40;border:0}small{font:600 13px/1.6 monospace;letter-spacing:.06em;color:#00776f}header small{color:#79e7da}
+h1,h2,h3{line-height:1.32;margin:8px 0 16px}h1{font-size:clamp(28px,4vw,44px)}h2{font-size:24px}h3{font-size:18px}p{margin:7px 0}header p{color:#d0e1e9}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px}article{padding:18px;border:1px solid #dfe9ea;border-radius:12px;break-inside:avoid}article b{color:#00776f}
+.strip{display:grid;grid-template-columns:repeat(5,1fr);margin:18px 0 10px;gap:3px;text-align:center;font-size:14px}
+.strip div{padding:12px 0;background:#e4edf2}.strip div:nth-child(3){background:#006e67;color:white}.strip div:nth-child(n+4){background:#c6eee8}
+.route{font-size:14px;background:#eef7f7;padding:9px 11px;border-left:3px solid #03776e;margin:10px 0}
+.code,code{font-family:ui-monospace,monospace;overflow-wrap:anywhere;color:#126560}.code{padding:13px;background:#eff6f6}
+a{color:#096860}footer{text-align:center;font-size:14px}li{margin-bottom:8px}.fine{font-size:14px;color:#486778}
+@media(max-width:540px){.strip{font-size:11px}}@media print{body{background:white}header,section{padding:18px}header{background:white;color:#192f42}header small,header p{color:#192f42}}
+</style>
+<main>
+<header><small>TOY T1 / K SERIES &nbsp; · &nbsp; FIRST HARD IMPACT &nbsp; 01</small>
+<h1>提前 80 毫秒，哪条腿会重碰玩具？</h1>
+<p>训练目标版本 first_hard_80_120_200_v1。学生仍在 50 Hz 输出 12 个关节目标。预警只提供网络特征，动作由学生策略决定。此页描述实验设计，收益需同权重对照验证。</p></header>
+<section><small>01 / 监督信号</small><h2>把已经接触和即将重碰分开</h2>
+<p>以左后腿为例，若 80 ms 内重碰概率为 6%，120 ms 内为 14%，首次重碰落在第 5 或第 6 个控制步的概率就是 8%。示例超过 5% 的报警阈值。阈值仅用于统计，不触发教师接管或动作修正。</p>
+<div class="strip" aria-label="每格 40 毫秒，第三格是提前 80 毫秒预警区间"><div>0–40 ms<br>t, t+1</div><div>40–80 ms<br>t+2, t+3</div><div>80–120 ms<br>t+4, t+5</div><div>120–160 ms<br>t+6, t+7</div><div>160–200 ms<br>t+8, t+9</div></div>
+<p class="fine">每个区间含左端点。t 是本次动作，标签取动作执行后测得的玩具接触峰力。单腿超过 60 N 即重碰。持续重碰只进入首次越过阈值的那个区间。</p>
+<p>保留原有 40、80、120、200 ms 累积监督，叠加三个等权的重碰目标。两个分段目标由同一组嵌套概率得到，无需新网络层。训练使用有效学生轨迹，包含 PPO 探索。回合结束以终止动作截断，排除跨教师控制、故障和缺失的采样尾部。</p>
+<div class="code">p₁ = P₁₂₀ &nbsp;·&nbsp; p₂ = P₁₂₀ − P₈₀ &nbsp;·&nbsp; p₃ = P₂₀₀ − P₁₂₀<br>
+q = 8p / (1 + 7p)<br>
+L = L原 + 0.01 × mean[−8y log(q) − (1−y) log(1−q)]</div>
+<p>提高罕见正例的训练权重后，用对应的概率变换抵消加权造成的系统偏移。每个目标按全批次有效样本独立归一化。预警和动作仍读原概率 p。理论最优值保留概率含义，实际校准要看评估结果。</p></section>
+<section><small>02 / 学生网络</small><h2>六张卡，六种读取方式</h2>
+<p>共同主干将 ToF、可部署的本体与导航观测编码，由 FMN 结合历史和里程计估计。风险头对四腿分别输出接触与重碰的累积概率。接入动作头的预测特征切断反向梯度，风险头由监督目标学习。教师和仿真接触力仅用于训练。</p>
+<div class="grid">
+<article><small>GPU 1</small><h3>K-Full</h3><div class="route">FMN + 32 维时间概率 + 128 维空间特征 → 动作头</div><p>同时读四时域和每腿局部空间证据。检查<b>后腿召回提高</b>时误报和实际碰撞是否也改善。</p></article>
+<article><small>GPU 3</small><h3>K-Lite</h3><div class="route">FMN + 32 维时间概率 → 动作头</div><p>动作头省略独立空间投影。风险头仍可读取空间证据。与 Full 同场比较，衡量显式空间通道的额外价值。</p></article>
+<article><small>GPU 4</small><h3>K-Memory</h3><div class="route">上一拍预测 → 新 ToF 帧的写入投影 → FMN → 动作头</div><p>仅在新视觉帧到达时写入上一拍预测。当前步结果不会回填自己的输入。重点看<b>遮挡后与后轮</b>的重碰和误报。</p></article>
+<article><small>GPU 5</small><h3>K-Space</h3><div class="route">FMN + 128 维空间特征 → 动作头</div><p>动作头直接读局部空间投影。时间概率只做辅助监督，帮助检验共享表征变化能否改善控制。</p></article>
+<article><small>GPU 6</small><h3>K-Lead</h3><div class="route">FMN + 24 维分段概率 → 动作头</div><p>读取相邻时域之差。每条腿有三个区间和两类事件。<b>优先用此组做同存档配对</b>，检验新目标能否改善对重碰时间的判断。</p></article>
+<article><small>GPU 7</small><h3>K-Lead-Space</h3><div class="route">FMN + 24 维分段概率 + 128 维空间特征 → 动作头</div><p>让动作头同时知道危险出现的时间段和局部空间线索。检查是否降低重碰峰力，并保住到达率。</p></article>
+</div>
+<p class="fine">另支持 K-Pure。动作头只读原主干和本体特征，预测头仍可训练。各组均无外部 IK、教师动作拼接或手写避碰修正。这里只验证仿真接口，未做真机验收。</p></section>
+<section><small>03 / 评估</small><h2>先判断预测，再检查实际动作</h2>
+<ol><li><b>120 ms 累积预测。</b> 用同一批的实测发生率 r 作为常数预测，BSS = 1 − Brier / [r(1−r)]。大于 0 表示优于此基准。这个值与命中率含义不同。</li>
+<li><b>提前预警。</b> 仅看确定性学生。该腿在前四步全程无接触（≤0.5 N），且存在第 5 步。第 5 步终止时只计该步，否则要求第 6 步有效。用 P₁₂₀ − P₈₀ ≥ 5% 统计分腿召回、精确率与误报率。窗口可重叠，计数单位是腿窗。</li>
+<li><b>无固定阈值的比较。</b> 记录分窗 Brier、BSS 以及 256 个分箱近似的平均精确率 AP。分母为零时不报对应比率。旧版 +80 ms 单点报警保留，使用独立字段。</li>
+<li><b>训练是否值得继续。</b> 对照与增强组从同一份旧 K 存档起跑，使用同一教师、种子、预算和全强度评估布局。若 AP 上升但召回、误报或自主轻碰表现没有改善，需继续定位动作头对预警特征的利用程度。</li></ol>
+<p><a href="../K_WARNING.md">启动、续训与评估命令</a></p></section>
+<footer>Toy T1 · 训练设计与指标口径 · GPT-6（Codex）</footer>
+</main></html>
