@@ -105,6 +105,10 @@ def options(argv=None):
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
     parser.add_argument("--motion-k", action="store_true",
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
+    parser.add_argument("--action-risk", action="store_true",
+                        help="Fit an independent action-response head on a fresh K-Motion run")
+    parser.add_argument("--action-risk-pairs", type=Path,
+                        help="Validate a matched simulation export against the resumed action-risk latest.pt")
     parser.add_argument("--risk-grad-mode", choices=TB_STATES["risk_grad_mode"],
                         help="K-Motion only: risk loss gradient into shared features (1, 0 or 0.1)")
     parser.add_argument("--stable-k", action="store_true",
@@ -223,6 +227,10 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.action_risk and not args.motion_k:
+        parser.error("--action-risk requires a fresh --motion-k. Resumes inherit the fitted head.")
+    if args.action_risk_pairs is not None and not args.resume:
+        parser.error("--action-risk-pairs requires the exact --resume checkpoint tested in simulation")
     if args.risk_grad_mode is not None and not args.motion_k:
         parser.error("--risk-grad-mode requires a fresh --motion-k run. Resumes use the saved mode.")
     if args.motion_k:
@@ -1385,6 +1393,11 @@ def _objectives(args, saved):
         from .k_motion import VERSION as MOTION
         config["motion_k"] = MOTION
         config["risk_grad_mode"] = saved.get("risk_grad_mode", getattr(args, "risk_grad_mode", None) or "shared")
+    if getattr(args, "action_risk", False) or "action_risk" in saved:
+        from .action_risk import VERSION as ACTION_RISK
+        config["action_risk"] = ACTION_RISK
+    if getattr(args, "action_risk_pairs", None) is not None and "action_risk" not in saved:
+        raise ValueError("Paired guidance needs an existing K-Motion Action Risk checkpoint")
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1630,7 +1643,7 @@ def train(args, root):
         config["contact_cone"] = args.contact_cone
     if not args.resume or "vision_seed_mode" in saved:
         config["vision_seed_mode"] = vision_seed_mode
-    optimizer = heads = writer = env = stream = None
+    optimizer = heads = writer = env = stream = action_risk = None
     start = 0
     previously_collected = 0
     mixed_initial_envs = None
@@ -1746,6 +1759,10 @@ def train(args, root):
             raise ValueError("Set --until above the saved iteration")
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher, ck)
+        if "action_risk" in config:
+            from .action_risk import ActionRiskTrainer
+            action_risk = ActionRiskTrainer(model, ck, pairs=args.action_risk_pairs, path=args.resume)
+            del ck["action_risk"]
     elif parent:
         if args.spatial_v2:
             prepare_actions(model, config, teacher.frequency)
@@ -1835,6 +1852,9 @@ def train(args, root):
                             model.spatial_actor.motion.risk_grad_mode = config["risk_grad_mode"]
                         model.critic.requires_grad_(True)
                     optimizer, heads = _training_modules(model, args, teacher)
+                    if "action_risk" in config:
+                        from .action_risk import ActionRiskTrainer
+                        action_risk = ActionRiskTrainer(model)
                     if args.fresh_mix and args.variant in ("B", "E"):
                         _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
                 _model_limits(model, env.legs)
@@ -1911,7 +1931,10 @@ def train(args, root):
                 for group in optimizer.param_groups:
                     factor = group.get("k_lr_factor", 1.) if stable else 1.
                     group["lr"] = scratch_lr(iteration, args.lr) * factor
+            if action_risk is not None:
+                action_risk.begin(iteration, toys, full, heavy)
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
+                                     action_risk=action_risk,
                                      early_warning="early_warning" in config, stable_k=stable, motion_k=motion_k,
                                      # 101 is coprime with 25, so probes rotate through the layout.
                                      audit_history=config.get("mixed_variant") == "K" and
@@ -2017,6 +2040,13 @@ def train(args, root):
                           steps_per_second=round(args.num_envs * args.steps / (t2 - t0)),
                           steps=collected,
                           **env.fault_stats(), **metrics)
+            if action_risk is not None:
+                record.update(action_risk=config["action_risk"], action_risk_updates=action_risk.updates,
+                              action_risk_stop=action_risk.stop,
+                              action_risk_guided=metrics["action_risk_guided_samples"] > 0)
+                if action_risk.evidence:
+                    record.update(action_risk_pairs_sha256=action_risk.evidence["pairs_sha256"],
+                                  action_risk_validated_toys=action_risk.evidence["toys"])
             if prev_start is not None:
                 # Start-to-start includes JSON/progress writes, checkpoint and cache trimming.
                 record["previous_iteration_s"] = round(wall_start - prev_start, 5)
@@ -2091,6 +2121,8 @@ def train(args, root):
                     resume["mixed_initial_envs"] = mixed_initial_envs
                 if scale_origin is not None:
                     resume["scale_origin"] = scale_origin
+                if action_risk is not None:
+                    resume["action_risk"] = action_risk.state_dict()
                 if heads is not None:
                     resume["auxiliary"] = heads.state_dict()
                 if course:

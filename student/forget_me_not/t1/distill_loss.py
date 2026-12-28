@@ -80,7 +80,8 @@ def _check_mean(model, initial, batch, frames, cuts):
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
                *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
-               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False, probe=None):
+               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False, probe=None,
+               action_risk=None, fit_scale=0., guide_scale=0.):
     inputs = _replay_inputs(model, batch)
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
@@ -211,6 +212,14 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         if probe is not None:
             control = control + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
+    if action_risk is not None and fit_scale:
+        # Independent head and Adam. The optional validated term alone can
+        # touch the controller. Its update still passes the usual KL guard.
+        risk_cost, metrics = action_risk.loss_sums(model, batch, out, ppo.std, fit_scale, guide_scale)
+        total = total + risk_cost
+        if probe is not None:
+            control = control + risk_cost
+        stats.update(metrics)
     if "candidate_logits" in out:
         from .candidate_labels import candidate_sums
         cost, metrics = candidate_sums(out, batch, model.candidates.xy, imitation_scale=imitation_scale)
@@ -288,7 +297,7 @@ def _pack_metrics(metrics):
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
                    packed_odometry=False, early_warning=False, stable_k=False, motion_k=False,
-                   audit_history=False):
+                   audit_history=False, action_risk=None):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -373,6 +382,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             labels, complete = future_labels(batch["leg_toy_peak_n"], student, batch["done"])
         batch = dict(batch, future_y=labels, future_valid=complete)
         flags["windows"] = complete
+    if action_risk is not None:
+        if not (motion_k and stable_k and predict and ppo and heads is not None):
+            raise ValueError("Action Risk requires a guarded K-Motion rollout with memory readout")
+        flags["action_fit"] = complete & flags["autonomous"]
+        flags["action_guide"] = student & ~batch["ppo_lane"]
     if dagger_mse:
         flags["takeover"] = batch["takeover"]
     host_flags = dict(zip(flags, torch.stack(list(flags.values())).cpu().numpy()))
@@ -413,6 +427,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         batch = dict(batch, **candidate_weights(batch, samples))
     pairs = int(host_flags["pair"].sum()) if delta_weight else 0
     autonomous = int(host_flags["autonomous"].sum()) if ppo is not None else 0
+    fit_count = int(host_flags["action_fit"].sum()) if action_risk is not None else 0
+    guide_count = int(host_flags["action_guide"].sum()) if fit_count and action_risk.active else 0
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo))
     # Only the final bootstrap is lane-major. It has already been consumed.
@@ -478,7 +494,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
                 window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning,
-                probe=probe)
+                probe=probe, action_risk=action_risk, fit_scale=samples / fit_count if fit_count else 0.,
+                guide_scale=samples / guide_count if guide_count else 0.)
             (loss / samples).backward()
             names, values = _pack_metrics(metrics)
             if totals is None:
@@ -496,16 +513,27 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         if stable_k and autonomous:
             from .k_guard import guarded_step, measure
             # The rollout policy must reproduce itself *before* learning.
-            before = result["ppo_exact_kl_before"] / samples
+            before = max(result["ppo_exact_kl_before"], result.get("action_risk_greedy_kl_before", 0.)) / samples
             if before > min(1.e-4, .01 * ppo.target_kl) or result["ppo_approx_kl"] / samples > 1.e-4:
                 raise RuntimeError(f"K rollout/replay mismatch before Adam (exact KL {before:g})")
             audit = None
             if motion_k and audit_history:
                 from .k_motion_replay import prepare_audit
                 audit = prepare_audit(model, initial, data, ppo.std)
-            guard = guarded_step(optimizer, lambda: measure(model, initial, data, chunks, autonomous,
-                                                            ppo, _check_mean), ppo.target_kl,
-                                 retries=6 if motion_k else 3, motion_k=motion_k, audit=audit)
+                if guide_count:
+                    greedy = student & ~batch["ppo_lane"]
+                    rebuilt = prepare_audit(model, initial, dict(data, ppo_mask=greedy), ppo.std)
+                    ppo_audit = audit
+
+                    def audit():
+                        first, second = ppo_audit(), rebuilt()
+                        return max(first, second) if math.isfinite(second) else second
+
+            def measure_proposal():
+                return measure(model, initial, data, chunks, autonomous, ppo, _check_mean, guided=guide_count)
+
+            guard = guarded_step(optimizer, measure_proposal, ppo.target_kl, retries=6 if motion_k else 3,
+                                 motion_k=motion_k, audit=audit)
             result["ppo_approx_kl_before"] = result.pop("ppo_approx_kl")
             result["ppo_clip_fraction_before"] = result.pop("ppo_clip_fraction")
         elif autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
@@ -518,6 +546,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
 
     norm = result.pop("grad_norm")
     extra = dict(guard, **diagnostics)
+    if action_risk is not None:
+        extra.update(action_risk_samples=fit_count, action_risk_guided_samples=guide_count)
+        if fit_count:
+            extra["action_risk_grad_norm"] = action_risk.step()
     if motion_k:
         extra["ppo_history_audited"] = "ppo_rebuilt_kl_after" in guard
         if "risk_head_grad_norm" in result:

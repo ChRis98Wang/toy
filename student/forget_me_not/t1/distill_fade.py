@@ -22,6 +22,10 @@ def teacher_scale(iteration, *, stable_k=False):
 
 def validate(cfg):
     """Guard each treatment against reactivating a different policy or teacher objective."""
+    if "action_risk" in cfg:
+        from .action_risk import VERSION as ACTION_RISK
+        if cfg["action_risk"] != ACTION_RISK or "motion_k" not in cfg:
+            raise ValueError("Unknown action-risk contract or missing K-Motion")
     if "risk_grad_mode" in cfg:
         from .k_motion import RISK_GRAD_SCALES
         if ("motion_k" not in cfg or cfg["risk_grad_mode"] not in RISK_GRAD_SCALES

@@ -1,5 +1,62 @@
 # QYRO T1 在密集玩具间精准落足
 
+## K-Action-Risk · 单卡动作干预实验
+
+[技术报告、网络图与梯度路径](docs/Toy_K_Action_Risk.html) · [动作风险头](student/forget_me_not/t1/action_risk.py) · [物理配对](student/forget_me_not/t1/k_action_pairs.py) · [验证标准](student/forget_me_not/t1/action_risk_validation.py)
+
+想回答的问题是，在同一段视觉和本体历史下，只换这一拍的关节目标，接下来 120 ms 的重碰率会不会下降。分支基于 K-Motion `f1b2d3c`。新实验用 Full，额外训练一个动作风险头。原来的逐腿预测和 Risk Field 仍给 Actor 提供输入。新头只用于训练，部署和正式评估仍由学生独立输出 12 个关节目标。
+
+### 第一步 · 一张空闲卡，从零训练并记录动作风险
+
+保留正在训练的任务。在原 Toy 仓库根目录激活原 Isaac Lab 3.1 环境。设置 `GPU` 为一张空闲卡号，`TEACHER` 为 Trot Precision #24361 的可信本地权重。若原训练使用机身视觉网格，同时设置 `MESH` 为原 STL 目录。默认 2560 环境，按同机对照的环境数和显存调整。去掉末尾 `--run` 可先做 CPU 预检。
+
+```bash
+set -e
+TEACHER="$(realpath -e "${TEACHER:?请指定 Trot Precision 24361 的 pt 文件}")"
+mesh=()
+if [[ -n "${MESH:-}" ]]; then mesh=(--robot-mesh-dir "$(realpath -e "$MESH")"); fi
+test -s assets/t1.xml
+git fetch origin experiment/toy-distill-k-action-risk
+git worktree add --detach ../toy-k-action-risk FETCH_HEAD
+ln -s "$(realpath -e assets/t1.xml)" ../toy-k-action-risk/assets/t1.xml
+cd ../toy-k-action-risk
+OUT="$PWD/runs/k-action-$(date +%Y%m%d-%H%M%S)"
+python tools/mix_k_six.py --motion-k --action-risk --variants full \
+  --teacher "$TEACHER" --teacher-iteration 24361 --teacher-toys 96 \
+  --num-envs 2560 --until 50000 --seed 31517 "${mesh[@]}" \
+  --gpus "${GPU:?请指定一张空闲卡}" --out "$OUT" --run
+```
+
+当前阶段连续训练，不插入独立评估。保留 deploy 物理随机化和 ToF v25。观察 `$OUT/full/train/metrics.jsonl`。教师示范预热时 `action_risk_samples=0`，交接后按学生探索动作拟合。确认 `action_risk_updates` 增长，并按密度和随机域分组看 `action_risk_base_gain` 与 `action_risk_mirror_gain`。两者都是预测诊断，物理效果仍需下一步验证。只加 `--motion-k` 则保持原版。原版存档不能直接加装新头。
+
+### 第二步 · 单独取快照，验证动作方向
+
+以下为一次离线仿真诊断。等课程已进入后期、有充分的 80 玩具探索样本，选定一个布局边界的快照，距离训练结束至少 600 轮。在同一工作区设好 `OUT`、原网格参数和另一张空闲的 `PROBE_GPU`。预先确定验证密度和布局种子，保留其他未见布局作最终评估。也可以在已有 24 玩具样本的中期，预先指定 24 做单独实验。
+
+```bash
+TRIAL="$PWD/runs/action-pair-$(date +%Y%m%d-%H%M%S)"
+CUDA_VISIBLE_DEVICES="${PROBE_GPU:?指定一张空闲卡}" python tools/k_action_trial.py \
+  --checkpoint "$OUT/full/train/latest.pt" --out "$TRIAL" \
+  --toys 80 --layouts 12 --seed 891730 --num-envs 512 "${mesh[@]}"
+```
+
+脚本固定快照和教师，保存 `probe/pairs.jsonl`。相同动作重复回放先校验重碰、失败与净前进。任一检查失败就停止准备，不影响原任务。验证拒绝时保留终端输出和已有原始结果，不应反复换种子挑选通过结果。只有全部通过后才生成 `gate.json` 与两份启动脚本。脚本不自动启动实验。
+
+### 第三步 · 同权重、同训练预算的两个续训任务
+
+两组均从同一快照续训 600 轮，可在同一空闲卡上依次运行。使用创建脚本时的本机路径与相同环境。不要移动该目录。续训仍独立保存各自的 `latest.pt` 和纯学生 `student.pt`。
+
+```bash
+GPU="${PROBE_GPU:?指定一张空闲卡}" bash "$TRIAL/control.sh"
+GPU="$PROBE_GPU" bash "$TRIAL/guided.sh"
+```
+
+仅 guided 在已验证的玩具数及全物理、强视觉布局上对确定性学生加 0.001 倍风险项，最多覆盖 600 轮中的合格样本。检查累计 `action_risk_guided_samples` 大于 0，以及 `action_risk_greedy_kl_after` 与 `ppo_guard_kl_after`。若没有合格样本，这个 A/B 无法判断效果。分叉后的课程可能随各自表现变化，另用同一批独立固定布局做纯学生评估，比较到达、轻碰、每米碰撞、峰力、跌倒、出界和净前进。配对诊断结果不能算作 Play 或 Eval 成绩。
+
+---
+
+以下为基础 K-Motion 原有说明。启动本实验只需上面的单卡命令。
+
 ## K-Motion · 预测、动作与续训
 
 [各分支网络图、动作检查与训练说明](docs/Toy_K_Motion.html)（本地打开 HTML） · [动作融合层](student/forget_me_not/t1/k_motion.py) · [课程判定](student/forget_me_not/t1/k_motion_course.py) · [KL 回放](student/forget_me_not/t1/k_guard.py)

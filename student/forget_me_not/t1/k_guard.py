@@ -27,9 +27,9 @@ def exact_sum(mean, issued, mask, std):
 
 
 @torch.no_grad()
-def measure(model, initial, data, chunks, n, ppo, replay):
+def measure(model, initial, data, chunks, n, ppo, replay, *, guided=0):
     """Replay the actual observations, cache reads, history and reset boundaries."""
-    totals = initial.new_zeros(3, dtype=torch.float32)
+    totals = initial.new_zeros(4 if guided else 3, dtype=torch.float32)
     for rows, frames, cuts in chunks:
         batch = {key: value[:, rows] for key, value in data.items()}
         mean = replay(model, initial[rows], batch, frames, cuts)
@@ -37,7 +37,11 @@ def measure(model, initial, data, chunks, n, ppo, replay):
         exact = exact_sum(mean, batch["issued_mean"], mask, ppo.std)
         log_ratio = torch.where(mask, _log_prob(mean, batch["action"], ppo.std) - batch["logp"], 0.)
         delta = torch.expm1(log_ratio)
-        totals.add_(torch.stack((exact, (delta - log_ratio).sum(), (delta.abs() > ppo.clip).sum())))
+        metrics = [exact, (delta - log_ratio).sum(), (delta.abs() > ppo.clip).sum()]
+        if guided:
+            greedy = batch["valid"] & ~batch["takeover"] & ~batch["ppo_lane"]
+            metrics.append(exact_sum(mean, batch["issued_mean"], greedy, ppo.std) * (n / guided))
+        totals.add_(torch.stack(metrics))
     return (totals / n).tolist()
 
 
@@ -71,11 +75,11 @@ def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=N
     try:
         optimizer.step()
         for attempt in range(retries + 1):
-            cached, approx, clip = check()
+            cached, approx, clip, *guided = check()
             rebuilt = audit() if audit is not None else 0.
-            if not all(map(math.isfinite, (cached, approx, clip, rebuilt))) or min(cached, rebuilt) < 0.:
+            if not all(map(math.isfinite, (cached, approx, clip, rebuilt, *guided))) or min(cached, rebuilt, *guided) < 0.:
                 raise FloatingPointError("Non-finite K policy replay after Adam")
-            kl = max(cached, rebuilt)
+            kl = max(cached, rebuilt, *guided)
             if not attempt:
                 proposed = kl
                 first_rebuilt = rebuilt
@@ -100,6 +104,8 @@ def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=N
                         risk["k_lr_factor"] = factor_r
                         extra.update(risk_lr_effective=risk["lr"] * risk_scale,
                                      risk_lr_factor_next=factor_r, ppo_risk_step_scale=risk_scale)
+                if guided:
+                    extra.update(action_risk_greedy_kl_after=guided[0], ppo_guard_kl_after=kl)
                 if audit is not None:
                     extra.update(ppo_rebuilt_kl_before=baseline, ppo_rebuilt_kl_proposed=first_rebuilt,
                                  ppo_rebuilt_kl_after=rebuilt, ppo_guard_kl_after=kl)
