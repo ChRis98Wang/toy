@@ -46,6 +46,45 @@ def _shrink(params, before, ratio):
         torch._foreach_lerp_(params, [before[p] for p in params], 1. - ratio)
 
 
+class _MotionTrials:
+    """Probe actor, odometry and risk in order, with the existing replay budget.
+
+    If an isolated shrink fails to reduce KL by even 10%, try the next group
+    without penalising the previous one. The response is only a search hint:
+    the new combination must still pass all replays. Keep at most one group's
+    proposed weights for exact restoration, including very small trial ratios.
+    """
+
+    def __init__(self, groups, budget):
+        self.budget = budget
+        self.groups = [[p for p in g["params"] if p.grad is not None] for g in groups]
+        self.scales = [1., 1., 1.]
+        self.saved = None
+        self.info = dict(ppo_actor_probe_restored=False, ppo_odo_probe_restored=False)
+
+    def probe(self, index, before, kl):
+        if index == 0:
+            self.reference = kl
+            # When even 5% of base LR overshoots, target more of the available
+            # KL budget rather than repeatedly halving it at the proposal floor.
+            self.ratio = math.sqrt(self.budget / kl)
+        else:
+            name = "actor" if index == 1 else "odo"
+            if kl >= .9 * self.reference:
+                if self.saved:
+                    torch._foreach_copy_(self.groups[index - 1], self.saved)
+                self.scales[index - 1] = 1.
+                self.info[f"ppo_{name}_probe_restored"] = True
+            else:
+                self.reference = kl
+            self.saved = None
+        params = self.groups[index]
+        if index + 1 < len(self.groups):
+            self.saved = [p.clone() for p in params]
+        _shrink(params, before, self.ratio)
+        self.scales[index] = self.ratio
+
+
 @torch.no_grad()
 def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=None):
     """Take a single Adam step. Backtrack its displacement, never its moment clock.
@@ -67,6 +106,9 @@ def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=N
     # Restore lazy state creation and steps too, even on failed replay.
     state = {p: {k: v.clone() if torch.is_tensor(v) else v for k, v in optimizer.state[p].items()}
              for p in params if p in optimizer.state}
+    previous = groups[0].get("k_lr_factor", 1.)
+    constrained = motion_k and previous <= .05
+    trials = _MotionTrials(controlled, (.75 if constrained else .5) * target) if motion_k else None
     scale = odo_scale = risk_scale = 1.
     try:
         optimizer.step()
@@ -79,20 +121,27 @@ def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=N
             if not attempt:
                 proposed = kl
                 first_rebuilt = rebuilt
+            if motion_k and attempt == 1:
+                trials.info["ppo_actor_probe_kl"] = kl
             if kl <= target:
                 # Aim below the limit, keeping headroom for the next rollout.
-                factor = groups[0].get("k_lr_factor", 1.) * scale
-                adjustment = min(1.30 if motion_k else 1.10, math.sqrt(.6 * target / max(kl, 1.e-12)))
+                factor = previous * scale
+                desired = (.75 if constrained else .6) * target
+                adjustment = min(1.30 if motion_k else 1.10, math.sqrt(desired / max(kl, 1.e-12)))
+                if motion_k and trials.info["ppo_actor_probe_restored"] and scale == 1.:
+                    adjustment = max(1., adjustment)
                 # Floors apply only to the *next proposal*. Never clamp a
                 # displacement before its acceptance or skip the KL check.
-                factor = min(1., max(.05 if motion_k else .01, factor * adjustment))
+                floor = (.005 if constrained else .05) if motion_k else .01
+                factor = min(1., max(floor, factor * adjustment))
                 odo_factor = factor
                 extra = {}
                 if motion_k:
                     # Don't charge the odometer for an actor-only backtrack.
                     recovery = 1.10 if kl < .6 * target else 1.
                     odo_factor = min(1., max(.05, groups[2].get("k_lr_factor", 1.) * odo_scale * recovery))
-                    extra = dict(odo_lr_effective=groups[2]["lr"] * odo_scale,
+                    extra = dict(**trials.info, ppo_guard_kl_after=kl,
+                                 odo_lr_effective=groups[2]["lr"] * odo_scale,
                                  odo_lr_factor_next=odo_factor, ppo_odo_step_scale=odo_scale,
                                  ppo_joint_backtracks=max(0, attempt - 1))
                     if risk is not None:
@@ -110,22 +159,16 @@ def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=N
                             actor_lr_effective=groups[0]["lr"] * scale, k_lr_factor_next=factor, **extra)
             if attempt < retries:
                 # Adam's displacement is linear in LR for a fixed gradient and state.
-                if motion_k and attempt == 1:
-                    # Restore the original joint search direction at the
-                    # first trial's scale without cutting the actor twice.
-                    _shrink([p for p in groups[2]["params"] if p.grad is not None], before, scale)
-                    odo_scale = scale
-                elif motion_k and attempt == 2 and risk is not None:
-                    _shrink([p for p in risk["params"] if p.grad is not None], before, scale)
-                    risk_scale = scale
+                if motion_k and attempt < len(controlled):
+                    trials.probe(attempt, before, kl)
+                    scale, odo_scale, risk_scale = trials.scales
                 else:
+                    # Nonlinear / interacting groups: shrink the entire current
+                    # displacement and verify the resulting combined policy.
                     ratio = math.sqrt(.5 * target / kl)
-                    if motion_k and not attempt:
-                        _shrink([p for p in groups[0]["params"] if p.grad is not None], before, ratio)
-                    else:
-                        _shrink(policy, before, ratio)
-                        odo_scale *= ratio
-                        risk_scale *= ratio
+                    _shrink(policy, before, ratio)
+                    odo_scale *= ratio
+                    risk_scale *= ratio
                     scale *= ratio
         raise RuntimeError(f"K policy KL {kl:g} still exceeds {target:g} after {retries} retries")
     except BaseException:

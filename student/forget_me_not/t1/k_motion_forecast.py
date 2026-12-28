@@ -37,8 +37,8 @@ class LegForecast(nn.Module):
         return delta[..., :2], delta[..., 2:]
 
 
-def _episode_max(values, done):
-    """Reduce [tick, lane, leg] within an episode and broadcast to its ticks.
+def _episode_index(values, done):
+    """Group [tick, lane, leg] by episode without crossing a reset.
 
     The terminal transition belongs to the episode it closes. A lane has
     at most T episodes, so the scratch buffer is linear in rollout size.
@@ -46,10 +46,12 @@ def _episode_max(values, done):
     if done.shape != values.shape[:2] or done.dtype != torch.bool:
         raise ValueError("Expected boolean terminal flags [tick, lane]")
     ends = done.long()
-    episode = (ends.cumsum(0) - ends).unsqueeze(-1).expand_as(values)
-    maximum = torch.full_like(values, -torch.inf)
-    maximum.scatter_reduce_(0, episode, values, reduce="amax", include_self=True)
-    return maximum.gather(0, episode)
+    return (ends.cumsum(0) - ends).unsqueeze(-1).expand_as(values)
+
+
+def _episode_sum(values, episode):
+    totals = torch.zeros_like(values).scatter_add_(0, episode, values)
+    return totals.gather(0, episode)
 
 
 @torch.no_grad()
@@ -61,21 +63,29 @@ def rank_weights(targets, clean, samples, done):
     """
     positive = targets[:, :, 2, :, 1] & ~targets[:, :, 1, :, 1]
     eligible = clean > 0
-    has_negative = _episode_max((eligible & ~positive).float(), done) > 0
+    has_negative = _episode_sum((eligible & ~positive).float(), _episode_index(eligible, done)) > 0
     pairs = eligible & positive & has_negative
     # Avoid a single rare hit carrying the entire auxiliary objective.
     return pairs.float() * (samples / pairs.sum().clamp_min(32))
 
 
 def rank_sum(prob, targets, clean, weights, done):
-    """Rank first hard hits above the hardest negative in their own episode.
+    """Compare a positive to the log-mean-exp of same-episode negative logits.
 
-    Only differences in log odds enter this auxiliary objective. The nested
-    forecast likelihood and original probability calibration losses remain.
+    With max mining, one ambiguous frame could suppress a cue useful at
+    most impacts. Each negative now receives gradient proportional to its
+    odds. Averaging avoids rewarding shorter episodes. Work and storage
+    stay linear in ticks, with no all-pairs matrix.
     """
     positive = targets[:, :, 2, :, 1] & ~targets[:, :, 1, :, 1]
     eligible = clean > 0
     mass = torch.where(eligible, first_hard(prob.float()), .5)
-    logit = torch.logit(mass, eps=1.e-7)
-    hardest = _episode_max(logit.masked_fill(~eligible | positive, -32.), done)
-    return (weights * F.softplus(hardest - logit)).sum()
+    p = mass.clamp(1.e-7, 1. - 1.e-7)
+    odds = p / (1. - p)
+    neg = eligible & ~positive
+    episode = _episode_index(neg, done)
+    count = _episode_sum(neg.float(), episode)
+    negative_odds = _episode_sum(torch.where(neg, odds, 0.), episode)
+    # softplus(log(mean_negative_odds) - log(positive_odds)).
+    # log1p also handles episodes with zero negatives without log(0).
+    return (weights * torch.log1p(negative_odds / count.clamp_min(1.) / odds)).sum()

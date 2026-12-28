@@ -1,5 +1,14 @@
 # QYRO T1 在密集玩具间精准落足
 
+## 12 月 28 日更新 · K-Motion 逐腿预警与 KL 回退
+
+本次沿用原课程、物理与视觉随机域、冻结教师和学生动作接口。已有 K-Motion 和 K-Action-Risk 可在各自分支恢复自己的完整断点。正在运行的进程不会自动更新。停止写入后保留原存档与日志，再按下文恢复。不要用六卡从零启动入口覆盖旧任务。
+
+- 对确定性学生的 [80,120) ms 首次重碰，提高正例权重至 32 并补偿训练对数赔率。保留 5% 报警阈值。排序从单个最高分负例改为同腿、同回合有效负例的平均赔率。新日志有 `lead80_rank_version=2`。
+- 按环境交叉校准误报预算。用奇数环境的负例定阈值，偶数环境验证，再互换。联合报告 `lead80_cross01_recall` 和实际 `lead80_cross01_fpr`。这项诊断仍需另用保留布局复验。
+- 更新时分别检查 Actor、里程计和风险头的影响，若单独缩步几乎无效且仍超限，恢复该组提议再试下一组。接受前仍须回放验收 KL ≤ 0.02。
+- 只读检查现有记录可运行 `python tools/k_training_check.py "$OUT" --last 100`。支持多个训练目录或 metrics.jsonl。比较同难度、同随机域下的 AP、基率、BSS、召回与误报，同时查看真实碰撞和到达。已有 1%、2% 阈值只作诊断。
+
 ## K-Motion · 预测、动作与续训
 
 [各分支网络图、动作检查与训练说明](docs/Toy_K_Motion.html)（本地打开 HTML） · [动作融合层](student/forget_me_not/t1/k_motion.py) · [课程判定](student/forget_me_not/t1/k_motion_course.py) · [KL 回放](student/forget_me_not/t1/k_guard.py)
@@ -65,7 +74,7 @@ CUDA_VISIBLE_DEVICES="${GPU:?指定原任务可用卡}" bash distill.sh resume -
 
 [共享逐腿预测头与排序损失](student/forget_me_not/t1/k_motion_forecast.py) · [提前预警标签与诊断](student/forget_me_not/t1/lead_warning.py)
 
-保留原有四个预测窗口和 5% 提前预警阈值。每条腿单独读关节状态、步态、分足空间证据和地图局部梯度，共享解码器修正接触、重碰和时序预测。仅在确定性学生中，用同一环境同一回合同一条腿最易误报的有效窗口做排序训练。新增 `lead80_rank_loss`、`lead80_recall_at_fpr01` 和 `lead80_fpr_at_fpr01`。后两项来自同批分箱扫描，正式对比同时报告固定阈值召回、误报、精确率、AP、BSS 和真实重碰。通过 `python tools/audit_k_kl.py --motion-k` 复现十种输入与两种梯度设置共十二组 CPU 合成单步检查。
+保留原有四个预测窗口和 5% 提前预警阈值。每条腿单独读关节状态、步态、分足空间证据和地图局部梯度，共享解码器修正接触、重碰和时序预测。仅在确定性学生中，用同一环境同一回合同一条腿有效负例的平均赔率做排序训练。新增 `lead80_rank_loss`、`lead80_recall_at_fpr01` 和 `lead80_fpr_at_fpr01`。后两项来自同批分箱扫描，正式对比同时报告固定阈值召回、误报、精确率、AP、BSS 和真实重碰。通过 `python tools/audit_k_kl.py --motion-k` 复现十种输入与两种梯度设置共十二组 CPU 合成单步检查。
 
 ### 六卡从零启动（仅新任务）
 

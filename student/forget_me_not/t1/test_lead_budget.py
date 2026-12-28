@@ -61,3 +61,27 @@ def test_undefined_budget_is_omitted(peak):
         peaks[4] = peak
     row = report(score, peaks, valid, done)
     assert "lead80_recall_at_fpr01" not in row and "lead80_fpr_at_fpr01" not in row
+
+
+def test_cross_lane_budget_uses_other_folds_negatives_and_reports_actual_false_alarms():
+    # Each fold contains 4 positives and 100 negatives. The two highest
+    # false alarms are tied. The high-scoring fold is a distribution shift.
+    peaks = torch.zeros(5, 52, 4)
+    peaks[4, :2] = 61.
+    valid = torch.ones(5, 52, dtype=torch.bool)
+    done = torch.zeros_like(valid)
+    done[-1] = True
+    score = torch.zeros_like(peaks)
+    score[0, :2] = .04
+    score[0, 2, :2] = .03
+    score[0, 3, :2] = .06
+    row = report(score, peaks, valid, done)
+    assert row["lead80_tp"] == 0 and row["lead80_fp"] == 2  # untouched 5% cutoff
+    assert row["lead80_cross01_positives"] == 8
+    assert row["lead80_cross01_tp"] == 4 and row["lead80_cross01_recall"] == .5
+    assert row["lead80_cross01_fp"] == 2 and row["lead80_cross01_fpr"] == .01
+    # No retuning when measured false alarms exceed the calibration budget.
+    score[0, 3] = .06
+    assert report(score, peaks, valid, done)["lead80_cross01_fpr"] == .02
+    valid[:, 2] = False
+    assert "lead80_cross01_tp" not in report(score, peaks, valid, done)

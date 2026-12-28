@@ -30,6 +30,9 @@ def test_report_measures_issued_mass_and_per_leg_alarms():
     brier = (.4**2 + .98**2 + .2**2 + .01**2) / 4.
     assert row["lead80_brier"] == pytest.approx(brier)
     assert row["lead80_bss"] == pytest.approx(1. - brier / .25)
+    assert row["lead80_positive_mean_pred"] == pytest.approx(.31)
+    assert row["lead80_negative_mean_pred"] == pytest.approx(.105)
+    assert row["lead80_max_pred"] == pytest.approx(.6)
 
 
 def test_quiet_leg_windows_exclude_invalid_controls_and_resets():
@@ -72,6 +75,36 @@ def test_corrected_positive_weight_keeps_calibrated_optimum(rate):
     assert gradient.item() == pytest.approx(0., abs=2.e-6)
     endpoints = torch.tensor([0., 1.])
     assert torch.isfinite(warning._weighted_log_loss(endpoints, y)).all()
+
+
+@pytest.mark.parametrize("rate", [.001, .0038, .05, .3])
+def test_motion_quiet_loss_keeps_stationary_probability(rate):
+    y = torch.tensor([True, False])
+    z = torch.logit(torch.tensor(rate)).requires_grad_()
+    loss = warning._weighted_log_loss(z.sigmoid(), y, warning.MOTION_QUIET_WEIGHT)
+    gradient, = torch.autograd.grad(rate * loss[0] + (1. - rate) * loss[1], z)
+    assert gradient.item() == pytest.approx(0., abs=1.e-6)
+
+
+def test_motion_boost_is_limited_to_clean_deterministic_onsets():
+    _, peak, valid, done = _trace(12, 3)
+    peak[4, :, 2] = 61.
+    peak[1, 1, 2] = .6  # soft contact in prefix
+    deterministic = valid.clone()
+    deterministic[:, 2] = False  # exploration
+    y, masks = future_labels(peak, valid, done, steps=STEPS)
+    clean = warning.clean_weights(peak, deterministic, done, valid.numel())
+    p = torch.zeros_like(y, dtype=torch.float)
+    p[..., 1] = torch.tensor([.001, .002, .005, .008])[:, None]
+    p.requires_grad_()
+    def grad(motion):
+        cost = warning.timing_sum(p, y, masks, torch.ones(4), clean=clean, motion_k=motion)
+        return torch.autograd.grad(cost, p)[0]
+    legacy, stronger = grad(False), grad(True)
+    assert stronger[0, 0, 2, 2, 1] < legacy[0, 0, 2, 2, 1] < 0.
+    torch.testing.assert_close(stronger[:, 2], legacy[:, 2])
+    torch.testing.assert_close(stronger[0, 1, :, 2], legacy[0, 1, :, 2])
+    torch.testing.assert_close(stronger[:, :, 3], legacy[:, :, 3])
 
 
 def test_interval_loss_has_one_onset_per_leg_and_matches_chunking():
