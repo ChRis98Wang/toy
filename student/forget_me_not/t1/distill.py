@@ -25,7 +25,7 @@ VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(field_rank=("swept_v1", "off"), task=(TASK,), curriculum=("fixed", "progressive", "mixed"),
-                 k_inputs=K_INPUTS,
+                 k_inputs=K_INPUTS, risk_grad_mode=("shared", "isolated", "partial"),
                  action_profile=("base", "latest", "history", "full", "conditioned", "single_lock", "spatial_actor"),
                  risk_map_mode=("legacy", "anchored"),
                  mixed_variant=("A", "B", "C", "D", "E", "F", "K"), mixed_phase=("early", "middle", "late", "warmup"),
@@ -103,6 +103,8 @@ def options(argv=None):
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
     parser.add_argument("--motion-k", action="store_true",
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
+    parser.add_argument("--risk-grad-mode", choices=TB_STATES["risk_grad_mode"],
+                        help="K-Motion only: risk loss gradient into shared features (1, 0 or 0.1)")
     parser.add_argument("--stable-k", action="store_true",
                         help="Fresh K with guarded Adam, longer demonstrations and clean warning windows")
     parser.add_argument("--early-warning", action="store_true",
@@ -219,6 +221,8 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.risk_grad_mode is not None and not args.motion_k:
+        parser.error("--risk-grad-mode requires a fresh --motion-k run. Resumes use the saved mode.")
     if args.motion_k:
         args.stable_k = True
     if args.stable_k:
@@ -944,6 +948,7 @@ def evaluate(args):
             results[-1]["k_inputs"] = model.spatial_actor.inputs
             if hasattr(model.spatial_actor, "motion"):
                 results[-1]["motion_k"] = ck["config"]["motion_k"]
+                results[-1]["risk_grad_mode"] = model.spatial_actor.motion.risk_grad_mode
     # Never promote a run with invalid physics ahead of a fault-free run.
     def rank(entry):
         s = entry["summary"]
@@ -978,6 +983,7 @@ def evaluate(args):
             summary["k_inputs"] = results[0]["k_inputs"]
             if "motion_k" in results[0]:
                 summary["motion_k"] = results[0]["motion_k"]
+                summary["risk_grad_mode"] = results[0]["risk_grad_mode"]
         if model.foot_memory is not None:
             summary["foot_read"] = model.foot_memory.read_mode
         summary["vision_heavy_probability"] = heavy if args.vision_dr == "v25" else 0.
@@ -1154,8 +1160,19 @@ def _training_modules(model, args, teacher, checkpoint=None):
             heads.load_state_dict(checkpoint.pop("auxiliary"), strict=True)
     if plan is not None:
         optimizer.add_param_group(dict(params=plan.mapper.parameters()))
-    if checkpoint is not None:
+    motion = getattr(getattr(model, "spatial_actor", None), "motion", None)
+    # Older Motion checkpoints grouped both risk heads with the actor. Load
+    # these moments by their original parameter order, then move the parameters.
+    legacy = motion is not None and checkpoint is not None and "risk_grad_mode" not in checkpoint["config"]
+    if motion is not None:
+        from .k_guard import separate_risk_group
+        if legacy:
+            optimizer.load_state_dict(checkpoint.pop("optimizer"))
+        separate_risk_group(optimizer, model)
+    if checkpoint is not None and not legacy:
         optimizer.load_state_dict(checkpoint.pop("optimizer"))
+        if motion is not None and optimizer.param_groups[-1].get("k_role") != "risk":
+            raise ValueError("K-Motion resume is missing its risk optimizer group")
     return optimizer, heads
 
 
@@ -1278,6 +1295,8 @@ def _resume_size(ck, config, resize_from, *, early_warning=False):
     if early_warning and "early_warning" not in saved and saved.get("mixed_variant") == "K":
         from .lead_warning import VERSION as LEAD_VERSION
         expected = dict(expected, early_warning=LEAD_VERSION)
+    if "motion_k" in saved and "risk_grad_mode" not in saved:
+        expected = dict(expected, risk_grad_mode="shared")
     if config != expected:
         raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
     steps = ck.get("steps_collected", ck["iteration"] * previous * saved["steps"])
@@ -1363,6 +1382,7 @@ def _objectives(args, saved):
     if getattr(args, "motion_k", False) or "motion_k" in saved:
         from .k_motion import VERSION as MOTION
         config["motion_k"] = MOTION
+        config["risk_grad_mode"] = saved.get("risk_grad_mode", getattr(args, "risk_grad_mode", None) or "shared")
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1809,6 +1829,8 @@ def train(args, root):
                     if args.fresh_k:
                         from .spatial_actor import install
                         install(model, teacher.frequency, inputs=args.fresh_k, motion_k="motion_k" in config)
+                        if "motion_k" in config:
+                            model.spatial_actor.motion.risk_grad_mode = config["risk_grad_mode"]
                         model.critic.requires_grad_(True)
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):
@@ -1889,6 +1911,9 @@ def train(args, root):
                     group["lr"] = scratch_lr(iteration, args.lr) * factor
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      early_warning="early_warning" in config, stable_k=stable, motion_k=motion_k,
+                                     # 101 is coprime with 25, so probes rotate through the layout.
+                                     audit_history=config.get("mixed_variant") == "K" and
+                                     (iteration == start + 1 or (iteration - 501) % 101 == 0),
                                      imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
@@ -2007,7 +2032,11 @@ def train(args, root):
                         record.update(early_warning=config["early_warning"], lead80_weight=LEAD_WEIGHT)
                     record.update(k_scratch=bool(config.get("k_scratch")), learning_rate=optimizer.param_groups[0]["lr"])
                     if motion_k:
+                        from .k_motion import RISK_GRAD_SCALES
                         proposed = record["learning_rate"]
+                        mode = config["risk_grad_mode"]
+                        record.update(risk_grad_mode=mode, risk_to_memory_scale=RISK_GRAD_SCALES[mode],
+                                      risk_head_lr=metrics.get("risk_lr_effective", optimizer.param_groups[-1]["lr"]))
                         record.update(motion_k=config["motion_k"], actor_lr_proposed=proposed,
                                       learning_rate=metrics.get("actor_lr_effective", proposed),
                                       base_learning_rate=config["lr"], progress_reward="fan_closing_v1")

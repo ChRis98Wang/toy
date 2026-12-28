@@ -41,15 +41,15 @@ def test_rank_positive_moves_above_hardest_false_alarm_without_supervising_other
     done[6, 2] = True
     y, _ = future_labels(peaks, deterministic, done, steps=STEPS)
     clean = clean_weights(peaks, deterministic, done, 54)
-    weight = rank_weights(y, clean, 54)
+    weight = rank_weights(y, clean, 54, done)
     assert torch.nonzero(weight).tolist() == [[2, 0, 2], [3, 0, 2]]
     prob = torch.full(y.shape, .01)
     prob[:, :, 2] += .01
     prob[9, 0, 2, 2, 1] = .09
     prob[7, 0, 2, 2, 1] = .99  # already touching, excluded
     prob.requires_grad_()
-    loss = rank_sum(prob, y, clean, weight)
-    parts = sum(rank_sum(*(v[:, i:i+1] for v in (prob, y, clean, weight))) for i in range(3))
+    loss = rank_sum(prob, y, clean, weight, done)
+    parts = sum(rank_sum(*(v[:, i:i+1] for v in (prob, y, clean, weight, done))) for i in range(3))
     torch.testing.assert_close(parts, loss)
     loss.backward()
     grad = prob.grad[:, :, 2, :, 1]
@@ -62,9 +62,72 @@ def test_ranking_with_missing_class_or_no_valid_windows():
     y[:, 0, 2, :, 1] = True
     clean = torch.ones(3, 2, 4)
     clean[:, 1, 2] = 0
-    w = rank_weights(y, clean, 6)
+    done = torch.zeros(3, 2, dtype=torch.bool)
+    w = rank_weights(y, clean, 6, done)
     assert not w.any()
     p = torch.zeros_like(y, dtype=torch.float32, requires_grad=True)
-    loss = rank_sum(p, y, clean, w)
+    loss = rank_sum(p, y, clean, w, done)
     loss.backward()
     assert loss.item() == 0. and not p.grad.any()
+
+
+def test_ranking_cannot_borrow_a_negative_across_reset():
+    peaks = torch.zeros(12, 1, 4)
+    peaks[10, 0, 0] = 90.
+    deterministic = torch.ones(12, 1, dtype=torch.bool)
+    done = torch.zeros_like(deterministic)
+    done[5] = done[11] = True
+    y, _ = future_labels(peaks, deterministic, done, steps=STEPS)
+    clean = clean_weights(peaks, deterministic, done, 12)
+    # Both windows are valid. Before reset there are only negatives, after
+    # reset there are only positives on the affected leg.
+    assert clean[0, 0, 0] and clean[6, 0, 0] and y[6, 0, 2, 0, 1]
+    w = rank_weights(y, clean, 12, done)
+    assert not w.any()
+    p = torch.zeros_like(y, dtype=torch.float32)
+    p[:, :, 2:] = .03
+    p[0, 0, 2:, 0] = .04
+    p.requires_grad_()
+    loss = rank_sum(p, y, clean, w, done)
+    loss.backward()
+    assert loss.item() == 0. and not p.grad.any()
+
+
+def test_ranking_matches_independent_episodes_and_gradients_after_chunking():
+    torch.manual_seed(432)
+    steps, lanes = 47, 5
+    done = torch.rand(steps, lanes) < .21
+    done[:, 0] = True  # one tick per episode
+    done[:, 1] = False  # open tail
+    clean = (torch.rand(steps, lanes, 4) > .2).float()
+    y = torch.zeros(steps, lanes, 4, 4, 2, dtype=torch.bool)
+    positive = torch.rand(steps, lanes, 4) < .32
+    y[:, :, 2:, :, 1] = positive.unsqueeze(2)
+    p = torch.zeros_like(y, dtype=torch.float32)
+    p[:, :, 2:, :, 1] = torch.rand(steps, lanes, 1, 4).clamp(.01, .99)
+    p.requires_grad_()
+    # Reference loop deliberately includes the terminal tick in each slice.
+    expected = torch.zeros_like(clean)
+    scores = torch.logit(p[:, :, 2, :, 1] - p[:, :, 1, :, 1], eps=1.e-7)
+    terms = []
+    for lane in range(lanes):
+        start = 0
+        for t in range(steps):
+            if not done[t, lane] and t < steps - 1:
+                continue
+            for leg in range(4):
+                idx = (slice(start, t + 1), lane, leg)
+                pos = clean[idx].bool() & positive[idx]
+                neg = clean[idx].bool() & ~positive[idx]
+                if pos.any() and neg.any():
+                    expected[idx] = pos.float()
+                    terms.append(torch.nn.functional.softplus(scores[idx][neg].amax() - scores[idx][pos]).sum())
+            start = t + 1
+    assert expected.sum() > 32
+    scale = steps * lanes / expected.sum()
+    weight = rank_weights(y, clean, steps * lanes, done)
+    torch.testing.assert_close(weight, expected * scale)
+    reference = torch.stack(terms).sum() * scale
+    parts = sum(rank_sum(*(v[:, i:i+2] for v in (p, y, clean, weight, done))) for i in range(0, lanes, 2))
+    torch.testing.assert_close(parts, reference)
+    torch.testing.assert_close(torch.autograd.grad(parts, p)[0], torch.autograd.grad(reference, p)[0])

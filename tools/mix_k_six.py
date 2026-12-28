@@ -17,6 +17,9 @@ from forget_me_not.t1.distill_protocol import K_INPUTS, K_SIX
 from tools import mix_i_batch as batch
 
 ROOT = batch.ROOT
+# These arms change training gradients only. They intentionally share Full's
+# sensor inputs, actor width, risk decoders and deployment state dict.
+GRADIENT_ARMS = ("isolated", "partial")
 
 
 def gpu_list(value):
@@ -30,8 +33,8 @@ def gpu_list(value):
 def variant_list(value):
     variants = tuple(item.strip() for item in value.split(","))
     if (len(variants) > len(K_SIX) or len(set(variants)) != len(variants)
-            or any(mode not in K_INPUTS for mode in variants)):
-        raise argparse.ArgumentTypeError("Choose one to six distinct modes from " + ", ".join(K_INPUTS))
+            or any(mode not in K_INPUTS + GRADIENT_ARMS for mode in variants)):
+        raise argparse.ArgumentTypeError("Choose one to six distinct modes from " + ", ".join(K_INPUTS + GRADIENT_ARMS))
     return variants
 
 
@@ -40,6 +43,8 @@ def plan(args):
     from forget_me_not.t1 import distill
     from forget_me_not.t1.distill_teacher import load_teacher
 
+    if not getattr(args, "motion_k", False) and any(v in GRADIENT_ARMS for v in args.variants):
+        raise ValueError("isolated and partial require --motion-k")
     out = args.out.expanduser()
     batch.require(not out.is_symlink() and not out.exists(), f"Choose a new output: {out}")
     out = out.resolve()
@@ -53,12 +58,14 @@ def plan(args):
     geometry = distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh))
     jobs = []
     for variant, gpu in zip(args.variants, args.gpus, strict=True):
-        flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", variant,
+        grad_mode = variant if variant in GRADIENT_ARMS else "shared"
+        inputs = "full" if variant in GRADIENT_ARMS else variant
+        flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", inputs,
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
                  "--out", str(out / variant / "train"), "--until", str(args.until),
                  "--num-envs", str(getattr(args, "num_envs", 1024)), "--steps", "128", "--seed", str(args.seed)]
         if getattr(args, "motion_k", False):
-            flags.append("--motion-k")
+            flags.extend(["--motion-k", "--risk-grad-mode", grad_mode])
         if getattr(args, "stable_k", False):
             flags.append("--stable-k")
         if args.early_warning:
@@ -77,6 +84,8 @@ def plan(args):
                       "K requires fresh students and the full deploy/V25 schedule")
         jobs.append(dict(gpu=gpu, variant=variant, log=str(out / variant / "train.log"),
                          argv=[sys.executable, "-m", "forget_me_not.t1.distill", *flags]))
+        if opts.motion_k:
+            jobs[-1].update(k_inputs=inputs, risk_grad_mode=grad_mode)
     return dict(out=str(out), teacher=str(source), teacher_sha256=teacher.sha256,
                 teacher_iteration=teacher.iteration, robot_sha256=batch.digest(ROOT / "assets/t1.xml"),
                 vision_geometry=geometry, seed=args.seed, until=args.until, jobs=jobs)
@@ -147,7 +156,7 @@ def main(argv=None):
     parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated indices in --variants order")
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
-                             + ". Use wheel-risk,map-concat for the rear assembly comparison.")
+                             + ". Use --motion-k --variants full,isolated,partial for the gradient comparison.")
     parser.add_argument("--motion-k", action="store_true", help="K-Motion from scratch with guarded joint updates")
     parser.add_argument("--num-envs", type=int, default=1024, help="Parallel environments per GPU")
     parser.add_argument("--stable-k", action="store_true", help="Guard K joint updates and extend demonstrations")
@@ -157,6 +166,8 @@ def main(argv=None):
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
+    if not args.motion_k and any(v in GRADIENT_ARMS for v in args.variants):
+        parser.error("isolated and partial require --motion-k")
     if args.num_envs < 3:
         parser.error("Need at least three environments per process")
     if len(args.variants) != len(args.gpus):

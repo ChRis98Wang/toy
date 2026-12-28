@@ -168,7 +168,7 @@ def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion, optical=N
     return age, visible, poses
 
 
-def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memory=False, action_only=False):
+def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memory=False, action_only=False, motor_trace=None):
     """Replay all new tokens and optional control-rate reads without future keys."""
     a = model.actor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
@@ -215,7 +215,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         image = batch["depth"][frame_t, b[:, None]]
     image = image.flatten(2)
     latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
-    features = torch.cat((p, model.encode_command(batch["command"]), hold(vision, latent)), -1)
+    # Keep the sensor packet independent of the CNN graph. Slicing it out of
+    # features for the risk decoder would materialize zero CNN gradients even
+    # when the temporal forecast is isolated completely.
+    sensors = torch.cat((p, model.encode_command(batch["command"])), -1)
+    features = torch.cat((sensors, hold(vision, latent)), -1)
     tokens = a.memory_encoder(features[frame_t, b[:, None]])
     write = None
     if model.replay_forecasts:
@@ -256,7 +260,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     readout = hold(held, a.down_projection(a.final_norm(h)))
     risk_read = None
     if reader is not None:
-        readout = reader.replay(readout, features[..., :-model.depth_dim], batch["depth_age_s"],
+        readout = reader.replay(readout, sensors, batch["depth_age_s"],
                                 cache, flags, a._split_pose(memory).transpose(1, 2), new_tokens,
                                 optical, valid, frame_ep, index, episode, motion, risk_history)
         if risk_history is not None:
@@ -324,6 +328,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
                 logits, scores, index, correction = model.candidates(*inputs)
             out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)
             out["mean"] = out["mean"] + correction / model.joint_scale
+        # A single gradient boundary for temporal and spatial risk. The actor
+        # keeps its original hidden state, as do the non-risk auxiliary heads.
+        fusion = getattr(model.spatial_actor, "motion", None)
+        if fusion is not None:
+            memory_features = fusion.risk_memory(memory_features)
         if not action_only and getattr(model, "risk_field", None) is not None:
             if "field_grid_frames" not in batch:
                 raise ValueError("Risk field replay requires cached fresh field_grid_frames")
@@ -332,7 +341,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             out["field_logits"] = model.risk_field(grid_frames, mem_frames).transpose(0, 1)
         if model.future_risk is not None:
             out["mean"], result = model._risk_action(
-                out["mean"], hidden, memory_features, features[..., :49],
+                out["mean"], hidden, memory_features, sensors,
                 batch["foot_read"], batch.get("field_features"), risk_read=risk_read, step=increment)
             logits, correction = result[:2]
             if len(result) == 3:
@@ -340,6 +349,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
             out["future_logits"] = logits
             out["risk_delta"] = correction.detach()
             if model.spatial_actor is not None:
+                if motor_trace is not None:
+                    motor_trace.update(head=hidden, sensors=sensors, step=increment, windows=result[2],
+                                       evidence=batch["foot_read"], field=batch.get("field_features"),
+                                       risk_read=risk_read)
                 # The shared support diagnostic also reports correction size.
                 out["foot_delta"] = out["risk_delta"]
     return out

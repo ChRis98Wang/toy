@@ -50,7 +50,11 @@ def collect(mode, *, motion=False):
 
 
 def compare(mode, *, motion=False):
-    source, init, batch, cfg = collect(mode, motion=motion)
+    from tools.mix_k_six import GRADIENT_ARMS
+    inputs = "full" if mode in GRADIENT_ARMS else mode
+    source, init, batch, cfg = collect(inputs, motion=motion)
+    if motion and mode in GRADIENT_ARMS:
+        source.spatial_actor.motion.risk_grad_mode = mode
     issued = batch.pop("issued_mean")
     mask = distill_ppo.policy_mask(batch)
     assert int(mask.sum()) == 384
@@ -64,7 +68,7 @@ def compare(mode, *, motion=False):
                 net, optimizer, init, dict(batch, issued_mean=issued) if stable else batch, 5, heads=heads,
                 swing_weight=2., delta_weight=.3, ppo=replace(cfg, epochs=1) if stable else cfg,
                 precision_distill=True, imitation_scale=.6 if motion else teacher_scale(2000),
-                early_warning=True, stable_k=stable, motion_k=motion)
+                early_warning=True, stable_k=stable, motion_k=motion, audit_history=motion)
             with torch.no_grad():
                 # Recheck with the full replay path, including the field decoder.
                 mean = packed_replay(net, init, batch)["mean"]
@@ -74,7 +78,13 @@ def compare(mode, *, motion=False):
             keys = ("ppo_epochs", "ppo_kl_stop", "ppo_approx_kl", "ppo_exact_kl_before",
                     "ppo_exact_kl_after", "ppo_kl_proposed", "ppo_backtracks", "ppo_step_scale")
             if motion:
-                keys += ("actor_lr_effective", "odo_lr_effective", "ppo_odo_step_scale")
+                assert metrics["ppo_rebuilt_kl_after"] <= cfg.target_kl
+                keys += tuple(k for k in metrics if k.startswith(("action_probe_", "probe_")) or
+                              (k.startswith("action_") and k.endswith("_mae_rad")))
+                keys += ("temporal_control_projection", "field_control_projection", "risk_control_projection",
+                         "risk_control_norm_ratio", "risk_control_cosine")
+                keys += ("actor_lr_effective", "odo_lr_effective", "ppo_odo_step_scale",
+                         "risk_lr_effective", "ppo_rebuilt_kl_before", "ppo_rebuilt_kl_after")
             yield dict(mode=mode, lr=lr, stable=stable, verified_exact_kl=exact,
                        **({"motion_k": True} if motion else {}),
                        **{key: metrics[key] for key in keys if key in metrics})
@@ -82,10 +92,11 @@ def compare(mode, *, motion=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--motion-k", action="store_true", help="Audit the six new K-Motion students")
+    parser.add_argument("--motion-k", action="store_true", help="Audit K-Motion and the two gradient controls")
     motion = parser.parse_args().motion_k
     torch.set_num_threads(1)
-    modes = ("pure", "full", "wheel-risk", "map-concat", "concat", "lead") if motion else ("wheel-risk", "map-concat", "full")
+    modes = (("pure", "full", "isolated", "partial", "wheel-risk", "map-concat", "concat", "lead")
+             if motion else ("wheel-risk", "map-concat", "full"))
     for name in modes:
         for record in compare(name, motion=motion):
             print(json.dumps(record, allow_nan=False), flush=True)

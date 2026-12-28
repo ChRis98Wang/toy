@@ -37,22 +37,38 @@ class LegForecast(nn.Module):
         return delta[..., :2], delta[..., 2:]
 
 
+def _episode_max(values, done):
+    """Reduce [tick, lane, leg] within an episode and broadcast to its ticks.
+
+    The terminal transition belongs to the episode it closes. A lane has
+    at most T episodes, so the scratch buffer is linear in rollout size.
+    """
+    if done.shape != values.shape[:2] or done.dtype != torch.bool:
+        raise ValueError("Expected boolean terminal flags [tick, lane]")
+    ends = done.long()
+    episode = (ends.cumsum(0) - ends).unsqueeze(-1).expand_as(values)
+    maximum = torch.full_like(values, -torch.inf)
+    maximum.scatter_reduce_(0, episode, values, reduce="amax", include_self=True)
+    return maximum.gather(0, episode)
+
+
 @torch.no_grad()
-def rank_weights(targets, clean, samples):
+def rank_weights(targets, clean, samples, done):
     """Normalize over the rollout before replay is split by environment.
 
     Every label already excludes resets, missing tails and teacher/PPO lanes.
-    Compare windows in the same leg and lane. Require both outcome classes.
+    Require both outcome classes for the same leg, lane and episode.
     """
     positive = targets[:, :, 2, :, 1] & ~targets[:, :, 1, :, 1]
     eligible = clean > 0
-    pairs = eligible & positive & (eligible & ~positive).any(0, keepdim=True)
+    has_negative = _episode_max((eligible & ~positive).float(), done) > 0
+    pairs = eligible & positive & has_negative
     # Avoid a single rare hit carrying the entire auxiliary objective.
     return pairs.float() * (samples / pairs.sum().clamp_min(32))
 
 
-def rank_sum(prob, targets, clean, weights):
-    """Rank first hard hits above the highest-scoring eligible negative.
+def rank_sum(prob, targets, clean, weights, done):
+    """Rank first hard hits above the hardest negative in their own episode.
 
     Only differences in log odds enter this auxiliary objective. The nested
     forecast likelihood and original probability calibration losses remain.
@@ -61,5 +77,5 @@ def rank_sum(prob, targets, clean, weights):
     eligible = clean > 0
     mass = torch.where(eligible, first_hard(prob.float()), .5)
     logit = torch.logit(mass, eps=1.e-7)
-    hardest = logit.masked_fill(~eligible | positive, -32.).amax(0, keepdim=True)
+    hardest = _episode_max(logit.masked_fill(~eligible | positive, -32.), done)
     return (weights * F.softplus(hardest - logit)).sum()

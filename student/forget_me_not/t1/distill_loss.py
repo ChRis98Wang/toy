@@ -80,7 +80,7 @@ def _check_mean(model, initial, batch, frames, cuts):
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
                *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
-               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False):
+               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False, probe=None):
     inputs = _replay_inputs(model, batch)
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
@@ -193,6 +193,9 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         if imitation_scale:
             total = total + imitation_scale * delta_weight * delta
         stats.update(delta_loss=delta.detach(), delta_mae_rad=diff.detach().abs().mean(-1).sum() * delta_scale)
+    # Odometer and critic have no route into the shared parameters. Exclude
+    # terrain, support and plan auxiliaries from the control comparison.
+    control = total
     if heads is not None:
         predictions = heads(out["memory"], inputs["proprio"] * model.scale)
         cost, metrics = heads.loss_sums(predictions, batch, frame_scale, imitation_scale=imitation_scale)
@@ -205,39 +208,43 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             metrics["ppo_exact_kl_before"] = exact_sum(
                 out["mean"], batch["issued_mean"], batch["ppo_mask"], ppo.std)
         total = total + cost * ppo_scale
+        if probe is not None:
+            control = control + cost * ppo_scale
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
     if "candidate_logits" in out:
         from .candidate_labels import candidate_sums
         cost, metrics = candidate_sums(out, batch, model.candidates.xy, imitation_scale=imitation_scale)
         total = total + cost
         stats.update(metrics)
+    risk_terms = []
     if "future_logits" in out:
         if future_scale:
             # Leave the predictor gradient unset throughout teacher-only warmup.
             # Even an all-zero gradient advances Adam moments and its bias clock.
             from .future_risk import WEIGHT, risk_sums
             forecast, metrics = risk_sums(out["future_logits"], batch["future_y"], batch["future_valid"], future_scale)
-            total = total + WEIGHT * forecast
+            risk_terms.append(WEIGHT * forecast)
             stats.update(metrics)
         if window_scale is not None:
             from .risk_windows import AUX_WEIGHT, window_sums
             extra_loss, metrics = window_sums(out["risk_windows"], batch["wide_y"],
                                               batch["wide_valid"], window_scale)
-            total = total + AUX_WEIGHT * extra_loss
+            risk_terms.append(AUX_WEIGHT * extra_loss)
             stats.update(metrics)
             if early_warning:
                 from .lead_warning import WEIGHT as LEAD_WEIGHT, timing_sum
                 timing = timing_sum(out["risk_windows"], batch["wide_y"], batch["wide_valid"], window_scale,
                                     clean=batch.get("lead80_clean"))
-                total = total + LEAD_WEIGHT * timing
+                risk_terms.append(LEAD_WEIGHT * timing)
                 stats["lead80_loss"] = timing.detach()
                 if "lead80_rank" in batch:
                     from .k_motion_forecast import RANK_WEIGHT, rank_sum
                     rank = rank_sum(out["risk_windows"], batch["wide_y"],
-                                    batch["lead80_clean"], batch["lead80_rank"])
-                    total = total + RANK_WEIGHT * rank
+                                    batch["lead80_clean"], batch["lead80_rank"], batch["done"])
+                    risk_terms.append(RANK_WEIGHT * rank)
                     stats["lead80_rank_loss"] = rank.detach()
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
+    field_term = None
     if "field_logits" in out:
         from .risk_field import FIELD_WEIGHT, field_sums
         f_loss, f_metrics = field_sums(
@@ -247,8 +254,14 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             batch["field_valid_frames"][:frames],
             frame_scale,
         )
-        total = total + FIELD_WEIGHT * f_loss
+        field_term = FIELD_WEIGHT * f_loss
         stats.update(f_metrics)
+    if probe is not None:
+        probe.accumulate(control, sum(risk_terms) if risk_terms else None, field_term)
+    for term in risk_terms:
+        total = total + term
+    if field_term is not None:
+        total = total + field_term
     return total, dict(stats, loss=total.detach())
 
 
@@ -274,7 +287,8 @@ def _pack_metrics(metrics):
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
-                   packed_odometry=False, early_warning=False, stable_k=False, motion_k=False):
+                   packed_odometry=False, early_warning=False, stable_k=False, motion_k=False,
+                   audit_history=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -388,7 +402,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                                                      batch["done"], samples))
         if motion_k:
             from .k_motion_forecast import rank_weights
-            batch["lead80_rank"] = rank_weights(batch["wide_y"], batch["lead80_clean"], samples)
+            batch["lead80_rank"] = rank_weights(batch["wide_y"], batch["lead80_clean"], samples, batch["done"])
     if precision_distill:
         batch = _precision_batch(batch, samples)
     if adaptive:
@@ -441,6 +455,16 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 warnings[f"warn80_{ms}_{key}"] = count
 
     guard = {}
+    probe, diagnostics = None, {}
+    if audit_history and getattr(model, "action_profile", None) == SPATIAL_ACTOR and "ppo_lane" in data:
+        from .k_motion_effect import action_effects
+        # Before stable K, only the deterministic lanes stored an unperturbed action.
+        reference = data["issued_mean"] if "issued_mean" in data else data["action"]
+        diagnostics = action_effects(model, initial, _replay_inputs(model, data), student & ~data["ppo_lane"],
+                                     data["leg_toy_peak_n"], reference, field_targets=data.get("field_target_frames"))
+    if motion_k and audit_history:
+        from .k_motion import RiskGradientProbe
+        probe = RiskGradientProbe(model)
     applied = 0
     stopped = False
     for _ in range(ppo.epochs if autonomous else 1):
@@ -453,7 +477,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
-                window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning)
+                window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning,
+                probe=probe)
             (loss / samples).backward()
             names, values = _pack_metrics(metrics)
             if totals is None:
@@ -462,6 +487,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 if names != keys:
                     raise RuntimeError("Replay chunks returned inconsistent metric keys")
                 totals.add_(values)
+        if probe is not None:
+            diagnostics.update(probe.report())
+            probe = None  # release gradient buffers before cloning Adam state
         stats = dict(zip(keys, totals.unbind()))
         stats.update(warnings)
         result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
@@ -471,9 +499,13 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             before = result["ppo_exact_kl_before"] / samples
             if before > min(1.e-4, .01 * ppo.target_kl) or result["ppo_approx_kl"] / samples > 1.e-4:
                 raise RuntimeError(f"K rollout/replay mismatch before Adam (exact KL {before:g})")
+            audit = None
+            if motion_k and audit_history:
+                from .k_motion_replay import prepare_audit
+                audit = prepare_audit(model, initial, data, ppo.std)
             guard = guarded_step(optimizer, lambda: measure(model, initial, data, chunks, autonomous,
                                                             ppo, _check_mean), ppo.target_kl,
-                                 retries=5 if motion_k else 3, motion_k=motion_k)
+                                 retries=6 if motion_k else 3, motion_k=motion_k, audit=audit)
             result["ppo_approx_kl_before"] = result.pop("ppo_approx_kl")
             result["ppo_clip_fraction_before"] = result.pop("ppo_clip_fraction")
         elif autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
@@ -485,7 +517,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         applied += 1
 
     norm = result.pop("grad_norm")
-    extra = dict(guard)
+    extra = dict(guard, **diagnostics)
+    if motion_k:
+        extra["ppo_history_audited"] = "ppo_rebuilt_kl_after" in guard
+        if "risk_head_grad_norm" in result:
+            extra["risk_head_grad_norm"] = result.pop("risk_head_grad_norm")
     if predict and "issued_lead80" in batch:
         from .lead_warning import report
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student
@@ -602,6 +638,8 @@ def _checked_gradients(optimizer, stats, max_norm):
         params = [p for p in group["params"] if p.grad is not None]
         if params:
             norms.append(torch.nn.utils.clip_grad_norm_(params, max_norm))
+            if group.get("k_role") == "risk":
+                stats["risk_head_grad_norm"] = norms[-1]
     stats["grad_norm"] = torch.stack(norms).norm()
     values = torch.stack(list(stats.values())).cpu().tolist()
     if not all(math.isfinite(x) for x in values):

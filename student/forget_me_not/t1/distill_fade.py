@@ -22,6 +22,11 @@ def teacher_scale(iteration, *, stable_k=False):
 
 def validate(cfg):
     """Guard each treatment against reactivating a different policy or teacher objective."""
+    if "risk_grad_mode" in cfg:
+        from .k_motion import RISK_GRAD_SCALES
+        if ("motion_k" not in cfg or cfg["risk_grad_mode"] not in RISK_GRAD_SCALES
+                or cfg.get("risk_field_detach_memory")):
+            raise ValueError("Invalid K-Motion risk gradient contract")
     if "motion_k" in cfg:
         from .k_motion import VERSION as MOTION
         if cfg["motion_k"] != MOTION or "stable_k" not in cfg:

@@ -86,8 +86,14 @@ def test_online_fast_sampling_and_packed_replay_match_through_reset(mode):
         assert block.weight.grad.isfinite().all() and block.weight.grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize("mode", ["pure", "full", "map-concat"])
-def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode,gradient", [
+    ("pure", "shared"), ("full", "shared"), ("map-concat", "shared"),
+    ("full", "isolated"), ("full", "partial"), ("full", "legacy"),
+])
+def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode, gradient):
+    legacy = gradient == "legacy"
+    if legacy:
+        gradient = "shared"
     teacher = _joint_fixture(monkeypatch, tmp_path)
     _record_issued_means(monkeypatch)
     out = tmp_path / mode
@@ -95,13 +101,29 @@ def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode):
     base = ["--toy-root", str(tmp_path), "--device", "cpu", "--no-tensorboard",
             "--profile", "small", "--num-envs", "3", "--batch-envs", "2"]
     args = distill.options([*base, "--teacher", str(teacher), "--fresh-k", mode, "--motion-k",
+                            "--risk-grad-mode", gradient,
                             "--out", str(out), "--until", "501", "--stop-after", "1"])
     distill.train(args, tmp_path)
     latest = out / "latest.pt"
     ck = torch.load(latest, weights_only=True)
     cfg = ck["config"]
     assert cfg["motion_k"] == k_motion.VERSION and "initial_student" not in cfg
+    assert cfg["risk_grad_mode"] == gradient
+    assert ck["optimizer"]["param_groups"][-1]["k_role"] == "risk"
     assert cfg["lr"] == 3.e-5 and cfg["dr_profile"] == "deploy" and cfg["vision_dr"] == "v25"
+    if legacy:
+        from types import SimpleNamespace
+        from .train import make_optimizer
+        # Rebuild the old actor group in model parameter order, including
+        # interleaved prediction heads and their actual first-step moments.
+        model = JointStudent.from_payload(ck)
+        current, aux = distill._training_modules(model, args, SimpleNamespace(risk_mix=0.), dict(ck))
+        old = make_optimizer(model, args.lr)
+        old.add_param_group(dict(params=aux.parameters()))
+        old.state.update(current.state)
+        ck["optimizer"] = old.state_dict()
+        ck["config"] = dict(cfg)
+        del ck["config"]["risk_grad_mode"]
     # Advance only this synthetic fixture's schedule to the first exploratory layout.
     course = MotionCourse(cfg["seed"], 25, 501)
     for i in range(1, 501):
@@ -117,19 +139,56 @@ def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode):
     assert row["learning_rate"] == row["actor_lr_effective"] <= row["actor_lr_proposed"]
     assert row["ppo_exact_kl_before"] < 1.e-4 and row["ppo_exact_kl_after"] <= .02
     assert row["ppo_samples"] and row["odo_lr_effective"] > 0
+    assert row["risk_grad_mode"] == gradient and row["risk_to_memory_scale"] == k_motion.RISK_GRAD_SCALES[gradient]
+    assert row["risk_head_lr"] > 0 and row["risk_head_grad_norm"] > 0
+    assert row["risk_control_projection"] == pytest.approx(row["temporal_control_projection"] + row["field_control_projection"], abs=1.e-6)
+    if gradient == "isolated":
+        assert row["risk_control_norm_ratio"] == 0. and "risk_control_cosine" not in row
+    else:
+        assert row["risk_control_norm_ratio"] > 0. and abs(row["risk_control_cosine"]) <= 1.
+    assert row["ppo_history_audited"] and row["ppo_rebuilt_kl_before"] < 1.e-4
+    assert row["ppo_guard_kl_after"] == max(row["ppo_exact_kl_after"], row["ppo_rebuilt_kl_after"]) <= .02
     assert row["lead80_rank_loss"] >= 0.
     ck = torch.load(latest, weights_only=True)
     assert ck["config"] == cfg
+    if legacy:
+        group = ck["optimizer"]["param_groups"][-1]
+        assert group["k_role"] == "risk"
+        assert any(ck["optimizer"]["state"].get(p, {}).get("step") == 2 for p in group["params"])
     with pytest.raises(ValueError, match="K-Motion"):
         JointStudent.from_payload(dict(ck, config=dict(cfg, motion_k="bad")))
+    with pytest.raises(ValueError, match="K-Motion"):
+        JointStudent.from_payload(dict(ck, config=dict(cfg, risk_grad_mode="bad")))
     playback = _play(ck)
     assert playback.toys == ck["mix_g"]["last"]["toys"]
     assert playback.seed == cfg["seed"] + 20
     assert (playback.full_share, playback.heavy_probability) == (1., 1.)
     robot = JointController.from_checkpoint(latest)
-    assert robot.policy.spatial_actor.motion is not None
+    assert robot.policy.spatial_actor.motion.risk_grad_mode == gradient
     if mode == "pure":
         _compare_pure_to_unpruned(robot, ck)
+
+
+def test_gradient_arms_are_full_architecture_with_distinct_manifests(study):
+    argv, out, calls = study
+    arms = ["pure", "full", "isolated", "partial", "wheel-risk", "map-concat"]
+    flags = [*argv, "--variants", ",".join(arms)]
+    with pytest.raises(SystemExit):
+        six.main([*flags, "--run"])
+    assert not calls
+    six.main([*flags, "--motion-k", "--run"])
+    for name, (command, _) in zip(arms, calls, strict=True):
+        args = distill.options(command[3:])
+        cfg, _ = distill._objectives(args, {})
+        job = six.batch.read(out / name / "manifest.json")
+        new = name in ("isolated", "partial")
+        assert job["variant"] == name
+        assert job["k_inputs"] == cfg["k_inputs"] == ("full" if new else name)
+        assert job["risk_grad_mode"] == cfg["risk_grad_mode"] == (name if new else "shared")
+        assert args.progressive_dr and args.vision_dr == "v25"
+    for wrong in (["--fresh-k", "full", "--teacher", "t.pt"], ["--resume", "latest.pt"]):
+        with pytest.raises(SystemExit):
+            distill.options(["--toy-root", ".", "--risk-grad-mode", "isolated", *wrong])
 
 
 @pytest.mark.parametrize("mode,width", [("pure", 320), ("full", 480), ("wheel-risk", 352)])

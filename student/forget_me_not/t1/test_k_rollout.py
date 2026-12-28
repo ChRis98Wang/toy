@@ -150,6 +150,15 @@ def test_k_rollout_preserves_sensor_timing_and_joint_likelihood(collected):
                                rtol=1.e-4, atol=5.e-6)
     mask = distill_ppo.policy_mask(b)
     torch.testing.assert_close(mean[~mask], b["action"][~mask], rtol=1.e-4, atol=5.e-6)
+    # Old K recordings have no issued_mean. Compare only the two actual
+    # deterministic lanes and exclude all sampled exploratory commands.
+    from .distill_loss import _replay_inputs
+    from .k_motion_effect import action_effects
+    det = b["valid"] & ~b["takeover"] & ~b["ppo_lane"]
+    effects = action_effects(model, initial, _replay_inputs(model, b), det, b["leg_toy_peak_n"],
+                             b["action"], field_targets=b["field_target_frames"])
+    assert effects["action_probe_steps"] == 12
+    assert effects["action_probe_replay_max_rad"] < 1.e-5
     assert (mean[mask] - b["action"][mask]).abs().max() > .01
     b.update(distill_ppo.prepare(model, b, int(mask.sum()), cfg))
     _, result = distill_ppo.loss_sums(model, mean, b, cfg)

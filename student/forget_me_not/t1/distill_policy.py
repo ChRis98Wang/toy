@@ -204,7 +204,8 @@ class JointStudent(T1Policy):
         plan = cfg.get("plan_action", False)
         from .distill_protocol import CONDITIONED, MARKER, SINGLE_LOCK, SPATIAL_ACTOR, restore_actions
         spatial = cfg.get("action_profile") == SPATIAL_ACTOR
-        if spatial != (variant == "K") or (("k_inputs" in cfg or "motion_k" in cfg) and not spatial):
+        if spatial != (variant == "K") or (not spatial and any(
+                key in cfg for key in ("k_inputs", "motion_k", "risk_grad_mode"))):
             raise ValueError("Mix K requires the spatial actor")
         if spatial:
             from .distill_fade import validate
@@ -269,6 +270,8 @@ class JointStudent(T1Policy):
             from . import spatial_actor
             spatial_actor.install(model, ck["frequency"], inputs=cfg.get("k_inputs", "full"),
                                   motion_k="motion_k" in cfg)
+            if "motion_k" in cfg:
+                model.spatial_actor.motion.risk_grad_mode = cfg.get("risk_grad_mode", "shared")
         elif "field_rank" in cfg:
             if cfg["field_rank"] == "swept_v1":
                 model.enable_sweep(restore=True)

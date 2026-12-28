@@ -239,6 +239,11 @@ class T1Policy(nn.Module):
         result = self.future_risk(memory, sensors, evidence, context, field_features=field)
         if self.spatial_actor is None:
             return mean + result[1] / self.joint_scale, result
+        action = self._forecast_motor(head, sensors, step, result[2], evidence, field, risk_read)
+        return action, result
+
+    def _forecast_motor(self, head, sensors, step, windows, evidence, field, risk_read):
+        """Shared by online control, training replay and fixed-input sensitivity reads."""
         if risk_read is not None:
             if self.spatial_actor.map_history:
                 risk_read = risk_read.detach().float()
@@ -256,8 +261,8 @@ class T1Policy(nn.Module):
             head = torch.cat((head, risk_read), -1)
         # Gradients through the probability values would let PPO reshape
         # their semantics. Keep the per-leg encoder trainable independently.
-        inputs = self.spatial_actor.actor_input(head, result[2], evidence, field)
-        return self._motor(inputs, sensors, step), result
+        inputs = self.spatial_actor.actor_input(head, windows, evidence, field)
+        return self._motor(inputs, sensors, step)
 
     def _motor(self, inputs, sensors, step):
         motion = getattr(self.spatial_actor, "motion", None)

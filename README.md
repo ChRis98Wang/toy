@@ -1,18 +1,71 @@
 # QYRO T1 在密集玩具间精准落足
 
-## K-Motion · 从零训练学生
+## K-Motion · 预测、动作与续训
 
-[十个独立网络图、课程和对照方案](docs/Toy_K_Motion.html)（本地打开 HTML） · [动作融合层](student/forget_me_not/t1/k_motion.py) · [课程判定](student/forget_me_not/t1/k_motion_course.py) · [KL 回放](student/forget_me_not/t1/k_guard.py)
+[各分支网络图、动作检查与训练说明](docs/Toy_K_Motion.html)（本地打开 HTML） · [动作融合层](student/forget_me_not/t1/k_motion.py) · [课程判定](student/forget_me_not/t1/k_motion_course.py) · [KL 回放](student/forget_me_not/t1/k_guard.py)
 
 新开关 `--motion-k` 只用于新学生。沿用冻结的 **Trot Precision #24361，96 玩具**，用它提供示范和标签。学生从随机初始化开始，保留 deploy 和 ToF v25。控制器只用自己的传感器、相对任务指令和预测，在 50 Hz 直接输出 12 个关节目标。之前的学生可按原版本继续运行。不要用旧学生的 latest.pt 启动 K-Motion。
+
+### K-Motion 先看预测是否影响了动作
+
+继续原任务即可。本分支恢复的旧 K 和 K-Motion 都会记录动作对照，梯度投影和历史 KL 复核仅用于 K-Motion。K-Pure 的预测不接动作头，风险标签可以在训练时更新共享特征，部署时可以裁掉风险头。其余输入按读入位置分别检查。旧日志可以直接查看已有的预警指标，缺失的关节对照值无法从汇总数字还原。
+
+在有日志的机器执行以下只读命令。传入一个训练目录或多个 metrics.jsonl 路径，按文件、输入、梯度设置、玩具数和物理/视觉随机域目标分组，默认跳过 Pure。每个指标独立取逐轮中位数。不要把不同训练阶段、地图种子和教师版本当成配对结果。
+
+```bash
+python tools/k_motion_readout.py "${OUT:?指定已有 K 训练目录}" --last 1000
+```
+
+| 关心的问题 | 读法 |
+| --- | --- |
+| 时间预测有没有信息 | 在确定性学生、同腿前 80 ms 无接触的有效窗口里看 [80,120) ms 首次重碰。比较 AP 和正例率、BSS 和误报率 ≤1% 时的召回。固定阈值仍用 5%。120 ms 累积重碰 BSS 是另一项指标，覆盖全部学生实控。 |
+| 地图有没有信息 | `probe_map_skill` 和 `probe_wheel_skill` 是当前可见有效格上的 1 − 模型平方误差 / 常数基线平方误差。基线取同批标签均值。普通图和整轮图分开计算。没有变化的标签不报分。它们衡量几何标签拟合，不能证明未来碰撞减少。 |
+| 动作头用了哪条输入 | 遮挡单条通道后，比较同一段记录上限幅后的 12 关节目标。命令输出 mrad，原始 `action_*_mae_rad` 记录 rad。先看 `action_probe_replay_max_rad`，若效应和回放误差同量级，不能据此确认使用。 |
+| 何时改变动作 | `action_*_prehard_rad` 和 `action_*_negative_rad` 按同一条腿的三个关节分开统计，正例是上述首次重碰，负例是同一判定口径下的其余有效腿窗。无正例则留空。对照在固定观测、历史槽位与实际轨迹上进行，不能推断重新执行后的碰撞变化。 |
+| 是否改善运动 | 在相同布局和扰动的纯学生固定评估中，结合到达率、跌倒、每米碰撞、后轮重碰和峰力判断。训练中的输入遮挡只回答动作依赖性。 |
+
+Full、Lead-Space 分别记录 time（逐腿时间输入）、hard（仅重碰通道）、field（仅局部概率和梯度，保留支持证据和时间输入）。Lite、Lead 读时间，Space 读局部地图。Concat 读 history 和 history_hard。Map-Concat 读 map。Wheel-Risk 分开记录 map 与 wheel，始终保留覆盖率。Memory 的 writes 只移除本次采样内写入的预测，原有历史不变。嵌套通道的变化不能相加。
+
+### 梯度和 KL 检查
+
+- 默认 `shared`。风险值输入动作头时截断，风险监督仍可训练共享记忆。风险头单独裁剪梯度、调整步长并保留 Adam 历史。预警排序仅在同一回合、环境和腿中配对，不跨重置。
+- 第一次更新及与第 501 轮相隔 101 的整数倍时抽查。同一次更新最多抽取 16 条含确定性学生的环境记录计算动作变化，同时在整批数据上累计控制、逐腿预测与风险图的共享梯度。抽查额外消耗计算，沿用训练中的数据，不起额外模拟器。
+- `temporal_control_projection`、`field_control_projection` 和 `risk_control_projection` 分别为逐腿、地图与二者合计的梯度向控制梯度投影，再除以控制梯度长度。−0.2 表示沿控制方向抵消了 20% 的原始梯度。它是裁剪前、Adam 预处理前的局部量。结合对应 `*_control_cosine`、`*_control_norm_ratio` 和实际表现，只有同档多窗持续冲突才考虑减弱回传。
+- 每轮有 PPO 样本时全量检查缓存 KL。抽查轮额外取最多 8 条有探索动作的环境记录，沿固定传感器序列重建历史、里程计、风险和读写。检查 `ppo_rebuilt_kl_before` ≤ 1e-4，接受更新要求缓存与重建的平均 KL 都 ≤ 0.02。抽查不能保证未采到的环境也满足阈值。6 次重试均失败就恢复参数与 Adam 状态并报错。
+- `isolated` 与 `partial` 只是 Full 的可选训练诊断开关，分别让两项风险监督回传到共享记忆的梯度为 0 和 10%。两者都保留风险输入及风险头自身的监督。没有加入默认启动队列，原任务无需切换。启动器需显式指定 `--motion-k` 和对应变体，续训从存档恢复原设置。
+
+### 原 K-Motion 中断后恢复
+
+拉代码不会更新运行中的 Python 进程。仅在同一任务已经停止后，在其独立的 K-Motion 工作区恢复。CKPT 指向原 train/latest.pt，GPU 指定空闲卡，网格路径沿用原 MESH。旧 K-Motion 的优化器状态会迁移到共享模式。其他旧版 K 存档仍按其原配置恢复。
+
+```bash
+set -euo pipefail
+test "$(git rev-parse --abbrev-ref HEAD)" = experiment/toy-distill-k-motion || test "$(git rev-parse --abbrev-ref HEAD)" = HEAD
+git fetch origin experiment/toy-distill-k-motion
+git merge --ff-only FETCH_HEAD
+CKPT="$(realpath -e "${CKPT:?指定原 K-Motion train/latest.pt}")"
+test -s "$(dirname "$CKPT")/frozen_teacher.pt"
+read -r N STEPS SEED < <(python - "$CKPT" <<'PY'
+import sys, torch
+cfg = torch.load(sys.argv[1], map_location="cpu", weights_only=True)["config"]
+if cfg.get("motion_k") != "motion_v1":
+    raise SystemExit("需要原 K-Motion 存档")
+print(cfg["num_envs"], cfg["steps"], cfg["seed"])
+PY
+)
+geom=()
+if [[ -n "${MESH:-}" ]]; then geom+=(--robot-mesh-dir "$(realpath -e "$MESH")"); fi
+CUDA_VISIBLE_DEVICES="${GPU:?指定原任务可用卡}" bash distill.sh resume --resume "$CKPT" \
+  --preset trot-precision-sync --fast-distill --num-envs "$N" --steps "$STEPS" --seed "$SEED" "${geom[@]}"
+```
 
 ### 提前预测
 
 [共享逐腿预测头与排序损失](student/forget_me_not/t1/k_motion_forecast.py) · [提前预警标签与诊断](student/forget_me_not/t1/lead_warning.py)
 
-保留原有四个预测窗口和 5% 提前预警阈值。每条腿单独读关节状态、步态、分足空间证据和地图局部梯度，共享解码器修正接触、重碰和时序预测。仅在确定性学生中，用同一环境同一条腿最易误报的有效窗口做排序训练。新增 `lead80_rank_loss`、`lead80_recall_at_fpr01` 和 `lead80_fpr_at_fpr01`。后两项来自同批分箱扫描，正式对比同时报告固定阈值召回、误报、精确率、AP、BSS 和真实重碰。通过 `python tools/audit_k_kl.py --motion-k` 复现六组 CPU 单步检查。
+保留原有四个预测窗口和 5% 提前预警阈值。每条腿单独读关节状态、步态、分足空间证据和地图局部梯度，共享解码器修正接触、重碰和时序预测。仅在确定性学生中，用同一环境同一回合同一条腿最易误报的有效窗口做排序训练。新增 `lead80_rank_loss`、`lead80_recall_at_fpr01` 和 `lead80_fpr_at_fpr01`。后两项来自同批分箱扫描，正式对比同时报告固定阈值召回、误报、精确率、AP、BSS 和真实重碰。通过 `python tools/audit_k_kl.py --motion-k` 复现八组 CPU 合成单步检查。
 
-### 六卡启动
+### 六卡从零启动（仅新任务）
 
 在训练机原 Toy 仓库根目录，激活原 Isaac Lab 3.1 环境，`TEACHER` 指向已验证的 #24361 文件。若原训练启用了机器人视觉网格，`MESH` 指向同一 STL 目录。以下命令使用独立工作区，GPU 必须空闲，原任务和存档均保留。删掉末尾 `--run` 可只做 CPU 预检。
 
@@ -36,7 +89,7 @@ python tools/mix_k_six.py --motion-k --teacher "$TEACHER" --teacher-iteration 24
 
 ### 先看哪些指标
 
-- 1–500 轮只蒸馏，学习率从 1e-4 降至 3e-5。501 轮起联合更新，基础学习率 3e-5。用 `actor_lr_proposed`、`learning_rate`、`odo_lr_effective` 和 `ppo_exact_kl_after` 区分初始尝试、实际接受步长与 KL。回退后实际值允许更低。若不断回退，优先检查回放一致性和两组步长。
+- 1–500 轮只蒸馏，学习率从 1e-4 降至 3e-5。501 轮起联合更新，基础学习率 3e-5。用 `actor_lr_proposed`、`learning_rate`、`odo_lr_effective` 和 `ppo_exact_kl_after` 区分初始尝试、实际接受步长与 KL。回退后实际值允许更低。若不断回退，优先检查回放一致性和各组步长。
 - 每 25 轮换布局，12 布局一窗。第 501 轮示范从 80% 变为 30%。随后由确定性学生连续两窗的表现决定能否降到 10% 和 0%，最早分别是 1501 和 3001 轮。按 `motion_decision` 和 `motion_low_*`、`motion_mid_*` 查看原因。末段保留至少 0.1 倍模仿权重。低中密度稳定性持续退步时恢复一档示范。
 - 各组升档时间可不同。用同一评估脚本、布局和双全强度随机域复测 4、12、24、48、80 玩具。先看出界和跌倒，再看每米碰撞、后轮重碰、峰力和轻碰率。CPU 合成测试覆盖接口和边界，训练收益仍待验证。
 
