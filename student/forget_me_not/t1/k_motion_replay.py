@@ -60,7 +60,8 @@ def prepare_audit(model, initial, data, std, *, lanes=8):
         # Do not leave either the tiny probe state or its telemetry in training.
         training = [(module, module.training) for module in model.modules()]
         fields = ((model.actor, "_pose_step"), (model.risk_field, "_last_features"),
-                  (model.risk_field, "_last_map_read"))
+                  (model.risk_field, "_last_map_read"), (model.risk_field, "_last_centres"),
+                  (model.risk_field, "_last_addresses"), (model.risk_field, "_last_patch_addresses"))
         missing = object()
         previous = [(obj, name, getattr(obj, name, missing)) for obj, name in fields]
         try:

@@ -1,53 +1,59 @@
-# T1 · 同状态多落点并行物理监督
+# T1 · 同状态多落点物理监督 V2
 
-[本实验的详细技术报告和网络图](docs/Toy_K_Parallel_Footholds.html) · 基于 [a007848](https://github.com/ChRis98Wang/toy/commit/a007848b6d02fe2a7ec1b5160c3aec66ffcf2e89)。仅用于仿真。原有操作记录是历史参考，本次只用下面这一节。
+[技术报告、网络图与物理对照结果](docs/Toy_K_Parallel_Footholds.html) · [上一版本 89bd049](https://github.com/ChRis98Wang/toy/commit/89bd049afbbb1c67430e22635bb8930c1245edb4)。本次只更新本分支的一个训练入口。下方旧版记录仅供追溯。
 
-- 训练每轮在一个轮换的控制时刻最多抽 128 个确定性学生环境。每组复制同一上摆状态，在独立 MJWarp 世界并行试原动作、重复原动作、同腿前后左右各偏 45 mm。10 个 20 ms 控制步，复用真实指令延迟与外力。只重放固定命令并改变选中腿，适用范围限于这类干预。
-- 一张共享足底图按真实落地格监督脚底或轮底是否压玩具。四张整腿图按尝试目标格监督该腿从分叉到首次承重是否碰玩具，含轮胎、轴壳、小腿、上段。平地反力只帮助确定承重，未落地且无接触时不补安全标签。
-- 预测的五通道安全图在写入前截断梯度，独立 8 槽整图记忆供 4 头 Landing Transformer 逐腿查阅。地图监督不回传视觉主干。原时间预警头在 full 配置仍按 shared 训练。学生直接给 12 个关节目标。Play、Eval 与学生部署不调用分叉仿真、试探 IK 或教师。
+- 一张足底安全图进 8 槽记忆。每个新深度帧预测 64 × 48 格，每格 20 mm。每条腿查询中心和前后左右各 45 mm 的五个目标，用 5 × 5 邻域反映执行偏差。未知格单独屏蔽。
+- 每个目标另算一个当前整腿碰玩具概率，覆盖接下来 200 ms 内的摆动和支撑，后轮包括轮胎与轴壳。只在摆动前半段向逐腿 Transformer 提供动态值。学生直接输出 12 个关节目标。Play 与 Eval 只由学生控制。
+- 每轮至多 64 个同状态组，每组原动作与重复各一路，另有 5 个目标 × 2 种弧线。训练中的试验只提供监督。按真实首承重位置训练足底图，按尝试目标训练整腿风险。两种弧线共用一个概率，地面反力只用于定时，碰玩具须超过 0.5 N。动作梯度在两个概率处截断，图和整腿网络分别学习。
+- CPU 物理与组件验证支持检查这一假设。理想可见单方块测试中，跨区域 Brier 为 0.265，按腿常数为 0.290。真实 ToF 与闭环收益尚未验证。暂只跑一张空闲卡。
 
-## 1　从原仓库启动一张空闲卡
+## 电脑 Agent 执行
 
-激活 Isaac Lab 3.1 的原训练环境，设置 GPU 为空闲卡编号、TEACHER 为 Trot Precision 第 24361 轮 96 玩具原始 pt 路径。沿用原实验的 MESH 目录或同样的默认机身模型。学生从零开始，随机域沿用 deploy 与 ToF v25。原 2560 环境另加最多 768 个短时仿真世界，显存未在目标机实测。去掉 --run 仅做启动预检。启动后连续训练至 50000 轮，按原策略保存，不插入强制评估。
+在原 Toy 仓库、原 Isaac Lab 3.1 环境中执行。先设置 GPU 为空闲物理卡号，TEACHER 为已验证的 Trot Precision 第 24361 轮 96 玩具原始权重路径。若之前设置了 MESH，继续使用相同目录。脚本新建独立工作目录，保留原分支和所有任务。学生从零开始，不载入任何旧学生。沿用 2560 环境、128 步、deploy 和 ToF v25，最多额外 768 个短时物理世界，显存需要训练机确认。目标 50000 轮，保留存档，无强制停训评估。
 
 ```bash
-set -e
-TEACHER="$(realpath -e "${TEACHER:?请指定 Trot Precision 24361 的 pt 文件}")"
-mesh=()
-if [[ -n "${MESH:-}" ]]; then mesh=(--robot-mesh-dir "$(realpath -e "$MESH")"); fi
+set -euo pipefail
+TEACHER="$(realpath -e -- "${TEACHER:?指定教师 pt}")"
+export TEACHER
+export GPU="${GPU:?指定一张空闲物理卡}"
+if [[ -n "${MESH:-}" ]]; then MESH="$(realpath -e -- "$MESH")"; export MESH; fi
 test -s assets/t1.xml
-git fetch origin experiment/toy-distill-k-parallel-footholds
-git worktree add --detach ../toy-k-forks FETCH_HEAD
-ln -s "$(realpath -e assets/t1.xml)" ../toy-k-forks/assets/t1.xml
-cd ../toy-k-forks
-OUT="$PWD/runs/k-forks-$(date +%Y%m%d-%H%M%S)"
-echo "$OUT"
-python tools/mix_k_six.py --motion-k --action-risk-multistep --parallel-footholds --variants full \
-  --teacher "$TEACHER" --teacher-iteration 24361 --teacher-toys 96 \
-  --num-envs 2560 --until 50000 --seed 31517 "${mesh[@]}" \
-  --gpus "${GPU:?请指定一张空闲卡}" --out "$OUT" --run
+git fetch --no-tags origin experiment/toy-distill-k-parallel-footholds
+work="$(mktemp -d ../toy-k-paired-XXXXXX)"
+git worktree add --detach "$work" FETCH_HEAD
+ln -s "$(realpath -e assets/t1.xml)" "$work/assets/t1.xml"
+cd "$work"
+export OUT="$PWD/runs/k-footholds-v2-$(date +%Y%m%d-%H%M%S)"
+bash tools/train_k_footholds.sh
+bash tools/train_k_footholds.sh --run
 ```
 
-## 2　只读检查与独立回放
-
-第一条可在训练时执行。后两条需要已有学生文件、图形界面和另一个空闲 GPU。按 T 查看共享足底图。整腿四个通道供策略读出，不混入足底显示。
+第一条 bash 只做预检。第二条才检查空闲卡并在后台启动。核对 `$OUT/full/manifest.json` 中 `parallel_footholds` 为 `path_toy_sole_leg_v2`。启动后检查日志与有效监督数。CPU 预检不验证 GPU 内存与求解器。
 
 ```bash
+tail -n 20 "$OUT/full/train.log"
 python tools/k_training_check.py "$OUT/full/train" --last 300
-STUDENT="$OUT/full/train/student.pt"
-CUDA_VISIBLE_DEVICES="${PROBE_GPU:?指定空闲卡}" bash distill.sh play --checkpoint "$STUDENT" \
-  --full-dr --toys 24 --seed 990101 "${mesh[@]}"
 ```
 
-先看 fork_eligible、fork_aa_mismatch、fork_live_mismatch、fork_groups、fork_multi_cell_groups 和 fork_leg_only。若持续无有效组，先核查出生相位、主轨迹复现、延迟与求解器。fork_sole_concordance 和 fork_leg_concordance 仅统计同组内碰撞与未碰撞且不同格的可比对，平分记 0.5。数值缺失时没有可比对。训练集上的排序分数不能代替固定布局的纯学生闭环评估。不要将物理副本计入到达、轻碰、奖励或 PPO 样本。
+重点检查 fork_eligible、fork_aa_mismatch、fork_live_mismatch、fork_groups、fork_multi_cell_groups、fork_leg_count 与分腿读图覆盖率。持续无有效组或复现偏差持续出现时，先查相位、求解器、延迟和状态复制。fork_path_changed 只说明两条弧线结果不同。用同一冻结学生在同布局比较整腿输入置中、地图打乱和完整模型，观察每米碰撞、后轮重碰、轻碰达标、到达和跌倒。报告给出了命令和口径。
 
-## 3　对照与恢复
+## 恢复与可复现检查
 
-使用新目录、相同教师、种子、环境数与随机域，去掉 --parallel-footholds 即父版单图对照。按相同的已采主环境步数和同一组固定随机种子看 24、48、80 玩具。不要直接恢复老单图断点。新实验中断后从本组 latest.pt 恢复，完整模型配置随断点继承。若安装了 pytest，可在此工作树做以下 CPU 检查和恢复操作，第二条只在原任务已退出时使用。
+唯一的新训标志是 K-Motion Full 的 `--parallel-footholds`。旧写法中额外的 `--action-risk-multistep` 会被忽略。V2 不再创建训练专用十步动作观察器。原 V1 断点按原结构恢复，不会升级为 V2。以下恢复命令只用于本次新任务退出后，在上方工作目录和相同环境变量下运行。
 
 ```bash
-PYTHONPATH="$PWD/student:$PWD" python -m pytest -q student/forget_me_not/t1/test_fork_*.py
-CUDA_VISIBLE_DEVICES="${GPU:?指定空闲卡}" bash distill.sh resume --preset trot-precision-sync --fast-distill --num-envs 2560 --steps 128 --seed 31517 --resume "$OUT/full/train/latest.pt" "${mesh[@]}"
+mesh=()
+if [[ -n "${MESH:-}" ]]; then mesh=(--robot-mesh-dir "$MESH"); fi
+CUDA_VISIBLE_DEVICES="${GPU:?}" bash distill.sh resume --preset trot-precision-sync --fast-distill \
+  --num-envs 2560 --steps 128 --seed 31517 --resume "$OUT/full/train/latest.pt" "${mesh[@]}"
+```
+
+复现实验需要原 T1 私有 MJCF、PyTorch、MuJoCo Warp 和 pytest。
+
+```bash
+export PYTHONPATH="$PWD/student:$PWD" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python -m pytest -qs student/forget_me_not/t1/test_path_*.py student/forget_me_not/t1/test_fork_*.py
+python tools/probe_foothold_paths.py
 ```
 
 ---

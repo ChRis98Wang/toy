@@ -334,16 +334,28 @@ class RiskFieldHead(nn.Module):
 
     @property
     def parallel_footholds(self):
-        return self.out.out_channels == 5
+        return self.out.out_channels in (4, 5)
+
+    @property
+    def path_footholds(self):
+        return self.out.out_channels == 4
 
     @torch.no_grad()
-    def enable_parallel_footholds(self):
-        """Channel 0 is shared sole risk. Channels 1..4 are FL, FR, RL, RR limb risk."""
+    def enable_parallel_footholds(self, version=None, *, restore=False):
+        """V1 is retained for old checkpoints. V2 stores only fine sole evidence."""
+        from .landing_bank import PARALLEL_VERSION, PATH_VERSION
+        if version not in (None, PARALLEL_VERSION, PATH_VERSION):
+            raise ValueError("Unknown parallel foothold version")
         if not self.sole or self.control_mode != "future":
             raise ValueError("Parallel footholds require the landing safety head")
         # Preserve the backbone's initialization across paired experiments.
         with torch.random.fork_rng(devices=[]):
-            self._extend_field(5)
+            if version == PATH_VERSION:
+                from .path_risk import PathRisk
+                self._extend_field(4)
+                self.paths = PathRisk(restore=restore).to(self.out.weight).train(self.training)
+            else:
+                self._extend_field(5)
         self.detach_memory = True
 
     def _extend_field(self, channels):
@@ -391,6 +403,20 @@ class RiskFieldHead(nn.Module):
         return insert_grid(grid, self.sensor, depth, gravity_history, window, age_s, ids,
                            projection=projection), history
 
+    @torch.no_grad()
+    def predict_delivered(self, state, grid, memory, ids):
+        """V2 only. The bank consumes one fine raster per new image, never per motor tick."""
+        previous, _ = self.split_state(state)
+        if not len(ids):
+            return grid.new_empty(0, 2 * H, 2 * W), previous.clone()
+        full = len(grid) == len(ids)
+        if not full:
+            grid, memory = grid.index_select(0, ids), memory.index_select(0, ids)
+        p = self(grid, memory).float().sigmoid()
+        # The coarse prefix is for legacy telemetry only. Keep the last delivered value.
+        pooled = F.avg_pool2d(p[:, None], 2).squeeze(1).to(previous)
+        return p, pooled if full else previous.index_copy(0, ids, pooled)
+
     def forward(self, grid, memory):
         """Return [..., H, W] or [..., C, H, W] for wheel and parallel foothold studies."""
         lead = grid.shape[:-3]
@@ -402,6 +428,9 @@ class RiskFieldHead(nn.Module):
         h = F.elu(self.conv2(h))
         h = F.elu(self.conv3(h))
         logits = self.out(h)
+        if self.path_footholds:
+            # One logit per 2 cm subcell. Do not interpolate a coarse probability.
+            return F.pixel_shuffle(logits, 2).reshape(*lead, 2 * H, 2 * W)
         if self.out.out_channels == 1:
             return logits.reshape(*lead, H, W)
         return logits.reshape(*lead, self.out.out_channels, H, W)

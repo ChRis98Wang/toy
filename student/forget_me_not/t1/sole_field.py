@@ -3,6 +3,7 @@
 import torch
 from torch.nn import functional as F
 
+from .landing_bank import FINE_H, FINE_W, fine_cell, fine_seen
 from .risk_field import CELLS, H, RES, W, X_MAX, X_MIN, Y_MAX, Y_MIN
 
 
@@ -10,13 +11,16 @@ CONTACT_N = .5
 MAX_FRAME_TICKS = 10
 
 
-def _landing_cell(xy, source):
+def _landing_cell(xy, source, *, fine=False):
     """Apply the exact same world-to-crop transform in training and evaluation."""
     heading = source[..., 2:]
     usable = torch.isfinite(source).all(-1) & (heading.norm(dim=-1) > 1e-6)
     c, s = F.normalize(heading, dim=-1).unsqueeze(-2).unbind(-1)
     dx, dy = (xy.float() - source[..., None, :2]).unbind(-1)
     x, y = c * dx + s * dy, c * dy - s * dx
+    if fine:
+        index, inside, _, _ = fine_cell(x, y)
+        return index, usable[..., None] & inside
     keep = usable[..., None] & (x >= X_MIN) & (x < X_MAX) & (y >= Y_MIN) & (y < Y_MAX)
     # Index the containing 4 cm cell, not a dilated or interpolated patch.
     row = ((x - X_MIN) / RES).floor().long().clamp(0, H - 1)
@@ -25,7 +29,7 @@ def _landing_cell(xy, source):
 
 
 @torch.no_grad()
-def _align(batch, pose):
+def _align(batch, pose, *, fine=False):
     """Align post-step first contacts to the latest *pre-action* map in each lane.
 
     The delivered map at t precedes action t, its force measurements and its
@@ -64,10 +68,10 @@ def _align(batch, pose):
     usable = (last > prior) & (tick - last < MAX_FRAME_TICKS)
     lane = torch.arange(shape[1], device=valid.device)
     source = pose[last.clamp_min(0), lane, :4].float()
-    cell, inside = _landing_cell(xy, source)
+    cell, inside = _landing_cell(xy, source, fine=fine)
     keep = edge & usable[..., None] & inside
     frame = fresh.long().cumsum(0) - 1
-    index = frame[..., None] * CELLS + cell
+    index = frame[..., None] * (FINE_H * FINE_W if fine else CELLS) + cell
     # Distillation divides all accumulated sums by valid.sum() after replay.
     scale = valid.sum().float() / keep.sum().clamp_min(1)
     labels = dict(sole_field_index=torch.where(keep, index, 0),
@@ -76,9 +80,9 @@ def _align(batch, pose):
     return labels, last
 
 
-def pack_sole_labels(batch, pose):
+def pack_sole_labels(batch, pose, *, fine=False):
     """Use packed pre-action maps for sparse training supervision."""
-    return _align(batch, pose)[0]
+    return _align(batch, pose, fine=fine)[0]
 
 
 def sole_sums(logits, batch):
@@ -89,10 +93,12 @@ def sole_sums(logits, batch):
     Report scores only if the total sole_field_count across chunks is nonzero.
     """
     index = batch["sole_field_index"]
-    if logits.ndim != 4 or logits.shape[1:] != (index.shape[1], H, W) or not len(logits):
-        raise ValueError("Expected packed sole logits [frames,B,32,24]")
+    if (logits.ndim != 4 or logits.shape[1] != index.shape[1] or not len(logits)
+            or logits.shape[-2:] not in ((H, W), (FINE_H, FINE_W))):
+        raise ValueError("Expected packed sole logits [frames,B,32,24] or [frames,B,64,48]")
     lane = torch.arange(index.shape[1], device=logits.device)[:, None]
-    gather = logits.flatten(2)[index // CELLS, lane, index % CELLS]
+    flat = logits.flatten(2)
+    gather = flat[index // flat.size(-1), lane, index % flat.size(-1)]
     weight = batch["sole_field_weight"].detach()
     keep = weight > 0.
     z = torch.where(keep, gather.float(), 0.)
@@ -109,10 +115,21 @@ def _scores(aligned, observed, prob, target):
     keep = aligned & observed & torch.isfinite(prob) & (prob >= 0.) & (prob <= 1.)
     p = torch.where(keep, prob, 0.).double()
     y = (target & keep).double()
-    return torch.stack((aligned.sum(), keep.sum(), y.sum(), p.sum(), (p - y).square().sum()))
+    return torch.stack((aligned, keep, y, p, (p - y).square())).reshape(5, -1, 4).sum(1)
 
 
-def _report(totals):
+def _report(by_leg, fine):
+    result = _summary(by_leg.sum(-1))
+    if fine:
+        # The shared raster has to serve both feet and wheels. Show the
+        # actual denominator even when a particular leg saw no usable cells.
+        for leg, totals in zip(("fl", "fr", "rl", "rr"), by_leg.unbind(-1), strict=True):
+            for key, value in _summary(totals).items():
+                result[key.replace("sole_field_", f"sole_field_{leg}_")] = value
+    return result
+
+
+def _summary(totals):
     aligned, count, positives, predicted, error = totals.tolist()
     report = dict(sole_field_aligned_count=int(aligned), sole_field_count=int(count))
     if aligned:
@@ -126,16 +143,15 @@ def _report(totals):
 
 
 class SoleEvaluator:
-    """One pre-action frame per lane and five device totals, independent of episode length."""
+    """One pre-action frame per lane and five device totals per leg, independent of episode length."""
 
     def __init__(self, lanes):
         n = len(lanes)
-        self.prob = torch.zeros(n, H, W, device=lanes.device)
-        self.seen = torch.zeros_like(self.prob, dtype=torch.bool)
+        self.prob = self.seen = None
         self.pose = torch.zeros(n, 4, device=lanes.device)
         self.air = torch.zeros(n, 4, dtype=torch.bool, device=lanes.device)
         self.remaining = torch.zeros(n, dtype=torch.long, device=lanes.device)
-        self.totals = torch.zeros(5, dtype=torch.float64, device=lanes.device)
+        self.totals = torch.zeros(5, 4, dtype=torch.float64, device=lanes.device)
 
     @torch.no_grad()
     def record(self, row, info, valid, done):
@@ -145,14 +161,23 @@ class SoleEvaluator:
             valid = valid & ~row["takeover"]
         # The held prediction may change on odometry ticks. Keep the actual
         # fresh prediction, its evidence mask and its matching heading together.
+        prob = row["issued_field_prob"]
+        fine = prob.shape[-2:] == (FINE_H, FINE_W)
+        seen = fine_seen(row["issued_field_obs"]) if fine else row["issued_field_obs"]
+        if self.prob is None:
+            self.prob = torch.zeros_like(prob, dtype=torch.float32)
+            self.seen = torch.zeros_like(prob, dtype=torch.bool)
+        if (prob.shape != self.prob.shape or seen.shape != prob.shape
+                or prob.shape[:-2] != fresh.shape or (not fine and prob.shape[-2:] != (H, W))):
+            raise ValueError("Inconsistent sole map resolution")
         update = fresh[:, None, None]
-        self.prob = torch.where(update, row["issued_field_prob"], self.prob)
-        self.seen = torch.where(update, row["issued_field_obs"], self.seen)
+        self.prob = torch.where(update, prob, self.prob)
+        self.seen = torch.where(update, seen > .5, self.seen)
         self.pose = torch.where(fresh[:, None], row["issued_field_pose"][:, :4].float(), self.pose)
         ttl = torch.where(fresh, MAX_FRAME_TICKS, self.remaining)
 
         surface, toy = info["sole_surface_peak_n"], info["sole_toy_peak_n"]
-        cell, inside = _landing_cell(info["sole_xy"], self.pose)
+        cell, inside = _landing_cell(info["sole_xy"], self.pose, fine=fine)
         touch = self.air & (surface > CONTACT_N) & torch.isfinite(surface)
         aligned = (touch & inside & (valid & (ttl > 0))[:, None]
                    & (toy >= 0.) & torch.isfinite(toy))
@@ -167,16 +192,20 @@ class SoleEvaluator:
         self.air = live[:, None] & (surface >= 0.) & (surface <= CONTACT_N)
 
     def report(self):
-        return _report(self.totals)
+        return _report(self.totals, self.prob is not None and self.prob.shape[-2:] == (FINE_H, FINE_W))
 
 
 @torch.no_grad()
 def sole_eval(probs, batch, pose, observed):
     """Vectorized reference for short traces. Production uses SoleEvaluator."""
-    if probs.shape != (*batch["valid"].shape, H, W) or observed.shape != probs.shape:
-        raise ValueError("Expected pre-action sole probabilities and observations [T,B,32,24]")
-    labels, last = _align(batch, pose)
+    fine = probs.shape[-2:] == (FINE_H, FINE_W)
+    if fine:
+        observed = fine_seen(observed)
+    if (probs.shape[:-2] != batch["valid"].shape or observed.shape != probs.shape
+            or (not fine and probs.shape[-2:] != (H, W))):
+        raise ValueError("Expected pre-action probabilities and observations [T,B,H,W]")
+    labels, last = _align(batch, pose, fine=fine)
     lane = torch.arange(probs.shape[1], device=probs.device)[:, None]
-    idx = (last.clamp_min(0)[..., None], lane, labels["sole_field_index"] % CELLS)
-    return _report(_scores(labels["sole_field_weight"] > 0., observed.flatten(2)[idx],
-                           probs.flatten(2)[idx], labels["sole_field_target"]))
+    idx = (last.clamp_min(0)[..., None], lane, labels["sole_field_index"] % probs.flatten(2).size(-1))
+    return _report(_scores(labels["sole_field_weight"] > 0., observed.flatten(2)[idx] > .5,
+                           probs.flatten(2)[idx], labels["sole_field_target"]), fine)

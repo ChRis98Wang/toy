@@ -409,7 +409,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
             env.legs._housing_peaks = env.legs.fast_contacts.enable_wheel_assembly(env.sim.mj_model)
         if wheel_assembly != (env.legs._housing_peaks is not None):
             raise ValueError("Cannot change wheel assembly collection on a resident Lab graph")
-        sole = getattr(args, "action_risk_multistep", False)
+        sole = getattr(args, "collect_sole", getattr(args, "action_risk_multistep", False))
         if sole and resident is None:
             env.legs._sole_peaks = env.legs.fast_contacts.enable_sole_peaks()
         if sole != (env.legs._sole_peaks is not None):

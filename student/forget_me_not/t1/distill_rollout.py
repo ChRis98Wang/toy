@@ -543,7 +543,7 @@ class Stream:
         if field_grids is not None and getattr(self.model.risk_field, "parallel_footholds", False):
             from .fork_supervision import Collector
             if getattr(self, "_forks", None) is None:
-                self._forks = Collector(self.env)
+                self._forks = Collector(self.env, path=self.model.risk_field.path_footholds)
             forks = self._forks
             forks.schedule(steps, control_steps)
         if self.adaptive:
@@ -596,7 +596,7 @@ class Stream:
             pose_src = batch["query_pose"] if "query_pose" in batch else batch.pop("field_pose")
             if "sole_toy_peak_n" in batch:
                 from .sole_field import pack_sole_labels
-                batch.update(pack_sole_labels(batch, pose_src))
+                batch.update(pack_sole_labels(batch, pose_src, fine=self.model.risk_field.path_footholds))
                 if forks is not None:
                     forks.finish(self.env, batch, pose_src, physical)
                     if self.clock:

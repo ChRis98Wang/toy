@@ -66,10 +66,10 @@ def plan(args):
                  "--num-envs", str(getattr(args, "num_envs", 1024)), "--steps", "128", "--seed", str(args.seed)]
         if getattr(args, "motion_k", False):
             flags.extend(["--motion-k", "--risk-grad-mode", grad_mode])
-        if getattr(args, "action_risk_multistep", False):
+        if getattr(args, "parallel_footholds", False):
+            flags.append("--parallel-footholds")
+        elif getattr(args, "action_risk_multistep", False):
             flags.append("--action-risk-multistep")
-            if getattr(args, "parallel_footholds", False):
-                flags.append("--parallel-footholds")
         elif getattr(args, "action_risk", False):
             flags.append("--action-risk")
         if getattr(args, "stable_k", False):
@@ -96,8 +96,9 @@ def plan(args):
             jobs[-1]["action_risk"] = True
             if opts.action_risk_multistep:
                 jobs[-1]["action_risk_multistep"] = True
-                if opts.parallel_footholds:
-                    jobs[-1]["parallel_footholds"] = True
+        if opts.parallel_footholds:
+            from forget_me_not.t1.landing_bank import PATH_VERSION
+            jobs[-1]["parallel_footholds"] = PATH_VERSION
     return dict(out=str(out), teacher=str(source), teacher_sha256=teacher.sha256,
                 teacher_iteration=teacher.iteration, robot_sha256=batch.digest(ROOT / "assets/t1.xml"),
                 vision_geometry=geometry, seed=args.seed, until=args.until, jobs=jobs)
@@ -170,7 +171,7 @@ def main(argv=None):
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
                              + ". Use --motion-k --variants full,isolated,partial for the gradient comparison.")
     parser.add_argument("--parallel-footholds", action="store_true",
-                        help="Train sole and per-leg landing maps with matched MJWarp interventions")
+                        help="Train a fine sole bank and conditional path risks with matched MJWarp trials")
     parser.add_argument("--action-risk-multistep", action="store_true",
                         help="Ten-tick per-leg action response instead of the single-command observer")
     parser.add_argument("--action-risk", action="store_true", help="Add a training-only action response model")
@@ -183,8 +184,11 @@ def main(argv=None):
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
-    if args.parallel_footholds and not args.action_risk_multistep:
-        parser.error("--parallel-footholds requires --action-risk-multistep on a new K-Motion Full")
+    if args.parallel_footholds:
+        if not args.motion_k or args.action_risk:
+            parser.error("--parallel-footholds requires fresh K-Motion Full without --action-risk")
+        # Also accept the old launch spelling, but use one path predictor.
+        args.action_risk_multistep = False
     if args.action_risk_multistep and (not args.motion_k or args.action_risk):
         parser.error("--action-risk-multistep requires --motion-k without --action-risk")
     if args.action_risk and not args.motion_k:

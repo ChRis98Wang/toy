@@ -69,19 +69,20 @@ def warnings(rows):
 
 
 def multistep_report(rows):
-    if not any("multi_pretrain" in r for r in rows):
-        return
-    print(f"  多步头累计更新  确定性预热 {rows[-1].get('multi_pretrain_updates', '—')}  "
-          f"动作探索 {rows[-1].get('action_risk_updates', '—')}")
+    if any("multi_pretrain" in r for r in rows):
+        print(f"  多步头累计更新  确定性预热 {rows[-1].get('multi_pretrain_updates', '—')}  "
+              f"动作探索 {rows[-1].get('action_risk_updates', '—')}")
     groups = {}
     for r in rows:
-        if "multi_pretrain" in r:
+        path = r.get("landing_memory") == "candidate_transformer_v2"
+        if path or "multi_pretrain" in r:
             key = tuple(r.get(k) for k in ("toys", "dr_physics_full_target", "dr_vision_heavy_target",
-                                            "multi_pretrain", "action_risk_guided"))
+                                            "multi_pretrain", "action_risk_guided", "landing_memory"))
             groups.setdefault(key, []).append(r)
-    for (toys, physics, vision, warm, guided), group in groups.items():
-        name = "预热" if warm else ("探索与引导" if guided else "探索")
-        fit = "multi_pretrain_samples" if warm else "action_risk_samples"
+    for (toys, physics, vision, warm, guided, memory), group in groups.items():
+        path = memory == "candidate_transformer_v2"
+        name = "配对轨迹" if path else ("预热" if warm else ("探索与引导" if guided else "探索"))
+        fit = "fork_groups" if path else ("multi_pretrain_samples" if warm else "action_risk_samples")
 
         def mean(key, weight=fit):
             pairs = [(r[key], r[weight]) for r in group if r.get(weight) and r.get(key) is not None]
@@ -90,17 +91,19 @@ def multistep_report(rows):
 
         print(f"    {name}  {toys} 玩具  物理/视觉目标 {pct(physics)}/{pct(vision)}  "
               f"有效起点 {sum(r.get(fit, 0) for r in group)}")
-        print(f"      命令/跟踪误差/合成关节 MAE rad  {mean('multi_plan_mae_rad')} / "
-              f"{mean('multi_error_mae_rad')} / {mean('multi_measured_mae_rad')}")
+        if not path:
+            print(f"      命令/跟踪误差/合成关节 MAE rad  {mean('multi_plan_mae_rad')} / "
+                  f"{mean('multi_error_mae_rad')} / {mean('multi_measured_mae_rad')}")
         visits = "sole_field_count"
         print(f"      落足安全图  有效落点 {sum(r.get(visits, 0) for r in group)}  "
               f"踩玩具实测/预测/Brier  {mean('sole_field_actual', visits)} / "
               f"{mean('sole_field_pred', visits)} / {mean('sole_field_brier', visits)}")
-        print(f"      200 ms 足底压玩具 >60 N 分腿平均实测/预测/Brier  {mean('multi_sole_hard_rate')} / "
-              f"{mean('multi_sole_hard_pred')} / {mean('multi_sole_hard_brier')}")
-        print("      200 ms 足底压玩具 >0.5 N 各腿 实测/预测/Brier  " + "  ".join(
-            leg.upper() + " " + "/".join(mean("multi_200ms_" + leg + "_" + m) for m in ("rate", "pred", "brier"))
-            for leg in ("fl", "fr", "rl", "rr")))
+        if not path:
+            print(f"      200 ms 足底压玩具 >60 N 分腿平均实测/预测/Brier  {mean('multi_sole_hard_rate')} / "
+                  f"{mean('multi_sole_hard_pred')} / {mean('multi_sole_hard_brier')}")
+            print("      200 ms 足底压玩具 >0.5 N 各腿 实测/预测/Brier  " + "  ".join(
+                leg.upper() + " " + "/".join(mean("multi_200ms_" + leg + "_" + m) for m in ("rate", "pred", "brier"))
+                for leg in ("fl", "fr", "rl", "rr")))
         probe = "action_probe_steps"
         if any(r.get(probe) and "action_map_mae_rad" in r for r in group):
             print(f"      动作变化 MAE rad  安全概率置中 {mean('action_map_mae_rad', probe)}  "
@@ -114,16 +117,30 @@ def multistep_report(rows):
                   f"IK 拒绝 {count('ik_reject')}  仿真异常臂 {count('fault_arms')}")
             print(f"      足底结果分歧组 {count('mixed_sole_groups')}  整腿结果分歧组 {count('mixed_leg_groups')}  "
                   f"仅腿碰玩具 {count('leg_only')}  未落地 {count('no_landing')}")
-            for plane, title in (("sole", "足底实落格"), ("leg", "整腿目标格")):
+            for plane, title in (("sole", "足底实落格"), ("leg", "整腿路径" if path else "整腿目标格")):
                 key = "fork_" + plane + "_"
                 values = " / ".join(mean(key + k, key + "count") for k in ("actual", "pred", "brier"))
                 print(f"      {title}  样本 {count(plane + '_count')}  玩具接触实测/预测/Brier  {values}  "
-                      f"同状态异格正负对 {count(plane + '_pairs')}  "
+                      f"同状态可区分正负对 {count(plane + '_pairs')}  "
                       f"排序正确率 {mean(key + 'concordance', key + 'pairs')}")
             print(f"      分别置中后动作 MAE rad  足底 {mean('action_map_sole_mae_rad', probe)}  "
                   f"整腿 {mean('action_map_limb_mae_rad', probe)}")
             if not count("groups") or not count("multi_cell_groups"):
                 print("      本组尚无多实落格证据，检查可用学生数、起摆、复现与求解器")
+        if path:
+            print(f"      同点双轨迹 {count('path_pairs')} 对  改变结果 {count('path_changed')}  "
+                  f"抬高后避开/新增 {count('path_better')}/{count('path_worse')}  "
+                  f"支撑后首次碰 {count('late_only')}  截短组 {count('censored_groups')}")
+            print(f"      对原动作 {count('nominal_pairs')} 对  干预后避开/新增 "
+                  f"{count('nominal_better')}/{count('nominal_worse')}  "
+                  f"任一槽可读 {count('query_known')}/{count('query_total')}  "
+                  f"打乱位置动作 MAE rad {mean('action_map_shuffle_mae_rad', probe)}")
+            for leg in ("fl", "fr", "rl", "rr"):
+                k = "read_" + leg + "_"
+                print(f"      {leg.upper()} 最新槽目标命中 {count(k+'intent_hits')}/{count(k+'intent_count')}  "
+                      f"实际落点被中心/邻域覆盖 {count(k+'actual_hits')}/{count(k+'patch_hits')} "
+                      f"共 {count(k+'actual_count')} 次")
+            continue
         if warm:
             print("      多步动作头仅学原动作轨迹，尚不能检验动作方向")
             continue

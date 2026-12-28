@@ -146,9 +146,16 @@ class JointStudent(T1Policy):
             self.risk_field.sweep = SweptRisk(restore=restore).to(self.home)
 
     def risk_field_map(self, state):
-        """Return (prob [N, 32, 24], observed_mask [N, 32, 24]) from recurrent state."""
+        """Return contact probability and observed mask. V2 uses the last delivered 64×48 raster."""
         if self.risk_field is None:
             raise ValueError("No 2D risk field head in this checkpoint")
+        if self.risk_field.path_footholds:
+            # Evaluate the fine prediction actually issued at frame delivery.
+            from .landing_bank import FINE_H, FINE_W
+            slot = self._map_history(state)[:, -1]
+            encoded = slot[:, :-4].reshape(-1, FINE_H, FINE_W)
+            known = (encoded >= 1.) & (encoded <= 2.)
+            return torch.where(known, 2. - encoded, .5), known
         prob, grid = self.risk_field.split_state(self._risk_field_state(state))
         return prob, (grid[:, 3] > 0.5)
 
@@ -274,9 +281,9 @@ class JointStudent(T1Policy):
             )
             model.risk_field.map_mode = map_mode
             from .action_risk import MULTI
-            model.risk_field.sole = cfg.get("action_risk") == MULTI
+            model.risk_field.sole = cfg.get("action_risk") == MULTI or "parallel_footholds" in cfg
             if "parallel_footholds" in cfg:
-                model.risk_field.enable_parallel_footholds()
+                model.risk_field.enable_parallel_footholds(cfg["parallel_footholds"], restore=True)
         elif "risk_map_mode" in cfg:
             raise ValueError("Risk map mode requires a risk field")
         if spatial:
@@ -429,7 +436,7 @@ class JointController(T1Controller):
 
     @torch.inference_mode()
     def risk_field(self):
-        """Latest (prob[32,24], observed[32,24]) 2D risk field after step(), or None."""
+        """Return probability and mask after step(). V2 uses the last delivered 64×48 frame."""
         if self.time_s is None or self.policy.risk_field is None:
             return None
         prob, obs = self.policy.risk_field_map(self.memory)
@@ -439,11 +446,12 @@ class JointController(T1Controller):
     def foothold_safety(self):
         """After step(), return independent (safety, observed) NumPy arrays or None.
 
-        For sole-labelled checkpoints only. Each [32,24] entry estimates the
+        For sole-labelled checkpoints only. Each entry estimates the
         probability of avoiding toy contact (>0.5 N) at sole/tire touchdown,
         conditional on landing there. Unknown entries are NaN and False.
         Rows increase forward from -0.36 m, columns left from -0.48 m,
-        cell width 0.04 m. No reachability or whole-leg clearance guarantee.
+        cell width 0.04 m for [32,24] or 0.02 m for V2 [64,48]. V2 uses
+        the heading at last delivery. No reachability or clearance guarantee.
         """
         if self.time_s is None:
             return None

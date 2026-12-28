@@ -7,6 +7,7 @@ import torch
 from tools import mix_k_six as six
 from tools.k_training_check import multistep_report
 from . import distill, fork_supervision as fs
+from .landing_bank import PATH_VERSION
 from .distill_policy import JointController
 from .k_motion_course import MotionCourse, _pack
 from .sole_field import pack_sole_labels
@@ -19,13 +20,13 @@ def test_fork_launch_precheck(study):
     argv, out, calls = study
     flags = [*argv[:-1], "3", "--variants", "full", "--motion-k", "--parallel-footholds", "--run"]
     with pytest.raises(SystemExit):
-        six.main(flags)
-    six.main([*flags, "--action-risk-multistep"])
+        six.main([*flags, "--action-risk"])
+    six.main(flags)
     opt = distill.options(calls[0][0][3:])
-    assert opt.parallel_footholds and opt.action_risk_multistep and opt.action_risk
+    assert opt.parallel_footholds and not opt.action_risk_multistep and not opt.action_risk
     assert opt.motion_k and opt.stable_k and opt.fresh_k == "full"
     assert opt.progressive_dr and opt.vision_dr == "v25"
-    assert six.batch.read(out / "full/manifest.json")["parallel_footholds"]
+    assert six.batch.read(out / "full/manifest.json")["parallel_footholds"] == PATH_VERSION
 
 
 def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):
@@ -44,15 +45,16 @@ def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):
         batch["sole_xy"] = torch.zeros(*batch["sole_toy_peak_n"].shape, 2)
         pose = torch.zeros_like(batch["sole_surface_peak_n"])
         pose[..., 2] = 1.
-        batch.update(pack_sole_labels(batch, pose))
+        batch.update(pack_sole_labels(batch, pose, fine=True))
         batch.pop("field_target_frames")
         batch.pop("field_valid_frames")
-        for name, channel in (("sole", 0), ("leg", 3)):
-            idx = torch.zeros(6, 3, dtype=torch.long)
-            idx[2] = channel * fs.CELLS + 92
+        for name in ("sole", "leg"):
+            idx = torch.zeros(12, 3, dtype=torch.long)
+            idx[2] = 92 if name == "sole" else 60
             batch[f"fork_{name}_target"] = idx > 0
             batch[f"fork_{name}_weight"] = (idx > 0).float() * batch["valid"].sum() / 3
             batch[f"fork_{name}_index"] = idx
+        batch["fork_sole_rank"] = batch["fork_sole_weight"] > 0
         return initial, batch, stats
 
     monkeypatch.setattr(JointRollout, "collect", sample)
@@ -65,10 +67,11 @@ def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):
                                   "--action-risk-multistep", "--parallel-footholds",
                                   "--out", str(out), "--until", "1551", "--stop-after", "1"]), tmp_path)
     ck = torch.load(out/"latest.pt", weights_only=True)
-    assert ck["config"]["parallel_footholds"] == fs.VERSION
+    assert ck["config"]["parallel_footholds"] == PATH_VERSION
+    assert "action_risk" not in ck and "action_risk" not in ck["config"]
     assert ck["config"]["risk_field_detach_memory"] is True
     field = JointController.from_checkpoint(out/"student.pt").policy.risk_field
-    assert field.parallel_footholds and field.sole and field.detach_memory
+    assert field.parallel_footholds and field.path_footholds and field.sole and field.detach_memory
     # Synthetically advance the course, so one bounded update exercises PPO
     # and restoration of both the actor and the training-only optimizers.
     course = MotionCourse(seed, 25, 1551)
@@ -85,7 +88,7 @@ def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):
         assert row["delta_pairs"] > 0 and row["field_to_memory_scale"] == 0.
         assert row["fork_sole_count"] == row["fork_leg_count"] == 3
         assert row["fork_sole_actual"] == pytest.approx(1.)
-        assert row["landing_memory"] == "five_channel_transformer_v1"
+        assert row["landing_memory"] == "candidate_transformer_v2"
     multistep_report(rows)
     assert "并行落点" in capsys.readouterr().out
 

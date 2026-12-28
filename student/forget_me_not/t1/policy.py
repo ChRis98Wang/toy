@@ -153,7 +153,9 @@ class T1Policy(nn.Module):
     def _side_size(self):
         if getattr(self.spatial_actor, "map_history", False):
             if self.spatial_actor.landing_bank:
-                from .landing_bank import SLOT, PARALLEL_SLOT
+                from .landing_bank import SLOT, PARALLEL_SLOT, PATH_SLOT
+                if self.risk_field.path_footholds:
+                    return RECENT * PATH_SLOT
                 return RECENT * (PARALLEL_SLOT if self.risk_field.parallel_footholds else SLOT)
             return RECENT * (self.spatial_actor.map_width + 4)
         return self._risk_history_size
@@ -234,7 +236,7 @@ class T1Policy(nn.Module):
             previous = torch.zeros_like(previous)
         return self.risk_writer(previous.detach())
 
-    def _risk_action(self, mean, head, memory, sensors, evidence, field, *, risk_read=None, step=None):
+    def _risk_action(self, mean, head, memory, sensors, evidence, field, *, risk_read=None, step=None, auxiliary=None):
         """One inference/replay contract for the forecast and its action path."""
         # K forecasts before acting. Reuse the normalized previous command
         # (part of real proprioception) in the old proposal input columns.
@@ -242,14 +244,23 @@ class T1Policy(nn.Module):
         result = self.future_risk(memory, sensors, evidence, context, field_features=field)
         if self.spatial_actor is None:
             return mean + result[1] / self.joint_scale, result
-        action = self._forecast_motor(head, sensors, step, result[2], evidence, field, risk_read)
+        action = self._forecast_motor(head, sensors, step, result[2], evidence, field, risk_read, auxiliary=auxiliary)
         return action, result
 
-    def _forecast_motor(self, head, sensors, step, windows, evidence, field, risk_read):
+    def _forecast_motor(self, head, sensors, step, windows, evidence, field, risk_read, *,
+                        auxiliary=None, mask=None):
         """Shared by online control, training replay and fixed-input sensitivity reads."""
         if self.spatial_actor.landing_bank:
             # Sole logits -> detached bank -> map Transformer -> spatial
             # projection. Do not concatenate the raw probability as a shortcut.
+            if self.risk_field.path_footholds:
+                from .path_risk import mask_read, mask_tokens
+                mask = mask or self.spatial_actor.mask_input
+                logits, tokens = self.risk_field.paths(
+                    sensors, step, field, mask_read(risk_read, mask), self.home, self.foot_memory.frequency)
+                if auxiliary is not None:
+                    auxiliary["path_logits"] = logits
+                risk_read = mask_tokens(tokens, mask)
             field = self.spatial_actor.landing_reader(head, sensors, risk_read)
             if self.spatial_actor.mask_input == "memory":
                 field = torch.zeros_like(field)
@@ -458,16 +469,22 @@ class T1Policy(nn.Module):
                 rf_grid, rf_history = self.risk_field.update_grid(
                     rf_state, step.detach(), depth, g_hist, window, depth_age_s, ids, projection=projection
                 )
-                rf_logits = self.risk_field(rf_grid, memory_features)
-                map_prob = rf_logits.detach().sigmoid()
-                # Keep the generic terrain telemetry and whole-leg forecast
-                # inputs unchanged. Only the independent FIFO sees extra planes.
-                rf_prob = map_prob[:, 0] if map_prob.ndim == 4 else map_prob
+                if self.risk_field.path_footholds:
+                    map_prob, rf_prob = self.risk_field.predict_delivered(rf_state, rf_grid, memory_features, ids)
+                else:
+                    map_prob = self.risk_field(rf_grid, memory_features).detach().sigmoid()
+                    rf_prob = map_prob[:, 0] if map_prob.ndim == 4 else map_prob
                 if maps is not None:
                     if self.spatial_actor.landing_bank:
                         from . import landing_bank
                         maps = landing_bank.update(maps, step, map_prob, rf_grid[:, 3], ids, inplace=inplace)
-                        risk_read = landing_bank.read(maps, centres, rf_grid[:, 3])
+                        if self.risk_field.path_footholds:
+                            risk_read, address, patch = landing_bank.read_candidates(maps, centres, rf_grid[:, 3])
+                            self.risk_field._last_patch_addresses = patch
+                            self.risk_field._last_centres = centres.detach()
+                            self.risk_field._last_addresses = address
+                        else:
+                            risk_read = landing_bank.read(maps, centres, rf_grid[:, 3])
                     else:
                         maps = map_history.update_history(maps, step, map_prob, rf_grid[:, 3], ids, inplace=inplace)
                         risk_read = map_history.read_history(

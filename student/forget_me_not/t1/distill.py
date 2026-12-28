@@ -106,7 +106,7 @@ def options(argv=None):
     parser.add_argument("--motion-k", action="store_true",
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
     parser.add_argument("--parallel-footholds", action="store_true",
-                        help="Train sole and per-leg landing maps with matched MJWarp interventions")
+                        help="Train a fine sole bank and conditional path risks with matched MJWarp trials")
     parser.add_argument("--action-risk-multistep", action="store_true",
                         help="Fit a separate ten-tick, per-leg action response on PPO exploration")
     parser.add_argument("--action-risk", action="store_true",
@@ -154,8 +154,8 @@ def options(argv=None):
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     _spatial_options(parser)
-    parser.add_argument("--mask-k-input", choices=("time", "space", "memory", "wheel"),
-                        help="Full-DR K eval only. Mask time, space, K-Memory writes, a separate history read or just the two wheel risk maps")
+    parser.add_argument("--mask-k-input", choices=("time", "space", "memory", "wheel", "latest", "neutral", "shuffle", "sole", "limb"),
+                        help="Full-DR K eval only. Mask a K input or intervene on the V2 landing memory")
     parser.add_argument("--ablate-foot-action", action="store_true",
                         help="Eval only. Suppress the foot-memory joint residual but keep spatial evidence")
     parser.add_argument("--ablate-risk", action="store_true",
@@ -231,8 +231,11 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
-    if args.parallel_footholds and not args.action_risk_multistep:
-        parser.error("--parallel-footholds requires --action-risk-multistep on a new K-Motion Full")
+    if args.parallel_footholds:
+        if not args.motion_k or args.action_risk or args.fresh_k != "full" or args.resume:
+            parser.error("--parallel-footholds requires fresh K-Motion Full without --action-risk")
+        # Also accept the old launch spelling, but use one path predictor.
+        args.action_risk_multistep = False
     if args.action_risk_multistep:
         if args.fresh_k != "full":
             parser.error("--action-risk-multistep requires --fresh-k full")
@@ -773,13 +776,16 @@ def _evaluate_full_dr(stream, env, count):
 def _apply_spatial_options(model, args):
     """Use identical memory and candidate ablations in evaluation and play."""
     memory = model.foot_memory
-    args.action_risk_multistep = getattr(getattr(model, "risk_field", None), "sole", False)
+    args.collect_sole = getattr(getattr(model, "risk_field", None), "sole", False)
     args.wheel_assembly = getattr(getattr(model, "spatial_actor", None), "wheel_risk", False)
     if getattr(args, "mask_k_input", None):
         if getattr(model, "spatial_actor", None) is None:
             raise ValueError("--mask-k-input requires a K spatial actor")
         inputs = model.spatial_actor.inputs
         spec = K_MODES[inputs]
+        if args.mask_k_input in ("latest", "neutral", "shuffle", "sole", "limb") and not getattr(
+                getattr(model, "risk_field", None), "path_footholds", False):
+            raise ValueError("This ablation requires a V2 parallel-footholds student")
         if ((args.mask_k_input == "memory" and not (spec.has_risk_memory or model.spatial_actor.landing_bank)) or
                 (args.mask_k_input == "wheel" and not spec.wheel_risk) or
                 (args.mask_k_input == "space" and not spec.spatial) or
@@ -1411,8 +1417,8 @@ def _objectives(args, saved):
         fresh = MULTI if getattr(args, "action_risk_multistep", False) else ACTION_RISK
         config["action_risk"] = saved.get("action_risk", fresh)
     if getattr(args, "parallel_footholds", False) or "parallel_footholds" in saved:
-        from .landing_bank import PARALLEL_VERSION as PARALLEL
-        config.update(parallel_footholds=saved.get("parallel_footholds", PARALLEL),
+        from .landing_bank import PATH_VERSION
+        config.update(parallel_footholds=saved.get("parallel_footholds", PATH_VERSION),
                       risk_field_detach_memory=True)
     if getattr(args, "action_risk_pairs", None) is not None and "action_risk" not in saved:
         raise ValueError("Paired guidance needs an existing K-Motion Action Risk checkpoint")
@@ -1851,7 +1857,7 @@ def train(args, root):
                     _calibrate(args, course, teacher, calibrate)
                 torch.manual_seed(seed)
                 from .action_risk import MULTI
-                args.action_risk_multistep = config.get("action_risk") == MULTI
+                args.collect_sole = config.get("action_risk") == MULTI or "parallel_footholds" in config
                 args.wheel_assembly = config.get("k_inputs") == "wheel-risk"
                 env = scene(args, seed, toys, teacher, resident=env)
                 if model is None:
@@ -1864,9 +1870,9 @@ def train(args, root):
                         model.enable_risk_windows()
                     if "risk_field" in config and getattr(model, "risk_field", None) is None:
                         model.enable_risk_field(control_mode=config.get("risk_field_mode", "observe"))
-                        model.risk_field.sole = args.action_risk_multistep
+                        model.risk_field.sole = args.collect_sole
                         if "parallel_footholds" in config:
-                            model.risk_field.enable_parallel_footholds()
+                            model.risk_field.enable_parallel_footholds(config["parallel_footholds"])
                         if config.get("field_rank") == "swept_v1":
                             model.enable_sweep()
                     if args.fresh_k:
@@ -2079,6 +2085,9 @@ def train(args, root):
                 if action_risk.evidence:
                     record.update(action_risk_pairs_sha256=action_risk.evidence["pairs_sha256"],
                                   action_risk_validated_toys=action_risk.evidence["toys"])
+            if getattr(model.risk_field, "path_footholds", False):
+                record.update(parallel_footholds=config["parallel_footholds"], field_to_memory_scale=0.,
+                              risk_field_target="sole_20mm_path_200ms", landing_memory="candidate_transformer_v2")
             if prev_start is not None:
                 # Start-to-start includes JSON/progress writes, checkpoint and cache trimming.
                 record["previous_iteration_s"] = round(wall_start - prev_start, 5)

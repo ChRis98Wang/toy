@@ -6,11 +6,11 @@ diagnostic for the intervention, never a substitute for a measured landing.
 
 import torch
 
+from .landing_geometry import EXTRA_LIFT_M, OFFSET_M, candidate_xy
 from .sole_field import CONTACT_N
 
 
 ARMS = ("nominal", "repeat", "forward", "backward", "left", "right")
-OFFSET_M = .045  # > 1 raster cell, including for the two wheels
 SUBSTEPS = 5
 
 
@@ -47,13 +47,16 @@ def touchdown_tick(legs, steps=10):
 
 
 @torch.no_grad()
-def create(targets, base, rotation, leg, lo, hi, cmd_ticks, previous, *, touchdown):
-    """Build [T,5,G,6,12] delayed commands, [G,6] eligibility, intended world XY.
+def create(targets, base, rotation, leg, lo, hi, cmd_ticks, previous, *, touchdown, centres=None):
+    """Build [T,5,G,K,12] delayed commands, [G,K] eligibility, intended world XY.
 
     targets[T,G,12] is the recorded bounded nominal command before latency.
     base and rotation are true pre-step poses for that tape. leg, cmd_ticks,
     touchdown are [G]. The two controls repeat the exact nominal sequence.
-    Invalid interventions replay nominal and must be excluded by the caller.
+    The legacy six-arm trial offsets the recorded touchdown. Supplying the
+    student's pre-action heading-frame centres[G,2] instead tests the five
+    exact sensor queries, each at two swing heights. Infeasible interventions
+    replay nominal and must be excluded by the caller.
     """
     from t1 import leg_ik, robot
 
@@ -78,25 +81,38 @@ def create(targets, base, rotation, leg, lo, hi, cmd_ticks, previous, *, touchdo
     q = targets.new_zeros(steps, groups, 14)
     q[..., robot.ACTUATED_INDICES] = targets
     xyz = robot.feet(base, rotation, q)
-    # Fix XY directions in the heading frame at the branch point. Preserve
-    # nominal vertical motion even with pitch, roll, translation or yaw.
+    # Fix XY directions in the heading frame at the branch point.
     forward = rotation[0, :, :2, 0]
     length = forward.norm(dim=-1, keepdim=True)
     valid &= length[:, 0] > 1e-6
     forward = forward / length.clamp_min(1e-6)
     left = torch.stack((-forward[:, 1], forward[:, 0]), -1)
-    shift = OFFSET_M * torch.stack((forward, -forward, left, -left), 1)
     origin = xyz[td, group, foot, :2].unsqueeze(1)
-    intended = torch.cat((origin.expand(-1, 2, -1), origin + shift), 1)
+    if centres is None:
+        shift = OFFSET_M * torch.stack((forward, -forward, left, -left), 1)
+        goals = origin + shift
+    else:
+        if centres.shape != (groups, 2):
+            raise ValueError("Expected pre-action centres [G,2]")
+        x, y = candidate_xy(centres.float()).unbind(-1)
+        world_xy = base[0, :, None, :2] + x[..., None] * forward[:, None] + y[..., None] * left[:, None]
+        goals = world_xy.repeat_interleave(2, dim=1)
+        shift = goals - origin
+    intended = torch.cat((origin.expand(-1, 2, -1), goals), 1)
     valid &= torch.isfinite(intended).all((1, 2))
 
     # Start at zero just before tick 0. Reach the full shift one command
     # ahead of stance so a 5-substep command delay still leaves time to land.
     u = ((time + 1) / td.clamp_min(1)).clamp_max(1.)
     blend = u.square() * (3. - 2. * u)
-    offset = torch.nn.functional.pad(shift, (0, 1))
+    offset = blend[..., None, None] * torch.nn.functional.pad(shift, (0, 1))
+    if centres is not None:
+        # A smooth 30 mm crest with zero value and slope at both ends.
+        # For a pair, the intended position and post-landing commands match.
+        arch = (4. * u * (1. - u)).square()
+        offset[..., 1::2, 2] = EXTRA_LIFT_M * arch[..., None]
     # IK is separable. Evaluate all legs together and keep the chosen leg.
-    desired = xyz[:, :, None] + (blend[..., None, None] * offset)[:, :, :, None]
+    desired = xyz[:, :, None] + offset[:, :, :, None]
     solved, reachable, _ = leg_ik.solve(base[:, :, None], rotation[:, :, None], desired)
     selected = (torch.arange(4, device=device) == foot[:, None])[None, :, None, :]
     nominal = targets[:, :, None, :]
@@ -115,7 +131,7 @@ def create(targets, base, rotation, leg, lo, hi, cmd_ticks, previous, *, touchdo
 
     # Same delay line as Feedback.command_sequence. All arms share history
     # at tick 0, then each arm uses its own preceding command.
-    history = torch.cat((previous[None, :, None].expand(1, -1, len(ARMS), -1), sequence[:-1]))
+    history = torch.cat((previous[None, :, None].expand(1, -1, sequence.size(2), -1), sequence[:-1]))
     delayed = torch.arange(SUBSTEPS, device=device)[:, None] < cmd_ticks
     ctrl = torch.where(delayed[None, :, :, None, None], history[:, None], sequence[:, None])
     return ctrl, feasible, intended.nan_to_num()

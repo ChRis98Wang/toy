@@ -201,8 +201,8 @@ def _safety_panel(canvas, d, frame):
     label(d, (469, 384), "100%  clear", size=13)
     d.rectangle((224, 415, 239, 430), fill=(95, 106, 122))
     label(d, (249, 413), f"Unknown    /    {seen.mean():.0%} observed", MUTED, 14)
-    label(d, (224, 448), "Top = front   Left = +Y   4 cm cells", size=14)
-    label(d, (224, 473), "X -36..92 cm      Y -48..48 cm", MUTED, 14)
+    label(d, (224, 448), f"Top = front   Left = +Y   {128/seen.shape[0]:g} cm cells", size=14)
+    label(d, (224, 473), "Last delivery   X -36..92   Y -48..48 cm" if seen.shape[0] == 64 else "X -36..92 cm      Y -48..48 cm", MUTED, 14)
     label(d, (224, 508), "Does not check reachability,", AMBER, 14, True)
     label(d, (224, 532), "leg or axle clearance.", AMBER, 14, True)
 

@@ -24,7 +24,11 @@ def _counterfactuals(model, initial, inputs, trace):
     if spec.temporal != "off":
         yield "time", motor(windows=torch.zeros_like(trace["windows"]))
         yield "hard", motor(windows=_without_hard(trace["windows"]))
-    if model.spatial_actor.landing_bank:
+    if getattr(model.risk_field, "path_footholds", False):
+        for name, mask in (("map", "neutral"), ("map_sole", "sole"), ("map_limb", "limb"),
+                           ("map_history", "latest"), ("map_shuffle", "shuffle")):
+            yield name, motor(mask=mask)
+    elif model.spatial_actor.landing_bank:
         read = trace["risk_read"]
         # Hold coverage, timing, phase and the separate temporal forecast fixed.
         reader = model.spatial_actor.landing_reader

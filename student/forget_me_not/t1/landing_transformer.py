@@ -17,16 +17,18 @@ OUTPUT = 16
 
 
 class LandingTransformer(nn.Module):
-    """Four leg queries attend independently to their own 8 aligned 3x3 patches."""
-    def __init__(self, shared, *, parallel_footholds=False):
+    """One query per leg over aligned candidates (V2) or historical patches (V1)."""
+    def __init__(self, shared, *, parallel_footholds=False, path=False):
         super().__init__()
-        self.points = 18 if parallel_footholds else 9
-        self.token_width = self.points + 3
-        self.read_width = 4 * RECENT * self.token_width
+        self.path = path
+        self.points = 5 if path else (18 if parallel_footholds else 9)
+        self.token_width = 13 if path else self.points + 3
+        from .landing_bank import PATH_READ_WIDTH
+        self.read_width = PATH_READ_WIDTH if path else 4 * RECENT * self.token_width
         self.query = nn.Linear(shared + 49, 4 * DIM)
         # Per-plane probabilities and validity bits, shared subcell XY and age.
-        embed = nn.Linear(21, DIM)
-        if parallel_footholds:
+        embed = nn.Linear(self.token_width if path else 21, DIM)
+        if parallel_footholds and not path:
             # Keep every shared column and downstream initialization identical
             # to the single-plane control for a fixed seed.
             with torch.random.fork_rng(devices=[]), torch.no_grad():
@@ -45,6 +47,14 @@ class LandingTransformer(nn.Module):
 
     def forward(self, head, sensors, read):
         shape = head.shape[:-1]
+        if self.path:
+            # Compare actual alternatives along the attention axis. The first
+            # value is safety, with -1 reserved for missing evidence.
+            if read.shape != (*shape, 4, 5, self.token_width):
+                raise ValueError("Expected five aligned candidate tokens per leg")
+            tokens = read.detach().reshape(-1, 5, self.token_width)
+            valid = (tokens[..., :1] >= 0.) & (tokens[..., :1] <= 1.)
+            return self.attend(head, sensors, tokens.masked_fill(~valid, 0.), valid)
         if read is None or read.shape != (*shape, self.read_width):
             raise ValueError("Missing or malformed causal landing bank read")
         # Always train from exactly the issued, quantized input. The FMN
@@ -56,12 +66,16 @@ class LandingTransformer(nn.Module):
         meta = torch.cat((tokens[..., -3:-1], tokens[..., -1:] / TTL), -1)
         features = torch.cat((safety.masked_fill(~known, 0.), known.float(),
                               meta.masked_fill(~valid, 0.)), -1)
+        return self.attend(head, sensors, features, valid)
+
+    def attend(self, head, sensors, features, valid):
+        shape, count = head.shape[:-1], features.shape[1]
         keys, values = self.kv(self.embed(features)).chunk(2, dim=-1)
         query = self.query(torch.cat((head, sensors), -1)).reshape(-1, DIM)
         d = DIM // HEADS
         q = query.reshape(-1, HEADS, d)
-        keys = keys.reshape(-1, RECENT, HEADS, d)
-        values = values.reshape(-1, RECENT, HEADS, d)
+        keys = keys.reshape(-1, count, HEADS, d)
+        values = values.reshape(-1, count, HEADS, d)
         logits = (keys * q[:, None]).sum(-1) * (d ** -.5)
         # Empty history yields an exact zero, including biases and gradients.
         w = F.softmax(logits.float().masked_fill(~valid, -1.e9), dim=1).masked_fill(~valid, 0.)

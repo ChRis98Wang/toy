@@ -3,7 +3,8 @@ import torch
 from torch.nn import functional as F
 
 from .fork_actions import ARMS, SUBSTEPS, create, early_swing, touchdown_tick
-from .landing_bank import PARALLEL_VERSION as VERSION
+from .landing_bank import FINE_H, FINE_W, PARALLEL_VERSION as VERSION
+from .landing_geometry import PATH_ARMS, POINTS
 from .sole_field import CELLS, CONTACT_N, H, MAX_FRAME_TICKS, W, _landing_cell
 
 
@@ -28,8 +29,50 @@ def _through_stop(stop):
     return (stop.long().cumsum(0) - stop.long()) == 0
 
 
+def _prefix(batch, anchor, lane):
+    """Stop inclusively at live termination, exclusively at invalid or non-student control."""
+    deterministic = (batch["valid"][anchor, lane] & ~batch["takeover"][anchor, lane]
+                     & ~batch["ppo_lane"][anchor, lane])
+    return deterministic & _through_stop(batch["done"][anchor, lane] | ~deterministic)
+
+
+def _path_stats(stats, leg, valid, hit, late, intended, actual, read_address, patch_address):
+    """Use complete or known-positive outcomes. Never compare a miss as a safe path."""
+    ordinary, raised = slice(2, None, 2), slice(3, None, 2)
+    both = valid[:, ordinary] & valid[:, raised]
+    changed = both & (hit[:, ordinary] != hit[:, raised])
+    paired = valid[:, :1] & valid[:, 2:]
+    stats.update(fork_late_only=late[:, 2:].sum(), fork_path_pairs=both.sum(),
+                 fork_path_changed=changed.sum(), fork_path_better=(changed & hit[:, ordinary]).sum(),
+                 fork_path_worse=(changed & hit[:, raised]).sum(), fork_nominal_pairs=paired.sum(),
+                 fork_nominal_better=(paired & hit[:, :1] & ~hit[:, 2:]).sum(),
+                 fork_nominal_worse=(paired & ~hit[:, :1] & hit[:, 2:]).sum())
+    if read_address is None:
+        return
+    if read_address.shape != (len(leg), len(POINTS)):
+        raise ValueError("Expected five issued source-cell addresses per monitored leg")
+    # Count each feasible attempted arm for intent, and each actual touchdown for
+    # achieved coverage. Unknown and out-of-crop targets count against coverage.
+    queries = [("intent", intended, read_address), ("actual", actual, read_address)]
+    if patch_address is not None:
+        if patch_address.shape != (len(leg), len(POINTS), 25):
+            raise ValueError("Expected five 5x5 source patches per monitored leg")
+        queries.append(("patch", actual, patch_address.flatten(1)))
+    by_leg = leg[:, None, None] == torch.arange(4, device=leg.device)
+    for key, (cell, keep, inside), addresses in queries:
+        read = ((cell[:, 2:, None] == addresses[:, None]).any(-1) & inside[:, 2:])
+        mask = keep[:, 2:, None] & by_leg
+        hits = (mask & read[..., None]).sum((0, 1))
+        count = mask.sum((0, 1))
+        for i, foot in enumerate(("fl", "fr", "rl", "rr")):
+            if key != "patch":  # Share actual_count for both touchdown metrics.
+                stats[f"fork_read_{foot}_{key}_count"] = count[i]
+            stats[f"fork_read_{foot}_{key}_hits"] = hits[i]
+
+
 @torch.no_grad()
-def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop):
+def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop, *,
+         read_address=None, patch_address=None):
     """Use only the last pre-intervention frame. No post-intervention depth or map.
 
     lane is unique even for inactive padding. Positives observed before a fall
@@ -40,10 +83,13 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop)
     n = valid.shape[1]
     student = valid & ~batch["takeover"] & ~batch["ppo_lane"]
     anchor = slice(start, start + TICKS)
-    if not 1 <= start <= len(valid) - TICKS or feasible.shape != (len(lane), len(ARMS)):
+    dynamic = feasible.shape == (len(lane), len(PATH_ARMS))
+    arms = len(PATH_ARMS) if dynamic else len(ARMS)
+    if (not 1 <= start <= len(valid) - TICKS or feasible.shape != (len(lane), arms)
+            or intended.shape != (len(lane), arms, 2) or stop.shape != (TICKS, len(lane), arms)):
         raise ValueError("Bad fork window or arm count")
-    # No controls/forces from a different episode, teacher or exploration.
-    good = student[anchor, lane].all(0) & ~done[start:start+TICKS-1, lane].any(0)
+    prefix = _prefix(batch, anchor, lane)
+    good = prefix[0].clone() if dynamic else prefix.all(0)
     good &= student[start-1, lane] & ~done[start-1, lane]
     ticks = torch.arange(start+1, device=lane.device)[:, None]
     source = torch.where(fresh[:start+1, lane], ticks, -1).amax(0)
@@ -70,39 +116,68 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop)
         live &= (present[:, :, 0] == (measured > CONTACT_N)) & torch.isfinite(measured) & (measured >= 0)
     live &= ~stop[:, :, 0] | done[anchor, lane]
     same &= stop[:, :, 0] == stop[:, :, 1]
-    same = same.all(0) & ~fault[:, :, :2].any((0, 2))
-    live = live.all(0)
+    same = ((same & ~fault[:, :, :2].any(2)) | ~prefix).all(0)
+    live = (live | ~prefix).all(0)
     accepted = eligible & same & live & feasible[:, 0] & feasible[:, 1]
-    arm = torch.arange(len(ARMS), device=lane.device)[None, :]
+    arm = torch.arange(arms, device=lane.device)[None, :]
     alive = _through_stop(stop)
+    if dynamic:
+        # Preserve evidence *before* a faulty step, never use outcomes on it or after it.
+        alive &= prefix[..., None]
+        fault &= alive
+        alive &= fault.long().cumsum(0) == 0
     landing = _first(alive & (surface > CONTACT_N))
-    path = alive & _through_stop(landing)
+    swing = alive & _through_stop(landing)
+    path = alive if dynamic else swing
     reached = landing.any(0)
     achieved = torch.where(landing[..., None], xy, 0.).sum(0)
     sole_hit = (landing & (toy > CONTACT_N)).any(0)
-    leg_hit = (path & ((limb > CONTACT_N) | (toy > CONTACT_N))).any(0)
-    useful = (accepted[:, None] & feasible & (arm != 1) & ~(fault & path).any(0)
-              & torch.isfinite(intended).all(-1))
+    contact = (limb > CONTACT_N) | (toy > CONTACT_N)
+    leg_hit = (path & contact).any(0)
+    useful = (accepted[:, None] & feasible & (arm != 1) & torch.isfinite(intended).all(-1))
+    useful &= alive[0] if dynamic else ~(fault & path).any(0)
     # Require a matched intervention, not just the original command.
     useful &= useful[:, 2:].any(-1, keepdim=True)
-    sole_cell, sole_inside = _landing_cell(achieved, origin)
-    leg_cell, leg_inside = _landing_cell(intended, origin)
-    sole_mask = useful & reached & sole_inside & (arm >= 2)
-    leg_mask = useful & leg_inside & (leg_hit | reached)
+    sole_cell, sole_inside = _landing_cell(achieved, origin, fine=dynamic)
+    leg_cell, leg_inside = _landing_cell(intended, origin, fine=dynamic)
+    landed = useful & reached & sole_inside
+    sole_mask = landed & (arm >= 2)
+    if dynamic:
+        # The query describes one *attempt*, even if the realised landing
+        # misses the target. A safe label requires all ten ticks and a load.
+        known = useful & (leg_hit | (reached & alive[-1]))
+        leg_mask = known & (arm >= 2)
+        sole_index = frame[:, None] * (FINE_H * FINE_W) + sole_cell
+        # The two arcs at a point have one prediction. On a complete
+        # discordant pair their joint BCE target is exactly 0.5. Retain
+        # real positives if the partner was censored, never impute a miss.
+        leg_index = (start * 4 + leg[:, None]) * len(POINTS) + (arm - 2) // 2
+    else:
+        leg_mask = useful & leg_inside & (leg_hit | reached)
+        sole_index = frame[:, None] * PIXELS + sole_cell
+        leg_index = frame[:, None] * PIXELS + leg_cell + (leg[:, None]+1)*CELLS
+
     labels = {}
-    for name, mask, cell, y in (("sole", sole_mask, sole_cell, sole_hit),
-                                ("leg", leg_mask, leg_cell + (leg[:, None]+1)*CELLS, leg_hit)):
-        index = frame[:, None]*PIXELS + cell
+    for name, mask, index, y in (("sole", sole_mask, sole_index, sole_hit),
+                                 ("leg", leg_mask, leg_index, leg_hit)):
         weight = mask.float() * (valid.sum().float() / mask.sum().clamp_min(1))
-        for key, value in (("index", torch.where(mask, index, 0)), ("target", mask & y), ("weight", weight)):
-            data = value.new_zeros(len(ARMS), n)
+        # Include the nominal landing for matched ordering only. It already
+        # contributes to the natural-landing likelihood at its own source time.
+        rank = landed if dynamic and name == "sole" else mask
+        values = dict(index=torch.where(rank, index, 0), target=rank & y, weight=weight)
+        if dynamic and name == "sole":
+            values["rank"] = rank
+        for key, value in values.items():
+            data = value.new_zeros(arms, n)
             data[:, lane] = value.T
             labels["fork_" + name + "_" + key] = data
 
-    previous = torch.tril(torch.ones(len(ARMS), len(ARMS), device=lane.device, dtype=torch.bool), -1)
-    landed = useful & reached & sole_inside
+    previous = torch.tril(torch.ones(arms, arms, device=lane.device, dtype=torch.bool), -1)
     repeated = ((sole_cell[:, :, None] == sole_cell[:, None, :]) & previous & landed[:, None]).any(-1)
     distinct = (landed & ~repeated).sum(1)
+    mixed = (landed & sole_hit).any(1) & (landed & ~sole_hit).any(1)
+    if dynamic:
+        mixed &= distinct >= 2
     stats = dict(fork_sampled=active.sum(), fork_eligible=eligible.sum(),
                  fork_aa_mismatch=(eligible & ~same).sum(), fork_live_mismatch=(eligible & ~live).sum(),
                  fork_ik_reject=(eligible[:, None] & ~feasible[:, 2:]).sum(),
@@ -111,22 +186,35 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop)
                  fork_unique_landings=distinct.sum(), fork_no_landing=(useful & ~reached).sum(),
                  fork_leg_only=(leg_mask & reached & leg_hit & ~sole_hit).sum(),
                  fork_mixed_leg_groups=((leg_mask & leg_hit).any(1) & (leg_mask & ~leg_hit).any(1)).sum(),
-                 fork_mixed_sole_groups=((landed & sole_hit).any(1) & (landed & ~sole_hit).any(1)).sum(),
+                 fork_mixed_sole_groups=mixed.sum(),
                  fork_landed=landed.sum(), fork_tracking_sum_m=torch.where(
                      landed, (achieved-intended).norm(dim=-1), 0.).sum())
+    if dynamic:
+        stats["fork_censored_groups"] = (eligible & ~prefix[-1]).sum()
+        late = known & leg_hit & reached & ~(swing & contact).any(0)
+        _path_stats(stats, leg, known, leg_hit, late, (leg_cell, useful, leg_inside),
+                    (sole_cell, useful & reached, sole_inside), read_address, patch_address)
     return labels, stats
 
 
-def fork_sums(logits, batch):
-    """Only real solver outcomes train the map head. Normalize before lane splitting."""
-    if logits.ndim != 5 or logits.shape[2:] != (CHANNELS, H, W):
+def fork_sums(logits, batch, path_logits=None):
+    """Gather sole scores at pre-action frame, path scores at exact intervention tick."""
+    dynamic = path_logits is not None
+    if dynamic:
+        if (logits.ndim != 4 or logits.shape[2:] != (FINE_H, FINE_W)
+                or path_logits.shape[1:] != (logits.shape[1], 4, len(POINTS))
+                or "fork_sole_rank" not in batch):
+            raise ValueError("Expected fine sole logits and [T,N,4,5] matched path logits")
+    elif logits.ndim != 5 or logits.shape[2:] != (CHANNELS, H, W):
         raise ValueError("Expected five-channel landing logits [F,N,5,32,24]")
     lane = torch.arange(logits.shape[1], device=logits.device)
     scores, terms = {}, []
     for name in ("fork_sole_", "fork_leg_"):
         idx, y, w = (batch[name+k].detach() for k in ("index", "target", "weight"))
-        z = logits.flatten(2)[idx // PIXELS, lane, idx % PIXELS]
-        z = torch.where(w > 0, z.float(), 0.)
+        table = (path_logits if dynamic and name == "fork_leg_" else logits).flatten(2)
+        width = table.shape[-1]
+        raw = table[idx // width, lane, idx % width].float()
+        z = torch.where(w > 0, raw, 0.)
         loss = (F.binary_cross_entropy_with_logits(z, y.float(), reduction="none") * w).sum()
         p = z.detach().sigmoid()
         for key, v in dict(loss=loss.detach(), count=(w > 0).sum(), actual=(y*w).sum(),
@@ -134,9 +222,11 @@ def fork_sums(logits, batch):
             scores[name+key] = v
         # Conditional concordance only within one matched leg trial. No
         # ranking gradients: learn an unweighted Bernoulli probability.
-        pos, neg = (w > 0) & y.bool(), (w > 0) & ~y.bool()
+        rank = batch.get(name + "rank", w > 0)
+        pos, neg = rank & y.bool(), rank & ~y.bool()
         pairs = pos[:, None] & neg[None, :] & (idx[:, None] != idx[None, :])
-        diff = z.detach()[:, None] - z.detach()[None, :]
+        scores_raw = torch.where(rank, raw.detach(), 0.)
+        diff = scores_raw[:, None] - scores_raw[None, :]
         scores[name+"pairs"] = pairs.sum()
         scores[name+"correct"] = ((diff.sign()+1.) * .5 * pairs).sum()
         terms.append(FORK_WEIGHT * loss)
@@ -146,10 +236,13 @@ def fork_sums(logits, batch):
 class Collector:
     """One rotating anchor per rollout. The solver lives as long as the resident scene."""
 
-    def __init__(self, env):
+    def __init__(self, env, *, path=False):
         from .fork_physics import ParallelPhysics
-        self.groups = min(env.num_envs, MAX_GROUPS)
-        self.physics = ParallelPhysics(env, self.groups, len(ARMS))
+        self.path = path
+        self.centres = self.read_address = self.patch_address = None
+        arms = len(PATH_ARMS) if path else len(ARMS)
+        self.groups = min(env.num_envs, MAX_GROUPS * len(ARMS) // arms)
+        self.physics = ParallelPhysics(env, self.groups, arms)
 
     def schedule(self, steps, control_steps):
         if steps < TICKS + 6:
@@ -178,6 +271,19 @@ class Collector:
         self.rear = torch.as_tensor(legs.rear_limit, device=lane.device).expand(env.num_envs)[lane]
         self.physics.snapshot(lane)
 
+    @torch.no_grad()
+    def _capture_queries(self, field):
+        # Record what was actually queried, before IK/physics filtering. Count
+        # each candidate once even if multiple slots or both heights are valid.
+        self.centres = field._last_centres.detach()[self.lane, self.leg]
+        self.read_address = field._last_addresses.detach()[self.lane, self.leg]
+        self.patch_address = field._last_patch_addresses.detach()[self.lane, self.leg]
+        tokens = field._last_map_read.detach().reshape(-1, 4, len(POINTS), 8)
+        safety = tokens[self.lane, self.leg, :, 0]
+        known = (safety >= 0.) & (safety <= 1.)
+        self.query_known = (known & self.active[:, None]).sum()
+        self.query_total = self.active.sum() * len(POINTS)
+
     def step(self, stream, rows, tick, control_steps, beta):
         if not self.start <= tick < self.start + TICKS:
             return stream._step(control_steps + tick, beta)
@@ -193,6 +299,8 @@ class Collector:
             row = stream._step(control_steps + tick, beta)
         finally:
             legs._fork_capture = None
+        if self.path and tick == self.start:
+            self._capture_queries(stream.model.risk_field)
         if len(forces) != SUBSTEPS:
             raise RuntimeError("Missing applied wrench samples in T1 landing trial")
         self.tape.append((legs.target[self.lane], base, rot, torch.stack(forces)))
@@ -204,14 +312,15 @@ class Collector:
         targets, base, rotation, xfrc = (torch.stack(x) for x in zip(*self.tape, strict=True))
         self.tape.clear()
         # Do not apply the next episode's commands to a terminated snapshot.
-        ending = batch["done"][self.start:self.start+TICKS, self.lane]
-        keep = _through_stop(ending)
+        anchor = slice(self.start, self.start + TICKS)
+        keep = (_prefix(batch, anchor, self.lane) if self.path
+                else _through_stop(batch["done"][anchor, self.lane]))
         tick = torch.arange(TICKS, device=targets.device)[:, None]
         idx = torch.where(keep, tick, 0).cummax(0).values
         g = torch.arange(self.groups, device=targets.device)
         ctrl, feasible, intended = create(
             targets[idx, g], base[idx, g], rotation[idx, g], self.leg, env.legs.lo,
-            env.legs.hi, self.delay, self.previous, touchdown=self.td)
+            env.legs.hi, self.delay, self.previous, touchdown=self.td, centres=self.centres)
         xfrc = torch.where(keep[:, None, :, None, None], xfrc, 0.)
         feasible &= torch.isfinite(xfrc).all((0, 1, 3, 4))[:, None]
         trial = self.physics.run(ctrl, xfrc.nan_to_num(nan=0., posinf=0., neginf=0.))
@@ -220,6 +329,9 @@ class Collector:
         stop = ((z < .205) | (trial["upright"] < .62) | (y.abs() > env.legs.task.half_width - .14)
                 | (x < self.rear[:, None]) | (x > FINISH + .22) | ((tick+1) >= self.remaining)[..., None])
         labels, stats = pack(batch, pose, self.start, self.lane, self.leg, self.active,
-                             feasible, intended, trial, stop)
+                             feasible, intended, trial, stop, read_address=self.read_address,
+                             patch_address=self.patch_address)
         batch.update(labels)
+        if self.path:
+            stats.update(fork_query_known=self.query_known, fork_query_total=self.query_total)
         physical.update(stats)

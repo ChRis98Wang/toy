@@ -261,7 +261,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         if model.risk_field.sole:
             from .sole_field import sole_sums
             logits = out["field_logits"]
-            if getattr(model.risk_field, "parallel_footholds", False):
+            if logits.ndim == 5:
                 logits = logits[:, :, 0]
             f_loss, f_metrics = sole_sums(logits, batch)
         else:
@@ -275,7 +275,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         field_term = FIELD_WEIGHT * f_loss
         if getattr(model.risk_field, "parallel_footholds", False):
             from .fork_supervision import fork_sums
-            auxiliary, scores = fork_sums(out["field_logits"], batch)
+            auxiliary, scores = fork_sums(out["field_logits"], batch, out.get("path_logits"))
             field_term = field_term + auxiliary
             f_metrics.update(scores)
         stats.update(f_metrics)
@@ -603,12 +603,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student
         extra.update(report(batch["issued_lead80"], batch["leg_toy_peak_n"], deterministic, batch["done"]))
     for prefix in ("sole_field_", "fork_sole_", "fork_leg_"):
+        if prefix + "pairs" in result:
+            fork_pairs = extra[prefix + "pairs"] = int(result.pop(prefix + "pairs"))
+            correct = result.pop(prefix + "correct")
+            if fork_pairs:
+                extra[prefix + "concordance"] = correct / fork_pairs
         if prefix + "count" in result:
-            if prefix + "pairs" in result:
-                fork_pairs = extra[prefix + "pairs"] = int(result.pop(prefix + "pairs"))
-                correct = result.pop(prefix + "correct")
-                if fork_pairs:
-                    extra[prefix + "concordance"] = correct / fork_pairs
             n = extra[prefix + "count"] = int(result.pop(prefix + "count"))
             if not n:
                 for name in ("loss", "brier", "actual", "pred"):

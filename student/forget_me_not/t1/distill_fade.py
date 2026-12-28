@@ -30,8 +30,11 @@ def validate(cfg):
             raise ValueError("Unknown action-risk contract or missing K-Motion")
     if "parallel_footholds" in cfg:
         from .action_risk import MULTI
-        from .landing_bank import PARALLEL_VERSION as PARALLEL
-        if (cfg["parallel_footholds"] != PARALLEL or cfg.get("action_risk") != MULTI
+        from .landing_bank import PARALLEL_VERSION, PATH_VERSION
+        legacy = cfg["parallel_footholds"] == PARALLEL_VERSION and cfg.get("action_risk") == MULTI
+        path = (cfg["parallel_footholds"] == PATH_VERSION and "action_risk" not in cfg
+                and "motion_k" in cfg and cfg.get("k_inputs") == "full")
+        if (not (legacy or path)
                 or cfg.get("risk_field_detach_memory") is not True
                 or cfg.get("action_profile") != SPATIAL_ACTOR):
             raise ValueError("Parallel footholds require isolated spatial supervision on K-Motion Full")
