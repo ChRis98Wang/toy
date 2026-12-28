@@ -152,6 +152,9 @@ class T1Policy(nn.Module):
     @property
     def _side_size(self):
         if getattr(self.spatial_actor, "map_history", False):
+            if self.spatial_actor.landing_bank:
+                from .landing_bank import SLOT
+                return RECENT * SLOT
             return RECENT * (self.spatial_actor.map_width + 4)
         return self._risk_history_size
 
@@ -244,7 +247,13 @@ class T1Policy(nn.Module):
 
     def _forecast_motor(self, head, sensors, step, windows, evidence, field, risk_read):
         """Shared by online control, training replay and fixed-input sensitivity reads."""
-        if risk_read is not None:
+        if self.spatial_actor.landing_bank:
+            # Sole logits -> detached bank -> map Transformer -> spatial
+            # projection. Do not concatenate the raw probability as a shortcut.
+            field = self.spatial_actor.landing_reader(head, sensors, risk_read)
+            if self.spatial_actor.mask_input == "memory":
+                field = torch.zeros_like(field)
+        elif risk_read is not None:
             if self.spatial_actor.map_history:
                 risk_read = risk_read.detach().float()
                 if self.spatial_actor.mask_input == "wheel":
@@ -379,9 +388,10 @@ class T1Policy(nn.Module):
                     risk_history.copy_(shifted)
                 else:
                     risk_history = shifted
+            late_pool = maps is not None and not self.spatial_actor.landing_bank
             readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim],
-                                              depth_age_s, risk_history, return_weights=maps is not None)
-            if maps is not None:
+                                              depth_age_s, risk_history, return_weights=late_pool)
+            if late_pool:
                 readout, map_weights = readout
             elif risk_history is not None:
                 readout, risk_read = readout
@@ -454,9 +464,14 @@ class T1Policy(nn.Module):
                 # inputs unchanged. Only the K wheel FIFO sees extra planes.
                 rf_prob = map_prob[:, 0] if map_prob.ndim == 4 else map_prob
                 if maps is not None:
-                    maps = map_history.update_history(maps, step, map_prob, rf_grid[:, 3], ids, inplace=inplace)
-                    risk_read = map_history.read_history(
-                        maps, map_weights, self.spatial_actor.map_centres, current_seen=rf_grid[:, 3])
+                    if self.spatial_actor.landing_bank:
+                        from . import landing_bank
+                        maps = landing_bank.update(maps, step, rf_prob, rf_grid[:, 3], ids, inplace=inplace)
+                        risk_read = landing_bank.read(maps, centres, rf_grid[:, 3])
+                    else:
+                        maps = map_history.update_history(maps, step, map_prob, rf_grid[:, 3], ids, inplace=inplace)
+                        risk_read = map_history.read_history(
+                            maps, map_weights, self.spatial_actor.map_centres, current_seen=rf_grid[:, 3])
                     self.risk_field._last_map_read = risk_read
                     aux["map_read"] = risk_read
                     if not inplace:
@@ -467,12 +482,17 @@ class T1Policy(nn.Module):
                 aux["risk_field_prob"] = rf_prob
                 if self.risk_field.control_mode == "future":
                     from .foot_memory import touchdown_centres
-                    from .risk_field import sample_leg_features
+                    from .risk_field import relief_features, sample_leg_features
                     rf_centres = centres
                     if rf_centres is None:
                         freq = self.foot_memory.frequency or getattr(self.candidates, "frequency", None) or 2.56
                         rf_centres = touchdown_centres(proprio, step, freq)
-                    field_features = sample_leg_features(rf_prob, rf_centres)
+                    if self.risk_field.sole:
+                        # The separate whole-leg predictor gets measured ToF
+                        # relief only. No raw safety score may bypass memory.
+                        field_features = relief_features(rf_grid[:, 0], rf_centres, rf_grid[:, 3])
+                    else:
+                        field_features = sample_leg_features(rf_prob, rf_centres)
                     self.risk_field._last_features = field_features
                     aux["field_features"] = field_features
                     sweep = self.risk_field.sweep

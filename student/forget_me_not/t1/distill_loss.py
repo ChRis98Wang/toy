@@ -215,7 +215,9 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     if action_risk is not None and fit_scale:
         # Independent head and Adam. The optional validated term alone can
         # touch the controller. Its update still passes the usual KL guard.
-        risk_cost, metrics = action_risk.loss_sums(model, batch, out, ppo.std, fit_scale, guide_scale)
+        # On deterministic-only warmup the tape is identically zero.
+        std = 1. if action_risk.pretrain else ppo.std
+        risk_cost, metrics = action_risk.loss_sums(model, batch, out, std, fit_scale, guide_scale)
         total = total + risk_cost
         if probe is not None:
             control = control + risk_cost
@@ -256,13 +258,17 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     field_term = None
     if "field_logits" in out:
         from .risk_field import FIELD_WEIGHT, field_sums
-        f_loss, f_metrics = field_sums(
-            out["field_logits"],
-            batch["field_target_frames"][:frames],
-            batch["field_grid_frames"][:frames],
-            batch["field_valid_frames"][:frames],
-            frame_scale,
-        )
+        if model.risk_field.sole:
+            from .sole_field import sole_sums
+            f_loss, f_metrics = sole_sums(out["field_logits"], batch)
+        else:
+            f_loss, f_metrics = field_sums(
+                out["field_logits"],
+                batch["field_target_frames"][:frames],
+                batch["field_grid_frames"][:frames],
+                batch["field_valid_frames"][:frames],
+                frame_scale,
+            )
         field_term = FIELD_WEIGHT * f_loss
         stats.update(f_metrics)
     if probe is not None:
@@ -386,8 +392,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         if not (motion_k and stable_k and predict and ppo and heads is not None):
             raise ValueError("Action Risk requires a guarded K-Motion rollout with memory readout")
         from .action_risk import tracking_masks
+        fit_role = student & ~batch["ppo_lane"] if action_risk.pretrain else flags["autonomous"]
+        if action_risk.multistep:
+            from .multi_action import complete_fit
+            complete = complete_fit(batch, fit_role)
         ceiling = action_risk.evidence["tracking_p99_rad"] if action_risk.active else None
-        batch = dict(batch, **tracking_masks(model, batch, complete & flags["autonomous"],
+        batch = dict(batch, **tracking_masks(model, batch, complete & fit_role,
                                              student & ~batch["ppo_lane"], ceiling))
         flags.update(action_fit=batch["action_fit"], action_guide=batch["action_guide"])
     if dagger_mse:
@@ -484,7 +494,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         # Before stable K, only the deterministic lanes stored an unperturbed action.
         reference = data["issued_mean"] if "issued_mean" in data else data["action"]
         diagnostics = action_effects(model, initial, _replay_inputs(model, data), student & ~data["ppo_lane"],
-                                     data["leg_toy_peak_n"], reference, field_targets=data.get("field_target_frames"))
+                                     data["leg_toy_peak_n"], reference, field_targets=None if model.risk_field.sole else data.get("field_target_frames"))
     if motion_k and audit_history:
         from .k_motion import RiskGradientProbe
         probe = RiskGradientProbe(model)
@@ -562,6 +572,16 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 value = result.pop("action_high_" + metric)
                 if n:
                     extra["action_risk_high_gap_" + metric] = value / n
+        if action_risk.multistep:
+            extra["multi_pretrain_samples"] = fit_count if action_risk.pretrain else 0
+            if action_risk.pretrain:
+                extra["action_risk_samples"] = 0
+            elif fit_count:
+                n = extra["multi_contrast_samples"] = int(result.pop("multi_contrast_count"))
+                for key in ("base_gain", "mirror_gain", "response_abs", "leg_mirror_gain"):
+                    total = result.pop("multi_contrast_" + key)
+                    if n:
+                        extra["multi_" + key] = total / n
         if action_risk.active:
             extra["action_risk_tracking_p99_rad"] = action_risk.evidence["tracking_p99_rad"]
     if motion_k:
@@ -574,6 +594,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         from .lead_warning import report
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student
         extra.update(report(batch["issued_lead80"], batch["leg_toy_peak_n"], deterministic, batch["done"]))
+    if "sole_field_count" in result:
+        n = extra["sole_field_count"] = int(result.pop("sole_field_count"))
+        if not n:
+            for name in ("loss", "brier", "actual", "pred"):
+                result.pop("sole_field_" + name)
     if "risk_write_count" in result:
         n = extra["risk_write_count"] = int(result.pop("risk_write_count"))
         extra["risk_write_rms"] = math.sqrt(result.pop("risk_write_power") / max(1, n))

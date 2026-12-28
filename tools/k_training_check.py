@@ -68,7 +68,55 @@ def warnings(rows):
     return counts
 
 
+def multistep_report(rows):
+    if not any("multi_pretrain" in r for r in rows):
+        return
+    print(f"  多步头累计更新  确定性预热 {rows[-1].get('multi_pretrain_updates', '—')}  "
+          f"动作探索 {rows[-1].get('action_risk_updates', '—')}")
+    groups = {}
+    for r in rows:
+        if "multi_pretrain" in r:
+            key = tuple(r.get(k) for k in ("toys", "dr_physics_full_target", "dr_vision_heavy_target",
+                                            "multi_pretrain", "action_risk_guided"))
+            groups.setdefault(key, []).append(r)
+    for (toys, physics, vision, warm, guided), group in groups.items():
+        name = "预热" if warm else ("探索与引导" if guided else "探索")
+        fit = "multi_pretrain_samples" if warm else "action_risk_samples"
+
+        def mean(key, weight=fit):
+            pairs = [(r[key], r[weight]) for r in group if r.get(weight) and r.get(key) is not None]
+            n = sum(w for _, w in pairs)
+            return f"{sum(v*w for v,w in pairs)/n:.5g}" if n else "—"
+
+        print(f"    {name}  {toys} 玩具  物理/视觉目标 {pct(physics)}/{pct(vision)}  "
+              f"有效起点 {sum(r.get(fit, 0) for r in group)}")
+        print(f"      命令/跟踪误差/合成关节 MAE rad  {mean('multi_plan_mae_rad')} / "
+              f"{mean('multi_error_mae_rad')} / {mean('multi_measured_mae_rad')}")
+        visits = "sole_field_count"
+        print(f"      落足安全图  有效落点 {sum(r.get(visits, 0) for r in group)}  "
+              f"踩玩具实测/预测/Brier  {mean('sole_field_actual', visits)} / "
+              f"{mean('sole_field_pred', visits)} / {mean('sole_field_brier', visits)}")
+        print(f"      200 ms 足底压玩具 >60 N 分腿平均实测/预测/Brier  {mean('multi_sole_hard_rate')} / "
+              f"{mean('multi_sole_hard_pred')} / {mean('multi_sole_hard_brier')}")
+        print("      200 ms 足底压玩具 >0.5 N 各腿 实测/预测/Brier  " + "  ".join(
+            leg.upper() + " " + "/".join(mean("multi_200ms_" + leg + "_" + m) for m in ("rate", "pred", "brier"))
+            for leg in ("fl", "fr", "rl", "rr")))
+        probe = "action_probe_steps"
+        if any(r.get(probe) and "action_map_mae_rad" in r for r in group):
+            print(f"      动作变化 MAE rad  安全概率置中 {mean('action_map_mae_rad', probe)}  "
+                  f"仅保留最新图 {mean('action_map_history_mae_rad', probe)}")
+        if warm:
+            print("      仅学原动作轨迹，尚不能检验动作方向")
+            continue
+        count = "multi_contrast_samples"
+        print(f"      预测对照 {sum(r.get(count, 0) for r in group)} 起点  "
+              f"Brier 改善（正值更好）  零扰动 {mean('multi_base_gain', count)}  "
+              f"反向 {mean('multi_mirror_gain', count)}  分腿反向 {mean('multi_leg_mirror_gain', count)}  "
+              f"分腿概率绝对变化 {mean('multi_response_abs', count)}")
+
+
 def report(rows, gate):
+    multistep_report(rows)
     r = rows[-1]
     end = r.get("motion_warmup_end")
     handoff = "—" if end is None else ("未交接" if not end else f"#{end}")

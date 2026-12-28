@@ -33,9 +33,10 @@ def prepare(args):
     _snapshot(src, frozen)
     ck = torch.load(frozen, map_location="meta", weights_only=True)
     cfg, state = ck["config"], ck.get("action_risk", {})
-    if (cfg.get("action_risk") != action_risk.VERSION or not state.get("updates")
+    if (cfg.get("action_risk") not in (action_risk.VERSION, action_risk.MULTI) or not state.get("updates")
             or "guide" in state or not cfg.get("motion_k")):
         raise ValueError("Expected an unguided K-Motion action-risk observer after exploration starts")
+    gate = action_risk.validation(cfg["action_risk"])
     start = ck["iteration"]
     end = start + action_risk.LIFETIME
     if start % cfg["layout_iters"] or end > cfg["mixed_schedule"]["end"]:
@@ -59,8 +60,8 @@ def prepare(args):
                     "--num-envs", str(args.num_envs), *geom], check=True, cwd=ROOT, env=env)
     pairs = probe / "pairs.jsonl"
     try:
-        scores = action_risk_validation.validate_pairs(pairs, frozen)
-    except action_risk_validation.GateRejected as exc:
+        scores = gate.validate_pairs(pairs, frozen)
+    except gate.GateRejected as exc:
         # Keep a machine-readable negative result. Corrupt exports and
         # mismatched checkpoints must never have a scientific report.
         (out / "rejected.json").write_text(json.dumps(exc.report, indent=2, allow_nan=False) + "\n")

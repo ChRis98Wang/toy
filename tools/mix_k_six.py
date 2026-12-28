@@ -66,7 +66,9 @@ def plan(args):
                  "--num-envs", str(getattr(args, "num_envs", 1024)), "--steps", "128", "--seed", str(args.seed)]
         if getattr(args, "motion_k", False):
             flags.extend(["--motion-k", "--risk-grad-mode", grad_mode])
-        if getattr(args, "action_risk", False):
+        if getattr(args, "action_risk_multistep", False):
+            flags.append("--action-risk-multistep")
+        elif getattr(args, "action_risk", False):
             flags.append("--action-risk")
         if getattr(args, "stable_k", False):
             flags.append("--stable-k")
@@ -90,6 +92,8 @@ def plan(args):
             jobs[-1].update(k_inputs=inputs, risk_grad_mode=grad_mode)
         if opts.action_risk:
             jobs[-1]["action_risk"] = True
+            if opts.action_risk_multistep:
+                jobs[-1]["action_risk_multistep"] = True
     return dict(out=str(out), teacher=str(source), teacher_sha256=teacher.sha256,
                 teacher_iteration=teacher.iteration, robot_sha256=batch.digest(ROOT / "assets/t1.xml"),
                 vision_geometry=geometry, seed=args.seed, until=args.until, jobs=jobs)
@@ -161,6 +165,8 @@ def main(argv=None):
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
                              + ". Use --motion-k --variants full,isolated,partial for the gradient comparison.")
+    parser.add_argument("--action-risk-multistep", action="store_true",
+                        help="Ten-tick per-leg action response instead of the single-command observer")
     parser.add_argument("--action-risk", action="store_true", help="Add a training-only action response model")
     parser.add_argument("--motion-k", action="store_true", help="K-Motion from scratch with guarded joint updates")
     parser.add_argument("--num-envs", type=int, default=1024, help="Parallel environments per GPU")
@@ -171,6 +177,8 @@ def main(argv=None):
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
+    if args.action_risk_multistep and (not args.motion_k or args.action_risk):
+        parser.error("--action-risk-multistep requires --motion-k without --action-risk")
     if args.action_risk and not args.motion_k:
         parser.error("--action-risk requires --motion-k")
     if not args.motion_k and any(v in GRADIENT_ARMS for v in args.variants):

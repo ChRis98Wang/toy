@@ -32,14 +32,15 @@ def _unique(items):
     return row
 
 
-def _check(row, sha):
-    if not isinstance(row, dict) or row.get("protocol") != PROTOCOL or row.get("checkpoint_sha256") != sha:
+def _check(row, sha, *, protocol=PROTOCOL, horizon=HORIZON_TICKS,
+           arms=("minus", "plus", "half_minus", "half_plus")):
+    if not isinstance(row, dict) or row.get("protocol") != protocol or row.get("checkpoint_sha256") != sha:
         raise ValueError("expected paired protocol and matching checkpoint SHA-256")
     for key in ("layout", "lane", "tick", "layouts", "layout_pairs", "toys",
                 "horizon_ticks", "mismatches", "faults", "unusable"):
         if type(row.get(key)) is not int or row[key] < 0:
             raise ValueError(f"missing or invalid integer {key}")
-    if (row["horizon_ticks"] != HORIZON_TICKS or row.get("dt_s") != DT_S
+    if (row["horizon_ticks"] != horizon or row.get("dt_s") != DT_S
             or row["lane"] >= row["layout_pairs"] + row["unusable"] or row["toys"] not in (24, 48, 64, 80)):
         raise ValueError("unexpected density, lane or forecast horizon")
     if row.get("full_dr") is not True:
@@ -49,7 +50,7 @@ def _check(row, sha):
     gap = row.get("tracking_gap_rad")
     if type(gap) not in (float, int) or not math.isfinite(gap) or gap < 0:
         raise ValueError("missing or invalid tracking_gap_rad")
-    for arm in ("minus", "plus", "half_minus", "half_plus"):
+    for arm in arms:
         if type(row.get(arm + "_failed")) is not bool:
             raise ValueError("missing or invalid failure flag")
         for name in ("peak", "prob", "progress"):
@@ -62,7 +63,7 @@ def _check(row, sha):
             raise ValueError("expected strictly ordered hard-hit probabilities")
 
 
-def _read(path, sha):
+def _read(path, sha, *, check=_check):
     digest = hashlib.sha256()
     groups = defaultdict(dict)
     meta = {}
@@ -73,7 +74,7 @@ def _read(path, sha):
             digest.update(raw)
             try:
                 row = json.loads(raw, object_pairs_hook=_unique)
-                _check(row, sha)
+                check(row, sha)
             except (ValueError, OverflowError) as exc:
                 raise ValueError(f"invalid pair on line {line} ({exc})") from exc
             layout, lane = row["layout"], row["lane"]
@@ -93,7 +94,7 @@ def _read(path, sha):
     return groups, digest.hexdigest()
 
 
-def _statistics(layouts, prefix):
+def _statistics(layouts, prefix, threshold_n=60.):
     """Measure a single amplitude on the same preselected subset of lanes."""
     rows = [row for lanes in layouts for row in lanes]
     n = len(rows)
@@ -102,7 +103,7 @@ def _statistics(layouts, prefix):
     scores = dict(pairs=n, min_layout_pairs=min(map(len, layouts)))
     for arm in ("minus", "plus"):
         key = prefix + arm
-        hits = [r[key + "_peak"] > 60. for r in rows]
+        hits = [r[key + "_peak"] > threshold_n for r in rows]
         failed = [r[key + "_failed"] for r in rows]
         scores[arm + "_hard_rate"] = sum(hits) / n
         scores[arm + "_mean_probability"] = math.fsum(r[key + "_prob"] for r in rows) / n
@@ -111,14 +112,14 @@ def _statistics(layouts, prefix):
         scores[arm + "_adverse_rate"] = sum(h or f for h, f in zip(hits, failed, strict=True)) / n
         scores[arm + "_progress_m"] = math.fsum(r[key + "_progress"] for r in rows) / n
 
-    # A positive label means only the higher-ranked arm had a hard hit.
+    # A positive label means only the higher-ranked arm exceeded the threshold.
     # Tied labels still penalize overconfident risk differences.
     correct = discordant = wins = losses = 0
     error = 0.
     for lanes in layouts:
         vote = 0
         for row in lanes:
-            direction = (row[prefix + "plus_peak"] > 60.) - (row[prefix + "minus_peak"] > 60.)
+            direction = (row[prefix + "plus_peak"] > threshold_n) - (row[prefix + "minus_peak"] > threshold_n)
             vote += direction
             correct += direction > 0
             discordant += abs(direction)
@@ -136,7 +137,7 @@ def _statistics(layouts, prefix):
     return scores
 
 
-def _summarize(groups, sha, fingerprint):
+def _summarize(groups, sha, fingerprint, *, threshold_n=60.):
     # Sort by pre-intervention information only. Resolve ties by lane ID,
     # never by the order of the JSONL rows or the subsequent outcome.
     layouts = [sorted(group.values(), key=lambda r: (-r["tracking_gap_rad"], r["lane"]))
@@ -150,15 +151,15 @@ def _summarize(groups, sha, fingerprint):
         cut = (len(lanes) + 3) // 4
         high.append(lanes[:cut])
         low.append(lanes[cut:])
-    scores = _statistics(layouts, "")
+    scores = _statistics(layouts, "", threshold_n)
     scores.update(protocol=PROTOCOL, checkpoint_sha256=sha, pairs_sha256=fingerprint,
                   toys=toys, layouts=len(groups), first_seed=min(groups), last_seed=max(groups),
                   unusable=sum(lanes[0]["unusable"] for lanes in layouts),
                   tracking_p99_rad=gaps[(99 * len(gaps) - 1) // 100],
-                  half=_statistics(layouts, "half_"))
+                  half=_statistics(layouts, "half_", threshold_n))
     for name, subset in (("high_gap", high), ("low_gap", low)):
-        scores[name] = _statistics(subset, "")
-        scores["half_" + name] = _statistics(subset, "half_")
+        scores[name] = _statistics(subset, "", threshold_n)
+        scores["half_" + name] = _statistics(subset, "half_", threshold_n)
     return scores
 
 

@@ -97,6 +97,7 @@ class JointControl(LegControl):
     collect_leg_peaks = False
     collect_body_peaks = False
     _housing_peaks = None
+    _sole_peaks = None
     start_mode = "standard"
     rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
@@ -211,6 +212,8 @@ class JointControl(LegControl):
         self._leg_peaks = LegToyPeaks() if self.collect_leg_peaks or self.collect_body_peaks else None
         if self._housing_peaks is not None:
             self._housing_peaks.zero_()
+        if self._sole_peaks is not None:
+            self._sole_peaks.zero_()
         self.wheel_labels.begin_step()
         self.substep = 0
         self.accum = 0.
@@ -294,6 +297,11 @@ class JointControl(LegControl):
             else:
                 peaks = self._leg_peaks.finish_step()
             self.info["leg_toy_peak_n"] = peaks
+        if getattr(self, "_sole_peaks", None) is not None:
+            # Own all five substeps before the next action clears graph storage.
+            toy, surface = self._sole_peaks.clone().unbind(1)
+            self.info.update(sole_toy_peak_n=toy, sole_surface_peak_n=surface,
+                             sole_xy=self.task.feet(after)[..., :2].clone())
         if self.foot_observer is not None:
             self.info.update(self.foot_observer(self, after, forces, sample[:, :4, 3] > 0))
         if self.foothold_labels or self.terrain_labels or self.contact_labels:
@@ -394,6 +402,11 @@ def scene(args, seed, toys, teacher, *, resident=None):
             env.legs._housing_peaks = env.legs.fast_contacts.enable_wheel_assembly(env.sim.mj_model)
         if wheel_assembly != (env.legs._housing_peaks is not None):
             raise ValueError("Cannot change wheel assembly collection on a resident Lab graph")
+        sole = getattr(args, "action_risk_multistep", False)
+        if sole and resident is None:
+            env.legs._sole_peaks = env.legs.fast_contacts.enable_sole_peaks()
+        if sole != (env.legs._sole_peaks is not None):
+            raise ValueError("Cannot change sole contact collection on a resident Lab graph")
         env.legs.collect_body_peaks = args.eval or getattr(args, "mix_i", False) or wheel_assembly
         if getattr(args, "mix_i", False):
             from . import mix_i_dr

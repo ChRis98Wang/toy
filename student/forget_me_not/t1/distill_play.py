@@ -27,7 +27,8 @@ def options(argv=None):
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
     p.add_argument("--full-dr", action="store_true", help="Require full deploy physics and strong V25 on every reset")
     _spatial_options(p, play=True)
-    p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True, help="Show ToF panel (T)")
+    p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True,
+                   help="Show ToF panel and, for sole-labelled students, landing safety map (T)")
     p.add_argument("--footholds", choices=MEMORY_VIEWS, default="all",
                    help="Mix D/F ground samples from the student's ToF memory (M)")
     p.add_argument("--veto", action=argparse.BooleanOptionalAction, default=True,
@@ -170,12 +171,49 @@ def depth_rgb(z):
     return rgb
 
 
+def _safety_rgb(safety, observed):
+    """Red to green at a fixed probability scale. Forward up, robot left on the left."""
+    import numpy as np
+
+    valid = observed & np.isfinite(safety) & (safety >= 0.) & (safety <= 1.)
+    colors = [(227, 66, 65), (248, 193, 81), (39, 197, 122)]
+    values = np.where(valid, safety, 0.)
+    rgb = np.stack([np.interp(values, [0., .5, 1.], c) for c in zip(*colors)], -1).astype(np.uint8)
+    rgb[~valid] = (95, 106, 122)
+    return rgb[::-1, ::-1].copy()
+
+
+def _safety_panel(canvas, d, frame):
+    import numpy as np
+    from PIL import Image
+    from tools.overlay import label, AQUA, AMBER, MUTED
+
+    seen = frame["foothold_observed"]
+    rgb = _safety_rgb(frame["foothold_safety"], seen)
+    d.line((12, 288, 600, 288), fill="#33465c")
+    canvas.paste(Image.fromarray(rgb).resize((192, 256), Image.Resampling.NEAREST), (12, 302))
+    label(d, (224, 302), "FOOTHOLD SAFETY   /   TOYS ONLY", AQUA, 16, True)
+    label(d, (224, 332), "P(no toy hit at sole / tire touchdown)", size=14)
+    scale = np.linspace(1., 0., 330)[None, :]
+    bar = _safety_rgb(scale, np.ones_like(scale, dtype=bool))
+    canvas.paste(Image.fromarray(bar).resize((330, 12)), (224, 367))
+    label(d, (224, 384), "0%  hit", size=13)
+    label(d, (469, 384), "100%  clear", size=13)
+    d.rectangle((224, 415, 239, 430), fill=(95, 106, 122))
+    label(d, (249, 413), f"Unknown    /    {seen.mean():.0%} observed", MUTED, 14)
+    label(d, (224, 448), "Top = front   Left = +Y   4 cm cells", size=14)
+    label(d, (224, 473), "X -36..92 cm      Y -48..48 cm", MUTED, 14)
+    label(d, (224, 508), "Does not check reachability,", AMBER, 14, True)
+    label(d, (224, 532), "leg or axle clearance.", AMBER, 14, True)
+
+
 def panel(frame):
     import numpy as np
     from PIL import Image, ImageDraw
     from tools.overlay import label, AQUA, AMBER, MUTED
 
-    canvas = Image.new("RGB", (612, 288), "#0c1627")
+    sole = "foothold_safety" in frame
+    canvas = Image.new("RGB", (612, 572 if sole else 288), "#0c1627")
     d = ImageDraw.Draw(canvas)
     label(d, (12, 10), "TOF   /   OPTICAL Z", AQUA, 14, True)
     flag = "NEW" if frame["fresh"] else "HOLD"
@@ -193,6 +231,8 @@ def panel(frame):
     label(d, (253, 258), "6 m", size=12)
     d.rectangle((313, 260, 325, 272), fill="black", outline="#677589")
     label(d, (333, 258), "Invalid / no return", MUTED, 12)
+    if sole:
+        _safety_panel(canvas, d, frame)
     return canvas
 
 
@@ -275,7 +315,8 @@ def show(window, model, data, env, step, title, camera, changed, paused, frame,
         window.clear_images()
     else:
         image = panel(frame)
-        scale = min(1.2, .42 * view.width / image.width, .33 * view.height / image.height)
+        height_fraction = .58 if "foothold_safety" in frame else .33
+        scale = min(1.2, .42 * view.width / image.width, height_fraction * view.height / image.height)
         w, h = int(image.width * scale) // 4 * 4, int(image.height * scale)
         rect = mujoco.MjrRect(view.width - w - 10, view.height - h - 10, w, h)
         window.set_images((rect, np.asarray(image.resize((w, h), Image.Resampling.NEAREST))))
@@ -403,6 +444,10 @@ def play(env, model, a, title):
                 # Snapshot the memory used for this exact action before physics advances.
                 # Pausing or toggling an overlay must never tick the student again.
                 points = None
+                if frame is not None and getattr(getattr(model, "risk_field", None), "sole", False):
+                    safety, seen = model.foothold_safety_map(stream.state)
+                    frame["foothold_safety"] = safety[0].cpu().numpy().copy()
+                    frame["foothold_observed"] = seen[0].cpu().numpy().copy()
                 if frame is not None and has_memory:
                     points = model.foothold_points(stream.state)[0].detach().float().cpu().numpy().copy()
                     if model.future_risk is not None:

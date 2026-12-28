@@ -500,7 +500,8 @@ class Stream:
                 # Only replay's offline loss sees these three labels.
                 for name in ("toy_events", "toy_contact_s", "episode_peak_toy_force_n"):
                     row[name] = legs.info[name]
-            for name in ("measured_q", "measured_world_xy", "foot_contact", "landing_rotation", "landing_error_world",
+            for name in ("sole_toy_peak_n", "sole_surface_peak_n", "sole_xy",
+                         "measured_q", "measured_world_xy", "foot_contact", "landing_rotation", "landing_error_world",
                          "candidate_world", "terrain_target", "contact_target",
                          "teacher_risk", "foothold_delta", "foothold_valid"):
                 if name in legs.info:
@@ -585,10 +586,14 @@ class Stream:
             from .risk_field import pack_field_labels
             batch["field_grid_frames"] = field_grids.pack()
             pose_src = batch["query_pose"] if "query_pose" in batch else batch.pop("field_pose")
-            batch["field_target_frames"], batch["field_valid_frames"] = pack_field_labels(
-                pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"]),
-                wheel_risk=self.wheel_risk,
-            )
+            if "sole_toy_peak_n" in batch:
+                from .sole_field import pack_sole_labels
+                batch.update(pack_sole_labels(batch, pose_src))
+            else:
+                batch["field_target_frames"], batch["field_valid_frames"] = pack_field_labels(
+                    pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"]),
+                    wheel_risk=self.wheel_risk,
+                )
             if self.clock:
                 self.clock.end("field_labels")
         # Geometry labels consume query_pose. Keep the pre-action heading
@@ -723,6 +728,10 @@ class Stream:
         self.forecast = None
         self.field_report = None
         field_obs = []
+        sole = self.measure_field and getattr(self.model.risk_field, "sole", False)
+        if sole:
+            from .sole_field import SoleEvaluator
+            landings = SoleEvaluator(pending)
         if self.measure_forecast:
             observations = []
             self.env.legs.collect_leg_peaks = True
@@ -749,7 +758,11 @@ class Stream:
             if self.measure_forecast:
                 observations.append((row["issued_prob"], info["leg_toy_peak_n"], pending.clone(),
                                      self.reset.clone(), info["numeric_reset"]))
-            if self.measure_field and row["fresh"].any():
+            if sole:
+                # Read only for scoring after the command. No physics label
+                # is ever supplied to the actor, its input cache or the ToF.
+                landings.record(row, info, pending & ~info["numeric_reset"], self.reset)
+            elif self.measure_field and row["fresh"].any():
                 field_obs.append((
                     row["issued_field_prob"], row["issued_field_obs"], row["issued_field_pose"],
                     row["fresh"] & pending & ~info["numeric_reset"],
@@ -793,7 +806,9 @@ class Stream:
                     from .lead_warning import first_hard, report
                     peaks, active, done, fault = actual
                     self.window_reports["lead80"] = report(first_hard(prob), peaks, active & ~fault, done)
-        if self.measure_field and field_obs:
+        if sole:
+            self.field_report = landings.report()
+        elif self.measure_field and field_obs:
             from .risk_field import field_report
             f_probs, f_obs, f_poses, f_valid = (torch.stack(items) for items in zip(*field_obs))
             self.field_report = field_report(f_probs, f_obs, f_poses, f_valid, self.env.legs.task)

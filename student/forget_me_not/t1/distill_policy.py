@@ -152,6 +152,15 @@ class JointStudent(T1Policy):
         prob, grid = self.risk_field.split_state(self._risk_field_state(state))
         return prob, (grid[:, 3] > 0.5)
 
+    @torch.no_grad()
+    def foothold_safety_map(self, state):
+        """Read a sole-labelled field only. Geometry priors are not probabilities of landing safely."""
+        if not getattr(self.risk_field, "sole", False):
+            return None
+        prob, seen = self.risk_field_map(state)
+        observed = seen & torch.isfinite(prob) & (prob >= 0.) & (prob <= 1.)
+        return torch.where(observed, 1. - prob.float(), torch.nan), observed
+
     def risk_field_grid(self, state):
         """Return [N, 4, 32, 24] evidence grid from recurrent state."""
         if self.risk_field is None:
@@ -264,6 +273,8 @@ class JointStudent(T1Policy):
                 detach_memory=bool(cfg.get("risk_field_detach_memory", False)),
             )
             model.risk_field.map_mode = map_mode
+            from .action_risk import MULTI
+            model.risk_field.sole = cfg.get("action_risk") == MULTI
         elif "risk_map_mode" in cfg:
             raise ValueError("Risk map mode requires a risk field")
         if spatial:
@@ -421,6 +432,23 @@ class JointController(T1Controller):
             return None
         prob, obs = self.policy.risk_field_map(self.memory)
         return prob[0].cpu().numpy().copy(), obs[0].cpu().numpy().copy()
+
+    @torch.inference_mode()
+    def foothold_safety(self):
+        """After step(), return independent (safety, observed) NumPy arrays or None.
+
+        For sole-labelled checkpoints only. Each [32,24] entry estimates the
+        probability of avoiding toy contact (>0.5 N) at sole/tire touchdown,
+        conditional on landing there. Unknown entries are NaN and False.
+        Rows increase forward from -0.36 m, columns left from -0.48 m,
+        cell width 0.04 m. No reachability or whole-leg clearance guarantee.
+        """
+        if self.time_s is None:
+            return None
+        result = self.policy.foothold_safety_map(self.memory)
+        if result is None:
+            return None
+        return tuple(v[0].cpu().numpy().copy() for v in result)
 
     @torch.inference_mode()
     def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):

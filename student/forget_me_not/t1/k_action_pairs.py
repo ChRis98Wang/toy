@@ -1,21 +1,29 @@
-"""Single-command interventions in one forked Toy training scene.
+"""Single-command and multistep interventions in a forked Toy training scene.
 
 Offline simulation only. This tool never enters play, qualification or student
-evaluation. It explicitly changes one command *before* the normal actuator
-delay. The same frozen student resumes independent feedback on the next tick.
+evaluation. Perturbations precede the normal actuator delay. The checkpoint
+chooses the one-tick protocol or ten ticks of closed-loop innovations.
 """
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from . import distill
+from . import distill, multi_action, multi_validation
 from .action_risk_validation import PROTOCOL, DT_S, HORIZON_TICKS
 
 
-def _proposals(stream, head, std, tick):
+@dataclass(frozen=True)
+class _Tape:
+    initial_mean: torch.Tensor
+    noise: torch.Tensor
+    std: float
+
+
+def _read_student(stream, tick):
     """Tap the normalized memory and direct mean for a single student tick."""
     legs, model = stream.env.legs, stream.model
     if (stream.teacher is not None or stream.ppo is not None or model.training
@@ -29,8 +37,16 @@ def _proposals(stream, head, std, tick):
             lambda module, inputs, output: means.append(output))):
         nominal, obs = stream._student(legs, legs.policy_state(), tick)
     context, mean = torch.cat(memory), torch.cat(means)
-    if len(context) != len(nominal) or not torch.equal(nominal, model.decode(mean)):
+    if (len(context) != len(nominal) or not torch.equal(nominal, model.decode(mean))
+            or not torch.isfinite(mean).all()):
         raise RuntimeError("Intervention tap differs from the direct motor output")
+    return context, mean, nominal, obs
+
+
+@torch.no_grad()
+def _proposals(stream, head, std, tick):
+    model = stream.model
+    context, mean, nominal, obs = _read_student(stream, tick)
     from .action_risk import intervention, tracking_gap
 
     # No action was issued in this episode when the previous command is the
@@ -40,6 +56,19 @@ def _proposals(stream, head, std, tick):
     if gap.shape != usable.shape or not (torch.isfinite(gap) & (gap >= 0.)).all():
         raise RuntimeError("Invalid pre-command tracking gap")
     anchor, targets = dict(tracking_gap_rad=gap.cpu()), {}
+    if isinstance(head, multi_action.SequenceRisk):
+        tapes, scores, eligible = multi_action.intervention(
+            head, model, context, obs["proprio"], obs["command"], mean, std)
+        if (set(tapes) != set(multi_validation.ARMS) or tapes["nominal"].count_nonzero()
+                or not all(torch.isfinite(x).all() for x in (*tapes.values(), *scores.values()))):
+            raise RuntimeError("Invalid multistep proposal")
+        # Select before physics. Do not select again based on future tracking,
+        # actuator saturation, survival or whether the interventions mattered.
+        usable &= eligible
+        anchor.update({k: v.cpu() for k, v in scores.items()}, usable=usable.cpu())
+        for arm, noise in tapes.items():
+            targets[arm] = _Tape(mean, noise.masked_fill(~usable[:, None, None], 0.), std)
+        return anchor, targets
     for prefix, radius in (("", 1.), ("half_", .5)):
         minus, plus, eligible, low, high = intervention(
             head, model, context, obs["proprio"], obs["command"], mean, std, radius=radius)
@@ -133,21 +162,52 @@ class _Fork:
             generator.set_state(state)
 
 
-def _outcome(window):
+def _outcome(window, *, multistep=False, initial=None):
     """Retain the first terminal transition. Never score a reset or dead lane."""
-    if len(window) != HORIZON_TICKS:
+    if len(window) != (multi_validation.HORIZON_TICKS if multistep else HORIZON_TICKS):
         raise ValueError("Incomplete intervention horizon")
-    done, failed, dx, peak = (torch.stack(xs) for xs in zip(*window, strict=True))
+    done, failed, dx, peak, *rest = (torch.stack(xs) for xs in zip(*window, strict=True))
     alive = done.long().cumsum(0) == done.long()
-    if not ((peak >= 0.) & torch.isfinite(peak) & torch.isfinite(dx)).all():
+    if (peak.shape != ((*done.shape, 4) if multistep else done.shape)
+            or not ((peak >= 0.) & torch.isfinite(peak)).all() or not torch.isfinite(dx).all()):
         raise RuntimeError("Invalid physical observation")
-    return dict(peak=peak.masked_fill(~alive, 0.).amax(0).tolist(),
+    extra = {}
+    if multistep:
+        surface, limb = rest
+        if (initial is None or initial.shape != peak.shape[1:]
+                or surface.shape != peak.shape or limb.shape != peak.shape
+                or not (torch.isfinite(initial) & (initial >= 0.)).all()
+                or not (torch.isfinite(surface) & torch.isfinite(limb)
+                        & (surface >= peak) & (limb >= peak)).all()):
+            raise RuntimeError("Invalid physical surface or limb observation")
+        # A first new support edge is distinct from an ongoing toy contact.
+        # A later toy touch cannot retrospectively turn a floor landing into one.
+        support = torch.cat((initial.unsqueeze(0), surface)) > multi_validation.SOLE_N
+        rise = support[1:] & ~support[:-1] & alive[..., None]
+        first = rise & (rise.long().cumsum(0) == 1)
+        extra["landed"] = first.any(0).tolist()
+        extra["landed_toy"] = (first & (peak > multi_validation.SOLE_N)).any(0).tolist()
+        extra["limb_peak"] = limb.masked_fill(~alive[..., None], 0.).amax((0, 2)).tolist()
+        extra["leg_peak"] = peak.masked_fill(~alive[..., None], 0.).amax(0).tolist()
+        peak = peak.amax(-1)
+    return dict(**extra, peak=peak.masked_fill(~alive, 0.).amax(0).tolist(),
                 failed=(failed & alive).any(0).tolist(),
                 progress=dx.masked_fill(~alive, 0.).sum(0).tolist())
 
 
 def _check_repeat(first, replay):
     """Reject an entire layout if identical commands can change the verdict."""
+    if "leg_peak" in first:
+        def changed(a, b):
+            return any((a > cut) != (b > cut) for cut in (multi_validation.SOLE_N, multi_validation.HARD_N))
+
+        if any(first[key] != replay[key] for key in ("landed", "landed_toy")):
+            raise RuntimeError("Identical command replay changed a first landing")
+        if any(changed(a, b) for a, b in zip(first["limb_peak"], replay["limb_peak"], strict=True)):
+            raise RuntimeError("Identical command replay changed a limb verdict")
+        for left, right in zip(first["leg_peak"], replay["leg_peak"], strict=True):
+            if any(changed(a, b) for a, b in zip(left, right, strict=True)):
+                raise RuntimeError("Identical command replay changed a leg verdict")
     for a, b, f, g, x, y in zip(first["peak"], replay["peak"], first["failed"],
                                 replay["failed"], first["progress"], replay["progress"], strict=True):
         if ((a > 60.) != (b > 60.) or f != g or abs(x - y) > .0001):
@@ -157,19 +217,29 @@ def _check_repeat(first, replay):
 def _defer_reset(mask=None, *, ids=None):
     # A terminal lane cannot influence its neighbours' RNG by drawing a new
     # episode mid-window. Continue simulating it, discard all post-terminal
-    # measurements, and rewind or destroy this scene after the sixth step.
+    # measurements, and rewind or destroy this scene at the horizon.
     if mask is None or ids is None:
         raise RuntimeError("Unexpected manual reset inside intervention window")
 
 
-def _measure(stream, target, tick):
+@torch.no_grad()
+def _measure(stream, target, tick, *, initial=None):
     env, legs = stream.env, stream.env.legs
     window = []
-    for i in range(HORIZON_TICKS):
-        if not i:
+    multi = isinstance(target, _Tape)
+    for i in range(multi_validation.HORIZON_TICKS if multi else HORIZON_TICKS):
+        if not i or multi:
             # The anchor observation was consumed exactly once in _proposals.
             # Mirror Stream._step for this one teacher-free transition.
-            env.step(target)
+            # Subsequent actions use each arm's own sensor feedback. Only
+            # the standardized perturbations are fixed at the anchor.
+            command = target
+            if multi:
+                mean = target.initial_mean if not i else _read_student(stream, tick + i)[1]
+                command = stream.model.decode(mean + target.std * target.noise[:, i])
+                if not torch.isfinite(command).all():
+                    raise RuntimeError("Non-finite physical command")
+            env.step(command)
             stream.previous_q = legs.target
             stream.reset = legs.transition["done"]
         else:
@@ -177,18 +247,25 @@ def _measure(stream, target, tick):
         if env.numeric_resets or legs.did_reset:
             raise RuntimeError("Fault or unexpected reset inside physical intervention")
         info = legs.info
+        limb = info["leg_toy_peak_n"]
+        forces = (info["sole_toy_peak_n"].clone(), info["sole_surface_peak_n"].clone(),
+                  limb.clone()) if multi else (limb.amax(-1),)
         window.append((stream.reset.clone(), info["fall"] | info["outside"] | info["timeout"],
-                       info["step_dx_m"].clone(), info["leg_toy_peak_n"].amax(-1)))
-    return _outcome(window)
+                       info["step_dx_m"].clone(), *forces))
+    return _outcome(window, multistep=multi, initial=initial)
 
 
 def _measure_pairs(stream, targets, clock):
     # Take a fresh snapshot before each rollout. Some restored history
-    # tensors are mutated in-place. A/A is the full-radius minus arm.
+    # tensors are mutated in-place. A/A uses unmodified student feedback
+    # whenever available, or the original minus arm for old checkpoints.
     outcomes = {}
-    for arm in ("minus", "minus", "plus", "half_minus", "half_plus"):
+    arms = multi_validation.ARMS if "nominal" in targets else ("minus", "plus", "half_minus", "half_plus")
+    # legs.info is overwritten by the first arm, unlike the physics buffers.
+    initial = stream.env.legs.info["sole_surface_peak_n"].clone() if "nominal" in targets else None
+    for arm in (arms[0], *arms):
         fork = _Fork(stream)
-        result = _measure(stream, targets[arm], clock)
+        result = _measure(stream, targets[arm], clock, initial=initial)
         if arm in outcomes:
             _check_repeat(outcomes[arm], result)
         else:
@@ -238,7 +315,9 @@ def _rows(args, sha, seed, tick, anchor, outcomes):
     lanes = anchor["usable"].nonzero(as_tuple=True)[0].tolist()
     if not lanes:
         raise RuntimeError(f"No distinct ordered physical commands for layout {seed}")
-    spec = dict(protocol=PROTOCOL, dt_s=DT_S, horizon_ticks=HORIZON_TICKS, toys=args.toys,
+    multi = "nominal" in outcomes
+    spec = dict(protocol=multi_validation.PROTOCOL if multi else PROTOCOL, dt_s=DT_S,
+                horizon_ticks=multi_validation.HORIZON_TICKS if multi else HORIZON_TICKS, toys=args.toys,
                 checkpoint_sha256=sha, layouts=args.layouts, layout=seed, tick=tick,
                 matched=True, full_dr=True, mismatches=0, faults=0, layout_pairs=len(lanes),
                 unusable=args.num_envs - len(lanes))
@@ -246,7 +325,11 @@ def _rows(args, sha, seed, tick, anchor, outcomes):
         row = dict(spec, lane=i, tracking_gap_rad=float(anchor["tracking_gap_rad"][i]))
         for arm, outcome in outcomes.items():
             row[arm + "_prob"] = float(anchor[arm + "_prob"][i])
+            if multi:
+                row[arm + "_leg_prob"] = anchor[arm + "_leg_prob"][i].tolist()
             row.update({f"{arm}_{k}": values[i] for k, values in outcome.items()})
+        if multi:
+            multi_validation._check(row, sha)
         yield row
 
 
@@ -280,6 +363,7 @@ def collect(args):
     distill._vision_geometry(args, cfg)
     model.to(args.device).eval()
     head = load_head(ck, args.device)
+    args.action_risk_multistep = isinstance(head, multi_action.SequenceRisk)
     std, sha = cfg["ppo"]["std"], ck["sha256"]
     out = args.out
     out.mkdir(parents=True, exist_ok=False)

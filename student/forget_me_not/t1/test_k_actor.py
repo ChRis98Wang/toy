@@ -105,7 +105,7 @@ def _collect(model, initial=None):
             else:
                 assert calls[1].shape[-1] == shared + 128
             actual, fast, choice = model.sample_inplace(obs, fast, ids)
-            if K_MODES[mode].map_history:
+            if model.spatial_actor.map_history:
                 maps.append(model.risk_field._last_map_read.clone())
                 torch.testing.assert_close(maps[-1], aux["map_read"], atol=5e-6, rtol=1e-4)
             assert len(calls) == 4

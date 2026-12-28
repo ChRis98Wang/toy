@@ -91,3 +91,17 @@ def test_report_cross_lane_does_not_assume_achieved_budget(capsys):
                          lead80_cross01_tp=2, lead80_cross01_fp=6)])
     out = capsys.readouterr().out
     assert "召回 4/40 10.00%" in out and "实测误报 8/400 2.00%" in out
+
+
+def test_multistep_uses_landing_counts_and_separates_hard_hits(capsys):
+    from tools.k_training_check import multistep_report
+    rows = [dict(multi_pretrain=True, toys=8, multi_pretrain_samples=256, sole_field_count=n,
+                 sole_field_actual=p, sole_field_pred=.2, sole_field_brier=.15, multi_sole_hard_rate=.01)
+            for n, p in [(1, 1.), (9, 0.)]]
+    for r, steps, error in zip(rows, (2, 6), (.4, 0.)):
+        r.update(action_probe_steps=steps, action_map_mae_rad=error, action_map_history_mae_rad=error/2)
+    multistep_report(rows)
+    text = capsys.readouterr().out
+    assert "有效落点 10" in text and "0.1 / 0.2 / 0.15" in text
+    assert ">60 N" in text and ">0.5 N" in text and "仅学原动作轨迹" in text
+    assert "安全概率置中 0.1  仅保留最新图 0.05" in text

@@ -30,7 +30,11 @@ class _Readout:
 
     @property
     def map_history(self):
-        return K_MODES[self.inputs].map_history
+        return self.landing_bank or K_MODES[self.inputs].map_history
+
+    @property
+    def landing_bank(self):
+        return hasattr(self, "landing_reader")
 
     @property
     def wheel_risk(self):
@@ -38,6 +42,9 @@ class _Readout:
 
     @property
     def map_width(self):
+        if self.landing_bank:
+            from .landing_bank import READ_WIDTH
+            return READ_WIDTH
         from .map_history import MAP_WIDTH, WHEEL_MAP_WIDTH
         return WHEEL_MAP_WIDTH if self.wheel_risk else MAP_WIDTH
 
@@ -70,10 +77,13 @@ class ReducedReadout(_Readout, nn.Module):
 class SpatialReadout(_Readout, nn.Linear):
     """Project each leg separately, sharing weights across the four legs."""
 
-    def __init__(self, inputs="full"):
+    def __init__(self, inputs="full", *, landing_context=None):
         # Sparse support + veto (two signs, four quadrants, four values),
-        # plus the dilated field's probability and two local derivatives.
-        super().__init__(2 * 4 * 4 + 3, LEG_WIDTH)
+        # plus the landing Transformer read or the legacy field triplet.
+        from .landing_transformer import LandingTransformer, OUTPUT
+        super().__init__(2 * 4 * 4 + (OUTPUT if landing_context else 3), LEG_WIDTH)
+        if landing_context:
+            self.landing_reader = LandingTransformer(landing_context)
         self.inputs = inputs
         self.mask_input = None  # Evaluation override, never persisted.
         self.register_buffer("units", torch.tensor([1., 1., 1., 1. / TTL] * 8), persistent=False)
@@ -82,7 +92,10 @@ class SpatialReadout(_Readout, nn.Linear):
         # The bank is stored sign-major. Group all 8 slots of one leg together
         # before projecting, preserving FL, FR, RL, RR at the actor boundary.
         slots = evidence.detach().unflatten(-1, (2, 4, 16)).transpose(-3, -2).flatten(-2)
-        local = torch.cat((slots * self.units, field.detach().unflatten(-1, (4, 3))), -1)
+        # Only the Transformer read can carry action gradients. The legacy
+        # per-leg map summary and the sparse measurements are constants.
+        context = field if self.landing_bank else field.detach().unflatten(-1, (4, 3))
+        local = torch.cat((slots * self.units, context), -1)
         return F.elu(super().forward(local)).flatten(-2)
 
 
@@ -118,7 +131,10 @@ def install(model, frequency, inputs="full", *, motion_k=False):
         extra += MAP_READ_WIDTH
     with torch.random.fork_rng(devices=[]):
         # Initialize shared projections before any mode-dependent random draw.
-        readout = SpatialReadout(inputs) if spec.spatial else ReducedReadout(inputs)
+        if field.sole and (inputs != "full" or not motion_k):
+            raise ValueError("Landing memory requires K-Motion Full")
+        readout = (SpatialReadout(inputs, landing_context=shared if field.sole else None)
+                   if spec.spatial else ReducedReadout(inputs))
         if spec.map_history:
             from .risk_field import RES
             # Use each pooled 2x2 cell's centre. No bias keeps empty reads silent.

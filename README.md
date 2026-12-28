@@ -1,5 +1,85 @@
 # QYRO T1 在密集玩具间精准落足
 
+## K-Action-Risk Multistep · 真实落足安全图与整腿碰玩具
+
+[本分支的技术报告和网络图](docs/Toy_K_Action_Multistep.html) · 基于单步 Action-Risk `af0bbe5`。启动只用本节。保留其他分支和正在运行的任务。
+
+- 绿色表示落在此格时，脚底或轮底避开玩具的预测概率较高。灰色表示无有效观测。每格 4 cm，32 × 24。地图只监督真实新着地时所在格，未落足的格不填负例。它不判断关节可达性或轴壳净空。
+- 另外预测 40、80、120、200 ms 内压到玩具与压到玩具超过 60 N 的概率，包括持续支撑或滚过玩具。原整腿预测继续看足端、轮胎、轴壳、小腿和上段碰到玩具。地面反力全部排除，只帮助找新着地时刻。
+- 学生直接输出 12 个关节目标。学生控制路径先预测安全图，按新帧写入独立 8 槽整图记忆。4 头 Landing Transformer 逐腿查询历史，结果经空间投影进入门控动作头。视觉主干仍保留 6 层 Transformer-XL。控制梯度更新读头与查询，在概率图和记忆读数处截断。10 步动作响应头保留在训练断点内，观测阶段与学生梯度隔离。Play、Eval、student.pt 不调用该头。仅验证通过的独立分叉允许冻结头参与训练。
+
+### 1 · 一张空闲卡从零开始
+
+在原仓库根目录激活 Isaac Lab 3.1 环境，设 `GPU` 和本机原始 Trot Precision #24361 的 `TEACHER` 路径。如使用机身视觉网格，设 `MESH` 为原 STL 目录。默认 2560 个环境，可按同机显存设置。去掉 `--run` 可做 CPU 预检。只用教师权重，勿从旧学生恢复。原物理和 ToF v25 随机域保持。连续训练到 50000，保存断点，未插入强制评估。
+
+```bash
+set -e
+TEACHER="$(realpath -e "${TEACHER:?请指定 Trot Precision 24361 的 pt 文件}")"
+mesh=()
+if [[ -n "${MESH:-}" ]]; then mesh=(--robot-mesh-dir "$(realpath -e "$MESH")"); fi
+test -s assets/t1.xml
+git fetch origin experiment/toy-distill-k-action-risk-multistep
+git worktree add --detach ../toy-k-multi FETCH_HEAD
+ln -s "$(realpath -e assets/t1.xml)" ../toy-k-multi/assets/t1.xml
+cd ../toy-k-multi
+OUT="$PWD/runs/k-sole-$(date +%Y%m%d-%H%M%S)"
+echo "$OUT"
+python tools/mix_k_six.py --motion-k --action-risk-multistep --variants full \
+  --teacher "$TEACHER" --teacher-iteration 24361 --teacher-toys 96 \
+  --num-envs 2560 --until 50000 --seed 31517 "${mesh[@]}" \
+  --gpus "${GPU:?请指定一张空闲卡}" --out "$OUT" --run
+```
+
+### 2 · 只读检查与纯学生回放
+
+使用同一工作树，保留原 `OUT` 和 `mesh` 变量。回放需要图形界面和空闲的 `PROBE_GPU`。按 T 查看落足安全图。控制器的 `foothold_safety()` 返回安全概率和观测掩码，未知为 NaN。旧版本不显示这张图。
+
+```bash
+python tools/k_training_check.py "$OUT/full/train" --last 300
+STUDENT="$OUT/full/train/student.pt"
+CUDA_VISIBLE_DEVICES="${PROBE_GPU:?指定空闲卡}" bash distill.sh play --checkpoint "$STUDENT" \
+  --full-dr --toys 24 --seed 990101 "${mesh[@]}"
+```
+
+另行执行 `bash distill.sh check-deploy "$STUDENT" --device cpu --ticks 250`。超时导致失败时，保留结果检查推理耗时，不能据此通过实机验收。
+
+预热期看 `multi_pretrain_samples`、`sole_field_count`、`sole_field_brier`。开启 PPO 后看 `action_risk_updates` 与 `multi_base_gain`、`multi_mirror_gain`。只比较相同玩具数和随机域。抽查轮的 `action_map_mae_rad` 和 `action_map_history_mae_rad` 分别量化中和安全概率、仅保留最新槽时动作改变多少。正的预测改善还需物理验证。
+
+### 3 · 可选的同状态物理干预
+
+使用进入高密度阶段、有探索更新的布局边界断点，保留至少 600 轮预算。在中密度阶段可独立预先指定 24 玩具。选择未训练的种子，不重复挑图。原训练继续。
+
+```bash
+TRIAL="$PWD/runs/sole-pair-$(date +%Y%m%d-%H%M%S)"
+CUDA_VISIBLE_DEVICES="${PROBE_GPU:?指定一张空闲卡}" python tools/k_action_trial.py \
+  --checkpoint "$OUT/full/train/latest.pt" --out "$TRIAL" \
+  --toys 80 --layouts 12 --seed 891730 --num-envs 512 "${mesh[@]}"
+```
+
+五臂为原动作、预测减险和增险，以及正反方向各半幅。原动作额外重复一次。采集错误要先排查。方向未通过时查看 `rejected.json`。只有验证通过才生成 `gate.json` 和以下同权重续训脚本，脚本不会自动运行。
+
+```bash
+GPU="${PROBE_GPU:?指定一张空闲卡}" bash "$TRIAL/control.sh"
+GPU="$PROBE_GPU" bash "$TRIAL/guided.sh"
+```
+
+### 4 · 固定布局评估
+
+把 `STUDENT` 指向冻结的学生快照。每组指定独立输出目录 `OUT`。先核对 `control_audit`，再比较到达、跌倒、可观测落点上的踩玩具率、覆盖率、整腿碰玩具、重碰和净前进。配对诊断不计入正式成绩。可另设输出目录，给评估命令增加 `--mask-k-input memory`，只屏蔽安全记忆读出的贡献。
+
+```bash
+for n in 24 48 80; do
+  CUDA_VISIBLE_DEVICES="${PROBE_GPU:?指定空闲卡}" bash distill.sh eval "$STUDENT" \
+    --toys "$n" --layouts 10 --num-envs 128 --eval-full-dr --eval-mix-i-dr \
+    --vision-seed-mode layout --start-mode standard --seed 990101 \
+    --out "$OUT/eval-$n" "${mesh[@]}"
+done
+```
+
+---
+
+# 以下为父分支与旧实验的操作记录
+
 ## 12 月 28 日更新 · K-Motion 逐腿预警与 KL 回退
 
 本次沿用原课程、物理与视觉随机域、冻结教师和学生动作接口。已有 K-Motion 和 K-Action-Risk 可在各自分支恢复自己的完整断点。正在运行的进程不会自动更新。停止写入后保留原存档与日志，再按下文恢复。不要用六卡从零启动入口覆盖旧任务。

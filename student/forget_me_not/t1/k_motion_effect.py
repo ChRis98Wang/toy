@@ -23,7 +23,17 @@ def _counterfactuals(model, initial, inputs, trace):
     if spec.temporal != "off":
         yield "time", motor(windows=torch.zeros_like(trace["windows"]))
         yield "hard", motor(windows=_without_hard(trace["windows"]))
-    if spec.spatial:
+    if model.spatial_actor.landing_bank:
+        read = trace["risk_read"]
+        # Keep coverage, timing, phase and the whole-leg forecasts fixed.
+        patches = read.clone().unflatten(-1, (4, 8, 12))
+        known = patches[..., :9] >= 0.
+        patches[..., :9].masked_fill_(known, .5)
+        yield "map", motor(risk_read=patches.flatten(-3))
+        old = read.clone().unflatten(-1, (4, 8, 12))
+        old[..., :-1, :] = -1.
+        yield "map_history", motor(risk_read=old.flatten(-3))
+    elif spec.spatial:
         # The projection also sees positive/negative foothold evidence. Keep
         # it and any concurrent temporal forecast, hide only p, dx and dy.
         yield "field", motor(field=torch.zeros_like(trace["field"]))

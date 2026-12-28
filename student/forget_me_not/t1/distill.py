@@ -105,6 +105,8 @@ def options(argv=None):
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
     parser.add_argument("--motion-k", action="store_true",
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
+    parser.add_argument("--action-risk-multistep", action="store_true",
+                        help="Fit a separate ten-tick, per-leg action response on PPO exploration")
     parser.add_argument("--action-risk", action="store_true",
                         help="Fit an independent action-response head on a fresh K-Motion run")
     parser.add_argument("--action-risk-pairs", type=Path,
@@ -227,6 +229,12 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.action_risk_multistep:
+        if args.fresh_k != "full":
+            parser.error("--action-risk-multistep requires --fresh-k full")
+        if args.action_risk or args.resume:
+            parser.error("--action-risk-multistep is a fresh alternative to --action-risk")
+        args.action_risk = True
     if args.action_risk and not args.motion_k:
         parser.error("--action-risk requires a fresh --motion-k. Resumes inherit the fitted head.")
     if args.action_risk_pairs is not None and not args.resume:
@@ -761,13 +769,14 @@ def _evaluate_full_dr(stream, env, count):
 def _apply_spatial_options(model, args):
     """Use identical memory and candidate ablations in evaluation and play."""
     memory = model.foot_memory
+    args.action_risk_multistep = getattr(getattr(model, "risk_field", None), "sole", False)
     args.wheel_assembly = getattr(getattr(model, "spatial_actor", None), "wheel_risk", False)
     if getattr(args, "mask_k_input", None):
         if getattr(model, "spatial_actor", None) is None:
             raise ValueError("--mask-k-input requires a K spatial actor")
         inputs = model.spatial_actor.inputs
         spec = K_MODES[inputs]
-        if ((args.mask_k_input == "memory" and not spec.has_risk_memory) or
+        if ((args.mask_k_input == "memory" and not (spec.has_risk_memory or model.spatial_actor.landing_bank)) or
                 (args.mask_k_input == "wheel" and not spec.wheel_risk) or
                 (args.mask_k_input == "space" and not spec.spatial) or
                 (args.mask_k_input == "time" and spec.temporal == "off")):
@@ -1394,8 +1403,9 @@ def _objectives(args, saved):
         config["motion_k"] = MOTION
         config["risk_grad_mode"] = saved.get("risk_grad_mode", getattr(args, "risk_grad_mode", None) or "shared")
     if getattr(args, "action_risk", False) or "action_risk" in saved:
-        from .action_risk import VERSION as ACTION_RISK
-        config["action_risk"] = ACTION_RISK
+        from .action_risk import MULTI, VERSION as ACTION_RISK
+        fresh = MULTI if getattr(args, "action_risk_multistep", False) else ACTION_RISK
+        config["action_risk"] = saved.get("action_risk", fresh)
     if getattr(args, "action_risk_pairs", None) is not None and "action_risk" not in saved:
         raise ValueError("Paired guidance needs an existing K-Motion Action Risk checkpoint")
     if "initial_student" in saved:
@@ -1761,7 +1771,8 @@ def train(args, root):
         optimizer, heads = _training_modules(model, args, teacher, ck)
         if "action_risk" in config:
             from .action_risk import ActionRiskTrainer
-            action_risk = ActionRiskTrainer(model, ck, pairs=args.action_risk_pairs, path=args.resume)
+            action_risk = ActionRiskTrainer(model, ck, pairs=args.action_risk_pairs, path=args.resume,
+                                            version=config["action_risk"])
             del ck["action_risk"]
     elif parent:
         if args.spatial_v2:
@@ -1831,6 +1842,8 @@ def train(args, root):
                 if course:
                     _calibrate(args, course, teacher, calibrate)
                 torch.manual_seed(seed)
+                from .action_risk import MULTI
+                args.action_risk_multistep = config.get("action_risk") == MULTI
                 args.wheel_assembly = config.get("k_inputs") == "wheel-risk"
                 env = scene(args, seed, toys, teacher, resident=env)
                 if model is None:
@@ -1843,6 +1856,7 @@ def train(args, root):
                         model.enable_risk_windows()
                     if "risk_field" in config and getattr(model, "risk_field", None) is None:
                         model.enable_risk_field(control_mode=config.get("risk_field_mode", "observe"))
+                        model.risk_field.sole = args.action_risk_multistep
                         if config.get("field_rank") == "swept_v1":
                             model.enable_sweep()
                     if args.fresh_k:
@@ -1854,7 +1868,7 @@ def train(args, root):
                     optimizer, heads = _training_modules(model, args, teacher)
                     if "action_risk" in config:
                         from .action_risk import ActionRiskTrainer
-                        action_risk = ActionRiskTrainer(model)
+                        action_risk = ActionRiskTrainer(model, version=config["action_risk"])
                     if args.fresh_mix and args.variant in ("B", "E"):
                         _add_plan_action(model, teacher.frequency, heads, optimizer, locked=args.variant == "E")
                 _model_limits(model, env.legs)
@@ -1932,7 +1946,7 @@ def train(args, root):
                     factor = group.get("k_lr_factor", 1.) if stable else 1.
                     group["lr"] = scratch_lr(iteration, args.lr) * factor
             if action_risk is not None:
-                action_risk.begin(iteration, toys, full, heavy)
+                action_risk.begin(iteration, toys, full, heavy, warmup=active.phase == "warmup")
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      action_risk=action_risk,
                                      early_warning="early_warning" in config, stable_k=stable, motion_k=motion_k,
@@ -2044,6 +2058,10 @@ def train(args, root):
                 record.update(action_risk=config["action_risk"], action_risk_updates=action_risk.updates,
                               action_risk_stop=action_risk.stop,
                               action_risk_guided=metrics["action_risk_guided_samples"] > 0)
+                if action_risk.multistep:
+                    record.update(risk_field_target="sole_toy_on_landing_v1", landing_memory="transformer_v1",
+                                  multi_pretrain_updates=action_risk.pretrain_updates,
+                                  multi_pretrain=action_risk.pretrain)
                 if action_risk.evidence:
                     record.update(action_risk_pairs_sha256=action_risk.evidence["pairs_sha256"],
                                   action_risk_validated_toys=action_risk.evidence["toys"])

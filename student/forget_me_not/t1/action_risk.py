@@ -1,7 +1,7 @@
 """Training-only local action response for K-Motion. No new policy state.
 
-The label covers the six control transitions starting with the issued
-command. The intervention is upstream of simulated delay. A predictor on
+The original head covers six control transitions starting with the issued
+command. The optional multistep head covers ten. The intervention is upstream of simulated delay. A predictor on
 these observations alone cannot certify the effect of changing the command.
 """
 from copy import deepcopy
@@ -12,6 +12,18 @@ from torch import nn
 import torch.nn.functional as F
 
 VERSION = "action_risk_v1"
+MULTI = "action_risk_multistep_sole_v1"
+
+
+def validation(version):
+    if version == MULTI:
+        from . import multi_validation
+        return multi_validation
+    if version == VERSION:
+        from . import action_risk_validation
+        return action_risk_validation
+    raise ValueError("Unknown action response model")
+
 WEIGHT = 1.e-3
 # Cover at most one pair of 12-layout DR cycles (25 updates per layout).
 LIFETIME = 600
@@ -111,42 +123,54 @@ def intervention(head, model, memory, proprio, command, mean, std, *, radius=1.)
     return torch.where(usable[..., None], minus, mean), torch.where(usable[..., None], plus, mean), usable, low, high
 
 
-def _new(width, device):
+def _new(width, device, version=VERSION):
     # Head initialization must not change actor initialization or rollout RNG.
     with torch.random.fork_rng(devices=[]):
+        if version == MULTI:
+            from .multi_action import SequenceRisk
+            return SequenceRisk(width).to(device)
+        if version != VERSION:
+            raise ValueError("Unknown action response model")
         return ActionRisk(width).to(device)
 
 
 def load_head(checkpoint, device):
     """Load only a fitted training head for paired simulation, never deployment."""
     state = checkpoint.get("action_risk", {})
-    if (checkpoint["config"].get("action_risk") != VERSION or state.get("updates", 0) < 1
+    if (checkpoint["config"].get("action_risk") not in (VERSION, MULTI) or state.get("updates", 0) < 1
             or not checkpoint["config"].get("motion_k")):
         raise ValueError("Need a fitted K-Motion action-risk latest.pt after exploration starts")
-    head = _new(state["memory_dim"], device)
+    head = _new(state["memory_dim"], device, checkpoint["config"]["action_risk"])
     head.load_state_dict(state["head"], strict=True)
     return head.requires_grad_(False).eval()
 
 
 class ActionRiskTrainer:
     """Separate optimizer and clipping. Only a validated frozen copy can guide."""
-    def __init__(self, model, checkpoint=None, *, pairs=None, path=None):
-        self.head = _new(model.actor.memory_dim, model.home.device)
+    def __init__(self, model, checkpoint=None, *, pairs=None, path=None, version=VERSION):
+        self.version = version
+        self.multistep = version == MULTI
+        if self.multistep:
+            # Off-policy padding uses its own RNG, never the actor's stream.
+            self.padding_rng = torch.Generator(device=model.home.device)
+        self.head = _new(model.actor.memory_dim, model.home.device, version)
         self.optimizer = torch.optim.Adam(self.head.parameters(), lr=LR)
-        self.updates = 0
+        self.updates = self.pretrain_updates = 0
+        self.pretrain = False
         self.guide = self.evidence = None
         self.stop = 0
         self.active = False
         if checkpoint is not None:
             state = checkpoint.get("action_risk")
-            if (checkpoint["config"].get("action_risk") != VERSION or not state
+            if (checkpoint["config"].get("action_risk") != version or not state
                     or state["memory_dim"] != self.head.memory_dim):
                 raise ValueError("Incompatible action risk training state")
             self.head.load_state_dict(state["head"], strict=True)
             self.optimizer.load_state_dict(state["optimizer"])
             self.updates = state["updates"]
+            self.pretrain_updates = state.get("pretrain_updates", 0)
             if pairs is not None:
-                from .action_risk_validation import validate_pairs
+                validate_pairs = validation(version).validate_pairs
                 self.guide = load_head(checkpoint, model.home.device)
                 self.evidence = validate_pairs(pairs, path)
                 if self.evidence["checkpoint_sha256"] != checkpoint["sha256"]:
@@ -160,7 +184,7 @@ class ActionRiskTrainer:
                 self.stop = checkpoint["iteration"] + LIFETIME
             elif "guide" in state:
                 self.evidence, self.stop = state["evidence"], state["stop"]
-                from .action_risk_validation import PROTOCOL
+                PROTOCOL = validation(version).PROTOCOL
                 if (self.evidence.get("protocol") != PROTOCOL
                         or not 0. <= self.evidence.get("tracking_p99_rad", -1.) < math.inf):
                     raise ValueError("Expected a robust paired tracking receipt")
@@ -174,18 +198,26 @@ class ActionRiskTrainer:
     def state_dict(self):
         state = dict(head=self.head.state_dict(), optimizer=self.optimizer.state_dict(),
                      updates=self.updates, memory_dim=self.head.memory_dim)
+        if self.multistep:
+            state["pretrain_updates"] = self.pretrain_updates
         if self.guide is not None:
             state.update(guide=self.guide.state_dict(), evidence=self.evidence, stop=self.stop)
         return state
 
-    def begin(self, iteration, toys, full, heavy):
+    def begin(self, iteration, toys, full, heavy, *, warmup=False):
+        self.pretrain = self.multistep and warmup
+        if self.multistep:
+            self.padding_rng.manual_seed(741021 + iteration)
         if iteration > self.stop:
             self.guide = self.evidence = None
-        self.active = (self.guide is not None and self.evidence["toys"] == toys
+        self.active = (not self.pretrain and self.guide is not None and self.evidence["toys"] == toys
                        and full == 1. and heavy == 1.)
         self.optimizer.zero_grad(set_to_none=True)
 
     def loss_sums(self, model, batch, out, std, fit_scale, guide_scale):
+        if self.multistep:
+            from .multi_action import losses
+            return losses(self, model, batch, out, std, fit_scale, guide_scale)
         # No context gradients, including through the anchor. Training uses
         # the actual sampled joint target, bounded exactly as in the stream.
         mask = batch["future_valid"] & batch["ppo_lane"] & ~batch["takeover"] & batch["valid"]
@@ -243,5 +275,8 @@ class ActionRiskTrainer:
     def step(self):
         norm = nn.utils.clip_grad_norm_(self.head.parameters(), 1., error_if_nonfinite=True)
         self.optimizer.step()
-        self.updates += 1
+        if self.pretrain:
+            self.pretrain_updates += 1
+        else:
+            self.updates += 1
         return float(norm)

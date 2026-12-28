@@ -68,6 +68,48 @@ def _reduce(
             wp.atomic_max(output, 65 * n + lane * num_toys + toy, strength)
 
 
+@wp.kernel
+def _sole(
+    count: wp.array(dtype=int),
+    worlds: wp.array(dtype=int),
+    pairs: wp.array(dtype=wp.vec2i),
+    frame: wp.array(dtype=wp.mat33),
+    wrench: wp.array(dtype=wp.spatial_vector),
+    groups: wp.array(dtype=wp.int64),
+    peaks: wp.array3d(dtype=float),
+):
+    """Bottom support from a single solved contact. Channels: toy, either surface."""
+    i = wp.tid()
+    if i >= count[0]:
+        return
+    lane = worlds[i]
+    pair = pairs[i]
+    if lane < 0 or lane >= peaks.shape[0] or wp.min(pair[0], pair[1]) < 0 or wp.max(pair[0], pair[1]) >= groups.shape[0]:
+        return
+    a = int(groups[pair[0]])
+    b = int(groups[pair[1]])
+    leg = wp.max(a, b)
+    surface = wp.min(a, b)
+    # Only FOOT geometries. RL_knee_1 and RR_knee_1 (housings) are groups 6/7.
+    if leg < 0 or leg > 3 or (surface != -1 and surface != -2):
+        return
+    # Same +/- convention and inclusive 45-degree bottom cone as WheelLabels.
+    # Side friction alone cannot qualify, even beside a strong ground contact.
+    sign = float(1.0)
+    if a >= 0:
+        sign = -1.0
+    normal = frame[i][0] * sign
+    if normal[2] <= 0.0 or normal[2] * normal[2] < normal[0] * normal[0] + normal[1] * normal[1]:
+        return
+    f = wp.spatial_top(wrench[i]) * sign
+    sq = wp.dot(f, f)
+    if f[2] > 0.0 and wp.dot(f, normal) > 0.0 and sq > 0.25:
+        strength = wp.sqrt(sq)
+        if surface == -2:
+            wp.atomic_max(peaks, lane, 0, leg, strength)
+        wp.atomic_max(peaks, lane, 1, leg, strength)
+
+
 class FastContacts:
     """Stable graph buffers for one Lab scene. Consume once per physics tick."""
 
@@ -87,6 +129,13 @@ class FastContacts:
         self.body_peaks = storage[52*n:65*n].view(n, 13)
         self.toy_peaks = storage[65*n:].view(n, toys)
         self.housing_ids, self.housing_peaks = wp.vec2i(-1, -1), None
+        self.sole_peaks = None
+
+    def enable_sole_peaks(self):
+        """Allocate once before graph capture. The owner clears once per 20 ms."""
+        if self.sole_peaks is None:
+            self.sole_peaks = wp.zeros((self.n, 2, 4), dtype=float, device=self.raw.device)
+        return wp.to_torch(self.sole_peaks)
 
     def enable_wheel_assembly(self, model):
         """Before graph capture, opt into housing maxima cleared once per control step."""
@@ -107,6 +156,10 @@ class FastContacts:
                     self.toy_ids, self.limit, self.n, self.num_toys, self.housing_ids],
             outputs=[self.buffer, self.housing_peaks],
         )
+        if self.sole_peaks is not None:
+            wp.launch(_sole, dim=self.raw.size, device=self.raw.device,
+                      inputs=[self.data.nacon, c.worldid, c.geom, c.frame, self.raw, self.groups],
+                      outputs=[self.sole_peaks])
 
     def consume(self, substep, guard, episodes):
         """Run the same guard and debounce logic as the reference collector."""

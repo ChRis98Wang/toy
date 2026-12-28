@@ -241,6 +241,34 @@ def dilate_foot_wheel(prob):
     return front.reshape(*lead, H, W), rear.reshape(*lead, H, W)
 
 
+@torch.no_grad()
+def relief_features(relief, centres, observed):
+    """Match supervision's containing cell. Unknown = (-1, 0, 0), never free.
+
+    Estimate a slope only when both neighbours and the centre are visible.
+    This geometric signal contains no probability predictions.
+    """
+    offsets = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))
+    x, y = centres.float().unbind(-1)
+    i = ((x - X_MIN) / RES).floor().long()
+    j = ((y - Y_MIN) / RES).floor().long()
+    # Read just five cells around each leg. No padding or border extrapolation.
+    ii = torch.stack([i + di for di, _ in offsets], -1)
+    jj = torch.stack([j + dj for _, dj in offsets], -1)
+    inside = (ii >= 0) & (ii < H) & (jj >= 0) & (jj < W)
+    idx = (ii * W + jj).clamp(0, CELLS - 1).flatten(-2)
+    values = relief.flatten(-2).gather(-1, idx).view_as(ii).float()
+    seen = observed.flatten(-2).gather(-1, idx).view_as(ii)
+    known = inside & (seen > .5) & torch.isfinite(values)
+    p = torch.where(known[..., 0], values[..., 0], -1.)
+
+    def slope(a, b):
+        valid = known[..., 0] & known[..., a] & known[..., b]
+        return torch.where(valid, .5 * (values[..., a] - values[..., b]), 0.)
+
+    return torch.stack((p, slope(1, 2), slope(3, 4)), -1).flatten(-2)
+
+
 def sample_leg_features(prob, centres):
     """Sample detached (p, grad_x, grad_y) at four heading-frame leg centres.
 
@@ -283,6 +311,7 @@ class RiskFieldHead(nn.Module):
             raise ValueError(f"Expected risk_field control_mode in {MODES}")
         self.control_mode = control_mode
         self.sweep = None
+        self.sole = False
         self.detach_memory = detach_memory
         self.map_mode = "anchored"
         self.register_buffer("_uv", _anchor_uv(), persistent=False)
