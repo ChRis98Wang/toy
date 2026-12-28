@@ -1,10 +1,19 @@
 # QYRO T1 在密集玩具间精准落足
 
+## 12 月 28 日更新 · K-Motion 逐腿预警与 KL 回退
+
+本次沿用原课程、物理与视觉随机域、冻结教师和学生动作接口。已有 K-Motion 和 K-Action-Risk 可在各自分支恢复自己的完整断点。正在运行的进程不会自动更新。停止写入后保留原存档与日志，再按下文恢复。不要用六卡从零启动入口覆盖旧任务。
+
+- 对确定性学生的 [80,120) ms 首次重碰，提高正例权重至 32 并补偿训练对数赔率。保留 5% 报警阈值。排序从单个最高分负例改为同腿、同回合有效负例的平均赔率。新日志有 `lead80_rank_version=2`。
+- 按环境交叉校准误报预算。用奇数环境的负例定阈值，偶数环境验证，再互换。联合报告 `lead80_cross01_recall` 和实际 `lead80_cross01_fpr`。这项诊断仍需另用保留布局复验。
+- 更新时分别检查 Actor、里程计和风险头的影响，若单独缩步几乎无效且仍超限，恢复该组提议再试下一组。接受前仍须回放验收 KL ≤ 0.02。
+- 只读检查现有记录可运行 `python tools/k_training_check.py "$OUT" --last 100`。支持多个训练目录或 metrics.jsonl。比较同难度、同随机域下的 AP、基率、BSS、召回与误报，同时查看真实碰撞和到达。已有 1%、2% 阈值只作诊断。
+
 ## K-Action-Risk · 单卡动作干预实验
 
 [技术报告、网络图与梯度路径](docs/Toy_K_Action_Risk.html) · [动作风险头](student/forget_me_not/t1/action_risk.py) · [物理配对](student/forget_me_not/t1/k_action_pairs.py) · [验证标准](student/forget_me_not/t1/action_risk_validation.py)
 
-想回答的问题是，在同一段视觉和本体历史下，只换这一拍的关节目标，接下来 120 ms 的重碰率会不会下降。分支基于 K-Motion `f1b2d3c`。新实验用 Full，额外训练一个动作风险头。原来的逐腿预测和 Risk Field 仍给 Actor 提供输入。新头只用于训练，部署和正式评估仍由学生独立输出 12 个关节目标。
+想回答的问题是，在同一段视觉和本体历史下，只换这一拍的关节目标，接下来 120 ms 的重碰率会不会下降。分支从 K-Motion `f1b2d3c` 建立，已合入逐腿预警 V2 和分组 KL 回退。新实验用 Full，额外训练一个动作风险头。原来的逐腿预测和 Risk Field 仍给 Actor 提供输入。新头只用于训练，部署和正式评估仍由学生独立输出 12 个关节目标。
 
 ### 执行偏差与鲁棒性
 
@@ -97,24 +106,24 @@ Full、Lead-Space 分别记录 time（逐腿时间输入）、hard（仅重碰�
 - 每轮有 PPO 样本时全量检查缓存 KL。抽查轮额外取最多 8 条有探索动作的环境记录，沿固定传感器序列重建历史、里程计、风险和读写。检查 `ppo_rebuilt_kl_before` ≤ 1e-4，接受更新要求缓存与重建的平均 KL 都 ≤ 0.02。抽查不能保证未采到的环境也满足阈值。6 次重试均失败就恢复参数与 Adam 状态并报错。
 - `isolated` 与 `partial` 只是 Full 的可选训练诊断开关，分别让两项风险监督回传到共享记忆的梯度为 0 和 10%。两者都保留风险输入及风险头自身的监督。没有加入默认启动队列，原任务无需切换。启动器需显式指定 `--motion-k` 和对应变体，续训从存档恢复原设置。
 
-### 原 K-Motion 中断后恢复
+### K-Action-Risk 中断后恢复
 
-拉代码不会更新运行中的 Python 进程。仅在同一任务已经停止后，在其独立的 K-Motion 工作区恢复。CKPT 指向原 train/latest.pt，GPU 指定空闲卡，网格路径沿用原 MESH。旧 K-Motion 的优化器状态会迁移到共享模式。其他旧版 K 存档仍按其原配置恢复。
+拉代码不会更新运行中的 Python 进程。仅在同一任务已经停止后，在其独立的 K-Action-Risk 工作区恢复。CKPT 指向原 train/latest.pt，GPU 指定空闲卡，网格路径沿用原 MESH。旧 K-Motion 的优化器状态会迁移到共享模式。其他旧版 K 存档仍按其原配置恢复。
 
 **首次交接的兼容规则**　更新前的 K-Motion 存档若在第 500 轮及以前，保留未结算计数，从已保存证据继续，旧版未记录的整窗成绩不补算。从旧 #500 恢复时，最快 #901 联合更新。旧 #501 及以后的存档保留已经开启的 PPO，跨越旧交接点的混合窗口标记为 `legacy_split`，不拿来晋级。新版在任一轮恢复，继续原阶段、连续通过数和未完成窗口。
 
 ```bash
 set -euo pipefail
-test "$(git rev-parse --abbrev-ref HEAD)" = experiment/toy-distill-k-motion || test "$(git rev-parse --abbrev-ref HEAD)" = HEAD
-git fetch origin experiment/toy-distill-k-motion
+test "$(git rev-parse --abbrev-ref HEAD)" = experiment/toy-distill-k-action-risk || test "$(git rev-parse --abbrev-ref HEAD)" = HEAD
+git fetch origin experiment/toy-distill-k-action-risk
 git merge --ff-only FETCH_HEAD
 CKPT="$(realpath -e "${CKPT:?指定原 K-Motion train/latest.pt}")"
 test -s "$(dirname "$CKPT")/frozen_teacher.pt"
 read -r N STEPS SEED < <(python - "$CKPT" <<'PY'
 import sys, torch
 cfg = torch.load(sys.argv[1], map_location="cpu", weights_only=True)["config"]
-if cfg.get("motion_k") != "motion_v1":
-    raise SystemExit("需要原 K-Motion 存档")
+if cfg.get("motion_k") != "motion_v1" or not cfg.get("action_risk"):
+    raise SystemExit("需要原 K-Action-Risk 存档")
 print(cfg["num_envs"], cfg["steps"], cfg["seed"])
 PY
 )
@@ -128,7 +137,7 @@ CUDA_VISIBLE_DEVICES="${GPU:?指定原任务可用卡}" bash distill.sh resume -
 
 [共享逐腿预测头与排序损失](student/forget_me_not/t1/k_motion_forecast.py) · [提前预警标签与诊断](student/forget_me_not/t1/lead_warning.py)
 
-保留原有四个预测窗口和 5% 提前预警阈值。每条腿单独读关节状态、步态、分足空间证据和地图局部梯度，共享解码器修正接触、重碰和时序预测。仅在确定性学生中，用同一环境同一回合同一条腿最易误报的有效窗口做排序训练。新增 `lead80_rank_loss`、`lead80_recall_at_fpr01` 和 `lead80_fpr_at_fpr01`。后两项来自同批分箱扫描，正式对比同时报告固定阈值召回、误报、精确率、AP、BSS 和真实重碰。通过 `python tools/audit_k_kl.py --motion-k` 复现十种输入与两种梯度设置共十二组 CPU 合成单步检查。
+保留原有四个预测窗口和 5% 提前预警阈值。每条腿单独读关节状态、步态、分足空间证据和地图局部梯度，共享解码器修正接触、重碰和时序预测。仅在确定性学生中，用同一环境同一回合同一条腿有效负例的平均赔率做排序训练。新增 `lead80_rank_loss`、`lead80_recall_at_fpr01` 和 `lead80_fpr_at_fpr01`。后两项来自同批分箱扫描，正式对比同时报告固定阈值召回、误报、精确率、AP、BSS 和真实重碰。通过 `python tools/audit_k_kl.py --motion-k` 复现十种输入与两种梯度设置共十二组 CPU 合成单步检查。
 
 ### 六卡从零启动（仅新任务）
 

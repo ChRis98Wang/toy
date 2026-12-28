@@ -1,0 +1,183 @@
+"""Read-only K training health check. Run on metrics.jsonl files or run directories."""
+import argparse
+import json
+from pathlib import Path
+from statistics import median
+
+if __package__:
+    from .iteration_profile import _backwards
+else:  # python tools/k_training_check.py ...
+    from iteration_profile import _backwards
+
+
+def read(path, last=100):
+    """Keep the latest lineage after checkpoint rewinds. The last gate may be older."""
+    rows, gate, previous = [], None, None
+    with path.open("rb") as f:
+        for index, line in enumerate(_backwards(f)):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeError):
+                if index == 0:  # unfinished tail
+                    continue
+                raise ValueError(f"{path}: malformed JSONL record") from None
+            if not row.get("k_inputs") and row.get("mixed_variant") != "K":
+                break
+            step = row["iteration"]
+            if previous is not None and step >= previous:
+                continue  # obsolete suffix from before the restart
+            previous = step
+            if len(rows) < last:
+                if "lead80_base_rate" not in row and row.get("lead80_samples") and "lead80_positives" in row:
+                    row["lead80_base_rate"] = row["lead80_positives"] / row["lead80_samples"]
+                rows.append(row)
+            if gate is None and row.get("motion_decision") not in (None, "collect"):
+                gate = row
+            if step <= 1 or (len(rows) == last and (gate or "motion_decision" not in row)):
+                break
+    return rows[::-1], gate
+
+
+def pct(value):
+    return "—" if value is None else f"{value:.2%}"
+
+
+def ratio(a, b):
+    return pct(a / b if b else None)
+
+
+def warnings(rows):
+    # Recompute from matching cohorts. Older logs may lack the lower cutoffs.
+    counts = {}
+    for r in rows:
+        n, pos = r.get("lead80_samples"), r.get("lead80_positives")
+        if n is None or pos is None:
+            continue
+        for prefix, threshold in (("lead80_", r.get("lead80_threshold")),
+                                  ("lead80_p01_", .01), ("lead80_p02_", .02)):
+            tp, fp = r.get(prefix + "tp"), r.get(prefix + "fp")
+            if tp is None or fp is None:
+                continue
+            if not (0 <= tp <= pos and 0 <= fp <= n - pos):
+                raise ValueError(f"Invalid {prefix}counts at #{r['iteration']}")
+            key = (prefix, threshold)
+            totals = counts.get(key, (0, 0, 0, 0, 0))
+            counts[key] = tuple(a + b for a, b in zip(totals, (1, tp, pos, fp, n - pos)))
+    return counts
+
+
+def report(rows, gate):
+    r = rows[-1]
+    end = r.get("motion_warmup_end")
+    handoff = "—" if end is None else ("未交接" if not end else f"#{end}")
+    if end == 500:
+        handoff += "（旧版）"
+    print(f"  {r.get('k_inputs', 'K')}  #{rows[0]['iteration']}–{r['iteration']} 共 {len(rows)} 轮"
+          f"  当前 {r.get('mixed_phase', '—')}  教师目标/实控 {pct(r.get('teacher_probability'))}/"
+          f"{pct(r.get('teacher_fraction'))}  预热结束 {handoff}  连窗 {r.get('motion_streak', '—')}")
+    if gate:
+        print(f"  最近整窗 #{gate['iteration']} {gate['motion_decision']}  "
+              f"阶段 {gate.get('motion_stage', '—')} → {gate.get('motion_next_stage', '—')}")
+        for band in ("low", "mid"):
+            key = "motion_" + band + "_"
+            if any(k.startswith(key) for k in gate):
+                rates = "/".join(pct(gate.get(key + metric + "_rate")) for metric in ("goal", "fall", "outside"))
+                print(f"    {band} 到达/跌倒/出界 {rates}  最少回合 {gate.get(key+'min_episodes', '—')}"
+                      f"  故障 {gate.get(key+'faults', '—')}")
+    else:
+        print("  无整窗记录")
+    ppo = [x for x in rows if (x.get("ppo_samples") or 0) > 0]
+    print(f"  PPO 有探索样本 {len(ppo)}/{len(rows)} 轮")
+    if ppo:
+        def mid(key):
+            values = [x[key] for x in ppo if x.get(key) is not None]
+            return f"{median(values):.4g}" if values else "—"
+
+        stops = [x["ppo_kl_stop"] for x in ppo if isinstance(x.get("ppo_kl_stop"), bool)]
+        backs = [x["ppo_backtracks"] for x in ppo if x.get("ppo_backtracks") is not None]
+        kl = [x.get("ppo_guard_kl_after", x.get("ppo_exact_kl_after")) for x in ppo]
+        kl = [v for v in kl if v is not None]
+        print(f"  Actor 学习率中位 实际/提议 {mid('learning_rate')}/{mid('actor_lr_proposed')}  "
+              f"回退轮占比 {ratio(sum(v > 0 for v in backs), len(backs))}  近似 KL 中位 {mid('ppo_approx_kl')}")
+        print(f"  提议 KL 中位 {mid('ppo_kl_proposed')}  KL 早停占比 {ratio(sum(stops), len(stops))}")
+        probes = [x for x in ppo if x.get("ppo_actor_probe_restored") is not None]
+        if probes:
+            print(f"  恢复提议步长的轮数  Actor {sum(x['ppo_actor_probe_restored'] for x in probes)}  "
+                  f"里程计 {sum(x.get('ppo_odo_probe_restored', False) for x in probes)}  共记录 {len(probes)} 轮")
+        if kl:
+            print(f"  更新后 KL 中位/最大 {median(kl):.4g}/{max(kl):.4g}  有记录 {len(kl)} 轮")
+    if any("action_risk_samples" in x for x in rows):
+        print(f"  动作风险训练样本 {sum(x.get('action_risk_samples', 0) for x in rows)}  "
+              f"引导样本 {sum(x.get('action_risk_guided_samples', 0) for x in rows)}  "
+              f"累计更新 {r.get('action_risk_updates', '—')}")
+    groups = {}
+    for x in rows:
+        if any(k.startswith("lead80_") for k in x):
+            key = tuple(x.get(k) for k in ("toys", "dr_physics_full_target", "dr_vision_heavy_target",
+                                           "lead80_rank_version"))
+            groups.setdefault(key, []).append(x)
+    if not groups:
+        print("  无确定性学生分窗预警记录")
+    for (toys, physics, vision, version), group in groups.items():
+        tag = f"  排序版本 {version}" if version is not None else ""
+        print(f"  确定性 [80,120) ms  玩具 {toys if toys is not None else '—'}  "
+              f"物理/视觉目标 {pct(physics)}/{pct(vision)}  {len(group)} 轮{tag}")
+        warning_report(group)
+
+
+def warning_report(rows):
+    def middle(key, fmt=pct):
+        values = [x[key] for x in rows if x.get(key) is not None]
+        return fmt(median(values)) if values else "—"
+
+    print(f"    逐轮中位 AP/基率 {middle('lead80_ap')}/{middle('lead80_base_rate')}  "
+          f"BSS {middle('lead80_bss', lambda x: f'{x:.4g}')}  "
+          f"误报≤1% 召回 {middle('lead80_recall_at_fpr01')}（逐轮选阈值，仅诊断，不作部署指标）")
+    scores = []
+    for label, name in (("positive", "正例"), ("negative", "负例")):
+        key = f"lead80_{label}_mean_pred"
+        pairs = [(x[key], x[f"lead80_{label}s"]) for x in rows
+                 if x.get(key) is not None and x.get(f"lead80_{label}s")]
+        if pairs:
+            scores.append(name + "均值 " + ratio(sum(v * n for v, n in pairs), sum(n for v, n in pairs)))
+    peak = [x["lead80_max_pred"] for x in rows if x.get("lead80_max_pred") is not None]
+    if peak:
+        scores.append("最大值 " + pct(max(peak)))
+    if scores:
+        print("    预测概率  " + "  ".join(scores))
+    cross = [x for x in rows if "lead80_cross01_samples" in x]
+    if cross:
+        n, pos, tp, fp = (sum(x["lead80_cross01_" + key] for x in cross)
+                          for key in ("samples", "positives", "tp", "fp"))
+        print(f"    分环境交叉验证（校准误报预算 1%）  {len(cross)} 轮  召回 {tp}/{pos} {ratio(tp, pos)}"
+              f"  实测误报 {fp}/{n - pos} {ratio(fp, n - pos)}  精确率 {ratio(tp, tp + fp)}")
+    for (_, threshold), (n, tp, pos, fp, neg) in warnings(rows).items():
+        print(f"    阈值 {pct(threshold)}  {n} 轮  召回 {tp}/{pos} {ratio(tp, pos)}"
+              f"  误报 {fp}/{neg} {ratio(fp, neg)}  精确率 {ratio(tp, tp + fp)}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logs", nargs="+", type=Path)
+    parser.add_argument("--last", type=int, default=100)
+    args = parser.parse_args(argv)
+    if args.last < 1:
+        parser.error("--last must be positive")
+    seen = set()
+    for path in args.logs:
+        for log in sorted(path.rglob("metrics.jsonl")) if path.is_dir() else [path]:
+            if log.resolve() in seen:
+                continue
+            rows, gate = read(log, args.last)
+            if rows:
+                seen.add(log.resolve())
+                print(log)
+                report(rows, gate)
+    if not seen:
+        parser.error("未找到可读的 K 训练记录")
+
+
+if __name__ == "__main__":
+    main()

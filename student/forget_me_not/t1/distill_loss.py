@@ -243,7 +243,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             if early_warning:
                 from .lead_warning import WEIGHT as LEAD_WEIGHT, timing_sum
                 timing = timing_sum(out["risk_windows"], batch["wide_y"], batch["wide_valid"], window_scale,
-                                    clean=batch.get("lead80_clean"))
+                                    clean=batch.get("lead80_clean"), motion_k="lead80_rank" in batch)
                 risk_terms.append(LEAD_WEIGHT * timing)
                 stats["lead80_loss"] = timing.detach()
                 if "lead80_rank" in batch:
@@ -565,6 +565,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         if action_risk.active:
             extra["action_risk_tracking_p99_rad"] = action_risk.evidence["tracking_p99_rad"]
     if motion_k:
+        from .lead_warning import MOTION_QUIET_WEIGHT
+        extra.update(lead80_quiet_weight=MOTION_QUIET_WEIGHT, lead80_rank_version=2)
         extra["ppo_history_audited"] = "ppo_rebuilt_kl_after" in guard
         if "risk_head_grad_norm" in result:
             extra["risk_head_grad_norm"] = result.pop("risk_head_grad_norm")

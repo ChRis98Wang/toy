@@ -1,0 +1,93 @@
+"""Exercise the live K readout without Isaac Lab, model weights or training data."""
+import json
+
+import pytest
+
+from tools.k_training_check import main, read, warnings
+
+
+def write(path, rows):
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"".join((json.dumps(dict(k_inputs="full", **row)) + "\n").encode()
+                              for row in rows) + b'{"iteration":')
+
+
+def test_gate_outside_tail_and_checkpoint_rewind(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    write(path, [dict(iteration=600, motion_decision="handoff"),
+                 dict(iteration=601, motion_decision="collect"),
+                 dict(iteration=602, motion_decision="collect"),
+                 dict(iteration=603, motion_decision="hold"),
+                 dict(iteration=602, motion_decision="collect", pid=2)])
+    rows, gate = read(path, 2)
+    assert [r["iteration"] for r in rows] == [601, 602]
+    assert rows[-1]["pid"] == 2
+    assert gate["iteration"] == 600
+
+
+def test_denominators_track_only_reported_cutoffs():
+    rows = [dict(lead80_samples=11, lead80_positives=1, lead80_tp=1, lead80_fp=2, lead80_threshold=.05),
+            dict(lead80_samples=109, lead80_positives=9, lead80_tp=0, lead80_fp=0, lead80_threshold=.05,
+                 lead80_p01_tp=3, lead80_p01_fp=20),
+            dict(lead80_samples=90, lead80_positives=60)]
+    assert warnings(rows) == {("lead80_", .05): (2, 1, 10, 2, 110),
+                              ("lead80_p01_", .01): (1, 3, 9, 20, 100)}
+
+
+def test_legacy_and_motion_cli_excludes_warmup_from_ppo(tmp_path, capsys):
+    a, b = (tmp_path / name / "metrics.jsonl" for name in ("legacy", "motion"))
+    write(a, [dict(iteration=500, mixed_phase="warmup")])
+    write(b, [dict(iteration=600, motion_decision="handoff", ppo_samples=0, learning_rate=.02),
+              dict(iteration=601, motion_decision="collect", motion_warmup_end=600, ppo_samples=100,
+                   learning_rate=4e-7, actor_lr_proposed=3e-6, ppo_backtracks=2, ppo_exact_kl_after=.01,
+                   ppo_guard_kl_after=.02, ppo_actor_probe_restored=True, ppo_odo_probe_restored=False,
+                   action_risk_samples=72, lead80_samples=10, lead80_positives=0,
+                   lead80_tp=0, lead80_fp=1, teacher_probability=.30, teacher_fraction=.299)])
+    main([str(a), str(tmp_path)])
+    out = capsys.readouterr().out
+    assert out.count(str(a)) == out.count(str(b)) == 1
+    for text in ("预热结束 —", "预热结束 #600", "30.00%/29.90%", "PPO 有探索样本 1/2",
+                 "4e-07/3e-06", "回退轮占比 100.00%", "0.02/0.02", "训练样本 72", "Actor 1  里程计 0",
+                 "召回 0/0 —", "误报 1/10 10.00%"):
+        assert text in out
+
+
+def test_completed_corrupt_line_is_not_an_unfinished_tail(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    path.write_bytes(b'{bad json}\n')
+    with pytest.raises(ValueError, match="malformed JSONL"):
+        read(path)
+
+
+def test_summary_splits_by_targets_toys_and_rank_version(tmp_path, capsys):
+    path = tmp_path / "metrics.jsonl"
+    base = dict(toys=12, dr_physics_full_target=1., dr_vision_heavy_target=1.,
+                lead80_rank_version=2, lead80_samples=100, lead80_positives=1, lead80_negatives=99,
+                lead80_ap=.01, lead80_bss=-.01, lead80_recall_at_fpr01=.1)
+    rows = [dict(base, iteration=10, lead80_positive_mean_pred=.08,
+                 lead80_negative_mean_pred=.02, lead80_max_pred=.14),
+            dict(base, iteration=11, lead80_positives=3, lead80_negatives=97, lead80_ap=.05,
+                 lead80_bss=.03, lead80_recall_at_fpr01=.5, lead80_positive_mean_pred=.04,
+                 lead80_negative_mean_pred=.03, lead80_max_pred=.08),
+            dict(base, iteration=12, dr_physics_full_target=.75),
+            dict(base, iteration=13, dr_vision_heavy_target=.70),
+            dict(base, iteration=14, toys=4), dict(base, iteration=15)]
+    del rows[-1]["lead80_rank_version"]
+    write(path, rows)
+    main([str(path)])
+    out = capsys.readouterr().out
+    assert out.count("物理/视觉目标") == 5 and out.count("排序版本 2") == 4
+    assert "AP/基率 3.00%/2.00%  BSS 0.01  误报≤1% 召回 30.00%" in out
+    assert "仅诊断" in out
+    assert out.count("预测概率") == 1
+    assert "正例均值 5.00%  负例均值 2.49%  最大值 14.00%" in out
+
+
+def test_report_cross_lane_does_not_assume_achieved_budget(capsys):
+    from tools.k_training_check import warning_report
+    warning_report([dict(lead80_cross01_samples=110, lead80_cross01_positives=10,
+                         lead80_cross01_tp=2, lead80_cross01_fp=2),
+                    dict(lead80_cross01_samples=330, lead80_cross01_positives=30,
+                         lead80_cross01_tp=2, lead80_cross01_fp=6)])
+    out = capsys.readouterr().out
+    assert "召回 4/40 10.00%" in out and "实测误报 8/400 2.00%" in out

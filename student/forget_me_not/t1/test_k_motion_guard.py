@@ -152,3 +152,86 @@ def test_legacy_motion_moments_survive_separation_and_clipping():
     norms = distill_loss._checked_gradients(opt, {}, 1.)
     assert norms["risk_head_grad_norm"] > 1. and big.grad.norm() <= 1.001
     assert torch.equal(small.grad, expected)
+
+
+@pytest.mark.parametrize("cause", ["odometry", "risk"])
+def test_unrelated_motion_steps_survive_a_rejected_trial(cause):
+    opt, (actor, critic, odo, risk) = _optimizer()
+    opt.param_groups[-1]["k_role"] = "risk"
+    probes = []
+
+    def replay():
+        probes.append((actor.item(), odo.item(), risk.item()))
+        return 0., 0., 0., float(40. * odo.square()) if cause == "odometry" else .001
+
+    result = guarded_step(opt, replay, .02, motion_k=True, retries=6,
+                          audit=lambda: float(40. * risk.square()) if cause == "risk" else 0.)
+    # Only the offending group should move less. Verify the restored combination,
+    # rather than using the KL from an actor-shrunk trial to bless it.
+    assert result["ppo_actor_probe_restored"]
+    assert result["ppo_actor_probe_kl"] == result["ppo_kl_proposed"]
+    assert probes[0][0] == probes[-1][0] == actor.item() == critic.item()
+    assert result["ppo_step_scale"] == result["k_lr_factor_next"] == 1.
+    assert result["actor_lr_effective"] == .1
+    assert result["ppo_guard_kl_after"] == pytest.approx(.01)
+    assert result["ppo_odo_probe_restored"] == (cause == "risk")
+    assert len(probes) == (4 if cause == "risk" else 3)
+    affected, unaffected = (odo, risk) if cause == "odometry" else (risk, odo)
+    assert abs(affected.item()) < abs(critic.item()) and unaffected.item() == critic.item()
+    assert -odo.item() == pytest.approx(result["odo_lr_effective"])
+    assert -risk.item() == pytest.approx(result["risk_lr_effective"])
+    assert all(s["step"] == 1 for s in opt.state.values())
+
+
+def test_persistent_motion_kl_pressure_recovers_budget_without_repeated_overshoot():
+    opt, (actor, _, _, _) = _optimizer()
+    group = opt.param_groups[0]
+    group["k_lr_factor"] = .05
+    base = 3.e-5
+    # With the old 5% proposal floor and half-budget backtrack this sensitivity
+    # yields 4.557e-7 on every round, including the next identical gradient.
+    sensitivity = .01 / (4.557e-7 ** 2)
+    for i in range(4):
+        group["lr"] = base * group["k_lr_factor"]
+        start = actor.detach().clone()
+        result = guarded_step(opt, lambda: (float((actor - start).square() * sensitivity), .01, .0),
+                              .02, motion_k=True, retries=6)
+        assert result["ppo_backtracks"] == (1 if i == 0 else 0)
+        assert result["ppo_guard_kl_after"] == pytest.approx(.015, abs=1.e-6)
+        assert result["actor_lr_effective"] > 1.20 * 4.557e-7
+        assert .005 <= group["k_lr_factor"] < .05
+        assert (start - actor).item() == pytest.approx(result["actor_lr_effective"], abs=1.e-11)
+    # Once sensitivity drops, proposals recover monotonically without touching
+    # the target. This state must survive loading an existing Adam checkpoint.
+    restored, (new_actor, _, _, _) = _optimizer()
+    restored.load_state_dict(opt.state_dict())
+    with torch.no_grad():
+        new_actor.copy_(actor)
+    group = restored.param_groups[0]
+    for _ in range(7):
+        old = group["k_lr_factor"]
+        group["lr"] = base * old
+        metrics = guarded_step(restored, lambda: (.001, .001, .0), .02, motion_k=True)
+        assert old < group["k_lr_factor"] <= 1.
+        assert metrics["ppo_guard_kl_after"] <= .02
+    assert group["k_lr_factor"] > .05
+
+
+def test_joint_fallback_rechecks_restored_groups_when_impacts_interact():
+    opt, (actor, _, odo, risk) = _optimizer()
+    opt.param_groups[-1]["k_role"] = "risk"
+    probes = []
+
+    def replay():
+        # No single group can remove the excess. Require the fallback replay.
+        probes.append((actor.item(), odo.item(), risk.item()))
+        return float(40. * torch.stack((actor, odo, risk)).square().max()), .001, .01
+
+    result = guarded_step(opt, replay, .02, motion_k=True, retries=6)
+    assert result["ppo_actor_probe_restored"] and result["ppo_odo_probe_restored"]
+    assert len(probes) == 5 and result["ppo_backtracks"] == 4
+    assert result["ppo_guard_kl_after"] <= .02
+    assert probes[-1] == (actor.item(), odo.item(), risk.item())
+    assert -actor.item() == pytest.approx(result["actor_lr_effective"])
+    assert -odo.item() == pytest.approx(result["odo_lr_effective"])
+    assert -risk.item() == pytest.approx(result["risk_lr_effective"])
