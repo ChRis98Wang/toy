@@ -141,6 +141,7 @@ class Stream:
 
     wheel_risk = False
     rl_only = False
+    gait_weight = None
 
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
                  heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
@@ -504,6 +505,8 @@ class Stream:
             row["reward"] = traversal_reward(
                 legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False),
                 motion_k=getattr(self, "motion_k", False))
+            if self.gait_weight is not None:
+                row["gait_sample"] = legs.info["gait_sample"]
         if self.model is not None and (self.rl_only or self.teacher is not None):
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
@@ -544,6 +547,9 @@ class Stream:
 
     @torch.no_grad()
     def collect(self, steps, control_steps, beta, profile=False):
+        if self.gait_weight is not None and (not self.rl_only or self.ppo_lanes is None
+                                              or self.teacher is not None or not self.motion_k):
+            raise ValueError("Gait guidance requires independent PPO with Trot measurements")
         if self.dagger_mse and beta:
             raise ValueError("Student-only sampling requires beta=0")
         if self.ppo is not None and beta and getattr(self, "ppo_lanes", None) is None:
@@ -612,6 +618,11 @@ class Stream:
             batch["risk_write_frames"] = risk_writes.pack()
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
+        gait_metrics = {}
+        if self.gait_weight is not None:
+            from .rl_gait_reward import apply_guidance
+            gait_metrics = apply_guidance(self.env.legs.task, batch, self.gait_weight)
+            physical.update(gait_metrics)
         if self.clock:
             self.clock.end("pack")
         if field_grids is not None:
@@ -714,6 +725,10 @@ class Stream:
         snapshot = torch.stack((*physical.values(), batch["takeover"].float().mean(),
                                 *(v for pair in speeds.values() for v in pair), *counts)).tolist()
         dr.update(zip(physical, snapshot))
+        if gait_metrics:
+            # Share the preceding device read without treating these as DR terms.
+            stats.update((key, dr.pop(key)) for key in gait_metrics)
+            stats["gait_leg_ticks"] = int(stats["gait_leg_ticks"])
         if observe_points:
             student_landing.normalize_metrics(dr)
         stats["teacher_fraction"] = snapshot[len(physical)]

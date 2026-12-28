@@ -62,7 +62,8 @@ class StudentLabEnv(LabEnv):
             self.reuse_planner = refresh_index(task, self.device)
             wired.fan = waypoints.FanSampler(seed, False, self.device, finish_lead_m=cfg.finish_lead_m,
                                             fan_fov_deg=cfg.fan_fov_deg)
-        ids = install_layout(self.sim, wired.task.toys, cfg.toy_shapes)
+        ids = install_layout(self.sim, wired.task.toys, cfg.toy_shapes,
+                             capacity=getattr(self, "resident_capacity", 80))
         if len(ids) != count or len(set(ids)) != count or count > wired.episodes.num_toys:
             raise ValueError("Invalid mixed contact map")
         wired.toy_indices.fill_(-1)
@@ -304,11 +305,21 @@ class JointControl(LegControl):
             else:
                 peaks = self._leg_peaks.finish_step()
             self.info["leg_toy_peak_n"] = peaks
+        next_phase = self.task.advance(self.phase)
         if getattr(self, "_sole_peaks", None) is not None:
             # Own all five substeps before the next action clears graph storage.
-            toy, surface = self._sole_peaks.clone().unbind(1)
+            toy, surface = self._sole_peaks[:, :2].clone().unbind(1)
+            feet = self.task.feet(after)
             self.info.update(sole_toy_peak_n=toy, sole_surface_peak_n=surface,
-                             sole_xy=self.task.feet(after)[..., :2].clone())
+                             sole_xy=feet[..., :2].clone())
+            if self._sole_peaks.shape[1] == 3:
+                # The command and the old waypoint generated this transition.
+                # Lab may replace phase, qpos and route in its very next call.
+                from .rl_gait_reward import snapshot
+                self.info["gait_sample"] = snapshot(
+                    next_phase, self._sole_peaks[:, 2] / SUBSTEPS, feet, p, rotation,
+                    (after[4] - self.before[4]).index_select(1, self.actuated),
+                    self.info["step_closing_m"])
         if self.foot_observer is not None:
             self.info.update(self.foot_observer(self, after, forces, sample[:, :4, 3] > 0))
         if self.foothold_labels or self.terrain_labels or self.contact_labels:
@@ -319,7 +330,7 @@ class JointControl(LegControl):
         # state to its quarantine path even though we never optimize reward.
         sentinel = self.qpos.sum(-1) * 0. + self.qvel.sum(-1) * 0.
         self.transition = dict(done=done, forces=forces, reward=sentinel)
-        self.phase = self.task.advance(self.phase)
+        self.phase = next_phase
         self.route = waypoints.advance(self.route, after, finish_lead_m=self.task.finish_lead_m,
                                        fan_fov_deg=self.task.fan_fov_deg)
         return done
@@ -372,10 +383,13 @@ def scene(args, seed, toys, teacher, *, resident=None):
             raise ValueError("Full DR requires separate teacher or autonomous student evaluation")
         heavy = 1.
     cfg.resident_mix = mixed is not None
+    cfg.resident_capacity = getattr(args, "resident_capacity", 80)
     if resident is not None and not cfg.resident_mix:
         raise ValueError("Only mixed students may reuse a Lab scene")
     env = StudentLabEnv(cfg, seed, toys, warming=False) if resident is None else resident
     try:
+        if cfg.resident_mix and getattr(env, "resident_capacity", 80) != cfg.resident_capacity:
+            raise ValueError("Cannot change resident capacity after scene creation")
         if cfg.resident_mix:
             env.install_mix(seed, toys, seconds, initial=resident is None)
         if getattr(env, "contact_cone", "pyramidal") != cfg.contact_cone:
@@ -413,10 +427,18 @@ def scene(args, seed, toys, teacher, *, resident=None):
         if wheel_assembly != (env.legs._housing_peaks is not None):
             raise ValueError("Cannot change wheel assembly collection on a resident Lab graph")
         sole = getattr(args, "collect_sole", getattr(args, "action_risk_multistep", False))
+        guide = getattr(args, "gait_guidance", False)
+        if guide and (not rl_only or not sole or gait != "trot-precision"):
+            raise ValueError("Gait guidance requires standalone Trot Precision RL with sole measurements")
+        if guide:
+            env.legs.motion_k = True  # step_closing_m is needed even on the first direct Lab step
         if sole and resident is None:
-            env.legs._sole_peaks = env.legs.fast_contacts.enable_sole_peaks()
+            enable = env.legs.fast_contacts.enable_sole_peaks
+            env.legs._sole_peaks = enable(ground_load=True) if guide else enable()
         if sole != (env.legs._sole_peaks is not None):
             raise ValueError("Cannot change sole contact collection on a resident Lab graph")
+        if sole and guide != (env.legs._sole_peaks.shape[1] == 3):
+            raise ValueError("Cannot change gait load collection on a resident Lab graph")
         env.legs.collect_body_peaks = rl_only or args.eval or getattr(args, "mix_i", False) or wheel_assembly
         if getattr(args, "mix_i", False):
             from . import mix_i_dr

@@ -78,7 +78,7 @@ def _sole(
     groups: wp.array(dtype=wp.int64),
     peaks: wp.array3d(dtype=float),
 ):
-    """Bottom support from a single solved contact. Channels: toy, either surface."""
+    """Bottom peaks: toy, either surface. Optional third channel sums floor Fz."""
     i = wp.tid()
     if i >= count[0]:
         return
@@ -103,7 +103,14 @@ def _sole(
         return
     f = wp.spatial_top(wrench[i]) * sign
     sq = wp.dot(f, f)
-    if f[2] > 0.0 and wp.dot(f, normal) > 0.0 and sq > 0.25:
+    if not (f[2] > 0.0 and wp.dot(f, normal) > 0.0):
+        return
+    # Optional gait supervision on the live scene only. Separate at the solver
+    # contact, before summing ground and toy under the same foot. Divide by the
+    # number of physics ticks in JointControl, including ticks without load.
+    if surface == -1 and peaks.shape[1] == 3:
+        wp.atomic_add(peaks, lane, 2, leg, f[2])
+    if sq > 0.25:
         strength = wp.sqrt(sq)
         if surface == -2:
             wp.atomic_max(peaks, lane, 0, leg, strength)
@@ -131,10 +138,13 @@ class FastContacts:
         self.housing_ids, self.housing_peaks = wp.vec2i(-1, -1), None
         self.sole_peaks = None
 
-    def enable_sole_peaks(self):
+    def enable_sole_peaks(self, *, ground_load=False):
         """Allocate once before graph capture. The owner clears once per 20 ms."""
+        channels = 3 if ground_load else 2
         if self.sole_peaks is None:
-            self.sole_peaks = wp.zeros((self.n, 2, 4), dtype=float, device=self.raw.device)
+            self.sole_peaks = wp.zeros((self.n, channels, 4), dtype=float, device=self.raw.device)
+        if self.sole_peaks.shape[1] != channels:
+            raise ValueError("Cannot change the sole channels after allocation")
         return wp.to_torch(self.sole_peaks)
 
     def enable_wheel_assembly(self, model):

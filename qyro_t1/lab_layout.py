@@ -8,12 +8,20 @@ import warp as wp
 from t1.course import Toy, scene_xml
 
 
-# Nine decks cover the largest 80-toy layout. Keep separate capsule axes
-# even though the collision dispatch table only distinguishes geom types.
+def _rich_slots(decks):
+    # One shuffled deck has 3 box variants, 2 cylinders, a sphere and
+    # one capsule per axis. The last partial deck can draw any shape.
+    return dict(box=3 * decks, cylinder=2 * decks, sphere=decks, capsule_x=decks,
+                capsule_y=decks, capsule_z=decks)
+
+
+# The 96-toy pool is opt-in. Never resize an existing captured topology
+# when the curriculum changes the number of active toys.
 _CAPACITY = {
-    "rich": dict(box=27, cylinder=18, sphere=9, capsule_x=9, capsule_y=9, capsule_z=9),
+    ("rich", 80): _rich_slots(9),
+    ("rich", 96): _rich_slots(11),
     # Classic draws with replacement, so any of its three shapes can fill a field.
-    "classic": dict(box=80, cylinder=80, sphere=80),
+    ("classic", 80): dict(box=80, cylinder=80, sphere=80),
 }
 
 
@@ -36,15 +44,18 @@ def _topology(capacity):
 _POOLS = {name: _topology(capacity) for name, capacity in _CAPACITY.items()}
 
 
-def _pack(toys, toy_shapes):
-    if toy_shapes not in _POOLS or len(toys) > 80:
-        raise ValueError("Persistent Toy scenes require rich or classic layouts with at most 80 toys")
-    parked, offsets = _POOLS[toy_shapes]
+def _pack(toys, toy_shapes, capacity):
+    key = toy_shapes, capacity
+    if type(capacity) is not int or key not in _POOLS:
+        raise ValueError("Persistent Toy scenes require rich/80, classic/80 or rich/96")
+    if len(toys) > capacity:
+        raise ValueError(f"Persistent Toy scene accepts at most {capacity} toys")
+    parked, offsets = _POOLS[key]
     slots = parked.copy()
     used = dict.fromkeys(offsets, 0)
     indices = []
     for toy in toys:
-        if toy.kind not in used or used[toy.kind] >= _CAPACITY[toy_shapes][toy.kind]:
+        if toy.kind not in used or used[toy.kind] >= _CAPACITY[key][toy.kind]:
             raise ValueError(f"No free persistent slot for {toy.kind}")
         i = offsets[toy.kind] + used[toy.kind]
         used[toy.kind] += 1
@@ -53,18 +64,18 @@ def _pack(toys, toy_shapes):
     return slots, indices
 
 
-def pool_layout(toys, toy_shapes) -> list[Toy]:
+def pool_layout(toys, toy_shapes, *, capacity=80) -> list[Toy]:
     """Pass this fixed topology to scene_xml only, never to height-map generation."""
-    return _pack(toys, toy_shapes)[0]
+    return _pack(toys, toy_shapes, capacity)[0]
 
 
-def install_layout(sim, toys, toy_shapes) -> list[int]:
+def install_layout(sim, toys, toy_shapes, *, capacity=80) -> list[int]:
     """Update geometry on the shared Warp/Torch stream before reset and forward.
 
     Return the model geom ID for each logical toy, in original layout order.
     No solver state, DR coefficients or graph-owned arrays are replaced.
     """
-    slots, indices = _pack(toys, toy_shapes)
+    slots, indices = _pack(toys, toy_shapes, capacity)
     # Reuse the exact MJCF parser for fromto conventions and collision bounds.
     # The world body consists solely of floor and toys. All robot geoms are
     # in child bodies, outside this slice and the world body's BVH.

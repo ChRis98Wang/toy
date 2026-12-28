@@ -1,0 +1,4 @@
+[
+  ["bash", "distill.sh", "rl-gait", "--num-envs", "1024", "--iters", "50000", "--out", "runs/v2-scratch"],
+  ["bash", "distill.sh", "rl-finetune", "runs/distilled/latest.pt", "--num-envs", "1024", "--iters", "5000", "--out", "runs/student-ft"]
+]

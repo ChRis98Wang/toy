@@ -77,7 +77,7 @@ def gae(reward, values, bootstrap, done, mask, gamma, lam):
 
 
 @torch.no_grad()
-def prepare(model, batch, count, config):
+def prepare(model, batch, count, config, *, team=None):
     """Compute old values, returns and masked normalization once, before Adam."""
     shape = batch["valid"].shape
     for name, expected in (("action", (*shape, 12)), ("logp", shape), ("reward", shape),
@@ -88,7 +88,9 @@ def prepare(model, batch, count, config):
     old = value(model, batch["proprio"], batch["command"])
     adv, returns = gae(batch["reward"], old, batch["bootstrap"], batch["done"], mask,
                        config.gamma, config.lam)
-    if count > 1:
+    if team is not None:
+        adv = team.advantages(adv, mask, count)
+    elif count > 1:
         centered = torch.where(mask, adv - adv.sum() / count, 0.)
         std = (centered.square().sum() / count).sqrt().clamp_min(1e-6)
         adv = centered / std

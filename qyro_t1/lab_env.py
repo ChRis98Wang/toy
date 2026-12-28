@@ -127,10 +127,11 @@ class LabEnv:
         toy_shapes = getattr(args, "toy_shapes", "classic")
         toys = layout(seed, count, profile, half_width=course_half_width(args.waypoint_mode), toy_shapes=toy_shapes)
         self.resident_mix = getattr(args, "resident_mix", False)
+        self.resident_capacity = getattr(args, "resident_capacity", 80)
         physical = toys
         if self.resident_mix:
             from .lab_layout import pool_layout
-            physical = pool_layout(toys, toy_shapes)
+            physical = pool_layout(toys, toy_shapes, capacity=self.resident_capacity)
         xml = scene_xml(robot.robot_xml(0.5), physical, dr_profile=profile, seed=seed)
         fields = (
             DEPLOY_FIELDS
@@ -179,8 +180,8 @@ class LabEnv:
                 if self.resident_mix:
                     from .contacts import ToyEpisodes
                     # FastContacts captures both the stride and the toy ID pointer.
-                    # Only logical IDs 0..79 may be active, regardless of pool size.
-                    legs.episodes = ToyEpisodes(n, device, 80, DT / SUBSTEPS)
+                    # The stride covers every logical toy, excluding unused parked slots.
+                    legs.episodes = ToyEpisodes(n, device, self.resident_capacity, DT / SUBSTEPS)
                 legs.fast_contacts = FastContacts(legs)
                 self.sim.post_step = legs.fast_contacts.sample
             if list(legs.task.toys) != list(toys):

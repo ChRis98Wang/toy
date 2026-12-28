@@ -19,6 +19,7 @@ case "${1:-}" in
     mix-i) shift; module=distill; set -- --mix-i --adaptive-mix --fast-distill --wide-risk --risk-field --init-student "$@" ;;
     risk-field) shift; module=distill; set -- --adaptive-mix --fast-distill --wide-risk --risk-field --init-student "$@" ;;
     upgrade) shift; module=distill; set -- --adaptive-mix --fast-distill --init-student "$@" ;;
+    rl-gait) shift; module=rl_finetune; set -- --direct-gait "$@" ;;
     rl-finetune) shift; module=rl_finetune ;;
     finetune) shift; module=distill; set -- --adaptive-mix --fast-distill --ppo-from "$@" ;;
     legacy) shift; module=distill; set -- --legacy-mix --fresh-mix --fast-distill "$@" ;;

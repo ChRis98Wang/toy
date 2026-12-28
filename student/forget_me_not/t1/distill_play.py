@@ -74,7 +74,11 @@ def configuration(opts, ck):
         if (spec["version"] != RL_VERSION or spec["layout_iters"] != LAYOUT_ITERS
                 or ck["iteration"] < 1):
             raise ValueError("Incompatible standalone RL playback schedule")
-        mixed = layout(ck["iteration"], spec["seed"])
+        if "gait_schedule" in spec:
+            from .rl_gait_course import Course
+            mixed = Course.restore(ck).previous()
+        else:
+            mixed = layout(ck["iteration"], spec["seed"])
         if a.seed is None:
             a.seed = spec["seed"] + mixed.layout
     elif a.mix_i:

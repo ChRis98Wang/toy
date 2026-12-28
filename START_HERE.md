@@ -1,5 +1,29 @@
 # QYRO T1 精准落足实验交接
 
+## V2 从零直训与多卡入口
+
+[步态退火、网络、梯度与多卡测量](docs/T1_V2_RL_Gait.html)。分支 `experiment/toy-k-v2-rl-gait`，使用原有 Isaac Lab 3.1 环境和本地 `assets/t1.xml`。激活环境后设 `export PY="$(command -v python)"`。GPU 编号是示例，替换为分配的空闲卡。下列各训练命令独立选择，`--plan` 仅做 CPU 预检。
+
+```bash
+bash distill.sh rl-gait --gpus 1 --plan
+bash distill.sh rl-gait --gpus 1 --num-envs 1024 --iters 50000 --out runs/v2-gait
+
+# 同一个模型，单机双卡，每卡 512 个环境
+bash distill.sh rl-gait --gpus 1,3 --num-envs 512 --iters 50000 --out runs/v2-gait-2
+# 断点恢复时保留卡数。恢复课程和优化器，重新创建仿真与观测历史
+bash distill.sh rl-gait --gpus 1,3 --resume --out runs/v2-gait-2 --iters 50000
+
+# 已蒸馏的学生做独立 RL 微调，保留其架构和微调奖励
+bash distill.sh rl-finetune "$SRC" --gpus 4,6 --num-envs 512 --iters 5000 --out runs/rl-ft-2
+
+# 多个独立实验。把示例中的源文件换成实际蒸馏存档，检查后加 --run 执行
+python -m tools.toy_gpu_queue --gpus 1,3 --jobs docs/toy_jobs.example.json --out runs/toy-queue
+# 同轮次、同全局批量的对照。条件不匹配时只报告实测速度
+python -m tools.toy_efficiency runs/v2-gait-2 --baseline runs/v2-gait --last 100
+```
+
+`rl-gait` 拒绝教师与旧学生权重。前向采用完整 V2，动作直接来自学生。每 25 轮换图并保存，不插入评估。每 100 轮用确定性回合决定是否放松 Trot 约束，保留全强度物理和强视觉随机化。单模型同步仅对直训及独立 RL 微调开放。原教师、蒸馏和微调可用独立多卡队列，每个新任务提供一个独立的 `--out`，队列内部不再传 `--gpus`。多卡仅主进程写权重和 `metrics.jsonl`。子进程保留 `rank-01/worker.jsonl` 等诊断记录。
+
 ## 蒸馏学生的独立 PPO 微调
 
 [逐实验网络、梯度和训练手册](docs/Student_RL_Finetune.html) 覆盖 K、K-Motion、Action-Risk、并行落足、Single-Lock、Memory-M 和 Mix 学生。沿用原始机器人资产，优先使用完整蒸馏存档。先只读核对网络和权重，再按分配的 GPU 选择一组启动。

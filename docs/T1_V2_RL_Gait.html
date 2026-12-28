@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T1 · V2 无教师 PPO 与 Trot 步态退火</title>
+<style>
+:root{--ink:#112f36;--muted:#4e666a;--green:#00675a;--edge:#cfdfda;--light:#eff6f2;--tan:#fdf0dd;--red:#924417;--b:#245696}*{box-sizing:border-box}
+body{margin:0;background:#f1f5f2;color:var(--ink);font:16px/1.76 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}main,nav{max-width:1120px;margin:auto}header{background:#0b3436;padding:46px 5% 38px;color:white}header>div{max-width:1056px;margin:auto}h1,h2,h3,p{margin:0 0 .65em}h1{font-size:clamp(29px,4.2vw,53px);letter-spacing:-.03em;line-height:1.28;margin-top:13px}header p{max-width:790px;color:#d4ede6;font-size:17px}small,.key,.tag,th,.cap{font-size:13px}header small{color:#8ce4bb;letter-spacing:1.6px}nav{display:flex;flex-wrap:wrap;gap:6px 21px;padding:15px 26px;background:#fff;border-bottom:1px solid var(--edge);position:sticky;top:0;z-index:3}a{color:var(--green);text-underline-offset:4px}nav a{font-size:14px;font-weight:650;text-decoration:none}a:hover{text-decoration:underline}section{padding:32px 38px;background:white;margin:18px 0;border-radius:15px;scroll-margin-top:70px}h2{font-size:26px;line-height:1.4}h3{font-size:18px;margin-top:1.25em}.key{color:var(--green);font-weight:750;letter-spacing:1px;margin-bottom:8px}.kpis,.cols{display:grid;gap:14px;grid-template-columns:repeat(4,1fr)}.kpis{margin-top:24px}.kpis div{border-top:1px solid #58867c;padding-top:10px;font-size:14px;color:#c1dfd4}.kpis b{display:block;color:white;font-size:23px}
+.cols{grid-template-columns:repeat(2,minmax(0,1fr))}.cols>article,.panel{padding:17px 19px;border:1px solid var(--edge);border-radius:11px}.cols article h3{margin:0 0 5px}.cols article p:last-child{margin:0}.tag{color:var(--b);font-weight:700}.panel{margin:14px 0;padding:16px 21px;background:var(--light);border-left:4px solid var(--green)}.warn{border-color:#e4b782;background:var(--tan);color:#773b15}
+pre,code{font:14px/1.7 "SFMono-Regular",Consolas,monospace}code{color:var(--green);overflow-wrap:anywhere}pre{padding:18px;border-radius:10px;background:#112f36;color:#ecfaf6;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}pre code{color:inherit}button{border:1px solid #a3c9bc;background:white;color:var(--green);border-radius:8px;padding:6px 12px;cursor:pointer;font-weight:600}.copy{float:right;margin-left:10px}.tab{overflow:auto}table{width:100%;border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}td,th{border-bottom:1px solid var(--edge);padding:11px 10px;text-align:left;vertical-align:top}th{background:var(--light);white-space:nowrap}td:first-child{font-weight:650;color:var(--green)}.tight td{white-space:nowrap}tr:last-child td{border-bottom:0}.cap{color:var(--muted);margin:10px 0}.diagram{padding:19px;border:1px solid var(--edge);border-radius:14px;background:#f8faf8}.diagram .cols{gap:20px}.node{background:white;border:1px solid #bed4ce;padding:13px 15px;border-radius:9px;min-width:0;font-size:14px}.node b{display:block;font-size:16px;color:var(--green)}.sensor{background:#ebf3ff;border-color:#bdd4ef}.sensor b{color:#214d8a}.cut{background:#fff5e7;border:1px dashed #c38a43}.cut b{color:#814b12}.out{background:#113f41;color:white;text-align:center}.out b{color:#9ff4ce}.arrow{text-align:center;font-size:13px;color:var(--muted);padding:5px 0;font-weight:600}.slots{display:flex;gap:3px;margin:9px 0}.slots i{height:12px;flex:1;background:#119780;border-radius:2px}.slots i:nth-child(n+3){background:#6f99c8}.map{display:grid;grid-template-columns:repeat(8,1fr);gap:5px;margin:8px 0}.map i{aspect-ratio:1.5;border:1px solid #afa063;background:repeating-linear-gradient(90deg,transparent 0 6px,#b6a36a55 6px 7px),repeating-linear-gradient(0deg,#eddaa34f 0 5px,#b6a36a55 5px 6px)}.formula{background:#f4f7f6;color:#214b4c;font:15px/1.8 ui-monospace,Consolas,monospace;padding:13px 17px;border-radius:7px;overflow-wrap:anywhere}.readout{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}.readout output{font-size:18px;font-weight:700;color:var(--green)}input{accent-color:var(--green);width:100%}svg{display:block;width:100%;height:auto}.source{font-size:14px;display:flex;gap:8px 18px;flex-wrap:wrap}.source a{overflow-wrap:anywhere}footer{margin:12px 0 36px;text-align:center;color:var(--muted);font-size:13px}
+@media(max-width:760px){nav{position:static;padding:13px 17px;gap:6px 14px}main{padding:0 9px}header{padding:30px 19px}.kpis{grid-template-columns:1fr 1fr}.cols{grid-template-columns:1fr;gap:10px}section{padding:21px 15px;margin:10px 0}h2{font-size:23px}.diagram{padding:11px}.diagram .cols{gap:13px}.node{padding:11px}.cols>article{padding:14px}.copy{display:none}pre,code{font-size:12px}th,td{font-size:13px;padding:9px 7px}td:first-child{min-width:79px}.panel{padding:14px}.formula{font-size:13px}}
+@media print{body{background:white;font-size:12px}nav,.copy,input{display:none}header,section{padding:13px;margin:0}section{break-before:page}tr,.node,.panel,pre{break-inside:avoid}*{print-color-adjust:exact}pre,code{font-size:11px}}
+</style></head>
+<body><header><div><small>TOY　/　T1　　技术记录　　2026.12.29</small>
+<h1>从零学 Trot，再逐步放松步态约束</h1>
+<p>K-Footholds V2 直出实验。用实际地面承重训练对角步态，用真实玩具接触训练避碰。单独保留蒸馏后 RL 微调，便于比较两条训练路线。</p>
+<div class="kpis"><div><b>0</b>教师权重与动作标签</div><div><b>50 Hz</b>学生直接出 12 个关节目标</div><div><b>1.00 → 0.05</b>允许的步态引导范围</div><div><b>50,000 轮</b>直训默认预算，尚未长训</div></div></div></header>
+<nav><a href="#start">启动</a><a href="#net">网络</a><a href="#gait">退火</a><a href="#loss">奖励与梯度</a><a href="#scale">多卡效率</a><a href="#test">验证</a></nav>
+<main>
+<section id="start"><div class="key">01　/　训练选择</div><h2>先给直训一张卡，其他卡留给微调</h2>
+<div class="cols"><article><div class="tag">实验 A　·　rl-gait</div><h3>随机初始化 V2</h3><p>检验完全没有专家动作时，运动奖励和物理接触监督能否共同教会步态、转弯与避障。只改变训练目标和课程，保留原 V2 推理结构。拒绝传入任何学生起始权重。</p></article>
+<article><div class="tag">实验 B　·　rl-finetune</div><h3>从已蒸馏的学生开始</h3><p>根据存档还原各自网络。首次迁移保留学生权重、重建优化器，沿用独立微调奖励和混采，默认 5,000 轮。没有新增 Trot 退火项。两组起点、课程与预算不同，只能比较训练路线，不能单独归因于退火。</p></article></div>
+<p class="panel">新分支 <code>experiment/toy-k-v2-rl-gait</code> 基于 <code>c142193</code>。在原 Toy 仓库、已激活的 Isaac Lab 3.1 环境中执行。示例 GPU 编号换成自己的空闲卡。使用独立工作树可保持原任务目录不变。</p>
+<pre>export PY="$(command -v python)"
+git fetch origin experiment/toy-k-v2-rl-gait
+git worktree add --detach ../toy-v2-gait FETCH_HEAD
+ln -s "$(realpath assets/t1.xml)" ../toy-v2-gait/assets/t1.xml
+cd ../toy-v2-gait
+test -s assets/t1.xml
+bash distill.sh rl-gait --gpus 1 --plan</pre>
+<p class="cap">本地需有项目核准的简化 XML。预检不占卡，应显示 teacher=false、initialization=random、source_sha256=null、full_dr=true。若原实验启用了机身网格，按原配置加 --robot-mesh-dir 并在恢复时保留。</p>
+<h3>A　单卡直出，连续训练</h3>
+<pre>bash distill.sh rl-gait --gpus 1 --num-envs 1024 --batch-envs 32 --iters 50000 --out runs/v2-gait</pre>
+<p>第 1 轮、每 25 轮及最后一轮保存。单独评估不会打断长训。<code>latest.pt</code> 包含优化器和课程，<code>student.pt</code> 供学生回放及评估。恢复重建物理世界和传感器历史，不保证逐拍重现中断前轨迹。</p>
+<pre>bash distill.sh rl-gait --gpus 1 --resume --out runs/v2-gait --iters 50000</pre>
+<h3>B　微调一个已经蒸馏好的学生</h3>
+<pre>SRC=/absolute/path/to/distilled/latest.pt
+bash distill.sh rl-finetune "$SRC" --gpus 3 --plan
+bash distill.sh rl-finetune "$SRC" --gpus 3 --num-envs 1024 --iters 5000 --out runs/ft-v2</pre>
+<p class="cap">续训微调时将源文件改为 runs/ft-v2/latest.pt，添加 --resume 并保留原输出目录。两个入口都要求 --iters 是累计目标。更换显卡编号可以，恢复时保留原卡数、每卡环境数与训练协议。</p>
+</section>
+<section id="net"><div class="key">02　/　实验 A 网络</div><h2>两类记忆，两次注意力，一条动作输出</h2>
+<p>图中蓝色来自机器人可用观测，绿色模块有学习参数，橙色虚线框表示动作反传在预测或缓存边界截断。分叉物理仿真只在训练端产生标签。</p>
+<div class="diagram">
+<div class="cols"><div><div class="node sensor"><b>ToF · 10 Hz</b>288×190 光轴深度，预处理到 72×42。只编码到达的新帧。记录帧龄和复位掩码。</div>
+<div class="arrow">↓　CNN 64 维 + 当前状态编码</div>
+<div class="node"><b>Transformer-XL · 6 层 × 8 头</b>宽度 256。相对位姿参与注意力。近期 40 槽按时间保留，长期 160 槽保留重要历史。<div class="slots"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>新帧更新视觉记忆，控制拍同步读取。</div></div>
+<div><div class="node sensor"><b>本体与航点 · 50 Hz</b>44 维本体含角速度、重力投影、关节角与速度、上次目标、相位正余弦。另有 5 维局部航点。</div>
+<div class="arrow">↓　同一拍送入本体编码与独立里程计</div>
+<div class="node"><b>里程计 GRU + 即时编码</b>估计本体相对位移和偏航增量，为旧帧对齐提供坐标。即时编码 256 维。<br>估计速度与 49 维输入合成 52 维快速支路，编码为 128 维。</div></div></div>
+<div class="arrow">↓　即时 256 + 同步记忆读出 64　＝　共享上下文 320</div>
+<div class="cols"><div><div class="node"><b>落足风险预测 · ToF 栅格 + 记忆</b>预测落地时足底接触玩具的概率，范围沿航向 −0.36 至 0.92 m，横向 ±0.48 m。网格间距 2 cm，输入观测证据分辨率 4 cm。</div>
+<div class="arrow">↓　仅写入可见证据和位姿</div>
+<div class="node cut"><b>Landing Bank · 8 × 64 × 48</b><div class="map"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>每张图固定在送达时的坐标系。已知格编码 2−P(踩玩具)，未知格编码 0。按候选点取最新可见的 5×5 邻域，遮挡时可回看旧图。</div></div>
+<div><div class="node"><b>逐腿时间风险 · 32 维</b>4 腿 × 40、80、120、200 ms × 接触与重碰。每个时间窗是含当前拍的累积概率。决策端读取预测值。</div>
+<div class="arrow">＋　另一路按位置询问整腿风险</div>
+<div class="node cut"><b>PathRisk · 每腿 5 个候选</b>读取左、右、前、后各偏移 4.5 cm 和中心的安全证据。结合实测关节、相位、里程计和地形起伏预测整腿碰玩具风险。只在摆动早期提供有效动态风险，过期或无证据时带掩码。</div></div></div>
+<div class="arrow">↓　安全图读出 + 路径预测形成每腿 5 个 13 维 token</div>
+<div class="node"><b>Landing Transformer · 4 头，隐藏宽度 32</b>四腿各有查询，由上下文和本体航点构造。注意力沿每腿 5 个备选位置计算。每腿输出 16 维，拼接 32 维稀疏落足证据，再投影为 32 维。四腿合成 128 维。对整组未知点屏蔽注意力读出。</div>
+<div class="arrow">↓　320 上下文 + 32 时间风险 + 128 空间读出</div>
+<div class="node"><b>Motion Fusion · 场景 480 → 128</b>快速支路产生 128 维门值，初始 sigmoid(−1) ≈ 0.269。把快速特征与门控后的场景特征拼接。风险能影响动作，影响程度由策略学习。</div>
+<div class="arrow">↓　前向保留风险值，反向保护概率头</div>
+<div class="node out"><b>Action Head　256 → 512 → 256 → 128 → 12</b>按 home 和关节比例解码、限位，输出 12 个关节位置目标。两个后轮被动转动。</div></div>
+<p class="cap">V2 的 JointStudent 有 7,034,401 个参数，未计入训练外挂头。动作与记忆更新路径约 6,961,600 个，FP32 纯权重约 27.85 MB。每环境 FP32 状态 342,767 个数，约 1.31 MiB。全批显存还包括图像、回放、优化器和物理求解器。</p>
+<div class="panel warn"><b>可部署范围</b>　学生推理不读取教师、真实玩具位置、仿真受力或候选 IK 答案。图中候选仅作注意力证据。当前仅做仿真开发，硬件接口时序、推理延迟和实机安全都未验证。</div></section>
+<section id="gait"><div class="key">03　/　课程与退火</div><h2>先稳定对角支撑，遇到密集玩具时给摆腿留出余量</h2>
+<p>从头到尾保留 3.20 Hz 时钟、60% 支撑相和相位观测。退火只放松跟随这个节奏的代价，并逐步收窄探索噪声。未规定每步必须踩到哪个 XY。支撑与离地可以提前或延后，策略需要自己权衡偏离时钟与撞到玩具的成本。</p>
+<div class="tab"><table class="tight"><thead><tr><th>阶段</th><th>每窗 4 个布局的玩具数</th><th>引导系数 w</th><th>到达 ≥</th><th>跌倒 ≤</th><th>越界 ≤</th><th>一致 ≥</th><th>最早升档</th></tr></thead><tbody>
+<tr><td>1 · 起步</td><td>4 / 4 / 8 / 8</td><td>1.00</td><td>65%</td><td>12%</td><td>23%</td><td>70%</td><td>#3,000</td></tr>
+<tr><td>2 · 转向</td><td>4 / 8 / 16 / 24</td><td>1.00 → 0.80</td><td>68%</td><td>10%</td><td>22%</td><td>74%</td><td>#8,000</td></tr>
+<tr><td>3 · 选路</td><td>8 / 16 / 32 / 48</td><td>0.80 → 0.50</td><td>70%</td><td>10%</td><td>20%</td><td>77%</td><td>#15,000</td></tr>
+<tr><td>4 · 密集</td><td>16 / 32 / 48 / 80</td><td>0.50 → 0.20</td><td>70%</td><td>9%</td><td>20%</td><td>80%</td><td>#30,000</td></tr>
+<tr><td>5 · 混合</td><td>16 / 48 / 80 / 96</td><td>0.20 → 0.05</td><td>70%</td><td>9%</td><td>20%</td><td>80%</td><td>保持</td></tr>
+</tbody></table></div>
+<p class="cap">每 25 轮换布局，顺序按种子洗牌，默认首图 8 件。每窗 100 轮，每个布局槽位跨卡合计至少 256 个确定性回合，有有效腿时刻且无确定性回合数值故障。四个槽位的比率等权平均，避免短失败回合多的场景主导统计。全程物理全强度、强视觉目标各 100%，侧重部署扰动下的学习。</p>
+<div class="panel"><b>退火规则</b>　连续两窗通过才推进。刚换档时沿用上一档的最终系数，第一个好窗只确认，第二个及后续好窗每次走完该段的 1/15。一次未达标或样本无效就暂停，清零连过计数，系数维持。达到本段下限后还需满足最早时间和窗口门槛才升档。训练可一直停留在某档，轮数不强制开门。</div>
+<h3>如果每个窗口都合格，约束最快何时减弱</h3>
+<div class="diagram">
+<svg viewBox="0 0 760 208" role="img" aria-label="理想通过情况下第3000轮开始允许晋级，第31600轮结算后系数降至0.05">
+<g fill="none" stroke="#cfdfda"><path d="M56 19H730 M56 49H730 M56 94H730 M56 139H730 M56 161.5H730"/><path d="M56 19V169H730"/></g>
+<g font-size="13" fill="#486469"><text x="12" y="24">1.00</text><text x="12" y="54">0.80</text><text x="12" y="99">0.50</text><text x="12" y="144">0.20</text><text x="12" y="166">0.05</text><text x="52" y="192">0</text><text x="172" y="192">10k</text><text x="312" y="192">20k</text><text x="448" y="192">30k</text><text x="583" y="192">40k</text><text x="706" y="192">50k</text></g>
+<path d="M56 19 H97.8 L118 49 H165.2 L185.4 94 H259.5 L279.8 139 H461.7 L482 161.5 H730" stroke-width="4" stroke-linejoin="round" fill="none" stroke="#087662"/>
+<circle id="point" cx="56" cy="19" r="6" stroke="white" fill="#e27b2f" stroke-width="2"/></svg>
+<div class="readout"><label for="iter">拖动查看当窗结算后的值</label><output id="result" for="iter">#0　阶段 1　w 1.000　σ 0.180</output></div><input id="iter" type="range" min="0" max="50000" step="100" value="0">
+<p class="cap">理想示意，斜线连接离散窗口。最早第 3,200 轮结算时首次减弱，第 31,600 轮结算后达到 0.05。实际看 gait_decision、gait_next_stage、gait_next_weight。探索标准差 σ = 0.035 + (σ₀ − 0.035) × (w − 0.05) / 0.95，默认 σ₀ = 0.18，单位为归一化动作。</p></div>
+<p class="panel warn"><b>晋级不代表避障通过。</b>　轻碰率单独记入 gait_window_gentle_rate，同时进入到达奖励。它不直接卡住这条步态课程，目的是让高密度接触样本有机会进入训练。若到达上升、轻碰仍为零，不能据此宣布成功。</p></section>
+<section id="loss"><div class="key">04　/　学习信号</div><h2>真接触决定奖励，预测给动作提供证据</h2>
+<p>约 40% 环境运行学生均值动作，供确定性统计。其余约 60% 按高斯策略采样，保留执行限位前的动作和旧策略对数概率，只有有效探索样本进入 PPO。两类学生轨迹都能提供有效的感知监督。</p>
+<h3>每个 20 ms 控制周期如何算分</h3>
+<div class="formula">r = 5 × (0.8 Δ航点接近距离 + 0.2 Δ世界X) − 0.005 + 终止项 − 玩具接触代价 − w × 节奏代价 − 常驻正则</div>
+<div class="tab"><table><thead><tr><th>分项</th><th>计算与设计意图</th></tr></thead><tbody>
+<tr><td>终止与轻碰</td><td>到达 +4，若整局同时满足玩具碰撞 ≤2 次、玩具接触峰力 ≤60 N，再加 2。跌倒 −4、越界 −3、超时 −2。平地正常支撑不计玩具冲击。</td></tr>
+<tr><td>玩具接触</td><td>扣 0.25 × 新事件数、0.20 × 严重度增量和 0.5 × 接触秒数。全身玩具峰力 F &gt;60 N 再扣 0.10，每拍另扣 0.05 × clip((F−60)/120, 0, 2)。左右后轮取最大玩具接触力，&gt;0.5 N 扣 0.04，&gt;60 N 再扣 0.06。全身与后轮的计分范围有重叠。</td></tr>
+<tr><td>相位与承重</td><td>以 5 个 4 ms 物理子步的足底对地平均法向力 &gt;2 N 判承重。取下一相位的期望承重概率 c。承重得 c，卸载得 1−c，足底碰玩具 &gt;0.5 N 则该腿一致度归零。对角取 FL/RR、FR/RL 各自较低的一条，再求平均。</td></tr>
+<tr><td>节奏代价</td><td>0.006 × (1−四腿平均一致度) + 0.003 × (1−对角一致度) + 0.003 × 平均拖地量。每腿拖地量为 (1−c)² × [1−未踩玩具 × clip(足高 / 3 cm, 0, 1)]。只设置低抬脚代价，允许主动抬高。</td></tr>
+<tr><td>常驻正则</td><td>0.001 × [外张 + max(倾斜, 身高偏离) + 主动关节跳变 + clip(1−Δ接近距离 / 0.006, 0, 2)]。身高以 0.38 m 为中心，容差 5.5 cm。关节变化超过 0.12 rad 才计，排除被动轮。步态与正则合计每拍最多扣 0.017，原地踏步没有正向步态分。</td></tr>
+</tbody></table></div>
+<h3>从同一状态采集多种落足结果</h3>
+<p>V2 训练时每卡最多抽 64 组起摆条件。对同一状态保留原轨迹与复跑，再试 5 个位置各两种抬脚高度，形成 12 路短分叉，每路推进 10 个控制拍。增高组多抬 3 cm。用物理执行后的足底踩玩具、整腿碰玩具分别监督落地与路径风险。分叉轨迹只给监督信号，不加入 PPO 回报，干预求解不接管主环境。有效对比数量看 fork_sole_pairs 和 fork_leg_pairs。</p>
+<h3>梯度具体在哪里截止</h3>
+<div class="cols"><article><h3>PPO 可以更新</h3><p>动作头、Motion 融合、即时编码、可训练的视觉特征和 Transformer-XL、落足注意力读出。训练在本次序列内重算前向，旧序列的记忆状态断开。Critic 使用本体和命令，额外 84 维通道填零。</p></article><article><h3>概率和物理标签独立</h3><p>动作端读取逐腿概率、落足历史图和路径风险时截断梯度。预测头依靠玩具接触标签更新，PPO 不能靠改小预测值直接获奖。标签、物理分叉、优势、旧动作分布均不反传。</p></article>
+<article><h3>共享部分仍会互相影响</h3><p>风险图的输入记忆执行 detach。时间风险采用 shared，预测损失可回传到共享特征。里程计用位姿监督独立学习。地形、落足支持权重各 0.02，前瞻风险 0.01。兼容保留的教师落点预测头冻结，模仿系数为零。</p></article>
+<article><h3>更新后的 KL 复核</h3><p>直训基础学习率 1e−4，微调 3e−5。每轮一次 Adam 提案，γ 0.99、GAE λ 0.95、clip 0.2、梯度范数上限 1。更新后重放动作，默认 KL 预算 0.02。V2 还会在每次启动首轮及每 100 轮复核历史。超预算最多回退 6 次，仍无法接受则恢复参数与优化器并报错。</p></article></div>
+<p class="cap">能收到梯度只说明模块可训练。要确认风险真的改变行为，需在相同留出布局上比较正常读取与屏蔽风险读出的动作差、碰撞次数、后轮重碰及轻碰率。参数变化与低预测损失不能替代这项检验。</p></section>
+<section id="scale"><div class="key">05　/　多卡训练与效率</div><h2>一份策略协同更新，或每张卡独立跑一个实验</h2>
+<div class="tab"><table><thead><tr><th>用途</th><th>入口</th><th>每卡工作与产物</th></tr></thead><tbody>
+<tr><td>一份模型</td><td>rl-gait、rl-finetune 的 --gpus</td><td>单机 NCCL，每张卡一个 Lab 进程，独立环境与随机种子。全卡一致地更新一份策略，只有主进程写权重。</td></tr>
+<tr><td>多份模型</td><td>tools.toy_gpu_queue</td><td>原有教师、蒸馏、直训、独立微调的单卡新任务分发给所选卡。每个实验有独立目录、优化器和预算，完成后补下一个。教师和蒸馏目前支持这种并行。</td></tr></tbody></table></div>
+<h3>方式一　多卡同步同一模型</h3>
+<pre>bash distill.sh rl-gait --gpus 1,3 --num-envs 512 --batch-envs 32 --iters 50000 --out runs/v2-gait-2</pre>
+<pre>bash distill.sh rl-finetune "$SRC" --gpus 4,6 --num-envs 512 --batch-envs 32 --iters 5000 --out runs/rl-ft-2</pre>
+<p>这里 --num-envs 是每卡环境数。单卡 1,024、双卡各 512、四卡各 256 都是每轮 131,072 个控制步。若单卡改双卡仍写 1,024，每轮采样就会翻倍。--batch-envs 控制循环反传的微批，默认 32。显存紧张先试 16，保持环境总数。不会按卡数自动提高学习率。</p>
+<div class="diagram">
+<div class="node out"><b>全体核对同一份配置与存档，广播初始参数</b>每一轮各卡使用同阶段、同密度和同一探索标准差</div>
+<div class="arrow">↓　示例为单机双卡</div><div class="cols"><div class="node sensor"><b>rank 0 · 物理 GPU 1</b>512 环境，基础种子 + 布局号<br>本地 ToF、历史记忆和物理分叉</div>
+<div class="node sensor"><b>rank 1 · 物理 GPU 3</b>512 环境，再偏移 1,000,003<br>环境独立，图像无需跨卡传送</div></div>
+<div class="arrow">↓　先汇总有效探索样本的优势均值和方差，各卡再做本地反传</div>
+<div class="node"><b>累积微批梯度，再合并通信</b>按参数是否有效和数据类型分组归约。PPO 按有效样本数加权，辅助监督先在本卡归一，再做跨卡平均。归约后统一裁剪。每张卡的分叉预算独立，增加卡数会增加同一全局批量内的候选试验上限。</div>
+<div class="arrow">↓　用全卡最大 KL 决定回退和接受，确定性回合合并决定课程</div>
+<div class="node"><b>单点保存</b>主目录 metrics.jsonl 汇总全局回合、KL 与各卡用时，其他卡写 rank-01/worker.jsonl 等。风险头诊断、分叉样本等仍为本卡口径。恢复必须使用原卡数和原每卡环境数。</div></div>
+<h3>方式二　多组实验自动排队</h3>
+<p>将 <code>docs/toy_jobs.example.json</code> 复制到本地，替换其中的学生权重路径。每个任务写成独立的参数数组，可加入原生单卡训练命令。每条必须有一个新 --out，不能套用 torchrun、--gpus 或 shell 命令串。队列向子进程只暴露一张卡，任务内部使用 cuda:0。</p>
+<pre>cp -n docs/toy_jobs.example.json toy-jobs.local.json
+# 编辑 toy-jobs.local.json 里的 runs/distilled/latest.pt
+python -m tools.toy_gpu_queue --gpus 1,3 --jobs toy-jobs.local.json --out runs/toy-queue</pre>
+<p>以上只检查命令结构及目录。核对路径后，加 --run 启动。用 --threads 设置各进程 CPU 线程上限，默认 1。输出看 summary.json 和 logs/ 下各任务日志。</p>
+<pre>python -m tools.toy_gpu_queue --gpus 1,3 --jobs toy-jobs.local.json --out runs/toy-queue --threads 1 --run</pre>
+<p class="cap">两种入口均按 nvidia-smi 物理编号查 UUID，遵守已有可见设备范围，启动时要求无计算进程且至少 90% 显存空闲，使用互斥锁避免重复占用。启动时发现忙卡会拒绝执行。排队期间若卡被外部进程占用，会撤下该卡。不会停止已有训练。</p>
+<h3>多用一张卡，是否值得</h3>
+<pre>python -m tools.toy_efficiency runs/v2-gait-2 --baseline runs/v2-gait --last 100
+python -m tools.toy_efficiency runs/v2-gait-2 --last 100 --json</pre>
+<div class="tab"><table><thead><tr><th>字段</th><th>读数与处理</th></tr></thead><tbody>
+<tr><td><code>global_steps_per_second</code></td><td>窗口内全局控制步总数 ÷ 每轮最慢卡的采样加更新时间之和。以同卡的两项之和取最大，避免重复拼接慢卡。</td></tr>
+<tr><td><code>full_wall_steps_per_second</code></td><td>按同一进程相邻轮次起始时间计时，包含日志、存盘等待。最后一轮要等下一轮开始才有完整时间。run_wall_steps_per_second 是本次启动以来的累计值。</td></tr>
+<tr><td><code>slowest_sample_rank</code><br><code>slow_fast_sample_ratio</code></td><td>各卡采样中位数对应的慢卡和最慢 / 最快比。对照 gpu_ids 定位物理卡，检查同卡负载、物理分叉、CPU 线程及场景重建。</td></tr>
+<tr><td><code>max_sync_median</code><br><code>max_sync_p95</code></td><td>每轮取各卡计时归约占采样和更新时长的最大比例，再统计中位与 P95。包括等待其他卡就绪，不包含全部通信、末尾保存屏障。比例高时先查慢卡，再考虑减少同步卡数。</td></tr>
+<tr><td><code>gpu_peak_mib</code></td><td>每卡 PyTorch 分配峰值，驱动和物理引擎等额外占用还需和 nvidia-smi 对照。</td></tr>
+<tr><td><code>observed_wall_efficiency</code></td><td>同窗实际墙钟加速比 ÷ 卡数。仅在连续完整区间给出。observed_efficiency 单算采样与更新。轮次、全局环境数、主卡种子、玩具数、退火状态与协议等不匹配，返回 comparison_skipped。</td></tr></tbody></table></div>
+<p class="panel">建议先用单卡直出。若有空闲同型号卡，在同轮次预算、全局环境数和相同输出频率下做速度对照。独立任务多时，优先把其他卡分配给不同微调实验。最终按达到相同固定评估结果所用的 GPU 小时做取舍，吞吐高不能保证收敛快。</p>
+</section>
+<section id="test"><div class="key">06　/　验证范围</div><h2>启动后先看哪几项</h2>
+<div class="cols"><article><h3>已验证的工程行为</h3><p>相关 CPU 回归 217 项通过，4 项跳过。覆盖课程边界与中断恢复、步态代价、学生训练路径、96 玩具场景切换、分叉、KL 保护、队列及计时。另用两个 CPU 进程和本地文件通信，对不同合成轨迹完成一次 V2 PPO 更新。两份模型参数逐项相同，更新后两进程报告的最大精确 KL 均为 0.001613。</p></article><article><h3>仍需训练机确认</h3><p>两项 Gloo 测试受网络接口枚举限制，另两项分别缺 Isaac Lab 与 NVIDIA GPU。尚未跑 NCCL、GPU 物理长训或实机验证。测试用 KL 只证明该批同步结果，不代表未来训练值。各阶段阈值与学习率是本次实验设定。</p></article></div>
+<div class="tab"><table><thead><tr><th>时间</th><th>检查</th><th>如何判断</th></tr></thead><tbody>
+<tr><td>首轮</td><td>teacher_fraction、imitation_scale、student_only、global_ppo_samples</td><td>前两项为 0，有探索样本。确定性回合不足时不根据早期失败先下结论。确认全强度物理和强视觉均开启。</td></tr>
+<tr><td>每 100 轮</td><td>gait_decision、gait_window_*、ppo_exact_kl_after、ppo_backtracks</td><td>invalid 先查有效回合和数值故障。hold 检查跌倒、越界与支撑卸载。频繁回退要核对历史重放与学习率，保留 KL 保护。</td></tr>
+<tr><td>同档复查</td><td>确定性到达率、每米碰撞、轻碰率、峰力和越界率</td><td>若步态一致度增加但前速低，查原地踏步。若到达进步、轻碰仍为零，拆开足底和整腿碰玩具，检查足下图覆盖与候选实际到达率。</td></tr>
+<tr><td>留出评估</td><td>16、32、48、80、96 玩具，相同起步相位、未见种子与随机域</td><td>只执行学生均值动作。建议单独评估已保存的权重，勿把不同难度的训练快照直接排名。先看各档，再看跨布局波动。</td></tr>
+</tbody></table></div>
+<h3>与代码对应</h3>
+<div class="source">
+<a href="https://github.com/ChRis98Wang/toy/blob/experiment/toy-k-v2-rl-gait/student/forget_me_not/t1/rl_gait_init.py">V2 构造</a>
+<a href="https://github.com/ChRis98Wang/toy/blob/experiment/toy-k-v2-rl-gait/student/forget_me_not/t1/rl_gait_course.py">课程</a>
+<a href="https://github.com/ChRis98Wang/toy/blob/experiment/toy-k-v2-rl-gait/student/forget_me_not/t1/rl_gait_reward.py">步态奖励</a>
+<a href="https://github.com/ChRis98Wang/toy/blob/experiment/toy-k-v2-rl-gait/student/forget_me_not/t1/rl_finetune.py">训练入口</a>
+<a href="https://github.com/ChRis98Wang/toy/blob/experiment/toy-k-v2-rl-gait/student/forget_me_not/t1/rl_parallel.py">同步</a>
+<a href="https://github.com/ChRis98Wang/toy/blob/experiment/toy-k-v2-rl-gait/tools/toy_gpu_queue.py">实验队列</a>
+<a href="https://github.com/ChRis98Wang/toy/blob/experiment/toy-k-v2-rl-gait/tools/toy_efficiency.py">效率分析</a>
+</div></section></main>
+<footer>T1　·　K-Footholds V2　·　仿真研究　/　2026.12.29</footer>
+<script>
+const slider=document.getElementById('iter'), output=document.getElementById('result'), pt=document.getElementById('point');
+function showCourse(){
+ const t=Number(slider.value), gates=[3000,8000,15000,30000], targets=[1,.8,.5,.2,.05];
+ const stage=gates.filter(v=>t>=v).length;
+ const frac=stage?Math.min(1,Math.max(0,((t-gates[stage-1])/100-1)/15)):0;
+ const w=stage?targets[stage-1]+frac*(targets[stage]-targets[stage-1]):1;
+ const sd=.035+.145*(w-.05)/.95;
+ output.textContent='#'+t.toLocaleString('zh-CN')+'　阶段 '+(stage+1)+'　w '+w.toFixed(3)+'　σ '+sd.toFixed(3);
+ pt.setAttribute('cx',56+674*t/50000);pt.setAttribute('cy',19+150*(1-w));
+}
+slider.addEventListener('input',showCourse);showCourse();
+for(const el of document.querySelectorAll('pre')){
+ const code=el.textContent, b=document.createElement('button');b.type='button';b.className='copy';b.textContent='复制';
+ const span=document.createElement('code');span.textContent=code;el.replaceChildren(b,span);
+ b.onclick=async()=>{try{await navigator.clipboard.writeText(code);b.textContent='已复制'}catch{const r=document.createRange();r.selectNodeContents(span);window.getSelection().removeAllRanges();window.getSelection().addRange(r);b.textContent='已选中'}setTimeout(()=>b.textContent='复制',2000)};
+}
+</script></body></html>

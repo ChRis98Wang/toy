@@ -4,7 +4,7 @@ Training-only assets stay out of student.pt. No teacher, no plan cloning,
 no off-policy transitions and no intervening evaluation jobs.
 """
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ import time
 
 import torch
 
-from . import distill
+from . import distill, rl_gait_course, rl_parallel
 from .action_risk import MULTI, VERSION as ACTION_RISK
 from .distill_mix import MixedLayout
 from .distill_policy import FORMAT
@@ -70,7 +70,10 @@ def layout(iteration, seed):
 
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("student", type=Path, help="Original student.pt or latest.pt")
+    parser.add_argument("--direct-gait", action="store_true", help="Fresh V2 PPO with soft Trot guidance")
+    parser.add_argument("--gpus", type=rl_parallel.devices, default=(),
+                        help="Physical GPU IDs, e.g. 1,3. --num-envs is per GPU.")
+    parser.add_argument("student", type=Path, nargs="?", help="Original student.pt or latest.pt")
     parser.add_argument("--toy-root", type=Path, required=True)
     parser.add_argument("--plan", action="store_true", help="Read-only CPU checkpoint inspection")
     parser.add_argument("--out", type=Path)
@@ -79,7 +82,7 @@ def options(argv=None):
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--batch-envs", type=int, default=32)
     parser.add_argument("--num-envs", type=int)
-    parser.add_argument("--iters", type=int, default=5000, help="Total RL iterations excluding distillation")
+    parser.add_argument("--iters", type=int, help="Total RL iterations (50000 direct, 5000 finetune)")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--lr", type=float)
     parser.add_argument("--std", type=float)
@@ -87,6 +90,20 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if not args.plan and args.out is None:
         parser.error("Set --out to a new directory or use --plan")
+    if args.direct_gait:
+        if args.student or (args.resume and not args.out):
+            parser.error("rl-gait starts from scratch. Use --resume --out DIR for a saved gait run")
+        if args.resume:
+            args.student = args.out / "latest.pt"
+        else:
+            args.num_envs = 1024 if args.num_envs is None else args.num_envs
+            args.seed = 31517 if args.seed is None else args.seed
+        if args.std is not None and not .035 <= args.std <= .5:
+            parser.error("Direct PPO initial --std must be in [.035, .5]")
+    elif args.student is None:
+        parser.error("rl-finetune requires an existing student checkpoint")
+    if args.iters is None:
+        args.iters = 50000 if args.direct_gait else 5000
     if args.iters < 1 or args.batch_envs < 1:
         parser.error("Positive iteration and batch sizes required")
     return args
@@ -106,7 +123,11 @@ def configure(args, model, ck):
         if not args.plan and args.iters <= ck["iteration"]:
             raise ValueError("--iters must exceed the saved RL iteration")
     old = previous or {}
-    defaults = dict(num_envs=cfg["num_envs"], seed=82517, lr=3e-5,
+    if args.resume and args.direct_gait != ("gait_schedule" in old):
+        raise ValueError("Use the original rl-gait or rl-finetune entry to resume")
+    if args.direct_gait and name != "K-Footholds-V2":
+        raise ValueError("Direct Trot training requires K-Footholds-V2")
+    defaults = dict(num_envs=cfg["num_envs"], seed=82517, lr=1e-4 if args.direct_gait else 3e-5,
                     std=cfg.get("ppo", {}).get("std", .02), target_kl=.02)
     for key, default in defaults.items():
         if getattr(args, key) is None:
@@ -123,6 +144,17 @@ def configure(args, model, ck):
                 risk_grad_mode=cfg.get("risk_grad_mode", "shared") if "motion_k" in cfg else None,
                 risk_field_detach_memory=cfg.get("risk_field_detach_memory", False),
                 **{key: getattr(args, key) for key in defaults})
+    nproc = max(len(args.gpus), 1)
+    if nproc > 1:
+        if args.seed + (nproc-1) * 1000003 + (args.iters-1)//LAYOUT_ITERS >= 2**31:
+            raise ValueError("Multi-GPU seed out of range")
+        spec["world_size"] = nproc
+    args.gait_guidance = args.direct_gait
+    if args.direct_gait:
+        spec.update(gait_schedule=rl_gait_course.VERSION, initialization="random", experiment=name + "-RL-Gait")
+        args.resident_capacity = 96
+        if args.resume:
+            rl_gait_course.Course.restore(ck)
     if args.resume and previous != spec:
         raise ValueError("Cannot change the RL configuration on resume")
     args.eval = args.eval_teacher = False
@@ -235,12 +267,14 @@ def _audit(model, heads, risk):
     return report
 
 
-def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk):
+def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk, course=None):
     # Keep the original architecture switches for JointController, play and eval.
     payload = dict(format=FORMAT, profile=ck["profile"], frequency=ck["frequency"], iteration=iteration,
                    config=dict(ck["config"], rl_finetune=spec), student=model.state_dict())
+    if course is not None:
+        payload["gait_course"] = course.dump()
     train = dict(payload, optimizer=optimizer.state_dict(),
-                 steps_collected=iteration * spec["num_envs"] * STEPS)
+                 steps_collected=iteration * spec["num_envs"] * spec.get("world_size", 1) * STEPS)
     if heads is not None:
         train["auxiliary"] = heads.state_dict()
     if risk is not None:
@@ -265,14 +299,27 @@ def _resume_metrics(path, start):
                 break
 
 
-def train(args, model, ck, spec, ppo):
+def train(args, model, ck, spec, ppo, team=None):
     from .distill_env import scene
     from .distill_loss import update_student
     from .distill_rollout import Stream
 
     cfg = ck["config"]
     start = through = live = ck["iteration"] if args.resume else 0
-    metrics_path = args.out / "metrics.jsonl"
+    rank = team.rank if team else 0
+    primary = rank == 0
+    course = None
+    if args.direct_gait:
+        course = rl_gait_course.Course.restore(ck) if args.resume else rl_gait_course.Course(args.seed)
+    if team:
+        # All workers passed the empty-directory guard. Extra ranks own only
+        # their local sensor/domain manifests, fault files and diagnostics.
+        team.verify(json.dumps([ck["sha256"], spec, cfg], sort_keys=True))
+        if not primary:
+            args.out = args.out / f"rank-{rank:02d}"
+            args.out.mkdir(exist_ok=args.resume)
+    # A dashboard scanning for metrics.jsonl must count this policy only once.
+    metrics_path = args.out / ("metrics.jsonl" if primary else "worker.jsonl")
     if args.resume:
         if not (args.out / "rl.json").is_file() or json.loads((args.out / "rl.json").read_text()) != spec:
             raise ValueError("This directory does not match the saved RL manifest")
@@ -282,16 +329,28 @@ def train(args, model, ck, spec, ppo):
     torch.manual_seed(args.seed)
     model.to(args.device)
     optimizer, heads, risk = modules(model, ck, args)
+    if team:
+        team.initialize(optimizer)
+        if risk is not None:
+            team.initialize(risk.optimizer)
     for key in ("optimizer", "auxiliary", "action_risk"):
         ck.pop(key, None)
     motion = "motion_k" in cfg
     env = stream = None
     stage = "layout"
+    run_start = time.monotonic()
+    previous_start = None
     try:
         for i in range(start + 1, args.iters + 1):
             t0 = time.monotonic()
-            active = args.mixed_layout = layout(i, args.seed)
-            seed = args.seed + active.layout
+            if team:
+                team.start()
+            if args.lab_graph:
+                torch.cuda.reset_peak_memory_stats()
+            active = args.mixed_layout = course.layout() if course else layout(i, args.seed)
+            seed = args.seed + active.layout + rank * 1000003
+            if course:
+                ppo = replace(ppo, std=course.std(args.std))
             if stream is None or active.layout_steps == 0:
                 stage = "layout"
                 distill._progress(args.out, start, through, "running", live_iteration=live, phase=stage,
@@ -307,6 +366,9 @@ def train(args, model, ck, spec, ppo):
                 else:
                     stream.start_layout(seed, active.heavy)
                 stream.set_rl_roles(seed)
+            if course:
+                stream.gait_weight = course.weight
+                stream.ppo = ppo
             stage = "collect"
             env.begin_rollout(i)
             model.eval()
@@ -326,7 +388,7 @@ def train(args, model, ck, spec, ppo):
                 model, optimizer, initial, batch, args.batch_envs, heads=heads, ppo=ppo, rl_only=True,
                 imitation_scale=0., motion_k=motion, stable_k="stable_k" in cfg,
                 early_warning="early_warning" in cfg, action_risk=risk,
-                packed_odometry=args.lab_graph, audit_history=motion and audit)
+                packed_odometry=args.lab_graph, audit_history=motion and audit, team=team)
             if deltas is not None:
                 metrics.update(deltas())
                 del deltas
@@ -344,31 +406,52 @@ def train(args, model, ck, spec, ppo):
                       if k.startswith("mix_i_greedy_")}
             if "episodes" not in greedy:
                 raise RuntimeError("Missing deterministic student diagnostics")
+            perf = rl_parallel.performance(team, args, metrics, scores, greedy, t1 - t0, end - t1, domain)
+            # Includes earlier checkpoints, logging, graph captures and wall wait.
+            perf["wall_steps_per_second"] = round(
+                (i - start) * STEPS * perf["global_envs"] / (time.monotonic() - run_start))
+            if previous_start is not None:
+                perf["previous_iteration_s"] = t0 - previous_start
+            previous_start = t0
+            if args.gpus:
+                perf.update(gpu_ids=args.gpus, physical_gpu=args.gpus[rank])
+            if team:
+                domain.update({"mix_i_greedy_" + key: value for key, value in greedy.items()})
+                perf.update(rank=rank, diagnostic_scope="local",
+                            episode_scope="global", kl_scope="rank_max")
+            if course:
+                perf.update(course.advance(i, greedy, scores["gait_leg_ticks"], scores["gait_consistency"]))
+                perf.update(ppo_std=ppo.std, **{k: v for k, v in scores.items() if k.startswith("gait_")})
             tags = {key: cfg[key] for key in ("mixed_variant", "action_profile", "k_inputs", "motion_k",
                     "risk_grad_mode", "action_risk", "parallel_footholds", "risk_map_mode", "field_rank",
                     "risk_field_mode", "risk_field", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
             record = dict(iteration=i, seed=seed, toys=active.toys, pid=os.getpid(), layout=active.layout,
                           task=distill.TASK, rl_finetune=VERSION, experiment=spec["experiment"],
-                          source_iteration=spec["source_iteration"], student_phase="ppo", curriculum="mixed",
+                          source_iteration=spec["source_iteration"], source_sha256=spec["source_sha256"],
+                          student_phase="ppo", curriculum="mixed",
                           mixed_phase="late", num_envs=args.num_envs, rollout=STEPS, profile=ck["profile"],
                           teacher_probability=0., teacher_fraction=0., teacher_only=demos, imitation_scale=0.,
                           mix_i_greedy_target=SHARES["late"][1], mix_i_ppo_target=SHARES["late"][2],
                           dr_profile="deploy", vision_dr=args.vision_dr, contact_cone=args.contact_cone,
                           dr_physics_full_target=active.full, dr_vision_heavy_target=active.heavy,
                           start_mode=args.start_mode, toy_shapes=args.toy_shapes, student_only=greedy, student_all=scores,
-                          steps=i * STEPS * args.num_envs, sample_s=t1 - t0, update_s=end - t1,
+                          steps=i * STEPS * perf["global_envs"], sample_s=t1 - t0, update_s=end - t1,
                           elapsed_s=end - t0, steps_per_second=round(STEPS * args.num_envs / (end - t0)),
                           learning_rate=metrics["actor_lr_effective"], base_learning_rate=args.lr,
                           physics_replays_this_iter=env.sim.replays - before,
-                          **tags, **domain, **metrics, **env.fault_stats())
+                          **tags, **domain, **metrics, **perf, **env.fault_stats())
             line = json.dumps(record, allow_nan=False)
             with metrics_path.open("a") as f:
                 print(line, file=f)
-            print(line, flush=True)
+            if primary:
+                print(line, flush=True)
             live = i
             if i % LAYOUT_ITERS == 0 or i == args.iters or i == 1:
                 stage = "save"
-                checkpoint(args.out, model, ck, spec, i, optimizer, heads, risk)
+                if primary:
+                    checkpoint(args.out, model, ck, spec, i, optimizer, heads, risk, course)
+                if team:
+                    torch.distributed.barrier()
                 through = i
             distill._progress(args.out, start, through, "running", live_iteration=i, phase="train",
                               layout=active.layout, toys=active.toys)
@@ -382,27 +465,45 @@ def train(args, model, ck, spec, ppo):
             distill._close(env)
 
 
-def main(argv=None):
-    args = options(argv)
-    model, ck = distill.read_student(args.student)
+def _execute(args, team):
+    if args.direct_gait and not args.resume:
+        from .rl_gait_init import fresh
+        model, ck = fresh(args)
+    else:
+        model, ck = distill.read_student(args.student)
     spec, ppo = configure(args, model, ck)
     if args.plan:
         # Materialize the exact optimizer/auxiliary configuration, even without Lab.
         args.device = "cpu"
         modules(model, ck, args)
+        gate = None
+        if args.direct_gait:
+            gate = rl_gait_course.Course.restore(ck) if args.resume else rl_gait_course.Course(args.seed)
+        first = gate.layout() if gate else layout(ck["iteration"] + 1 if args.resume else 1, args.seed)
         print(json.dumps(dict(**spec, resume=args.resume, until=args.iters,
+                              requested_gpus=args.gpus, global_envs=args.num_envs * max(len(args.gpus), 1),
+                              initial_gait_weight=gate.weight if gate else None,
+                              next_std=gate.std(args.std) if gate else args.std,
                               robot_checked=(args.toy_root / "assets/t1.xml").exists(),
                               mesh_required="robot_mesh_sha256" in ck["config"].get("vision_geometry", {}),
                               auxiliary_restored="auxiliary" in ck, action_risk_restored="action_risk" in ck,
-                              teacher=False, full_dr=True, first_layout=asdict(layout(
-                                  ck["iteration"] + 1 if args.resume else 1, args.seed))), indent=2))
+                              teacher=False, full_dr=True, first_layout=asdict(first)), indent=2))
         return
     root = distill.resolve_toy(args.toy_root)
+    if args.resume and distill.digest(args.student) != ck["sha256"]:
+        raise RuntimeError("RL checkpoint changed. Retry with the current latest.pt")
+    distill._launch(args, root, runner=lambda: train(args, model, ck, spec, ppo, team))
+
+
+def main(argv=None):
+    args = options(argv)
+    if args.gpus and args.device != "cuda:0":
+        raise ValueError("--gpus requires CUDA")
+    if args.plan:
+        return rl_parallel.launch(_execute, args)
     args.out.mkdir(parents=True, exist_ok=True)
     with distill._training_lock(args.out):
-        if args.resume and distill.digest(args.student) != ck["sha256"]:
-            raise RuntimeError("RL checkpoint changed before the directory lock. Retry with its latest.pt")
-        distill._launch(args, root, runner=lambda: train(args, model, ck, spec, ppo))
+        rl_parallel.launch(_execute, args)
 
 
 if __name__ == "__main__":

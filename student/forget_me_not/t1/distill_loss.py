@@ -185,7 +185,7 @@ def _imitation_sums(model, inputs, out, batch, valid, odometer, swing_weight, de
 
 
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., ppo_factor=1., dagger_mse=False,
                future_scale=1., window_scale=None, imitation_scale=1., early_warning=False, probe=None,
                action_risk=None, fit_scale=0., guide_scale=0.):
     inputs = _replay_inputs(model, batch)
@@ -224,9 +224,9 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             if "issued_point_logprobs" in batch:
                 from .k_guard import point_exact_sum
                 metrics["ppo_exact_kl_before"] += point_exact_sum(out, batch, batch["ppo_mask"])
-        total = total + cost * ppo_scale
+        total = total + cost * ppo_scale * ppo_factor
         if probe is not None:
-            control = control + cost * ppo_scale
+            control = control + cost * ppo_scale * ppo_factor
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
     if action_risk is not None and fit_scale:
         # Independent head and Adam. The optional validated term alone can
@@ -345,7 +345,7 @@ def _pack_metrics(metrics):
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
                    packed_odometry=False, early_warning=False, stable_k=False, motion_k=False,
-                   audit_history=False, action_risk=None, rl_only=False):
+                   audit_history=False, action_risk=None, rl_only=False, team=None):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -354,6 +354,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     Mix C, D and F use uniform action MSE (rad²) on student rollouts. The FMN pose
     tags remain detached and the odometer has its own optimizer group.
     """
+    if team is not None and not rl_only:
+        raise ValueError("Synchronized training needs teacher-free PPO")
     if batch_envs < 1:
         raise ValueError("batch_envs must be positive")
     shape = batch["valid"].shape
@@ -466,6 +468,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("Student-only Mix cannot train on teacher-controlled samples")
     samples = int(valid.sum())
     windows = int(host_flags["windows"].sum()) if predict else 0
+    if team is not None and not samples:
+        raise ValueError("An RL worker has no valid data")
     if not samples:
         return dict(valid_samples=0, student_updates=0)
     window_scale = None
@@ -507,7 +511,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if rl_only and not autonomous:
         raise ValueError("RL batch contains no on-policy student actions")
     if autonomous:
-        batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo))
+        batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo, team=team))
     # Only the final bootstrap is lane-major. It has already been consumed.
     data = {k: v.detach() for k, v in batch.items() if k not in ("bootstrap", "issued_lead80", "issued_alarms")}
     arrivals = fresh.sum(0)
@@ -569,6 +573,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 model, initial[rows], chunk, frames, cuts, heads, frame_scale, swing_weight,
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
+                ppo_factor=team.ppo_factor if team is not None else 1.,
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
                 window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning,
                 probe=probe, action_risk=action_risk, fit_scale=samples / fit_count if fit_count else 0.,
@@ -586,6 +591,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             probe = None  # release gradient buffers before cloning Adam state
         stats = dict(zip(keys, totals.unbind()))
         stats.update(warnings)
+        if team is not None:
+            team.gradients(optimizer)
         result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
         if (stable_k or rl_only) and autonomous:
             from .k_guard import guarded_step, measure
@@ -607,7 +614,14 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                         return max(first, second) if math.isfinite(second) else second
 
             def measure_proposal():
-                return measure(model, initial, data, chunks, autonomous, ppo, _check_mean, guided=guide_count)
+                proposal = measure(model, initial, data, chunks, autonomous, ppo, _check_mean, guided=guide_count)
+                return team.maximum(*proposal) if team is not None else proposal
+
+            if team is not None and audit is not None:
+                local_audit = audit
+
+                def audit():
+                    return team.maximum(local_audit())[0]
 
             guard = guarded_step(optimizer, measure_proposal, ppo.target_kl, retries=6 if motion_k else 3,
                                  motion_k=motion_k, audit=audit)
@@ -625,8 +639,14 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     extra = dict(guard, **diagnostics)
     if action_risk is not None:
         extra.update(action_risk_samples=fit_count, action_risk_guided_samples=guide_count)
-        if fit_count:
+        any_fit = fit_count
+        if team is not None:
+            any_fit = team.maximum(fit_count)[0]
+            if any_fit:
+                team.gradients(action_risk.optimizer)
+        if any_fit:
             extra["action_risk_grad_norm"] = action_risk.step()
+        if fit_count:
             n = extra["action_risk_high_gap_samples"] = int(result.pop("action_high_n"))
             for metric in ("brier", "rate", "pred"):
                 value = result.pop("action_high_" + metric)

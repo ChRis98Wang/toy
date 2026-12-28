@@ -1589,6 +1589,8 @@ def train(args, root):
         torch.manual_seed(args.seed)
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
     if "rl_finetune" in ck.get("config", {}):
+        if "gait_schedule" in ck["config"]["rl_finetune"]:
+            raise ValueError("Resume gait RL via distill.sh rl-gait --out DIR --resume")
         raise ValueError("Resume autonomous RL via distill.sh rl-finetune latest.pt --resume")
     adaptive = None
     args.spatial_v2 = False
