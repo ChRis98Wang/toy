@@ -333,7 +333,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         if model.future_risk is not None:
             out["mean"], result = model._risk_action(
                 out["mean"], hidden, memory_features, features[..., :49],
-                batch["foot_read"], batch.get("field_features"), risk_read=risk_read)
+                batch["foot_read"], batch.get("field_features"), risk_read=risk_read, step=increment)
             logits, correction = result[:2]
             if len(result) == 3:
                 out["risk_windows"] = result[2]

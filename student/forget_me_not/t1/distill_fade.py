@@ -22,6 +22,10 @@ def teacher_scale(iteration, *, stable_k=False):
 
 def validate(cfg):
     """Guard each treatment against reactivating a different policy or teacher objective."""
+    if "motion_k" in cfg:
+        from .k_motion import VERSION as MOTION
+        if cfg["motion_k"] != MOTION or "stable_k" not in cfg:
+            raise ValueError("K-Motion requires its original architecture and guarded updates")
     if "stable_k" in cfg or "k_clean_warning" in cfg:
         from .lead_warning import CLEAN_VERSION, VERSION as LEAD_VERSION
         from .mix_i import STABLE_K

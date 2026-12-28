@@ -272,6 +272,14 @@ class JointControl(LegControl):
         self.info = dict(**episode, step_dx_m=dx, goal=goal, outside=outside & ~fall, fall=fall,
                          timeout=timeout & ~(fall | outside | goal),
                          target_blocked=torch.zeros_like(done))
+        if getattr(self, "motion_k", False):
+            # Match Task.reward before waypoints.advance or Lab auto-reset.
+            # Measure both endpoints against the same pre-action fan waypoint.
+            if self.route is None:
+                raise RuntimeError("K motion requires a fan waypoint")
+            target = self.route[:, :2]
+            self.info["step_closing_m"] = ((target - self.before[0][:, :2]).norm(dim=-1)
+                                           - (target - p[:, :2]).norm(dim=-1))
         if getattr(self, "adaptive_labels", False):
             # Snapshot before Lab auto-reset. No physical truth enters policy inputs.
             self.info["measured_q"] = after[4].index_select(1, self.actuated)

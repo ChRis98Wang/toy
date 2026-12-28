@@ -231,7 +231,7 @@ class T1Policy(nn.Module):
             previous = torch.zeros_like(previous)
         return self.risk_writer(previous.detach())
 
-    def _risk_action(self, mean, head, memory, sensors, evidence, field, *, risk_read=None):
+    def _risk_action(self, mean, head, memory, sensors, evidence, field, *, risk_read=None, step=None):
         """One inference/replay contract for the forecast and its action path."""
         # K forecasts before acting. Reuse the normalized previous command
         # (part of real proprioception) in the old proposal input columns.
@@ -257,7 +257,13 @@ class T1Policy(nn.Module):
         # Gradients through the probability values would let PPO reshape
         # their semantics. Keep the per-leg encoder trainable independently.
         inputs = self.spatial_actor.actor_input(head, result[2], evidence, field)
-        return self.actor.module(inputs), result
+        return self._motor(inputs, sensors, step), result
+
+    def _motor(self, inputs, sensors, step):
+        motion = getattr(self.spatial_actor, "motion", None)
+        if motion is not None:
+            inputs = motion(sensors, step, inputs)
+        return self.actor.module(inputs)
 
     def _actor_tick(self, proprio, command, depth, fresh, state, *, fresh_ids, depth_age_s,
                     replay_choice=None, rollout_odometer=None, selection=None):
@@ -398,7 +404,8 @@ class T1Policy(nn.Module):
                        stationary=a.aux_stationary_logit, step=step, choice=choice)
         # Pure robot inference strips the auxiliary spatial modules at load.
         # Training and evaluation retain them for diagnostics and supervision.
-        mean = a.module(head) if self.spatial_actor is None or self.foot_memory is None else None
+        mean = (self._motor(head, features[..., :49], step)
+                if self.spatial_actor is None or self.foot_memory is None else None)
         if self.plan_action is not None:
             inputs = (memory_features, p, features[..., 44:49])
             if lock is not None:
@@ -489,7 +496,7 @@ class T1Policy(nn.Module):
                 from .future_risk import probabilities
                 mean, result = self._risk_action(
                     mean, head, memory_features, features[..., :49], evidence, field_features,
-                    risk_read=risk_read)
+                    risk_read=risk_read, step=step)
                 if len(result) == 3:
                     aux["risk_windows"] = result[2]
                     aux["future_prob"] = result[2][..., 2, :, :]  # 120 ms reference

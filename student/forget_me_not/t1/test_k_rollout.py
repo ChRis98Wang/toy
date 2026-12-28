@@ -29,12 +29,15 @@ def collected(geometry, monkeypatch, request):
     model.enable_risk_field("future")
     variant = getattr(request, "param", None)
     mode = variant if variant in ("memory", "concat", "map-concat", "wheel-risk") else "full"
-    install(model, 3.2, mode)
+    motion = getattr(request, "motion_k", False)
+    if motion:
+        mode = variant
+    install(model, 3.2, mode, motion_k=motion)
     with torch.no_grad():
         # A fresh migration zeros these columns, hiding replay misalignment.
         if model.risk_writer is not None:
             model.risk_writer.weight.normal_(0., .1)
-        else:
+        elif not motion:
             width = NEW_COLUMNS if mode == "full" else WINDOW_WIDTH
             model.actor.module[0].weight[:, -width:].normal_(0., .02)
     model.eval()
@@ -63,6 +66,7 @@ def collected(geometry, monkeypatch, request):
     contact = off[:, None].expand(n, 4)
     info = dict(goal=off, fall=off, outside=off, timeout=off, toy_events=z, toy_event_severity_delta=z,
                 episode_toy_events=z, episode_peak_toy_force_n=z + 180., toy_contact_s=z, step_dx_m=z,
+                step_closing_m=z,
                 leg_toy_peak_n=torch.full((n, 4), 180.), measured_q=model.home.expand(n, 12),
                 foothold_valid=~contact, foothold_delta=torch.zeros(n, 4, 2), landing_rotation=pose[1][:, :2],
                 landing_error_world=torch.full((n, 4, 2), .08))
@@ -96,6 +100,7 @@ def collected(geometry, monkeypatch, request):
                                     ppo=cfg, precision_distill=True, fast_distill=True, heavy_probability=.7)
     stream._sensors = sensors
     stream.wheel_impact = True
+    stream.motion_k = motion
     phase = "warmup" if getattr(request, "param", None) == "warmup" else "late"
     beta = .8 if phase == "warmup" else 0.
     stream.set_mix_i(SimpleNamespace(phase=phase, beta=beta), 2)

@@ -20,9 +20,12 @@ class RiskWindows(nn.Module):
         with torch.no_grad():
             self.timing.bias.copy_(torch.tensor([0., 0., .69, .69, -3., -1.5] * 4))
 
-    def forward(self, x, hidden, reference, *, react=True):
+    def forward(self, x, hidden, reference, *, react=True, timing_delta=None):
         # Both nested events must be monotone, and hard must imply contact.
-        a, b, c, d, e, f = self.timing(hidden).float().sigmoid().unflatten(-1, (4, 6)).unbind(-1)
+        timing = self.timing(hidden).float().unflatten(-1, (4, 6))
+        if timing_delta is not None:
+            timing = timing + timing_delta.float()
+        a, b, c, d, e, f = timing.sigmoid().unbind(-1)
         hit, hard = reference.unbind(-1)
         hard80 = hard * c
         hit80 = hard80 + (hit - hard80) * d

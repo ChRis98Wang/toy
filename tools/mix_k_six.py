@@ -56,13 +56,17 @@ def plan(args):
         flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", variant,
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
                  "--out", str(out / variant / "train"), "--until", str(args.until),
-                 "--num-envs", "1024", "--steps", "128", "--seed", str(args.seed)]
+                 "--num-envs", str(getattr(args, "num_envs", 1024)), "--steps", "128", "--seed", str(args.seed)]
+        if getattr(args, "motion_k", False):
+            flags.append("--motion-k")
         if getattr(args, "stable_k", False):
             flags.append("--stable-k")
         if args.early_warning:
             flags.append("--early-warning")
         if args.teacher_iteration is not None:
             flags.extend(["--teacher-iteration", str(args.teacher_iteration)])
+        if getattr(args, "teacher_toys", None) is not None:
+            flags.extend(["--teacher-toys", str(args.teacher_toys)])
         if mesh:
             flags.extend(["--robot-mesh-dir", str(mesh)])
         opts = distill.options(flags)
@@ -137,12 +141,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teacher", required=True, type=Path, help="Trusted frozen Trot teacher")
     parser.add_argument("--teacher-iteration", type=int, help="Require this frozen teacher iteration")
+    parser.add_argument("--teacher-toys", type=int, help="Check the toy count in the frozen teacher checkpoint")
     parser.add_argument("--teacher-sha256", type=str.lower, help="Require the SHA256 from the teacher evaluation")
     parser.add_argument("--out", required=True, type=Path, help="New study directory")
     parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated indices in --variants order")
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
                              + ". Use wheel-risk,map-concat for the rear assembly comparison.")
+    parser.add_argument("--motion-k", action="store_true", help="K-Motion from scratch with guarded joint updates")
+    parser.add_argument("--num-envs", type=int, default=1024, help="Parallel environments per GPU")
     parser.add_argument("--stable-k", action="store_true", help="Guard K joint updates and extend demonstrations")
     parser.add_argument("--early-warning", action="store_true", help="Enable early warning for each fresh K student")
     parser.add_argument("--until", type=int, default=50000)
@@ -150,6 +157,8 @@ def main(argv=None):
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
+    if args.num_envs < 3:
+        parser.error("Need at least three environments per process")
     if len(args.variants) != len(args.gpus):
         parser.error("Provide exactly one --gpus index per variant, in the same order")
     if args.until <= 0 or args.until % 25:
@@ -158,7 +167,8 @@ def main(argv=None):
         study = plan(args)
         print(f"Frozen teacher #{study['teacher_iteration']} {study['teacher_sha256']} · "
               f"fresh students · seed {args.seed} · through {args.until}"
-              + (" · stable K, clean early warning" if args.stable_k else
+              + (" · K-Motion, performance-gated curriculum" if args.motion_k else
+                 " · stable K, clean early warning" if args.stable_k else
                  " · early warning enabled" if args.early_warning else ""))
         for job in study["jobs"]:
             print(f"GPU {job['gpu']} {job['variant']} -> {job['log']}")

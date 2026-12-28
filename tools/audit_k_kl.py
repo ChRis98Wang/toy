@@ -5,6 +5,7 @@ Five lanes, 128 ticks, three PPO lanes. The model uses paper widths, initialized
 risk columns and a simulated sensor/teacher fixture, with repeated 180 N peaks.
 This isolates the update, not navigation quality or deployed sensor behavior.
 """
+import argparse
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -24,7 +25,7 @@ from forget_me_not.t1.distill_fade import teacher_scale
 from forget_me_not.t1.packed import packed_replay
 
 
-def collect(mode):
+def collect(mode, *, motion=False):
     cfg = distill_ppo.PPOConfig(std=.02, epochs=2)
     factory = test_k_rollout.JointStudent
     stream = test_k_rollout.distill_rollout.Stream
@@ -40,20 +41,21 @@ def collect(mode):
         patch.setattr(stream, "stable_k", True, raising=False)
         patch.setattr(stream, "collect", lambda self, n, *args: original(self, 128, *args))
         sensors = test_k_rollout.geometry.__wrapped__(patch)
-        net, _, init, batch, _ = test_k_rollout.collected.__wrapped__(sensors, patch, SimpleNamespace(param=mode))
+        request = SimpleNamespace(param=mode, motion_k=motion)
+        net, _, init, batch, _ = test_k_rollout.collected.__wrapped__(sensors, patch, request)
     batch["adaptive_distill"] = batch["valid"]
     net.train()
     net.critic.requires_grad_(True)
     return net, init, batch, cfg
 
 
-def compare(mode):
-    source, init, batch, cfg = collect(mode)
+def compare(mode, *, motion=False):
+    source, init, batch, cfg = collect(mode, motion=motion)
     issued = batch.pop("issued_mean")
     mask = distill_ppo.policy_mask(batch)
     assert int(mask.sum()) == 384
-    for lr in (1.e-5, 5.e-5):
-        for stable in (False, True):
+    for lr in ((3.e-5,) if motion else (1.e-5, 5.e-5)):
+        for stable in ((True,) if motion else (False, True)):
             net = deepcopy(source)
             torch.manual_seed(278)
             opts = SimpleNamespace(device="cpu", lr=lr, terrain_weight=.02, risk_weight=0., foothold_weight=.01)
@@ -61,7 +63,8 @@ def compare(mode):
             metrics = distill_loss.update_student(
                 net, optimizer, init, dict(batch, issued_mean=issued) if stable else batch, 5, heads=heads,
                 swing_weight=2., delta_weight=.3, ppo=replace(cfg, epochs=1) if stable else cfg,
-                precision_distill=True, imitation_scale=teacher_scale(2000), early_warning=True, stable_k=stable)
+                precision_distill=True, imitation_scale=.6 if motion else teacher_scale(2000),
+                early_warning=True, stable_k=stable, motion_k=motion)
             with torch.no_grad():
                 # Recheck with the full replay path, including the field decoder.
                 mean = packed_replay(net, init, batch)["mean"]
@@ -70,12 +73,19 @@ def compare(mode):
                 assert abs(exact - metrics["ppo_exact_kl_after"]) < 1.e-6 and exact <= cfg.target_kl
             keys = ("ppo_epochs", "ppo_kl_stop", "ppo_approx_kl", "ppo_exact_kl_before",
                     "ppo_exact_kl_after", "ppo_kl_proposed", "ppo_backtracks", "ppo_step_scale")
+            if motion:
+                keys += ("actor_lr_effective", "odo_lr_effective", "ppo_odo_step_scale")
             yield dict(mode=mode, lr=lr, stable=stable, verified_exact_kl=exact,
+                       **({"motion_k": True} if motion else {}),
                        **{key: metrics[key] for key in keys if key in metrics})
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--motion-k", action="store_true", help="Audit the six new K-Motion students")
+    motion = parser.parse_args().motion_k
     torch.set_num_threads(1)
-    for name in ("wheel-risk", "map-concat", "full"):
-        for record in compare(name):
+    modes = ("pure", "full", "wheel-risk", "map-concat", "concat", "lead") if motion else ("wheel-risk", "map-concat", "full")
+    for name in modes:
+        for record in compare(name, motion=motion):
             print(json.dumps(record, allow_nan=False), flush=True)

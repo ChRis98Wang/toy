@@ -231,6 +231,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                                     clean=batch.get("lead80_clean"))
                 total = total + LEAD_WEIGHT * timing
                 stats["lead80_loss"] = timing.detach()
+                if "lead80_rank" in batch:
+                    from .k_motion_forecast import RANK_WEIGHT, rank_sum
+                    rank = rank_sum(out["risk_windows"], batch["wide_y"],
+                                    batch["lead80_clean"], batch["lead80_rank"])
+                    total = total + RANK_WEIGHT * rank
+                    stats["lead80_rank_loss"] = rank.detach()
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
     if "field_logits" in out:
         from .risk_field import FIELD_WEIGHT, field_sums
@@ -268,7 +274,7 @@ def _pack_metrics(metrics):
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
-                   packed_odometry=False, early_warning=False, stable_k=False):
+                   packed_odometry=False, early_warning=False, stable_k=False, motion_k=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -370,6 +376,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         window_counts = {f"future_{tick * 20}ms_samples": 4 * n for tick, n in zip(STEPS, counts)}
         if any(counts):
             window_scale = initial.new_tensor([samples / n if n else 0. for n in counts], dtype=torch.float32)
+    if motion_k and (not stable_k or not hasattr(model.spatial_actor, "motion")):
+        raise ValueError("K-Motion update requires the motion actor and KL guard")
     if stable_k:
         from .lead_warning import clean_weights
         if (not predict or not early_warning or getattr(model, "action_profile", None) != SPATIAL_ACTOR
@@ -378,6 +386,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         deterministic = student & ~batch["ppo_lane"]
         batch = dict(batch, lead80_clean=clean_weights(batch["leg_toy_peak_n"], deterministic,
                                                      batch["done"], samples))
+        if motion_k:
+            from .k_motion_forecast import rank_weights
+            batch["lead80_rank"] = rank_weights(batch["wide_y"], batch["lead80_clean"], samples)
     if precision_distill:
         batch = _precision_batch(batch, samples)
     if adaptive:
@@ -461,7 +472,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             if before > min(1.e-4, .01 * ppo.target_kl) or result["ppo_approx_kl"] / samples > 1.e-4:
                 raise RuntimeError(f"K rollout/replay mismatch before Adam (exact KL {before:g})")
             guard = guarded_step(optimizer, lambda: measure(model, initial, data, chunks, autonomous,
-                                                            ppo, _check_mean), ppo.target_kl)
+                                                            ppo, _check_mean), ppo.target_kl,
+                                 retries=5 if motion_k else 3, motion_k=motion_k)
             result["ppo_approx_kl_before"] = result.pop("ppo_approx_kl")
             result["ppo_clip_fraction_before"] = result.pop("ppo_clip_fraction")
         elif autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:

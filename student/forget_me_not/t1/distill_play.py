@@ -77,9 +77,13 @@ def configuration(opts, ck):
         state = ck["mix_g"]
         if cfg["mix_i"] != VERSION or state["iteration"] != iteration or not 1 <= iteration <= end:
             raise ValueError("Mix I checkpoint and playback schedule disagree")
-        previous = dict(state, iteration=iteration - 1)
-        mixed = MixI(cfg["seed"], cfg["layout_iters"], end, previous,
-                     k_scratch=cfg.get("k_scratch", False), stable_k="stable_k" in cfg).current(iteration)
+        if "motion_k" in cfg:
+            from .k_motion_course import MotionCourse
+            mixed = MotionCourse(cfg["seed"], cfg["layout_iters"], end, state).last
+        else:
+            previous = dict(state, iteration=iteration - 1)
+            mixed = MixI(cfg["seed"], cfg["layout_iters"], end, previous,
+                         k_scratch=cfg.get("k_scratch", False), stable_k="stable_k" in cfg).current(iteration)
     elif "mixed_schedule" in cfg:
         from .distill_mix import schedule
         spec = cfg["mixed_schedule"]

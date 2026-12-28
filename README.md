@@ -1,5 +1,47 @@
 # QYRO T1 在密集玩具间精准落足
 
+## K-Motion · 从零训练学生
+
+[十个独立网络图、课程和对照方案](docs/Toy_K_Motion.html)（本地打开 HTML） · [动作融合层](student/forget_me_not/t1/k_motion.py) · [课程判定](student/forget_me_not/t1/k_motion_course.py) · [KL 回放](student/forget_me_not/t1/k_guard.py)
+
+新开关 `--motion-k` 只用于新学生。沿用冻结的 **Trot Precision #24361，96 玩具**，用它提供示范和标签。学生从随机初始化开始，保留 deploy 和 ToF v25。控制器只用自己的传感器、相对任务指令和预测，在 50 Hz 直接输出 12 个关节目标。之前的学生可按原版本继续运行。不要用旧学生的 latest.pt 启动 K-Motion。
+
+### 提前预测
+
+[共享逐腿预测头与排序损失](student/forget_me_not/t1/k_motion_forecast.py) · [提前预警标签与诊断](student/forget_me_not/t1/lead_warning.py)
+
+保留原有四个预测窗口和 5% 提前预警阈值。每条腿单独读关节状态、步态、分足空间证据和地图局部梯度，共享解码器修正接触、重碰和时序预测。仅在确定性学生中，用同一环境同一条腿最易误报的有效窗口做排序训练。新增 `lead80_rank_loss`、`lead80_recall_at_fpr01` 和 `lead80_fpr_at_fpr01`。后两项来自同批分箱扫描，正式对比同时报告固定阈值召回、误报、精确率、AP、BSS 和真实重碰。通过 `python tools/audit_k_kl.py --motion-k` 复现六组 CPU 单步检查。
+
+### 六卡启动
+
+在训练机原 Toy 仓库根目录，激活原 Isaac Lab 3.1 环境，`TEACHER` 指向已验证的 #24361 文件。若原训练启用了机器人视觉网格，`MESH` 指向同一 STL 目录。以下命令使用独立工作区，GPU 必须空闲，原任务和存档均保留。删掉末尾 `--run` 可只做 CPU 预检。
+
+```bash
+set -e
+TEACHER="$(realpath -e "${TEACHER:?请指定 Trot Precision 24361 的 pt 文件}")"
+mesh=()
+if [[ -n "${MESH:-}" ]]; then mesh=(--robot-mesh-dir "$(realpath -e "$MESH")"); fi
+test -s assets/t1.xml
+git fetch origin experiment/toy-distill-k-motion
+git worktree add --detach ../toy-k-motion FETCH_HEAD
+ln -s "$(realpath -e assets/t1.xml)" ../toy-k-motion/assets/t1.xml
+cd ../toy-k-motion
+python tools/mix_k_six.py --motion-k --teacher "$TEACHER" --teacher-iteration 24361 --teacher-toys 96 \
+  --num-envs 2560 --until 50000 --seed 31517 "${mesh[@]}" \
+  --gpus 1,3,4,5,6,7 --variants pure,full,wheel-risk,map-concat,concat,lead \
+  --out "runs/k-motion-$(date +%Y%m%d-%H%M%S)" --run
+```
+
+已有此工作区时，只运行最后的启动命令，沿用教师、网格绝对路径和全新输出目录。优先用三张卡可将卡号与变体同时改为 `--gpus 1,4,5 --variants pure,wheel-risk,map-concat`。2560 是每卡环境数，需核实显存。每个进程单独训练一套网络。输出目录内有 manifest.json、各组 train.log 和 train/metrics.jsonl，训练自动保存，不插入独立评估。仅同一版 K-Motion 中断恢复使用本组 train/latest.pt，恢复时不传 `--motion-k` 或 `--fresh-k`。
+
+### 先看哪些指标
+
+- 1–500 轮只蒸馏，学习率从 1e-4 降至 3e-5。501 轮起联合更新，基础学习率 3e-5。用 `actor_lr_proposed`、`learning_rate`、`odo_lr_effective` 和 `ppo_exact_kl_after` 区分初始尝试、实际接受步长与 KL。回退后实际值允许更低。若不断回退，优先检查回放一致性和两组步长。
+- 每 25 轮换布局，12 布局一窗。第 501 轮示范从 80% 变为 30%。随后由确定性学生连续两窗的表现决定能否降到 10% 和 0%，最早分别是 1501 和 3001 轮。按 `motion_decision` 和 `motion_low_*`、`motion_mid_*` 查看原因。末段保留至少 0.1 倍模仿权重。低中密度稳定性持续退步时恢复一档示范。
+- 各组升档时间可不同。用同一评估脚本、布局和双全强度随机域复测 4、12、24、48、80 玩具。先看出界和跌倒，再看每米碰撞、后轮重碰、峰力和轻碰率。CPU 合成测试覆盖接口和边界，训练收益仍待验证。
+
+---
+
 ## Stable K · 限制联合更新后的动作偏移
 
 [两组网络与训练说明](docs/Toy_K_Stable.html) · [原有十组 K 网络](docs/Toy_T1_K_Overview.html)

@@ -101,6 +101,8 @@ def options(argv=None):
     parser.add_argument("--fresh-mix", action="store_true", help="Train a new mixed student directly from a frozen teacher")
     parser.add_argument("--fresh-k", choices=K_INPUTS,
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
+    parser.add_argument("--motion-k", action="store_true",
+                        help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
     parser.add_argument("--stable-k", action="store_true",
                         help="Fresh K with guarded Adam, longer demonstrations and clean warning windows")
     parser.add_argument("--early-warning", action="store_true",
@@ -217,6 +219,8 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.motion_k:
+        args.stable_k = True
     if args.stable_k:
         if not args.fresh_k or args.ppo_epochs not in (None, 1):
             parser.error("--stable-k requires --fresh-k and one epoch. Resumes inherit their saved mode.")
@@ -328,7 +332,8 @@ def options(argv=None):
         args.adaptive_course = False
     args.contact_cone = _student_cone(args.preset == SYNC_PRESET)
     if args.lr is None:
-        args.lr = 1e-5 if args.ppo_from or args.mix_i else 1e-4
+        from .k_motion import BASE_LR
+        args.lr = BASE_LR if args.motion_k else (1e-5 if args.ppo_from or args.mix_i else 1e-4)
         args.default_lr = True
     else:
         args.default_lr = False
@@ -937,6 +942,8 @@ def evaluate(args):
                             summary=aggregate, layouts=rows))
         if getattr(model, "spatial_actor", None) is not None:
             results[-1]["k_inputs"] = model.spatial_actor.inputs
+            if hasattr(model.spatial_actor, "motion"):
+                results[-1]["motion_k"] = ck["config"]["motion_k"]
     # Never promote a run with invalid physics ahead of a fault-free run.
     def rank(entry):
         s = entry["summary"]
@@ -969,6 +976,8 @@ def evaluate(args):
         summary["mixed_variant"] = ck["config"].get("mixed_variant")
         if "k_inputs" in results[0]:
             summary["k_inputs"] = results[0]["k_inputs"]
+            if "motion_k" in results[0]:
+                summary["motion_k"] = results[0]["motion_k"]
         if model.foot_memory is not None:
             summary["foot_read"] = model.foot_memory.read_mode
         summary["vision_heavy_probability"] = heavy if args.vision_dr == "v25" else 0.
@@ -1351,6 +1360,9 @@ def _objectives(args, saved):
         from .lead_warning import CLEAN_VERSION
         from .mix_i import STABLE_K
         config.update(stable_k=STABLE_K, k_clean_warning=CLEAN_VERSION)
+    if getattr(args, "motion_k", False) or "motion_k" in saved:
+        from .k_motion import VERSION as MOTION
+        config["motion_k"] = MOTION
     if "initial_student" in saved:
         config["initial_student"] = saved["initial_student"]
     return config, ppo
@@ -1465,6 +1477,9 @@ def _adaptive_schedule(args, ck, model):
             raise ValueError("Mix I resume requires the original checkpoint, horizon and objectives")
         scratch = bool(getattr(args, "fresh_k", None) or cfg.get("k_scratch"))
         stable = bool(getattr(args, "stable_k", False) or cfg.get("stable_k"))
+        if getattr(args, "motion_k", False) or "motion_k" in cfg:
+            from .k_motion_course import MotionCourse
+            return model, variant, spec, MotionCourse(args.seed, args.layout_iters, args.until, state)
         return model, variant, spec, MixI(args.seed, args.layout_iters, args.until, state,
                                           k_scratch=scratch, stable_k=stable)
     # An upgrade from an old PPO checkpoint is a new distillation run.
@@ -1668,7 +1683,10 @@ def train(args, root):
             config["plan_lock"] = LOCK_VERSION
     if config.get("k_scratch"):
         from .distill_fade import validate
-        from .mix_i import scratch_lr
+        if "motion_k" in config:
+            from .k_motion import proposal_lr as scratch_lr
+        else:
+            from .mix_i import scratch_lr
         validate(config)
     calibrate = saved.get("calibration_layouts", 0) if args.resume else (args.layouts if args.calibrate_course else 0)
     if args.calibrate_course and not calibrate:
@@ -1790,7 +1808,7 @@ def train(args, root):
                             model.enable_sweep()
                     if args.fresh_k:
                         from .spatial_actor import install
-                        install(model, teacher.frequency, inputs=args.fresh_k)
+                        install(model, teacher.frequency, inputs=args.fresh_k, motion_k="motion_k" in config)
                         model.critic.requires_grad_(True)
                     optimizer, heads = _training_modules(model, args, teacher)
                     if args.fresh_mix and args.variant in ("B", "E"):
@@ -1811,6 +1829,7 @@ def train(args, root):
                     stream.fade_distill = lock_fade
                     stream.wheel_impact = config["ppo_reward"] == "impact_v3"
                     stream.stable_k = "stable_k" in config
+                    stream.motion_k = "motion_k" in config
                     stream.set_mix_i(active, seed)
                     if config.get("k_scratch"):
                         # Once per layout, after graph capture and several delayed feedback samples.
@@ -1859,13 +1878,17 @@ def train(args, root):
             if adaptive:
                 batch["adaptive_distill"] = batch["valid"]
             stable = "stable_k" in config
-            scale = teacher_scale(iteration, stable_k=stable) if fade else 1.
+            motion_k = "motion_k" in config
+            if motion_k:
+                scale = adaptive.imitation_scale(iteration)
+            else:
+                scale = teacher_scale(iteration, stable_k=stable) if fade else 1.
             if config.get("k_scratch"):
                 for group in optimizer.param_groups:
                     factor = group.get("k_lr_factor", 1.) if stable else 1.
                     group["lr"] = scratch_lr(iteration, args.lr) * factor
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
-                                     early_warning="early_warning" in config, stable_k=stable,
+                                     early_warning="early_warning" in config, stable_k=stable, motion_k=motion_k,
                                      imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
@@ -1983,6 +2006,11 @@ def train(args, root):
                         from .lead_warning import WEIGHT as LEAD_WEIGHT
                         record.update(early_warning=config["early_warning"], lead80_weight=LEAD_WEIGHT)
                     record.update(k_scratch=bool(config.get("k_scratch")), learning_rate=optimizer.param_groups[0]["lr"])
+                    if motion_k:
+                        proposed = record["learning_rate"]
+                        record.update(motion_k=config["motion_k"], actor_lr_proposed=proposed,
+                                      learning_rate=metrics.get("actor_lr_effective", proposed),
+                                      base_learning_rate=config["lr"], progress_reward="fan_closing_v1")
                     if getattr(stream, "teacher_reference_max_rad", None) is not None:
                         record["teacher_reference_max_rad"] = stream.teacher_reference_max_rad
                     record["landing_target_source"] = "teacher_aux_only" if scale else "diagnostic_only"

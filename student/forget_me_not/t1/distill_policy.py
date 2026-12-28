@@ -204,7 +204,7 @@ class JointStudent(T1Policy):
         plan = cfg.get("plan_action", False)
         from .distill_protocol import CONDITIONED, MARKER, SINGLE_LOCK, SPATIAL_ACTOR, restore_actions
         spatial = cfg.get("action_profile") == SPATIAL_ACTOR
-        if spatial != (variant == "K") or ("k_inputs" in cfg and not spatial):
+        if spatial != (variant == "K") or (("k_inputs" in cfg or "motion_k" in cfg) and not spatial):
             raise ValueError("Mix K requires the spatial actor")
         if spatial:
             from .distill_fade import validate
@@ -267,7 +267,8 @@ class JointStudent(T1Policy):
             raise ValueError("Risk map mode requires a risk field")
         if spatial:
             from . import spatial_actor
-            spatial_actor.install(model, ck["frequency"], inputs=cfg.get("k_inputs", "full"))
+            spatial_actor.install(model, ck["frequency"], inputs=cfg.get("k_inputs", "full"),
+                                  motion_k="motion_k" in cfg)
         elif "field_rank" in cfg:
             if cfg["field_rank"] == "swept_v1":
                 model.enable_sweep(restore=True)

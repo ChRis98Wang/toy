@@ -102,7 +102,8 @@ def _alerts(result, prefix, n, pos, tp, fp):
 def report(score, peaks, valid, done):
     """Score deterministic issued forecasts, once per rollout or evaluation.
 
-    AP uses square-root-spaced probability bins, with ties evaluated together.
+    AP and the empirical 1% false-positive budget use the same whole bins.
+    The budget uses the strictest cutoff attaining maximum feasible recall.
     Counts are overlapping leg-windows, not unique collision events.
     """
     result = dict(lead80_threshold=THRESHOLD)
@@ -144,6 +145,14 @@ def report(score, peaks, valid, done):
         result["lead80_ap"] = float((precision * hits).sum()) / result["lead80_positives"]
     n, pos = result["lead80_samples"], result["lead80_positives"]
     result["lead80_negatives"] = n - pos
+    if 0 < pos < n:
+        # Prefix zero permits no alarms when even the top bin exceeds budget.
+        # Compare integer counts so an exact 1% cutoff is always admissible.
+        tp = F.pad(hits.cumsum(0, dtype=torch.int64), (1, 0))
+        fp = F.pad((total - hits).cumsum(0, dtype=torch.int64), (1, 0))
+        best = tp.masked_fill(fp > (n - pos) // 100, -1).argmax()
+        result["lead80_recall_at_fpr01"] = int(tp[best]) / pos
+        result["lead80_fpr_at_fpr01"] = int(fp[best]) / (n - pos)
     if n:
         diagnostics = host[20 + 2 * BINS:]
         result["lead80_base_rate"] = pos / n

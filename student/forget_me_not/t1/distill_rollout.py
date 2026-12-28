@@ -21,12 +21,16 @@ def _gentle(info, goals):
     return events_ok & peak_ok
 
 
-def traversal_reward(info, *, impact=False):
+def traversal_reward(info, *, impact=False, motion_k=False):
     """Reward the executed transition before Lab resets."""
+    progress = info["step_dx_m"]
+    if motion_k:
+        # Keep the original PPO scale and the raw X displacement for telemetry.
+        progress = .8 * info["step_closing_m"] + .2 * progress
     # Independently charge each actual >60 N transition, including repeated
     # impacts within a single toy event. No predicted risk or teacher label.
     cost = .10 * (info["leg_toy_peak_n"].amax(-1) > 60.) if impact else 0.
-    return (5. * info["step_dx_m"] - .005 + 4. * info["goal"]
+    return (5. * progress - .005 + 4. * info["goal"]
             + 2. * _gentle(info, info["goal"]) - 4. * info["fall"]
             - 3. * info["outside"] - 2. * info["timeout"]
             - .25 * info["toy_events"] - .20 * info["toy_event_severity_delta"]
@@ -265,6 +269,7 @@ class Stream:
             raise ValueError("Mix I requires a locked or spatial actor, packed collection, precision and PPO")
         self.takeover, self.ppo_lanes = roles(self.env.num_envs, active.phase, seed, self.env.device)
         self.env.legs.student_landing_labels = self.locked_candidates
+        self.env.legs.motion_k = getattr(self, "motion_k", False)
         self.demo_count = round(active.beta * self.env.num_envs)
 
     def graph_replays(self):
@@ -476,7 +481,8 @@ class Stream:
                 if self.wheel_risk:
                     row["wheel_assembly_peak_n"] = legs.wheel_assembly_peak_n
             row["reward"] = traversal_reward(
-                legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False))
+                legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False),
+                motion_k=getattr(self, "motion_k", False))
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.

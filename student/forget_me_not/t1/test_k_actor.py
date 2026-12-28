@@ -76,7 +76,9 @@ def _collect(model, initial=None):
     grids, writes = DepthFrames(), DepthFrames()
     calls = []
     risk_hook = model.future_risk.register_forward_pre_hook(lambda module, args: calls.append(args[3]))
-    motor_hook = model.actor.module.register_forward_pre_hook(lambda module, args: calls.append(args[0]))
+    # Compare the original K context before optional motion fusion.
+    context_input = getattr(model.spatial_actor, "motion", model.actor.module)
+    motor_hook = context_input.register_forward_pre_hook(lambda module, args: calls.append(args[-1]))
     try:
         for tick, done in enumerate(batch["done"]):
             obs = {k: v[tick] for k, v in batch.items() if k != "done"}

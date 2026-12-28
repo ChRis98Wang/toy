@@ -94,6 +94,10 @@ class FutureRisk(nn.Module):
             pre_p = pre_p + self.field_predict(field_features.detach())
         hidden = self.predict[1](pre_p)
         logits = self.predict[2](hidden).unflatten(-1, (4, 2))
+        timing_delta = None
+        if hasattr(self, "leg_refine"):
+            local_delta, timing_delta = self.leg_refine(hidden, sensors, spatial, field_features)
+            logits = logits + local_delta
         reference = probabilities(logits) if self.windows is not None else None
         if self.enabled:
             pre_c = self.correct[0](x)
@@ -109,7 +113,7 @@ class FutureRisk(nn.Module):
             delta = torch.zeros_like(proposal)
         if self.windows is None:
             return logits, delta
-        windows, extra = self.windows(x, hidden, reference, react=self.enabled)
+        windows, extra = self.windows(x, hidden, reference, react=self.enabled, timing_delta=timing_delta)
         if extra is not None:
             delta = (delta + extra).clamp(-MAX_CORRECTION_RAD, MAX_CORRECTION_RAD)
         return logits, delta, windows

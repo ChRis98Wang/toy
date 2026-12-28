@@ -87,7 +87,7 @@ class SpatialReadout(_Readout, nn.Linear):
 
 
 @torch.no_grad()
-def install(model, frequency, inputs="full"):
+def install(model, frequency, inputs="full", *, motion_k=False):
     """Install a direct actor on a fresh or loaded backbone before optimizer setup.
 
     Keep the trained residual encoder, FMN and motor MLP. Only the masked
@@ -126,7 +126,14 @@ def install(model, frequency, inputs="full"):
             readout.map_encoder = nn.Sequential(nn.Linear(readout.map_width, MAP_READ_WIDTH, bias=False), nn.ELU())
             if spec.wheel_risk:
                 field.enable_wheel_risk()
-        new = nn.Linear(shared + extra, old.out_features).to(old.weight)
+        if motion_k:
+            from .k_motion import MotionFusion, WIDTH
+            from .k_motion_forecast import LegForecast
+            readout.motion = MotionFusion(shared + extra)
+            new = nn.Linear(2 * WIDTH, old.out_features).to(old.weight)
+            risk.leg_refine = LegForecast().to(old.weight).train(model.training)
+        else:
+            new = nn.Linear(shared + extra, old.out_features).to(old.weight)
         model.spatial_actor = readout.to(old.weight).train(model.training)
         if spec.write_risk:
             # Same initial actions as Pure. A zero forecast after reset must
@@ -134,9 +141,10 @@ def install(model, frequency, inputs="full"):
             writer = nn.Linear(WINDOW_WIDTH, a.embedding.in_features, bias=False)
             nn.init.zeros_(writer.weight)
             model.risk_writer = writer.to(old.weight).train(model.training)
-    new.weight[:, :shared].copy_(old.weight[:, :shared])
-    new.weight[:, shared:].zero_()
-    new.bias.copy_(old.bias)
+    if not motion_k:
+        new.weight[:, :shared].copy_(old.weight[:, :shared])
+        new.weight[:, shared:].zero_()
+        new.bias.copy_(old.bias)
     a.module[0] = new.train(old.training)
     # No point selection, persistent swing lock, or correction parameters.
     model.candidates = field.sweep = None
