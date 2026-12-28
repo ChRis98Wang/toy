@@ -12,12 +12,15 @@ _FIRST_PROMOTION = (1500, 3000)
 _KEYS = ("episodes", "goals", "falls", "outside", "faults")
 _ZERO = (0,) * len(_KEYS)
 _MIN_EPISODES = 256
+_MIN_WARMUP = 500
+_WINDOW = 12
 
 
 def _valid(counts):
     return (isinstance(counts, tuple) and len(counts) == len(_KEYS)
             and all(type(v) is int and v >= 0 for v in counts)
-            and sum(counts[1:]) <= counts[0])
+            # A fall and an exit can share one terminal tick. Goals and numeric faults cannot.
+            and counts[1] + max(counts[2:4]) + counts[4] <= counts[0])
 
 
 def _pack(seed, cycle, stage):
@@ -32,13 +35,15 @@ class MotionCourse(MixI):
     def __init__(self, seed, layout_iters, until, state=None):
         super().__init__(seed, layout_iters, until, k_scratch=True, stable_k=True)
         self.stage, self.streak, self.scale = 0, 0, 1.
+        # Last demonstration-only (no PPO) iteration. None keeps 80/20/0 active.
+        self.warmup_end = None
         self.counts, self.pack, self.last = _ZERO, [], None
         if state is not None:
             self._restore(state)
 
     def state_dict(self):
         return dict(**super().state_dict(), motion_k=VERSION, stage=self.stage,
-                    streak=self.streak, scale=self.scale, counts=self.counts,
+                    streak=self.streak, scale=self.scale, warmup_end=self.warmup_end, counts=self.counts,
                     pack=list(self.pack), last=asdict(self.last) if self.last else None)
 
     def _restore(self, state):
@@ -46,15 +51,32 @@ class MotionCourse(MixI):
         if not isinstance(state, dict):
             raise ValueError("Expected K-Motion curriculum state")
         self.iteration = state.get("iteration")
+        if type(self.iteration) is not int or not 0 <= self.iteration <= self.until:
+            raise ValueError("Invalid K-Motion iteration")
+        # Pre-gate checkpoints never saved the results of the first two packs.
+        # Carry partial counts, never invent a pass. Keep already active PPO runs joint.
+        if "warmup_end" not in state:
+            state = dict(state, warmup_end=_MIN_WARMUP if self.iteration > _MIN_WARMUP else None)
+        self.warmup_end = state["warmup_end"]
         self.stage, self.streak, self.scale = (state.get(k) for k in ("stage", "streak", "scale"))
         self.counts, self.pack = state.get("counts"), state.get("pack")
-        if (type(self.iteration) is not int or not 0 <= self.iteration <= self.until
-                or type(self.stage) is not int or self.stage not in range(3)
+        width = _WINDOW * self.layout_iters
+        end = self.warmup_end
+        if end is None:
+            if (self.stage != 0 or self.scale != 1. or self.streak not in (0, 1)
+                    or (self.streak and self.iteration < width)):
+                raise ValueError("Invalid K-Motion warmup state")
+        elif (type(end) is not int or end > self.iteration
+              or (end == _MIN_WARMUP and self.iteration <= _MIN_WARMUP)
+              or (end != _MIN_WARMUP and (end < max(_MIN_WARMUP, 2 * width) or end % width))
+              or (end == self.iteration and (self.stage or self.streak or self.scale != 1.))):
+            raise ValueError("Invalid K-Motion warmup boundary")
+        if (type(self.stage) is not int or self.stage not in range(3)
                 or (self.stage and self.iteration < _FIRST_PROMOTION[self.stage - 1])
                 or type(self.streak) is not int or self.streak not in (-1, 0, 1, 2)
                 or type(self.scale) is not float or not .1 <= self.scale <= 1.
                 or (self.counts is not None and not _valid(self.counts)) or not isinstance(self.pack, list)
-                or len(self.pack) != self.iteration // self.layout_iters % 12
+                or len(self.pack) != self.iteration // self.layout_iters % _WINDOW
                 or not all(_valid(x) for x in self.pack)
                 or (self.iteration % self.layout_iters == 0 and self.counts != _ZERO)):
             raise ValueError("Invalid K-Motion curriculum state")
@@ -67,7 +89,7 @@ class MotionCourse(MixI):
             phase = previous.get("phase")
             last_stage = _PHASE.index(phase) if phase in _PHASE else 0
             if (abs(last_stage - self.stage) > 1
-                    or (last_stage != self.stage and self.iteration % (12 * self.layout_iters))):
+                    or (last_stage != self.stage and self.iteration % width)):
                 raise ValueError("Invalid K-Motion previous stage")
             self.iteration -= 1
             self.last = self._layout(self.iteration + 1, last_stage)
@@ -77,8 +99,8 @@ class MotionCourse(MixI):
 
     def _layout(self, iteration, stage):
         base = super().current(iteration)
-        cycle, slot = divmod(base.layout, 12)
-        phase = "warmup" if iteration <= 500 else _PHASE[stage]
+        cycle, slot = divmod(base.layout, _WINDOW)
+        phase = "warmup" if self.warmup_end is None or iteration <= self.warmup_end else _PHASE[stage]
         return replace(base, toys=_pack(self.seed, cycle, stage)[slot], phase=phase, beta=SHARES[phase][0])
 
     def current(self, iteration):
@@ -99,6 +121,8 @@ class MotionCourse(MixI):
             rows = [row for t, row in zip(toys, self.pack) if lo <= t <= hi]
             if not rows:
                 continue
+            log[f"motion_{label}_min_episodes"] = min(row[0] for row in rows)
+            log[f"motion_{label}_faults"] = sum(row[4] for row in rows)
             if any(row[0] < _MIN_EPISODES or row[4] for row in rows):
                 self.streak = 0
                 return "invalid"
@@ -113,6 +137,12 @@ class MotionCourse(MixI):
 
         if passed and self.stage < 2:
             self.streak = min(2, max(0, self.streak) + 1)
+            if self.warmup_end is None:
+                if self.streak == 2 and self.iteration >= _MIN_WARMUP:
+                    self.warmup_end = self.iteration
+                    self.streak = 0  # 30% -> 10% requires two new windows.
+                    return "handoff"
+                return "passed"
             if (self.streak == 2 and self.iteration >= _FIRST_PROMOTION[self.stage]
                     and (self.stage == 0 or self.scale <= .601)):
                 self.stage += 1
@@ -146,10 +176,13 @@ class MotionCourse(MixI):
         if active.layout_steps == self.layout_iters - 1:
             self.pack.append(self.counts or _ZERO)
             self.counts = _ZERO
-            if len(self.pack) == 12:
-                # The second pack straddles the end of demonstration warm-up.
-                cycle = active.layout // 12
-                decision = "warmup" if cycle < 2 else self._gate(cycle, log)
+            if len(self.pack) == _WINDOW:
+                cycle = active.layout // _WINDOW
+                # Only old runs that already unlocked at 500 have a split pack.
+                if self.warmup_end == _MIN_WARMUP and cycle == _MIN_WARMUP // (_WINDOW * self.layout_iters):
+                    decision = "legacy_split"
+                else:
+                    decision = self._gate(cycle, log)
                 self.pack = []
 
         # Retain a small label anchor, never a teacher action in deterministic lanes.
@@ -162,6 +195,8 @@ class MotionCourse(MixI):
         elif self.streak >= 0 and decision not in ("promote", "invalid"):
             self.scale = max(target, self.scale - (.4 / 1500 if self.stage == 1 else .5 / 6000))
         log.update(motion_stage=0 if active.phase == "warmup" else _PHASE.index(active.phase) + 1,
-                   motion_next_stage=0 if iteration < 500 else self.stage + 1, motion_streak=self.streak,
+                   motion_next_stage=0 if self.warmup_end is None else self.stage + 1,
+                   motion_warmup_end=self.warmup_end or 0, motion_streak=self.streak,
+                   motion_window_layouts=(active.layout % _WINDOW) + 1,
                    motion_decision=decision, motion_next_imitation=self.scale)
         return log

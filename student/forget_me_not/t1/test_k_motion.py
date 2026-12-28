@@ -102,7 +102,7 @@ def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode, gradient):
             "--profile", "small", "--num-envs", "3", "--batch-envs", "2"]
     args = distill.options([*base, "--teacher", str(teacher), "--fresh-k", mode, "--motion-k",
                             "--risk-grad-mode", gradient,
-                            "--out", str(out), "--until", "501", "--stop-after", "1"])
+                            "--out", str(out), "--until", "601", "--stop-after", "1"])
     distill.train(args, tmp_path)
     latest = out / "latest.pt"
     ck = torch.load(latest, weights_only=True)
@@ -125,10 +125,12 @@ def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode, gradient):
         ck["config"] = dict(cfg)
         del ck["config"]["risk_grad_mode"]
     # Advance only this synthetic fixture's schedule to the first exploratory layout.
-    course = MotionCourse(cfg["seed"], 25, 501)
-    for i in range(1, 501):
-        course.advance(i, {}, {})
-    ck.update(iteration=500, mix_g=course.state_dict(), steps_collected=500*cfg["num_envs"]*cfg["steps"])
+    course = MotionCourse(cfg["seed"], 25, 601)
+    stable = dict(episodes=20, goals=18, falls=1, outside=1, faults=0)
+    for i in range(1, 601):
+        course.advance(i, {"domain": {"mix_i_greedy_" + k: v for k, v in stable.items()}}, {})
+    assert course.last.phase == "warmup" and course.current(601).phase == "early"
+    ck.update(iteration=600, mix_g=course.state_dict(), steps_collected=600*cfg["num_envs"]*cfg["steps"])
     torch.save(ck, latest)
     distill.train(distill.options([*base, "--preset", distill.SYNC_PRESET, "--fast-distill",
                                    "--resume", str(latest)]), tmp_path)
@@ -161,8 +163,8 @@ def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode, gradient):
         JointStudent.from_payload(dict(ck, config=dict(cfg, risk_grad_mode="bad")))
     playback = _play(ck)
     assert playback.toys == ck["mix_g"]["last"]["toys"]
-    assert playback.seed == cfg["seed"] + 20
-    assert (playback.full_share, playback.heavy_probability) == (1., 1.)
+    assert playback.seed == cfg["seed"] + 24
+    assert (playback.full_share, playback.heavy_probability) == (.75, .70)
     robot = JointController.from_checkpoint(latest)
     assert robot.policy.spatial_actor.motion.risk_grad_mode == gradient
     if mode == "pure":
@@ -209,3 +211,41 @@ def test_paper_actor_command_sensitivity_and_gradients(mode, width):
     assert command.shape == (2, 12) and not torch.equal(*command.unbind())
     command.square().sum().backward()
     assert sensors.grad[:, 44:49].abs().sum() > 0
+
+
+def test_first_joint_update_is_audited_when_handoff_happens_in_running_process(tmp_path, monkeypatch):
+    from .test_mix_i import JointRollout
+
+    teacher = _joint_fixture(monkeypatch, tmp_path)
+    _record_issued_means(monkeypatch)
+    collect = JointRollout.collect
+    evidence = {"mix_i_greedy_" + k: v for k, v in
+                dict(episodes=20, goals=16, falls=1, outside=3, faults=0).items()}
+
+    def with_scores(self, *args):
+        initial, batch, scores = collect(self, *args)
+        scores["domain"].update(evidence)
+        return initial, batch, scores
+
+    monkeypatch.setattr(JointRollout, "collect", with_scores)
+    out = tmp_path / "cross"
+    out.mkdir()
+    base = ["--toy-root", str(tmp_path), "--device", "cpu", "--no-tensorboard",
+            "--profile", "small", "--num-envs", "3", "--batch-envs", "2"]
+    distill.train(distill.options([*base, "--teacher", str(teacher), "--fresh-k", "full",
+                                  "--motion-k", "--out", str(out), "--until", "601", "--stop-after", "1"]), tmp_path)
+    latest = out / "latest.pt"
+    ck = torch.load(latest, weights_only=True)
+    cfg = ck["config"]
+    course = MotionCourse(cfg["seed"], 25, 601)
+    for i in range(1, 600):
+        course.advance(i, {"domain": evidence}, {})
+    ck.update(iteration=599, mix_g=course.state_dict(), steps_collected=599*cfg["num_envs"]*cfg["steps"])
+    torch.save(ck, latest)
+    distill.train(distill.options([*base, "--preset", distill.SYNC_PRESET, "--fast-distill",
+                                  "--resume", str(latest)]), tmp_path)
+    last_demo, first_ppo = [json.loads(x) for x in (out / "metrics.jsonl").read_text().splitlines()[-2:]]
+    assert last_demo["motion_decision"] == "handoff" and last_demo["ppo_samples"] == 0
+    assert last_demo["teacher_probability"] == .8 and first_ppo["teacher_probability"] == .3
+    assert first_ppo["ppo_samples"] and first_ppo["ppo_history_audited"]
+    assert first_ppo["ppo_rebuilt_kl_before"] <= 1.e-4 and first_ppo["ppo_guard_kl_after"] <= .02

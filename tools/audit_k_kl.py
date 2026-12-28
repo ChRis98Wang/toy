@@ -23,6 +23,7 @@ if __name__ == "__main__":
 from forget_me_not.t1 import distill, distill_loss, distill_ppo, test_k_rollout
 from forget_me_not.t1.distill_fade import teacher_scale
 from forget_me_not.t1.packed import packed_replay
+from forget_me_not.t1.distill_protocol import K_INPUTS
 
 
 def collect(mode, *, motion=False):
@@ -95,7 +96,7 @@ if __name__ == "__main__":
     parser.add_argument("--motion-k", action="store_true", help="Audit K-Motion and the two gradient controls")
     motion = parser.parse_args().motion_k
     torch.set_num_threads(1)
-    modes = (("pure", "full", "isolated", "partial", "wheel-risk", "map-concat", "concat", "lead")
+    modes = ((*K_INPUTS, "isolated", "partial")
              if motion else ("wheel-risk", "map-concat", "full"))
     for name in modes:
         for record in compare(name, motion=motion):

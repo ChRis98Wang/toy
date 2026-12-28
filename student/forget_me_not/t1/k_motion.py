@@ -57,7 +57,7 @@ class RiskGradientProbe:
 
 
 def proposal_lr(iteration, base_lr):
-    """500 imitation steps, then joint updates. Explicit smaller rates scale the whole ramp."""
+    """Decay over 500 iterations, then hold the base rate even if warmup continues."""
     if iteration < 1 or base_lr <= 0:
         raise ValueError("Invalid K-Motion training step or rate")
     return base_lr * (1. + (1.e-4 / BASE_LR - 1.) * max(0, 500 - iteration) / 499.)

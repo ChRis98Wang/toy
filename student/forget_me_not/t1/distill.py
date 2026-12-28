@@ -33,6 +33,8 @@ TB_STATES = dict(field_rank=("swept_v1", "off"), task=(TASK,), curriculum=("fixe
                  start_mode=("mixed", "standard", "approach"),
                  mix_g_decision=("collect", "warmup", "handoff", "insufficient", "fault", "coverage",
                                  "hold", "pass", "promote", "autonomous"),
+                 motion_decision=("collect", "passed", "hold", "invalid", "handoff", "promote",
+                                  "weak", "recover", "legacy_split"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
                  profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
                  toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"),
@@ -1913,7 +1915,8 @@ def train(args, root):
                                      early_warning="early_warning" in config, stable_k=stable, motion_k=motion_k,
                                      # 101 is coprime with 25, so probes rotate through the layout.
                                      audit_history=config.get("mixed_variant") == "K" and
-                                     (iteration == start + 1 or (iteration - 501) % 101 == 0),
+                                     (iteration == start + 1 or (iteration - 501) % 101 == 0
+                                      or (motion_k and adaptive.warmup_end == iteration - 1)),
                                      imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
