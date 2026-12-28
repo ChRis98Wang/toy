@@ -5,6 +5,7 @@ from . import map_history
 from .distill_protocol import K_MODES
 from .lead_warning import _eligible
 from .packed import packed_replay
+from .sync_read import RECENT
 
 
 def _without_hard(probs):
@@ -25,12 +26,21 @@ def _counterfactuals(model, initial, inputs, trace):
         yield "hard", motor(windows=_without_hard(trace["windows"]))
     if model.spatial_actor.landing_bank:
         read = trace["risk_read"]
-        # Keep coverage, timing, phase and the whole-leg forecasts fixed.
-        patches = read.clone().unflatten(-1, (4, 8, 12))
-        known = patches[..., :9] >= 0.
-        patches[..., :9].masked_fill_(known, .5)
-        yield "map", motor(risk_read=patches.flatten(-3))
-        old = read.clone().unflatten(-1, (4, 8, 12))
+        # Hold coverage, timing, phase and the separate temporal forecast fixed.
+        reader = model.spatial_actor.landing_reader
+        patches = read.unflatten(-1, (4, RECENT, reader.token_width))
+
+        def neutralize(start, stop):
+            masked = patches.clone()
+            p = masked[..., start:stop]
+            p.masked_fill_(p >= 0., .5)
+            return motor(risk_read=masked.flatten(-3))
+
+        yield "map", neutralize(0, reader.points)
+        if model.risk_field.parallel_footholds:
+            yield "map_sole", neutralize(0, 9)
+            yield "map_limb", neutralize(9, 18)
+        old = patches.clone()
         old[..., :-1, :] = -1.
         yield "map_history", motor(risk_read=old.flatten(-3))
     elif spec.spatial:
@@ -96,7 +106,10 @@ def action_effects(model, initial, inputs, deterministic, peaks, issued, *, lane
     initial = initial.index_select(0, rows)
     inputs = {k: v.index_select(1, rows) for k, v in inputs.items()}
     trace = {}
-    score_maps = field_targets is not None and (model.spatial_actor.map_history or K_MODES[model.spatial_actor.inputs].spatial)
+    # Sparse physical fork labels have their own masks and are scored by the
+    # fork loss. Never treat missing outcomes or dense geometry as negatives.
+    score_maps = (field_targets is not None and not model.spatial_actor.landing_bank
+                  and (model.spatial_actor.map_history or K_MODES[model.spatial_actor.inputs].spatial))
     out = packed_replay(model, initial, inputs, action_only=not score_maps, motor_trace=trace)
     base = model.decode(out["mean"])
     valid = deterministic.index_select(1, rows)

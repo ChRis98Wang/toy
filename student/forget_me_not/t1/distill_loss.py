@@ -260,7 +260,10 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         from .risk_field import FIELD_WEIGHT, field_sums
         if model.risk_field.sole:
             from .sole_field import sole_sums
-            f_loss, f_metrics = sole_sums(out["field_logits"], batch)
+            logits = out["field_logits"]
+            if getattr(model.risk_field, "parallel_footholds", False):
+                logits = logits[:, :, 0]
+            f_loss, f_metrics = sole_sums(logits, batch)
         else:
             f_loss, f_metrics = field_sums(
                 out["field_logits"],
@@ -270,6 +273,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                 frame_scale,
             )
         field_term = FIELD_WEIGHT * f_loss
+        if getattr(model.risk_field, "parallel_footholds", False):
+            from .fork_supervision import fork_sums
+            auxiliary, scores = fork_sums(out["field_logits"], batch)
+            field_term = field_term + auxiliary
+            f_metrics.update(scores)
         stats.update(f_metrics)
     if probe is not None:
         probe.accumulate(control, sum(risk_terms) if risk_terms else None, field_term)
@@ -594,11 +602,17 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         from .lead_warning import report
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student
         extra.update(report(batch["issued_lead80"], batch["leg_toy_peak_n"], deterministic, batch["done"]))
-    if "sole_field_count" in result:
-        n = extra["sole_field_count"] = int(result.pop("sole_field_count"))
-        if not n:
-            for name in ("loss", "brier", "actual", "pred"):
-                result.pop("sole_field_" + name)
+    for prefix in ("sole_field_", "fork_sole_", "fork_leg_"):
+        if prefix + "count" in result:
+            if prefix + "pairs" in result:
+                fork_pairs = extra[prefix + "pairs"] = int(result.pop(prefix + "pairs"))
+                correct = result.pop(prefix + "correct")
+                if fork_pairs:
+                    extra[prefix + "concordance"] = correct / fork_pairs
+            n = extra[prefix + "count"] = int(result.pop(prefix + "count"))
+            if not n:
+                for name in ("loss", "brier", "actual", "pred"):
+                    result.pop(prefix + name)
     if "risk_write_count" in result:
         n = extra["risk_write_count"] = int(result.pop("risk_write_count"))
         extra["risk_write_rms"] = math.sqrt(result.pop("risk_write_power") / max(1, n))

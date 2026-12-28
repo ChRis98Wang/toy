@@ -105,8 +105,27 @@ def multistep_report(rows):
         if any(r.get(probe) and "action_map_mae_rad" in r for r in group):
             print(f"      动作变化 MAE rad  安全概率置中 {mean('action_map_mae_rad', probe)}  "
                   f"仅保留最新图 {mean('action_map_history_mae_rad', probe)}")
+        if any("parallel_footholds" in r for r in group):
+            def count(key):
+                return int(sum(r.get("fork_" + key, 0) for r in group))
+            print(f"      并行落点  采样 {count('sampled')}  合格原轨迹 {count('eligible')}  "
+                  f"保留组 {count('groups')}  多实落格组 {count('multi_cell_groups')}  "
+                  f"A/A 不符 {count('aa_mismatch')}  主轨迹不符 {count('live_mismatch')}  "
+                  f"IK 拒绝 {count('ik_reject')}  仿真异常臂 {count('fault_arms')}")
+            print(f"      足底结果分歧组 {count('mixed_sole_groups')}  整腿结果分歧组 {count('mixed_leg_groups')}  "
+                  f"仅腿碰玩具 {count('leg_only')}  未落地 {count('no_landing')}")
+            for plane, title in (("sole", "足底实落格"), ("leg", "整腿目标格")):
+                key = "fork_" + plane + "_"
+                values = " / ".join(mean(key + k, key + "count") for k in ("actual", "pred", "brier"))
+                print(f"      {title}  样本 {count(plane + '_count')}  玩具接触实测/预测/Brier  {values}  "
+                      f"同状态异格正负对 {count(plane + '_pairs')}  "
+                      f"排序正确率 {mean(key + 'concordance', key + 'pairs')}")
+            print(f"      分别置中后动作 MAE rad  足底 {mean('action_map_sole_mae_rad', probe)}  "
+                  f"整腿 {mean('action_map_limb_mae_rad', probe)}")
+            if not count("groups") or not count("multi_cell_groups"):
+                print("      本组尚无多实落格证据，检查可用学生数、起摆、复现与求解器")
         if warm:
-            print("      仅学原动作轨迹，尚不能检验动作方向")
+            print("      多步动作头仅学原动作轨迹，尚不能检验动作方向")
             continue
         count = "multi_contrast_samples"
         print(f"      预测对照 {sum(r.get(count, 0) for r in group)} 起点  "

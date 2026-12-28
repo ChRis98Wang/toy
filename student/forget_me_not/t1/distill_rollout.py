@@ -539,6 +539,13 @@ class Stream:
         terminals = []
         summaries, demos, full = [], [], []
         physical = _physical_dr(self.env.legs)
+        forks = None
+        if field_grids is not None and getattr(self.model.risk_field, "parallel_footholds", False):
+            from .fork_supervision import Collector
+            if getattr(self, "_forks", None) is None:
+                self._forks = Collector(self.env)
+            forks = self._forks
+            forks.schedule(steps, control_steps)
         if self.adaptive:
             self.extra_demos = torch.zeros((), device=self.env.device, dtype=torch.long)
             physical["mix_g_extra_demo_episodes"] = self.extra_demos
@@ -547,7 +554,8 @@ class Stream:
             # reset, or the student's outcome is credited to the next domain.
             if tick == 0 or self.env.legs.did_reset:
                 is_full = self.env.legs.dynamics.intensity.eq(1.)
-            rows.append(self._step(control_steps + tick, beta))
+            rows.append(self._step(control_steps + tick, beta) if forks is None
+                        else forks.step(self, rows, tick, control_steps, beta))
             if frames is not None:
                 frames.append(rows[-1].pop("depth"), self.camera.fresh_device_ids, self.camera.fresh_ids)
             if risk_writes is not None:
@@ -589,6 +597,10 @@ class Stream:
             if "sole_toy_peak_n" in batch:
                 from .sole_field import pack_sole_labels
                 batch.update(pack_sole_labels(batch, pose_src))
+                if forks is not None:
+                    forks.finish(self.env, batch, pose_src, physical)
+                    if self.clock:
+                        self.clock.end("parallel_physics")
             else:
                 batch["field_target_frames"], batch["field_valid_frames"] = pack_field_labels(
                     pose_src, batch["valid"], batch["fresh"], self.env.legs.task, len(batch["field_grid_frames"]),

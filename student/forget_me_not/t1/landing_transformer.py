@@ -18,11 +18,25 @@ OUTPUT = 16
 
 class LandingTransformer(nn.Module):
     """Four leg queries attend independently to their own 8 aligned 3x3 patches."""
-    def __init__(self, shared):
+    def __init__(self, shared, *, parallel_footholds=False):
         super().__init__()
+        self.points = 18 if parallel_footholds else 9
+        self.token_width = self.points + 3
+        self.read_width = 4 * RECENT * self.token_width
         self.query = nn.Linear(shared + 49, 4 * DIM)
-        # Nine probabilities, nine validity bits, subcell XY and map age.
-        self.embed = nn.Sequential(nn.Linear(21, DIM), nn.LayerNorm(DIM), nn.ELU())
+        # Per-plane probabilities and validity bits, shared subcell XY and age.
+        embed = nn.Linear(21, DIM)
+        if parallel_footholds:
+            # Keep every shared column and downstream initialization identical
+            # to the single-plane control for a fixed seed.
+            with torch.random.fork_rng(devices=[]), torch.no_grad():
+                paired = nn.Linear(39, DIM)
+                paired.weight[:, :9].copy_(embed.weight[:, :9])
+                paired.weight[:, 18:27].copy_(embed.weight[:, 9:18])
+                paired.weight[:, -3:].copy_(embed.weight[:, -3:])
+                paired.bias.copy_(embed.bias)
+                embed = paired
+        self.embed = nn.Sequential(embed, nn.LayerNorm(DIM), nn.ELU())
         self.kv = nn.Linear(DIM, 2 * DIM, bias=False)
         self.mix = nn.Linear(DIM, DIM, bias=False)
         self.norm = nn.LayerNorm(DIM)
@@ -31,15 +45,15 @@ class LandingTransformer(nn.Module):
 
     def forward(self, head, sensors, read):
         shape = head.shape[:-1]
-        if read is None or read.shape != (*shape, 4 * RECENT * 12):
+        if read is None or read.shape != (*shape, self.read_width):
             raise ValueError("Missing or malformed causal landing bank read")
         # Always train from exactly the issued, quantized input. The FMN
         # query remains live, but there is no raw map path to the actor.
-        tokens = read.detach().float().reshape(-1, RECENT, 12)
-        safety = tokens[..., :9]
+        tokens = read.detach().float().reshape(-1, RECENT, self.token_width)
+        safety = tokens[..., :self.points]
         known = (safety >= 0.) & (safety <= 1.)
         valid = known.any(-1, keepdim=True)
-        meta = torch.cat((tokens[..., 9:11], tokens[..., 11:] / TTL), -1)
+        meta = torch.cat((tokens[..., -3:-1], tokens[..., -1:] / TTL), -1)
         features = torch.cat((safety.masked_fill(~known, 0.), known.float(),
                               meta.masked_fill(~valid, 0.)), -1)
         keys, values = self.kv(self.embed(features)).chunk(2, dim=-1)

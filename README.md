@@ -1,3 +1,59 @@
+# T1 · 同状态多落点并行物理监督
+
+[本实验的详细技术报告和网络图](docs/Toy_K_Parallel_Footholds.html) · 基于 [a007848](https://github.com/ChRis98Wang/toy/commit/a007848b6d02fe2a7ec1b5160c3aec66ffcf2e89)。仅用于仿真。原有操作记录是历史参考，本次只用下面这一节。
+
+- 训练每轮在一个轮换的控制时刻最多抽 128 个确定性学生环境。每组复制同一上摆状态，在独立 MJWarp 世界并行试原动作、重复原动作、同腿前后左右各偏 45 mm。10 个 20 ms 控制步，复用真实指令延迟与外力。只重放固定命令并改变选中腿，适用范围限于这类干预。
+- 一张共享足底图按真实落地格监督脚底或轮底是否压玩具。四张整腿图按尝试目标格监督该腿从分叉到首次承重是否碰玩具，含轮胎、轴壳、小腿、上段。平地反力只帮助确定承重，未落地且无接触时不补安全标签。
+- 预测的五通道安全图在写入前截断梯度，独立 8 槽整图记忆供 4 头 Landing Transformer 逐腿查阅。地图监督不回传视觉主干。原时间预警头在 full 配置仍按 shared 训练。学生直接给 12 个关节目标。Play、Eval 与学生部署不调用分叉仿真、试探 IK 或教师。
+
+## 1　从原仓库启动一张空闲卡
+
+激活 Isaac Lab 3.1 的原训练环境，设置 GPU 为空闲卡编号、TEACHER 为 Trot Precision 第 24361 轮 96 玩具原始 pt 路径。沿用原实验的 MESH 目录或同样的默认机身模型。学生从零开始，随机域沿用 deploy 与 ToF v25。原 2560 环境另加最多 768 个短时仿真世界，显存未在目标机实测。去掉 --run 仅做启动预检。启动后连续训练至 50000 轮，按原策略保存，不插入强制评估。
+
+```bash
+set -e
+TEACHER="$(realpath -e "${TEACHER:?请指定 Trot Precision 24361 的 pt 文件}")"
+mesh=()
+if [[ -n "${MESH:-}" ]]; then mesh=(--robot-mesh-dir "$(realpath -e "$MESH")"); fi
+test -s assets/t1.xml
+git fetch origin experiment/toy-distill-k-parallel-footholds
+git worktree add --detach ../toy-k-forks FETCH_HEAD
+ln -s "$(realpath -e assets/t1.xml)" ../toy-k-forks/assets/t1.xml
+cd ../toy-k-forks
+OUT="$PWD/runs/k-forks-$(date +%Y%m%d-%H%M%S)"
+echo "$OUT"
+python tools/mix_k_six.py --motion-k --action-risk-multistep --parallel-footholds --variants full \
+  --teacher "$TEACHER" --teacher-iteration 24361 --teacher-toys 96 \
+  --num-envs 2560 --until 50000 --seed 31517 "${mesh[@]}" \
+  --gpus "${GPU:?请指定一张空闲卡}" --out "$OUT" --run
+```
+
+## 2　只读检查与独立回放
+
+第一条可在训练时执行。后两条需要已有学生文件、图形界面和另一个空闲 GPU。按 T 查看共享足底图。整腿四个通道供策略读出，不混入足底显示。
+
+```bash
+python tools/k_training_check.py "$OUT/full/train" --last 300
+STUDENT="$OUT/full/train/student.pt"
+CUDA_VISIBLE_DEVICES="${PROBE_GPU:?指定空闲卡}" bash distill.sh play --checkpoint "$STUDENT" \
+  --full-dr --toys 24 --seed 990101 "${mesh[@]}"
+```
+
+先看 fork_eligible、fork_aa_mismatch、fork_live_mismatch、fork_groups、fork_multi_cell_groups 和 fork_leg_only。若持续无有效组，先核查出生相位、主轨迹复现、延迟与求解器。fork_sole_concordance 和 fork_leg_concordance 仅统计同组内碰撞与未碰撞且不同格的可比对，平分记 0.5。数值缺失时没有可比对。训练集上的排序分数不能代替固定布局的纯学生闭环评估。不要将物理副本计入到达、轻碰、奖励或 PPO 样本。
+
+## 3　对照与恢复
+
+使用新目录、相同教师、种子、环境数与随机域，去掉 --parallel-footholds 即父版单图对照。按相同的已采主环境步数和同一组固定随机种子看 24、48、80 玩具。不要直接恢复老单图断点。新实验中断后从本组 latest.pt 恢复，完整模型配置随断点继承。若安装了 pytest，可在此工作树做以下 CPU 检查和恢复操作，第二条只在原任务已退出时使用。
+
+```bash
+PYTHONPATH="$PWD/student:$PWD" python -m pytest -q student/forget_me_not/t1/test_fork_*.py
+CUDA_VISIBLE_DEVICES="${GPU:?指定空闲卡}" bash distill.sh resume --preset trot-precision-sync --fast-distill --num-envs 2560 --steps 128 --seed 31517 --resume "$OUT/full/train/latest.pt" "${mesh[@]}"
+```
+
+---
+
+# 以下为父分支与旧实验的操作记录
+
 # QYRO T1 在密集玩具间精准落足
 
 ## K-Action-Risk Multistep · 真实落足安全图与整腿碰玩具

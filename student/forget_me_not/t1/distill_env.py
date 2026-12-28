@@ -98,6 +98,7 @@ class JointControl(LegControl):
     collect_body_peaks = False
     _housing_peaks = None
     _sole_peaks = None
+    _fork_capture = None
     start_mode = "standard"
     rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
@@ -185,6 +186,12 @@ class JointControl(LegControl):
         if self._observed is None:
             self._observed = self.feedback.observe(before)
         return self._observed, before
+
+    def apply_actions(self):
+        super().apply_actions()
+        if self._fork_capture is not None:
+            from .fork_actions import capture_wrench
+            capture_wrench(self)
 
     def process_actions(self, angles):
         if self.student_only:

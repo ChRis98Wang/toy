@@ -275,6 +275,8 @@ class JointStudent(T1Policy):
             model.risk_field.map_mode = map_mode
             from .action_risk import MULTI
             model.risk_field.sole = cfg.get("action_risk") == MULTI
+            if "parallel_footholds" in cfg:
+                model.risk_field.enable_parallel_footholds()
         elif "risk_map_mode" in cfg:
             raise ValueError("Risk map mode requires a risk field")
         if spatial:

@@ -28,10 +28,17 @@ def validate(cfg):
             raise ValueError("Sole map requires K-Motion Full")
         if cfg["action_risk"] not in (ACTION_RISK, MULTI) or "motion_k" not in cfg:
             raise ValueError("Unknown action-risk contract or missing K-Motion")
+    if "parallel_footholds" in cfg:
+        from .action_risk import MULTI
+        from .landing_bank import PARALLEL_VERSION as PARALLEL
+        if (cfg["parallel_footholds"] != PARALLEL or cfg.get("action_risk") != MULTI
+                or cfg.get("risk_field_detach_memory") is not True
+                or cfg.get("action_profile") != SPATIAL_ACTOR):
+            raise ValueError("Parallel footholds require isolated spatial supervision on K-Motion Full")
     if "risk_grad_mode" in cfg:
         from .k_motion import RISK_GRAD_SCALES
         if ("motion_k" not in cfg or cfg["risk_grad_mode"] not in RISK_GRAD_SCALES
-                or cfg.get("risk_field_detach_memory")):
+                or (cfg.get("risk_field_detach_memory") and "parallel_footholds" not in cfg)):
             raise ValueError("Invalid K-Motion risk gradient contract")
     if "motion_k" in cfg:
         from .k_motion import VERSION as MOTION

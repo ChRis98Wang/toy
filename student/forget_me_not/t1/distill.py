@@ -105,6 +105,8 @@ def options(argv=None):
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
     parser.add_argument("--motion-k", action="store_true",
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
+    parser.add_argument("--parallel-footholds", action="store_true",
+                        help="Train sole and per-leg landing maps with matched MJWarp interventions")
     parser.add_argument("--action-risk-multistep", action="store_true",
                         help="Fit a separate ten-tick, per-leg action response on PPO exploration")
     parser.add_argument("--action-risk", action="store_true",
@@ -229,6 +231,8 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.parallel_footholds and not args.action_risk_multistep:
+        parser.error("--parallel-footholds requires --action-risk-multistep on a new K-Motion Full")
     if args.action_risk_multistep:
         if args.fresh_k != "full":
             parser.error("--action-risk-multistep requires --fresh-k full")
@@ -1406,6 +1410,10 @@ def _objectives(args, saved):
         from .action_risk import MULTI, VERSION as ACTION_RISK
         fresh = MULTI if getattr(args, "action_risk_multistep", False) else ACTION_RISK
         config["action_risk"] = saved.get("action_risk", fresh)
+    if getattr(args, "parallel_footholds", False) or "parallel_footholds" in saved:
+        from .landing_bank import PARALLEL_VERSION as PARALLEL
+        config.update(parallel_footholds=saved.get("parallel_footholds", PARALLEL),
+                      risk_field_detach_memory=True)
     if getattr(args, "action_risk_pairs", None) is not None and "action_risk" not in saved:
         raise ValueError("Paired guidance needs an existing K-Motion Action Risk checkpoint")
     if "initial_student" in saved:
@@ -1857,6 +1865,8 @@ def train(args, root):
                     if "risk_field" in config and getattr(model, "risk_field", None) is None:
                         model.enable_risk_field(control_mode=config.get("risk_field_mode", "observe"))
                         model.risk_field.sole = args.action_risk_multistep
+                        if "parallel_footholds" in config:
+                            model.risk_field.enable_parallel_footholds()
                         if config.get("field_rank") == "swept_v1":
                             model.enable_sweep()
                     if args.fresh_k:
@@ -2062,6 +2072,10 @@ def train(args, root):
                     record.update(risk_field_target="sole_toy_on_landing_v1", landing_memory="transformer_v1",
                                   multi_pretrain_updates=action_risk.pretrain_updates,
                                   multi_pretrain=action_risk.pretrain)
+                    if "parallel_footholds" in config:
+                        record.update(parallel_footholds=config["parallel_footholds"], field_to_memory_scale=0.,
+                                      risk_field_target="sole_achieved_leg_attempted_v1",
+                                      landing_memory="five_channel_transformer_v1")
                 if action_risk.evidence:
                     record.update(action_risk_pairs_sha256=action_risk.evidence["pairs_sha256"],
                                   action_risk_validated_toys=action_risk.evidence["toys"])

@@ -330,10 +330,27 @@ class RiskFieldHead(nn.Module):
     @torch.no_grad()
     def enable_wheel_risk(self):
         """Share one trunk. Each rear channel predicts its whole assembly."""
+        self._extend_field(3)
+
+    @property
+    def parallel_footholds(self):
+        return self.out.out_channels == 5
+
+    @torch.no_grad()
+    def enable_parallel_footholds(self):
+        """Channel 0 is shared sole risk. Channels 1..4 are FL, FR, RL, RR limb risk."""
+        if not self.sole or self.control_mode != "future":
+            raise ValueError("Parallel footholds require the landing safety head")
+        # Preserve the backbone's initialization across paired experiments.
+        with torch.random.fork_rng(devices=[]):
+            self._extend_field(5)
+        self.detach_memory = True
+
+    def _extend_field(self, channels):
         old = self.out
         if old.out_channels != 1:
             raise ValueError("Unexpected risk field output width")
-        out = nn.Conv2d(old.in_channels, 3, kernel_size=1).to(old.weight)
+        out = nn.Conv2d(old.in_channels, channels, kernel_size=1).to(old.weight)
         out.weight[:1].copy_(old.weight)
         out.bias[:1].copy_(old.bias)
         nn.init.constant_(out.bias[1:], -2.5)
@@ -375,7 +392,7 @@ class RiskFieldHead(nn.Module):
                            projection=projection), history
 
     def forward(self, grid, memory):
-        """Return [..., H, W] or [..., 3, H, W] for the K wheel assembly study."""
+        """Return [..., H, W] or [..., C, H, W] for wheel and parallel foothold studies."""
         lead = grid.shape[:-3]
         g = grid.detach().float().reshape(-1, GRID_CHANNELS, H, W)
         mem = (memory.detach() if self.detach_memory else memory).float().reshape(-1, memory.shape[-1])
@@ -387,7 +404,7 @@ class RiskFieldHead(nn.Module):
         logits = self.out(h)
         if self.out.out_channels == 1:
             return logits.reshape(*lead, H, W)
-        return logits.reshape(*lead, 3, H, W)
+        return logits.reshape(*lead, self.out.out_channels, H, W)
 
 
 def _query_margin(hm, xy):

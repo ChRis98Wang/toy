@@ -153,8 +153,8 @@ class T1Policy(nn.Module):
     def _side_size(self):
         if getattr(self.spatial_actor, "map_history", False):
             if self.spatial_actor.landing_bank:
-                from .landing_bank import SLOT
-                return RECENT * SLOT
+                from .landing_bank import SLOT, PARALLEL_SLOT
+                return RECENT * (PARALLEL_SLOT if self.risk_field.parallel_footholds else SLOT)
             return RECENT * (self.spatial_actor.map_width + 4)
         return self._risk_history_size
 
@@ -461,12 +461,12 @@ class T1Policy(nn.Module):
                 rf_logits = self.risk_field(rf_grid, memory_features)
                 map_prob = rf_logits.detach().sigmoid()
                 # Keep the generic terrain telemetry and whole-leg forecast
-                # inputs unchanged. Only the K wheel FIFO sees extra planes.
+                # inputs unchanged. Only the independent FIFO sees extra planes.
                 rf_prob = map_prob[:, 0] if map_prob.ndim == 4 else map_prob
                 if maps is not None:
                     if self.spatial_actor.landing_bank:
                         from . import landing_bank
-                        maps = landing_bank.update(maps, step, rf_prob, rf_grid[:, 3], ids, inplace=inplace)
+                        maps = landing_bank.update(maps, step, map_prob, rf_grid[:, 3], ids, inplace=inplace)
                         risk_read = landing_bank.read(maps, centres, rf_grid[:, 3])
                     else:
                         maps = map_history.update_history(maps, step, map_prob, rf_grid[:, 3], ids, inplace=inplace)
