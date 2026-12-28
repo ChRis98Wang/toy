@@ -18,6 +18,41 @@ LIFETIME = 600
 LR = 3.e-4
 
 
+@torch.no_grad()
+def tracking_gap(model, proprio):
+    """Observed pre-command tracking proxy in radians, including sensor lag.
+
+    student_observation encodes measured angles relative to home, while the
+    previous target is relative to home AND divided by the joint scale.
+    Both terms are available before issuing the action. Avoid using a future
+    measured error for selection: it can itself be caused by the intervention.
+    """
+    return (proprio[..., 6:18] - proprio[..., 30:42] * model.joint_scale).abs().mean(-1)
+
+
+@torch.no_grad()
+def tracking_masks(model, batch, fit, greedy, limit=None):
+    # The first recorded tick has no preceding ownership/terminal marker.
+    history = torch.zeros_like(fit)
+    history[1:] = (batch["valid"] & ~batch["done"] & ~batch["takeover"])[:-1]
+    gap = tracking_gap(model, batch["proprio"])
+    observed = history & torch.isfinite(gap)
+    support = observed if limit is None else observed & (gap <= limit)
+    return dict(action_fit=fit & observed, action_guide=greedy & support, action_gap=gap)
+
+
+@torch.no_grad()
+def tail_weights(gap, mask, count):
+    """Prioritize high tracking gaps without using the event or new action."""
+    if count < 1:
+        raise ValueError("No eligible tracking samples")
+    p75 = gap.masked_fill(~mask, torch.inf).flatten().kthvalue((3 * count + 3) // 4).values
+    high = mask & (gap > p75)
+    # Compute once for the whole rollout, before recurrent minibatch splits.
+    weights = mask.float() + high.float()
+    return high, weights * (count / weights.sum().clamp_min(1.))
+
+
 def _bounded(model, action):
     return (model.decode(action) - model.home) / model.joint_scale
 
@@ -51,8 +86,8 @@ class ActionRisk(nn.Module):
 
 
 @torch.no_grad()
-def intervention(head, model, memory, proprio, command, mean, std):
-    """Opposite one-tick perturbations, each one exploration std in L2.
+def intervention(head, model, memory, proprio, command, mean, std, *, radius=1.):
+    """Opposite one-tick perturbations, at half or one exploration std in L2.
 
     The gradient of this local logit at the mean is analytic. Avoid asymmetric
     clipping, including for already-saturated policy outputs. Do not filter on
@@ -60,13 +95,15 @@ def intervention(head, model, memory, proprio, command, mean, std):
     """
     if not math.isfinite(std) or std <= 0:
         raise ValueError("Expected positive finite exploration std")
+    if radius not in (.5, 1.):
+        raise ValueError("Expected a half or full intervention radius")
     base, slope = head.coefficients(model, memory, proprio, command, mean)
     raw = model.decode(mean, clamp=False)
     margin = model.joint_scale.abs() * std
     free = (raw > model.lo + margin) & (raw < model.hi - margin)
     direction = torch.where(free, slope, 0.)
     norm = direction.norm(dim=-1, keepdim=True)
-    change = direction * (std / norm.clamp_min(1.e-8))
+    change = direction * ((radius * std) / norm.clamp_min(1.e-8))
     minus, plus = mean - change, mean + change
     low = (base + (slope * ((_bounded(model, minus) - _bounded(model, mean)) / std)).sum(-1)).sigmoid()
     high = (base + (slope * ((_bounded(model, plus) - _bounded(model, mean)) / std)).sum(-1)).sigmoid()
@@ -123,6 +160,10 @@ class ActionRiskTrainer:
                 self.stop = checkpoint["iteration"] + LIFETIME
             elif "guide" in state:
                 self.evidence, self.stop = state["evidence"], state["stop"]
+                from .action_risk_validation import PROTOCOL
+                if (self.evidence.get("protocol") != PROTOCOL
+                        or not 0. <= self.evidence.get("tracking_p99_rad", -1.) < math.inf):
+                    raise ValueError("Expected a robust paired tracking receipt")
                 if not checkpoint["iteration"] <= self.stop <= checkpoint["iteration"] + LIFETIME:
                     raise ValueError("Invalid action-risk guide lifetime")
                 self.guide = deepcopy(self.head).requires_grad_(False).eval()
@@ -149,6 +190,9 @@ class ActionRiskTrainer:
         # the actual sampled joint target, bounded exactly as in the stream.
         mask = batch["future_valid"] & batch["ppo_lane"] & ~batch["takeover"] & batch["valid"]
         greedy = batch["valid"] & ~batch["takeover"] & ~batch["ppo_lane"]
+        if "action_fit" in batch:
+            mask = mask & batch["action_fit"]
+            greedy = greedy & batch["action_guide"]
         use = mask | greedy if self.active else mask
 
         def clean(x, selected=use):
@@ -159,7 +203,8 @@ class ActionRiskTrainer:
         base, response = self.head.response(*state, clean(batch["action"], mask), std)
         target = batch["future_y"][..., 1].any(-1).float()
         logits = base + response
-        fit = (F.binary_cross_entropy_with_logits(logits, target, reduction="none") * mask).sum() * fit_scale
+        bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+        fit = (bce * batch.get("action_fit_weights", mask)).sum() * fit_scale
         with torch.no_grad():
             def average(x):
                 return (x * mask).sum() * fit_scale
@@ -169,9 +214,16 @@ class ActionRiskTrainer:
             # evidence that a hypothetical alternative would have succeeded.
             blind = average((base.sigmoid() - target).square())
             mirrored = average(((base - response).sigmoid() - target).square())
-            stats = dict(action_risk_bce=fit.detach(), action_risk_brier=brier,
+            stats = dict(action_risk_bce=average(bce), action_risk_weighted_bce=fit.detach(),
+                         action_risk_brier=brier,
                          action_risk_base_gain=blind - brier, action_risk_mirror_gain=mirrored - brier,
                          action_risk_pred=average(prediction), action_risk_rate=average(target))
+            if "action_high_gap" in batch:
+                high = batch["action_high_gap"]
+                stats.update(action_high_n=high.float().sum(),
+                             action_high_brier=((prediction - target).square() * high).sum(),
+                             action_high_rate=(target * high).sum(),
+                             action_high_pred=(prediction * high).sum())
         if self.active and guide_scale:
             # Validated on deterministic closed-loop continuations. Only this
             # path has actor gradients. Use the same two-sided joint margins

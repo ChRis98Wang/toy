@@ -39,7 +39,7 @@ def measure(model, initial, data, chunks, n, ppo, replay, *, guided=0):
         delta = torch.expm1(log_ratio)
         metrics = [exact, (delta - log_ratio).sum(), (delta.abs() > ppo.clip).sum()]
         if guided:
-            greedy = batch["valid"] & ~batch["takeover"] & ~batch["ppo_lane"]
+            greedy = batch["action_guide"]
             metrics.append(exact_sum(mean, batch["issued_mean"], greedy, ppo.std) * (n / guided))
         totals.add_(torch.stack(metrics))
     return (totals / n).tolist()

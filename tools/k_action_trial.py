@@ -58,7 +58,13 @@ def prepare(args):
                     "--seed", str(args.seed), "--layouts", str(args.layouts),
                     "--num-envs", str(args.num_envs), *geom], check=True, cwd=ROOT, env=env)
     pairs = probe / "pairs.jsonl"
-    scores = action_risk_validation.validate_pairs(pairs, frozen)
+    try:
+        scores = action_risk_validation.validate_pairs(pairs, frozen)
+    except action_risk_validation.GateRejected as exc:
+        # Keep a machine-readable negative result. Corrupt exports and
+        # mismatched checkpoints must never have a scientific report.
+        (out / "rejected.json").write_text(json.dumps(exc.report, indent=2, allow_nan=False) + "\n")
+        raise
     (out / "gate.json").write_text(json.dumps(scores, indent=2, allow_nan=False) + "\n")
     for name in ("control", "guided"):
         target = out / name

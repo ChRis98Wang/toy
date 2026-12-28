@@ -2,7 +2,7 @@
 
 Offline simulation only. This tool never enters play, qualification or student
 evaluation. It explicitly changes one command *before* the normal actuator
-delay; the same frozen student resumes independent feedback on the next tick.
+delay. The same frozen student resumes independent feedback on the next tick.
 """
 import argparse
 import json
@@ -31,14 +31,28 @@ def _proposals(stream, head, std, tick):
     context, mean = torch.cat(memory), torch.cat(means)
     if len(context) != len(nominal) or not torch.equal(nominal, model.decode(mean)):
         raise RuntimeError("Intervention tap differs from the direct motor output")
-    from .action_risk import intervention
-    minus, plus, usable, low, high = intervention(
-        head, model, context, obs["proprio"], obs["command"], mean, std)
-    a, b = model.decode(minus), model.decode(plus)
-    if (not torch.isfinite(torch.cat((a, b, low[:, None], high[:, None]), -1)).all()
-            or not (((low >= 0.) & (high <= 1.) & (low < high)) | ~usable).all()):
-        raise RuntimeError("Invalid intervention or risk order")
-    return dict(usable=(usable & (a != b).any(-1)).cpu(), low=low.cpu(), high=high.cpu()), (a, b)
+    from .action_risk import intervention, tracking_gap
+
+    # No action was issued in this episode when the previous command is the
+    # reset placeholder. Freeze this mask and the sensed gap before any arm.
+    usable = ~stream.reset
+    gap = tracking_gap(model, obs["proprio"])
+    if gap.shape != usable.shape or not (torch.isfinite(gap) & (gap >= 0.)).all():
+        raise RuntimeError("Invalid pre-command tracking gap")
+    anchor, targets = dict(tracking_gap_rad=gap.cpu()), {}
+    for prefix, radius in (("", 1.), ("half_", .5)):
+        minus, plus, eligible, low, high = intervention(
+            head, model, context, obs["proprio"], obs["command"], mean, std, radius=radius)
+        a, b = model.decode(minus), model.decode(plus)
+        if (not torch.isfinite(torch.cat((a, b, low[:, None], high[:, None]), -1)).all()
+                or not (((low >= 0.) & (high <= 1.) & (low < high)) | ~eligible).all()):
+            raise RuntimeError("Invalid intervention or risk order")
+        usable &= eligible & (a != b).any(-1)
+        for arm, target, prob in (("minus", a, low), ("plus", b, high)):
+            targets[prefix + arm] = target
+            anchor[prefix + arm + "_prob"] = prob.cpu()
+    anchor["usable"] = usable.cpu()
+    return anchor, {k: torch.where(usable[:, None], v, nominal) for k, v in targets.items()}
 
 
 def _integration(sim):
@@ -168,6 +182,22 @@ def _measure(stream, target, tick):
     return _outcome(window)
 
 
+def _measure_pairs(stream, targets, clock):
+    # Take a fresh snapshot before each rollout. Some restored history
+    # tensors are mutated in-place. A/A is the full-radius minus arm.
+    outcomes = {}
+    for arm in ("minus", "minus", "plus", "half_minus", "half_plus"):
+        fork = _Fork(stream)
+        result = _measure(stream, targets[arm], clock)
+        if arm in outcomes:
+            _check_repeat(outcomes[arm], result)
+        else:
+            outcomes[arm] = result
+        fork.rewind()
+        del fork
+    return outcomes
+
+
 @torch.no_grad()
 def _run_layout(args, model, head, std, seed, tick):
     from .distill_env import scene
@@ -191,28 +221,20 @@ def _run_layout(args, model, head, std, seed, tick):
         if env.numeric_resets:
             raise RuntimeError(f"Numerical fault in layout {seed} before intervention")
         clock = V25_RAMP_STEPS + tick
-        anchor, (minus, plus) = _proposals(stream, head, std, clock)
+        anchor, targets = _proposals(stream, head, std, clock)
         visual = stream.camera.visual
         if (not (env.legs.dynamics.intensity == 1.).all() or not visual.enhanced
                 or not (visual.params["strength"] == 1.).all()):
             raise RuntimeError("Expected full-strength physics and V25")
         env.reset = _defer_reset
-        fork = _Fork(stream)
-        left = _measure(stream, minus, clock)
-        fork.rewind()
-        # Negative control on the same frozen prefix. Take a fresh snapshot
-        # because some restored history tensors are mutated in-place.
-        fork = _Fork(stream)
-        _check_repeat(left, _measure(stream, minus, clock))
-        fork.rewind()
-        right = _measure(stream, plus, clock)
+        outcomes = _measure_pairs(stream, targets, clock)
         distill._verify_graph(env, args.lab_graph)
-        return anchor, left, right
+        return anchor, outcomes
     finally:
         distill._close(env)
 
 
-def _rows(args, sha, seed, tick, anchor, left, right):
+def _rows(args, sha, seed, tick, anchor, outcomes):
     lanes = anchor["usable"].nonzero(as_tuple=True)[0].tolist()
     if not lanes:
         raise RuntimeError(f"No distinct ordered physical commands for layout {seed}")
@@ -221,8 +243,9 @@ def _rows(args, sha, seed, tick, anchor, left, right):
                 matched=True, full_dr=True, mismatches=0, faults=0, layout_pairs=len(lanes),
                 unusable=args.num_envs - len(lanes))
     for i in lanes:
-        row = dict(spec, lane=i, minus_prob=float(anchor["low"][i]), plus_prob=float(anchor["high"][i]))
-        for arm, outcome in (("minus", left), ("plus", right)):
+        row = dict(spec, lane=i, tracking_gap_rad=float(anchor["tracking_gap_rad"][i]))
+        for arm, outcome in outcomes.items():
+            row[arm + "_prob"] = float(anchor[arm + "_prob"][i])
             row.update({f"{arm}_{k}": values[i] for k, values in outcome.items()})
         yield row
 

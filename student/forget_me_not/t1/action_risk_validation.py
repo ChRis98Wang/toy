@@ -12,10 +12,11 @@ from collections import defaultdict
 from pathlib import Path
 from random import Random
 
-PROTOCOL = "k-action-pairs-v1"
+PROTOCOL = "k-action-pairs-v2"
 HORIZON_TICKS, DT_S = 6, .02
 MIN_LAYOUTS, MIN_PER_LAYOUT, MIN_PAIRS = 8, 32, 1024
 MIN_DISCORDANT, MIN_CONCORDANCE, MAX_SIGN_P = 64, .55, .05
+MIN_HALF_DISCORDANT, MIN_HIGH_DISCORDANT = 32, 16
 MAX_PROGRESS_LOSS_M = .002
 
 
@@ -45,7 +46,10 @@ def _check(row, sha):
         raise ValueError("full physics and strong visual DR required")
     if row.get("matched") is not True or row["mismatches"] or row["faults"]:
         raise ValueError("unmatched state or physical fault in paired layout")
-    for arm in ("minus", "plus"):
+    gap = row.get("tracking_gap_rad")
+    if type(gap) not in (float, int) or not math.isfinite(gap) or gap < 0:
+        raise ValueError("missing or invalid tracking_gap_rad")
+    for arm in ("minus", "plus", "half_minus", "half_plus"):
         if type(row.get(arm + "_failed")) is not bool:
             raise ValueError("missing or invalid failure flag")
         for name in ("peak", "prob", "progress"):
@@ -53,8 +57,9 @@ def _check(row, sha):
             value = row.get(key)
             if type(value) not in (float, int) or not math.isfinite(value) or (name == "peak" and value < 0):
                 raise ValueError(f"missing or invalid {key}")
-    if not 0 <= row["minus_prob"] < row["plus_prob"] <= 1:
-        raise ValueError("expected strictly ordered hard-hit probabilities")
+    for prefix in ("", "half_"):
+        if not 0 <= row[prefix + "minus_prob"] < row[prefix + "plus_prob"] <= 1:
+            raise ValueError("expected strictly ordered hard-hit probabilities")
 
 
 def _read(path, sha):
@@ -88,38 +93,36 @@ def _read(path, sha):
     return groups, digest.hexdigest()
 
 
-def _summarize(groups, sha, fingerprint):
-    rows = [row for lanes in groups.values() for row in lanes.values()]
-    toys = rows[0]["toys"]
-    if any(row["toys"] != toys for row in rows):
-        raise ValueError("cannot pool toy densities")
+def _statistics(layouts, prefix):
+    """Measure a single amplitude on the same preselected subset of lanes."""
+    rows = [row for lanes in layouts for row in lanes]
     n = len(rows)
-    scores = dict(protocol=PROTOCOL, checkpoint_sha256=sha, pairs_sha256=fingerprint,
-                  toys=toys, layouts=len(groups), first_seed=min(groups), last_seed=max(groups),
-                  pairs=n, min_layout_pairs=min(map(len, groups.values())),
-                  unusable=sum(next(iter(lanes.values()))["unusable"] for lanes in groups.values()))
+    if not n:
+        raise ValueError("not enough pairs to split on tracking gap")
+    scores = dict(pairs=n, min_layout_pairs=min(map(len, layouts)))
     for arm in ("minus", "plus"):
-        hits = [r[arm + "_peak"] > 60. for r in rows]
-        failed = [r[arm + "_failed"] for r in rows]
+        key = prefix + arm
+        hits = [r[key + "_peak"] > 60. for r in rows]
+        failed = [r[key + "_failed"] for r in rows]
         scores[arm + "_hard_rate"] = sum(hits) / n
-        scores[arm + "_mean_probability"] = math.fsum(r[arm + "_prob"] for r in rows) / n
-        scores[arm + "_mean_peak_n"] = math.fsum(r[arm + "_peak"] for r in rows) / n
+        scores[arm + "_mean_probability"] = math.fsum(r[key + "_prob"] for r in rows) / n
+        scores[arm + "_mean_peak_n"] = math.fsum(r[key + "_peak"] for r in rows) / n
         scores[arm + "_failure_rate"] = sum(failed) / n
         scores[arm + "_adverse_rate"] = sum(h or f for h, f in zip(hits, failed, strict=True)) / n
-        scores[arm + "_progress_m"] = math.fsum(r[arm + "_progress"] for r in rows) / n
+        scores[arm + "_progress_m"] = math.fsum(r[key + "_progress"] for r in rows) / n
 
     # A positive label means only the higher-ranked arm had a hard hit.
     # Tied labels still penalize overconfident risk differences.
     correct = discordant = wins = losses = 0
     error = 0.
-    for lanes in groups.values():
+    for lanes in layouts:
         vote = 0
-        for row in lanes.values():
-            direction = (row["plus_peak"] > 60.) - (row["minus_peak"] > 60.)
+        for row in lanes:
+            direction = (row[prefix + "plus_peak"] > 60.) - (row[prefix + "minus_peak"] > 60.)
             vote += direction
             correct += direction > 0
             discordant += abs(direction)
-            delta = row["plus_prob"] - row["minus_prob"]
+            delta = row[prefix + "plus_prob"] - row[prefix + "minus_prob"]
             error += (delta - direction) ** 2
         wins += vote > 0
         losses += vote < 0
@@ -133,21 +136,71 @@ def _summarize(groups, sha, fingerprint):
     return scores
 
 
+def _summarize(groups, sha, fingerprint):
+    # Sort by pre-intervention information only. Resolve ties by lane ID,
+    # never by the order of the JSONL rows or the subsequent outcome.
+    layouts = [sorted(group.values(), key=lambda r: (-r["tracking_gap_rad"], r["lane"]))
+               for group in groups.values()]
+    toys = layouts[0][0]["toys"]
+    if any(r["toys"] != toys for lanes in layouts for r in lanes):
+        raise ValueError("cannot pool toy densities")
+    gaps = sorted(r["tracking_gap_rad"] for lanes in layouts for r in lanes)
+    high, low = [], []
+    for lanes in layouts:
+        cut = (len(lanes) + 3) // 4
+        high.append(lanes[:cut])
+        low.append(lanes[cut:])
+    scores = _statistics(layouts, "")
+    scores.update(protocol=PROTOCOL, checkpoint_sha256=sha, pairs_sha256=fingerprint,
+                  toys=toys, layouts=len(groups), first_seed=min(groups), last_seed=max(groups),
+                  unusable=sum(lanes[0]["unusable"] for lanes in layouts),
+                  tracking_p99_rad=gaps[(99 * len(gaps) - 1) // 100],
+                  half=_statistics(layouts, "half_"))
+    for name, subset in (("high_gap", high), ("low_gap", low)):
+        scores[name] = _statistics(subset, "")
+        scores["half_" + name] = _statistics(subset, "half_")
+    return scores
+
+
 def _checks(s):
-    """Fixed experiment thresholds, with no CLI override."""
-    return {
+    """Retain the original primary test. Treat subgroups as harm guards."""
+    checks = {
         f"need at least {MIN_LAYOUTS} layouts": s["layouts"] >= MIN_LAYOUTS,
         f"need at least {MIN_PER_LAYOUT} pairs per layout": s["min_layout_pairs"] >= MIN_PER_LAYOUT,
         f"need at least {MIN_PAIRS} pairs": s["pairs"] >= MIN_PAIRS,
-        f"need at least {MIN_DISCORDANT} discordant pairs": s["discordant"] >= MIN_DISCORDANT,
-        f"concordance below {MIN_CONCORDANCE}": s["concordance"] >= MIN_CONCORDANCE,
-        "no positive skill over a zero risk difference": s["delta_bss"] is not None and s["delta_bss"] > 0.,
         f"layout sign test above {MAX_SIGN_P}": s["layout_sign_p"] <= MAX_SIGN_P,
-        "more failed episodes": s["minus_failure_rate"] <= s["plus_failure_rate"],
-        "no reduction in hard hits or failure combined": s["minus_adverse_rate"] < s["plus_adverse_rate"],
-        "insufficient progress": (s["minus_progress_m"] > 0.
-                                  and s["minus_progress_m"] + MAX_PROGRESS_LOSS_M >= s["plus_progress_m"]),
     }
+    for name, minimum in (("primary", MIN_DISCORDANT), ("half", MIN_HALF_DISCORDANT)):
+        group = s if name == "primary" else s[name]
+        checks[f"{name} needs at least {minimum} discordant pairs"] = group["discordant"] >= minimum
+        checks[f"{name} concordance below {MIN_CONCORDANCE}"] = group["concordance"] >= MIN_CONCORDANCE
+        skill = group["delta_bss"]
+        checks[f"{name} no positive skill over a zero risk difference"] = skill is not None and skill > 0.
+        checks[f"{name} no reduction in hard hits or failure combined"] = (
+            group["minus_adverse_rate"] < group["plus_adverse_rate"])
+    for name in ("primary", "half", "high_gap", "half_high_gap", "low_gap", "half_low_gap"):
+        group = s if name == "primary" else s[name]
+        if name.endswith("high_gap"):
+            checks[f"{name} needs at least {MIN_HIGH_DISCORDANT} discordant pairs"] = (
+                group["discordant"] >= MIN_HIGH_DISCORDANT)
+            checks[f"{name} no positive direction"] = group["concordance"] > .5
+        if name.endswith("low_gap"):
+            checks[f"{name} reversed direction"] = group["minus_hard_rate"] <= group["plus_hard_rate"]
+        if name.endswith("_gap"):
+            checks[f"{name} more adverse outcomes"] = group["minus_adverse_rate"] <= group["plus_adverse_rate"]
+        checks[f"{name} more failed episodes"] = group["minus_failure_rate"] <= group["plus_failure_rate"]
+        checks[f"{name} insufficient progress"] = (
+            group["minus_progress_m"] > 0.
+            and group["minus_progress_m"] + MAX_PROGRESS_LOSS_M >= group["plus_progress_m"])
+    return checks
+
+
+class GateRejected(ValueError):
+    """Complete observations that do not support actor guidance."""
+
+    def __init__(self, scores, failures):
+        self.report = dict(**scores, failures=failures)
+        super().__init__("paired direction gate rejected " + json.dumps(self.report, allow_nan=False))
 
 
 def validate_pairs(path, checkpoint_path):
@@ -161,7 +214,7 @@ def validate_pairs(path, checkpoint_path):
         raise ValueError(f"cannot verify paired observations ({exc})") from exc
     failures = [reason for reason, passed in _checks(scores).items() if not passed]
     if failures:
-        raise ValueError("paired direction gate rejected " + json.dumps(dict(**scores, failures=failures)))
+        raise GateRejected(scores, failures)
     return scores
 
 

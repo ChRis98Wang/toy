@@ -36,19 +36,24 @@ def test_disjoint_from_entire_training_schedule():
 
 
 def test_gate_reads_only_exactly_matched_complete_exports(tmp_path):
-    anchor = dict(queued=torch.zeros(3, 12), usable=torch.tensor([True, False, True]),
-                  low=torch.tensor([.2, .2, .2]), high=torch.tensor([.3, .2, .3]))
+    anchor = dict(usable=torch.tensor([True, False, True]), tracking_gap_rad=torch.tensor([.025, .055, .095]),
+                  minus_prob=torch.tensor([.2, .2, .2]), plus_prob=torch.tensor([.3, .2, .3]),
+                  half_minus_prob=torch.tensor([.22, .2, .22]), half_plus_prob=torch.tensor([.28, .2, .28]))
     outcome = dict(peak=[1., 60., 120.], progress=[.01, .02, .03], failed=[False, False, True])
+    outcomes = dict(minus=outcome, plus=outcome, half_minus=dict(outcome, peak=[1., 2., 46.]), half_plus=outcome)
     args = SimpleNamespace(layouts=1, num_envs=3, toys=80)
     sha = hashlib.sha256(b"test").hexdigest()
     seed = 891730
 
     def rows(other):
-        return list(pairs._rows(args, sha, seed, validation.anchor_tick(seed), other, outcome, outcome))
+        return list(pairs._rows(args, sha, seed, validation.anchor_tick(seed), other, outcomes))
 
     records = rows(anchor)
     assert [r["lane"] for r in records] == [0, 2]
     assert records[1]["minus_failed"] is True
+    assert records[1]["tracking_gap_rad"] == pytest.approx(.095)
+    assert records[1]["half_minus_peak"] == 46.
+    assert records[1]["half_plus_prob"] == pytest.approx(.28)
     path = tmp_path / "pairs.jsonl"
     path.write_text("".join(json.dumps(row) + "\n" for row in records))
     assert validation._read(path, sha)[0][seed][2]["minus_peak"] == 120.
@@ -58,7 +63,7 @@ def test_gate_reads_only_exactly_matched_complete_exports(tmp_path):
 
 
 @torch.no_grad()
-def test_intervention_uses_actual_motion_full_memory_before_delay_then_releases():
+def test_intervention_uses_actual_motion_full_memory_before_delay_then_releases(monkeypatch):
     from . import spatial_actor
     from .test_distill_d_replay import FootMemoryReplayTest
     from .test_foot_action_ablation import student
@@ -83,10 +88,31 @@ def test_intervention_uses_actual_motion_full_memory_before_delay_then_releases(
     probe.teacher = probe.ppo = probe._student_commands = None
     probe.model = model
     restored, _ = probe._student(legs, None, 0)
-    stats, (low, high) = pairs._proposals(probe, head, .02, 0)
-    assert stats["usable"].all() and (stats["low"] < stats["high"]).all()
-    torch.testing.assert_close((low + high) / 2., restored)
-    assert not torch.equal(low, high)
+    probe.reset = torch.tensor([False, True, False])
+    stats, targets = pairs._proposals(probe, head, .02, 0)
+    assert stats["usable"].tolist() == [True, False, True]
+    q = obs["proprio"]
+    torch.testing.assert_close(stats["tracking_gap_rad"], (q[:, 6:18] - q[:, 30:42] * model.joint_scale).abs().mean(-1))
+    for prefix in ("", "half_"):
+        low, high = targets[prefix + "minus"], targets[prefix + "plus"]
+        assert (stats[prefix + "minus_prob"] < stats[prefix + "plus_prob"]).all()
+        torch.testing.assert_close((low + high) / 2., restored)
+        assert torch.equal(low[1], restored[1]) and torch.equal(high[1], restored[1])
+        assert not torch.equal(low, high)
+    torch.testing.assert_close(targets["half_plus"] - targets["half_minus"], (targets["plus"] - targets["minus"]) * .5)
+
+    intervention = action_risk.intervention
+
+    def one_invalid(*args, radius):
+        minus, plus, usable, lo, hi = intervention(*args, radius=radius)
+        if radius == .5:
+            usable[2] = False
+        return minus, plus, usable, lo, hi
+
+    monkeypatch.setattr(action_risk, "intervention", one_invalid)
+    stats, targets = pairs._proposals(probe, head, .02, 0)
+    assert stats["usable"].tolist() == [True, False, False]
+    assert all(torch.equal(v[2], restored[2]) for v in targets.values())
     assert not model.future_risk._forward_pre_hooks and not model.actor.module._forward_hooks
     legs.student_only = True
     with pytest.raises(RuntimeError, match="separate frozen"):
@@ -168,3 +194,28 @@ def test_repeat_control_cannot_change_label_failure_or_progress():
     for difference in (dict(peak=[60.001]), dict(progress=[.0322]), dict(failed=[True])):
         with pytest.raises(RuntimeError, match="Identical command"):
             pairs._check_repeat(sample, {**sample, **difference})
+
+
+def test_both_radii_and_repeat_use_same_start(monkeypatch):
+    stream = SimpleNamespace(state=17)
+    seen = []
+
+    class Fork:
+        def __init__(self, stream):
+            self.stream, self.saved = stream, stream.state
+
+        def rewind(self):
+            self.stream.state = self.saved
+
+    def measure(stream, target, tick):
+        assert stream.state == 17 and tick == 122
+        seen.append(target)
+        stream.state += 6
+        return dict(peak=[target], failed=[False], progress=[.1])
+
+    monkeypatch.setattr(pairs, "_Fork", Fork)
+    monkeypatch.setattr(pairs, "_measure", measure)
+    targets = dict(minus=10., plus=20., half_minus=12.5, half_plus=17.5)
+    results = pairs._measure_pairs(stream, targets, 122)
+    assert seen == [10., 10., 20., 12.5, 17.5]
+    assert {k: result["peak"][0] for k, result in results.items()} == targets

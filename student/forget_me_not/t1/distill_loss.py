@@ -385,8 +385,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if action_risk is not None:
         if not (motion_k and stable_k and predict and ppo and heads is not None):
             raise ValueError("Action Risk requires a guarded K-Motion rollout with memory readout")
-        flags["action_fit"] = complete & flags["autonomous"]
-        flags["action_guide"] = student & ~batch["ppo_lane"]
+        from .action_risk import tracking_masks
+        ceiling = action_risk.evidence["tracking_p99_rad"] if action_risk.active else None
+        batch = dict(batch, **tracking_masks(model, batch, complete & flags["autonomous"],
+                                             student & ~batch["ppo_lane"], ceiling))
+        flags.update(action_fit=batch["action_fit"], action_guide=batch["action_guide"])
     if dagger_mse:
         flags["takeover"] = batch["takeover"]
     host_flags = dict(zip(flags, torch.stack(list(flags.values())).cpu().numpy()))
@@ -429,6 +432,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     autonomous = int(host_flags["autonomous"].sum()) if ppo is not None else 0
     fit_count = int(host_flags["action_fit"].sum()) if action_risk is not None else 0
     guide_count = int(host_flags["action_guide"].sum()) if fit_count and action_risk.active else 0
+    if fit_count:
+        from .action_risk import tail_weights
+        high, weights = tail_weights(batch["action_gap"], batch["action_fit"], fit_count)
+        batch.update(action_high_gap=high, action_fit_weights=weights)
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo))
     # Only the final bootstrap is lane-major. It has already been consumed.
@@ -521,7 +528,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 from .k_motion_replay import prepare_audit
                 audit = prepare_audit(model, initial, data, ppo.std)
                 if guide_count:
-                    greedy = student & ~batch["ppo_lane"]
+                    greedy = batch["action_guide"]
                     rebuilt = prepare_audit(model, initial, dict(data, ppo_mask=greedy), ppo.std)
                     ppo_audit = audit
 
@@ -550,6 +557,13 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         extra.update(action_risk_samples=fit_count, action_risk_guided_samples=guide_count)
         if fit_count:
             extra["action_risk_grad_norm"] = action_risk.step()
+            n = extra["action_risk_high_gap_samples"] = int(result.pop("action_high_n"))
+            for metric in ("brier", "rate", "pred"):
+                value = result.pop("action_high_" + metric)
+                if n:
+                    extra["action_risk_high_gap_" + metric] = value / n
+        if action_risk.active:
+            extra["action_risk_tracking_p99_rad"] = action_risk.evidence["tracking_p99_rad"]
     if motion_k:
         extra["ppo_history_audited"] = "ppo_rebuilt_kl_after" in guard
         if "risk_head_grad_norm" in result:

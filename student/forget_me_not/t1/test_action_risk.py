@@ -36,7 +36,7 @@ def _example():
     def x(size):
         return (torch.randn(*shape, size) * .04).requires_grad_()
     batch = dict(issued_mean=x(12), action=x(12), proprio=x(44), command=x(5),
-                 valid=valid, takeover=demo, ppo_lane=explore, future_y=y, future_valid=ok)
+                 valid=valid, done=done, takeover=demo, ppo_lane=explore, future_y=y, future_valid=ok)
     out = dict(memory=x(model.actor.memory_dim), mean=x(12))
     return model, batch, out
 
@@ -223,8 +223,8 @@ def test_guided_joint_step_checks_both_masks_and_saves_frozen_head(tmp_path, mon
         assert torch.equal(tensor, ck["action_risk"]["head"][k])
 
 
-@pytest.mark.parametrize("mismatch", [False, True])
-def test_frozen_forks_are_created_only_after_pair_validation(records, tmp_path, monkeypatch, mismatch):
+@pytest.mark.parametrize("scenario", ["pass", "mismatch", "weak"])
+def test_frozen_forks_are_created_only_after_pair_validation(records, tmp_path, monkeypatch, scenario):
     from tools import k_action_trial as trial
 
     root = tmp_path / "trained"
@@ -244,15 +244,20 @@ def test_frozen_forks_are_created_only_after_pair_validation(records, tmp_path, 
         assert argv[argv.index("--out") + 1] == str(probe)
         assert argv[argv.index("--checkpoint") + 1] == str(out / "snapshot.pt")
         probe.mkdir()
-        sha = "0"*64 if mismatch else distill.digest(src)
+        sha = "0"*64 if scenario == "mismatch" else distill.digest(src)
+        if scenario == "weak":
+            for row in rows:
+                row["half_plus_peak"] = 10.
         pairs, _ = write([dict(row, checkpoint_sha256=sha) for row in rows])
         pairs.rename(probe / "pairs.jsonl")
 
     monkeypatch.setattr(trial.subprocess, "run", simulate)
     flags = ["--checkpoint", str(src), "--out", str(out)]
-    if mismatch:
+    if scenario != "pass":
         with pytest.raises(SystemExit):
             trial.main(flags)
+        assert (out / "rejected.json").exists() == (scenario == "weak")
+        assert not (out / "gate.json").exists()
         assert not (out / "control").exists() and not (out / "guided.sh").exists()
         return
     trial.main(flags)
@@ -263,3 +268,53 @@ def test_frozen_forks_are_created_only_after_pair_validation(records, tmp_path, 
         assert "--stop-after 6600" in script
         assert distill.digest(out / name / "latest.pt") == distill.digest(src)
         assert distill.digest(out / name / teacher.name) == distill.digest(teacher)
+
+
+def test_tracking_gap_is_pre_action_in_radians_and_ignores_invalid_histories():
+    model, batch, _ = _example()
+    o = batch["proprio"]
+    with torch.no_grad():
+        o.zero_()
+        o[..., 30:42] = .04 / model.joint_scale
+        o[..., 6:18] = .06
+        o[2, 2, 6:18] = .12
+        o[8, 1, 6] = torch.nan
+    mask = batch["valid"] & ~batch["takeover"]
+    def compute():
+        return ar.tracking_masks(model, batch, mask & batch["ppo_lane"], mask & ~batch["ppo_lane"], .05)
+    x = compute()
+    assert not x["action_gap"].requires_grad
+    assert x["action_gap"][1, 2] == pytest.approx(.02)
+    assert not x["action_fit"][0].any() and not x["action_guide"][0].any()
+    assert not x["action_fit"][3, 1] and not x["action_fit"][8, 1]
+    assert not x["action_fit"][6, 3] and not x["action_fit"][8, 3]
+    assert x["action_guide"][1, 2] and not x["action_guide"][2, 2]
+    batch["action"] = torch.randn_like(batch["action"])
+    batch["future_y"].logical_not_()
+    for name, value in compute().items():
+        torch.testing.assert_close(x[name], value, equal_nan=True)
+
+
+def test_high_gap_emphasis_does_not_amplify_total_loss_or_touch_invalid_rows():
+    gap = torch.tensor([[0., .10, .20, .30], [.45, .50, .65, .70], [float("nan")] * 4])
+    valid = gap.isfinite()
+    high, weights = ar.tail_weights(gap, valid, 8)
+    assert torch.equal(high, gap > .5)
+    assert weights[high].mean() == pytest.approx(2 * weights[valid & ~high].mean())
+    assert weights.sum() == pytest.approx(8.) and not weights[~valid].any()
+    high, weights = ar.tail_weights(torch.zeros_like(gap), valid, 8)
+    assert not high.any() and torch.equal(weights, valid.float())
+
+
+def test_half_radius_uses_same_noise_unit_and_same_free_joints():
+    model, batch, out = _example()
+    head = ar.ActionRisk(model.actor.memory_dim)
+    with torch.no_grad():
+        head.net[-1].bias[1:] = .5
+    args = head, model, out["memory"], batch["proprio"], batch["command"], batch["issued_mean"], .03
+    lo, hi, ok, p, q = ar.intervention(*args)
+    a, b, valid, x, y = ar.intervention(*args, radius=.5)
+    torch.testing.assert_close(b-a, (hi-lo)*.5)
+    assert ok.all() and valid.all() and ((x > p) & (y < q) & (x < y)).all()
+    with pytest.raises(ValueError, match="radius"):
+        ar.intervention(*args, radius=2.)
