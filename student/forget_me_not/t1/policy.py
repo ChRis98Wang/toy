@@ -42,8 +42,14 @@ def actor_config(profile):
                    txl_dim_feedforward=128, obs_encoding_dim=96)
         cfg["layer_config"]["hidden_dims"] = [128, 64]
         cfg["odometer"].update(hidden_dim=64, encoding_dim=64)
+    elif profile == "m":
+        from .legacy_m import LONG, RECENT
+        cfg.update(txl_d_model=192, txl_nhead=6, txl_num_layers=4,
+                   txl_dim_feedforward=512, obs_encoding_dim=192,
+                   txl_recent_entries=RECENT, txl_memory_length=RECENT + LONG, txl_retention_half_life=8)
+        cfg["layer_config"]["hidden_dims"] = [256, 128]
     elif profile != "paper":
-        raise ValueError("profile should be small or paper")
+        raise ValueError("profile should be small, m or paper")
     cfg["output_dim"] = [12]
     cfg["odometer"]["input_terms"] = ["proprio"]
     cfg["odometer"]["gyro_waist_dofs"] = []
@@ -241,6 +247,11 @@ class T1Policy(nn.Module):
         # K forecasts before acting. Reuse the normalized previous command
         # (part of real proprioception) in the old proposal input columns.
         context = sensors[..., 30:42] if self.spatial_actor is not None else mean
+        if self.profile == "m":
+            logits, correction = self.future_risk(memory, sensors, evidence, context, *risk_read)
+            if auxiliary is not None:
+                auxiliary["timing_logits"] = logits
+            return mean + correction / self.joint_scale, (logits[..., :2], correction)
         result = self.future_risk(memory, sensors, evidence, context, field_features=field)
         if self.spatial_actor is None:
             return mean + result[1] / self.joint_scale, result
@@ -402,7 +413,10 @@ class T1Policy(nn.Module):
             late_pool = maps is not None and not self.spatial_actor.landing_bank
             readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim],
                                               depth_age_s, risk_history, return_weights=late_pool)
-            if late_pool:
+            if self.profile == "m":
+                readout, sole, context, _ = readout
+                risk_read = (sole, context)
+            elif late_pool:
                 readout, map_weights = readout
             elif risk_history is not None:
                 readout, risk_read = readout
@@ -538,7 +552,7 @@ class T1Policy(nn.Module):
                 from .future_risk import probabilities
                 mean, result = self._risk_action(
                     mean, head, memory_features, features[..., :49], evidence, field_features,
-                    risk_read=risk_read, step=step)
+                    risk_read=risk_read, step=step, auxiliary=aux if self.profile == "m" else None)
                 if len(result) == 3:
                     aux["risk_windows"] = result[2]
                     aux["future_prob"] = result[2][..., 2, :, :]  # 120 ms reference
@@ -546,6 +560,10 @@ class T1Policy(nn.Module):
                 else:
                     aux["future_prob"] = probabilities(result[0])
                     telemetry = aux["future_prob"].detach().flatten(-2)
+                    if self.profile == "m":
+                        from .legacy_m import near_probabilities
+                        aux["near_prob"] = near_probabilities(aux.pop("timing_logits"))
+                        telemetry = torch.cat((telemetry, aux["near_prob"].detach().flatten(-2)), -1)
                 evidence = torch.cat((telemetry, evidence), -1)
             if inplace:
                 storage[:, -self.foot_memory.state_size:].copy_(torch.cat((evidence, bank), -1))

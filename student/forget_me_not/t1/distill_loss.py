@@ -70,21 +70,19 @@ def _replay_inputs(model, batch):
     if "ppo_lane" in batch and getattr(model, "action_profile", None) != SPATIAL_ACTOR:
         from .mix_i import REPLAY
         inputs.update((key, batch[key]) for key in REPLAY)
+        if "issued_point_logprobs" in batch:
+            inputs["issued_point_logprobs"] = batch["issued_point_logprobs"]
     return inputs
 
 
 def _check_mean(model, initial, batch, frames, cuts):
     inputs = _replay_inputs(model, batch)
-    return packed_replay(model, initial, inputs, frames=frames, cuts=cuts, action_only=True)["mean"]
+    out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, action_only=True)
+    return out if "issued_point_logprobs" in batch else out["mean"]
 
 
-def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
-               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
-               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False, probe=None,
-               action_risk=None, fit_scale=0., guide_scale=0.):
-    inputs = _replay_inputs(model, batch)
-    out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
-    valid = batch["valid"][..., None]
+def _imitation_sums(model, inputs, out, batch, valid, odometer, swing_weight, delta_weight,
+                    delta_scale, dagger_mse, imitation_scale):
     # Regress *before* joint limits so an overshooting prediction still gets a
     # corrective gradient. Report the errors of the command sent to the robot.
     raw = model.decode(out["mean"], clamp=False)
@@ -160,19 +158,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                 diagnostics[name + "_error"] = (tick_mae * mask).sum()
                 diagnostics[name + "_count"] = (mask & batch["valid"]).sum()
 
-    # The actor detaches pose tags. Train its side GRU using the same local
-    # increments and integrated SE(2) objective as train.odometer_loss. A
-    # missing label must not propagate drift through the next valid segment.
-    prediction = torch.where(valid, out["step"], 0.)
-    motion = torch.where(valid, batch["motion"], 0.)
-    ends = batch["done"] | ~batch["valid"]
-    residual = integrated_steps(prediction, ends) - integrated_steps(motion, ends)
-    odometer = ((prediction - motion) / .01).square() + 10 * residual.square()
-    odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
     total = imitation_scale * joint + odometer if imitation_scale else odometer
     stats = dict(joint_loss=joint.detach(), odometer_loss=odometer.detach(), joint_mae_rad=mae, mse=mse, **diagnostics)
-    if "risk_write_power" in out:
-        stats.update(risk_write_power=out["risk_write_power"], risk_write_count=out["risk_write_count"])
     if focus is not None or trajectory is not None:
         from .distill_fk import foot_loss
 
@@ -194,6 +181,32 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         if imitation_scale:
             total = total + imitation_scale * delta_weight * delta
         stats.update(delta_loss=delta.detach(), delta_mae_rad=diff.detach().abs().mean(-1).sum() * delta_scale)
+    return total, stats
+
+
+def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1., dagger_mse=False,
+               future_scale=1., window_scale=None, imitation_scale=1., early_warning=False, probe=None,
+               action_risk=None, fit_scale=0., guide_scale=0.):
+    inputs = _replay_inputs(model, batch)
+    out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
+    valid = batch["valid"][..., None]
+    # The actor detaches pose tags. Train its side GRU using the same local
+    # increments and integrated SE(2) objective as train.odometer_loss. A
+    # missing label must not propagate drift through the next valid segment.
+    prediction = torch.where(valid, out["step"], 0.)
+    motion = torch.where(valid, batch["motion"], 0.)
+    ends = batch["done"] | ~batch["valid"]
+    residual = integrated_steps(prediction, ends) - integrated_steps(motion, ends)
+    odometer = ((prediction - motion) / .01).square() + 10 * residual.square()
+    odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
+    if "teacher" in batch:
+        total, stats = _imitation_sums(model, inputs, out, batch, valid, odometer, swing_weight,
+                                       delta_weight, delta_scale, dagger_mse, imitation_scale)
+    else:
+        total, stats = odometer, dict(odometer_loss=odometer.detach())
+    if "risk_write_power" in out:
+        stats.update(risk_write_power=out["risk_write_power"], risk_write_count=out["risk_write_count"])
     # Odometer and critic have no route into the shared parameters. Exclude
     # terrain, support and plan auxiliaries from the control comparison.
     control = total
@@ -208,6 +221,9 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             from .k_guard import exact_sum
             metrics["ppo_exact_kl_before"] = exact_sum(
                 out["mean"], batch["issued_mean"], batch["ppo_mask"], ppo.std)
+            if "issued_point_logprobs" in batch:
+                from .k_guard import point_exact_sum
+                metrics["ppo_exact_kl_before"] += point_exact_sum(out, batch, batch["ppo_mask"])
         total = total + cost * ppo_scale
         if probe is not None:
             control = control + cost * ppo_scale
@@ -222,7 +238,19 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         if probe is not None:
             control = control + risk_cost
         stats.update(metrics)
-    if "candidate_logits" in out:
+    if "candidate_logits" in out and "teacher" not in batch:
+        # Geometry supervision at camera ticks, with no teacher ranking or point reference.
+        from .candidate_labels import BCE_WEIGHT
+        mask = (batch["valid"] & batch["fresh"])[..., None, None]
+        if "candidate_visible" in batch:
+            mask = mask & batch["candidate_visible"].ne(0)
+        logits = torch.where(mask, out["candidate_logits"], 0.)
+        bce = F.binary_cross_entropy_with_logits(logits, (~batch["candidate_clear"]).float(), reduction="none")
+        per_leg = (mask * bce).sum(-1) / mask.expand_as(bce).sum(-1).clamp_min(1)
+        bce = per_leg.mean(-1).sum() * frame_scale
+        total = total + BCE_WEIGHT * bce
+        stats["candidate_bce"] = bce.detach()
+    elif "candidate_logits" in out:
         from .candidate_labels import candidate_sums
         cost, metrics = candidate_sums(out, batch, model.candidates.xy, imitation_scale=imitation_scale)
         total = total + cost
@@ -234,6 +262,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
             # Even an all-zero gradient advances Adam moments and its bias clock.
             from .future_risk import WEIGHT, risk_sums
             forecast, metrics = risk_sums(out["future_logits"], batch["future_y"], batch["future_valid"], future_scale)
+            if "timing_logits" in out:
+                from .legacy_m import timing_sums
+                timing, extra = timing_sums(out["timing_logits"], batch["future_y"], batch["near_y"],
+                                            batch["future_valid"], future_scale)
+                forecast = forecast + timing
+                metrics.update(extra)
             risk_terms.append(WEIGHT * forecast)
             stats.update(metrics)
         if window_scale is not None:
@@ -311,7 +345,7 @@ def _pack_metrics(metrics):
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
                    delta_weight=0., ppo=None, precision_distill=False, dagger_mse=False, imitation_scale=1.,
                    packed_odometry=False, early_warning=False, stable_k=False, motion_k=False,
-                   audit_history=False, action_risk=None):
+                   audit_history=False, action_risk=None, rl_only=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -332,7 +366,18 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     spatial = getattr(model, "action_profile", None) == SPATIAL_ACTOR
     if spatial and any(key.startswith(("point_", "student_landing_")) for key in batch):
         raise ValueError("Spatial actor cannot replay discrete actions or locked landing targets")
-    if imitation_scale < 1.:
+    if rl_only:
+        forbidden = {"teacher", "teacher_risk", "adaptive_distill", "precision_focus", "foothold_delta",
+                     "landing_error_world", "candidate_goal"}
+        if (not ppo or not ppo.weight or ppo.epochs != 1 or not ppo.target_kl or "issued_mean" not in batch
+                or delta_weight or precision_distill or dagger_mse or imitation_scale or forbidden & batch.keys()
+                or not ({"ppo_lane", "explore_lane"} & batch.keys())):
+            raise ValueError("Standalone RL requires guarded PPO without any teacher targets")
+        locked = bool(getattr(getattr(model, "candidates", None), "state_size", 0))
+        locked = locked and not getattr(model.candidates, "ablate", False)
+        if locked != ("issued_point_logprobs" in batch) or (spatial or locked) != ("ppo_lane" in batch):
+            raise ValueError("RL likelihood does not match this student's action space")
+    elif imitation_scale < 1.:
         joint_ppo = (ppo is not None and ppo.weight and precision_distill and "ppo_lane" in batch
                      and "adaptive_distill" in batch)
         own = "student_landing_valid" in batch and "student_landing_error_world" in batch
@@ -354,7 +399,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             raise ValueError("Expected a boolean swing mask per time, lane and leg")
     if (len(shape) != 2 or shape[1] != len(initial) or batch["valid"].dtype != torch.bool
             or batch["done"].shape != shape or batch["done"].dtype != torch.bool
-            or batch["teacher"].shape != (*shape, 12) or batch["motion"].shape != (*shape, 3)):
+            or (not rl_only and batch["teacher"].shape != (*shape, 12)) or batch["motion"].shape != (*shape, 3)):
         raise ValueError("Expected valid[T,N] bool, teacher[T,N,12] and motion[T,N,3]")
     if ppo is not None and not ppo.weight:
         ppo = None
@@ -395,6 +440,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         else:
             labels, complete = future_labels(batch["leg_toy_peak_n"], student, batch["done"])
         batch = dict(batch, future_y=labels, future_valid=complete)
+        if getattr(model, "profile", None) == "m":
+            from .legacy_m import NEAR
+            # Match the original conditional timing loss: both targets must have
+            # a complete six-tick window, clipped at true episode boundaries.
+            batch["near_y"], _ = future_labels(batch["leg_toy_peak_n"], student, batch["done"], steps=(NEAR,))
         flags["windows"] = complete
     if action_risk is not None:
         if not (motion_k and stable_k and predict and ppo and heads is not None):
@@ -408,11 +458,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         batch = dict(batch, **tracking_masks(model, batch, complete & fit_role,
                                              student & ~batch["ppo_lane"], ceiling))
         flags.update(action_fit=batch["action_fit"], action_guide=batch["action_guide"])
-    if dagger_mse:
+    if dagger_mse or rl_only:
         flags["takeover"] = batch["takeover"]
     host_flags = dict(zip(flags, torch.stack(list(flags.values())).cpu().numpy()))
     fresh, done, valid = (host_flags[k] for k in ("fresh", "done", "valid"))
-    if dagger_mse and (host_flags["takeover"] & valid).any():
+    if (dagger_mse or rl_only) and (host_flags["takeover"] & valid).any():
         raise ValueError("Student-only Mix cannot train on teacher-controlled samples")
     samples = int(valid.sum())
     windows = int(host_flags["windows"].sum()) if predict else 0
@@ -443,7 +493,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if adaptive:
         from .distill_fk import trajectory_weights
         batch = dict(batch, **trajectory_weights(batch, pair, samples))
-    if getattr(model, "candidates", None) is not None:
+    if not rl_only and getattr(model, "candidates", None) is not None:
         from .candidate_labels import candidate_weights
         batch = dict(batch, **candidate_weights(batch, samples))
     pairs = int(host_flags["pair"].sum()) if delta_weight else 0
@@ -454,6 +504,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         from .action_risk import tail_weights
         high, weights = tail_weights(batch["action_gap"], batch["action_fit"], fit_count)
         batch.update(action_high_gap=high, action_fit_weights=weights)
+    if rl_only and not autonomous:
+        raise ValueError("RL batch contains no on-policy student actions")
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo))
     # Only the final bootstrap is lane-major. It has already been consumed.
@@ -535,7 +587,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         stats = dict(zip(keys, totals.unbind()))
         stats.update(warnings)
         result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
-        if stable_k and autonomous:
+        if (stable_k or rl_only) and autonomous:
             from .k_guard import guarded_step, measure
             # The rollout policy must reproduce itself *before* learning.
             before = max(result["ppo_exact_kl_before"], result.get("action_risk_greedy_kl_before", 0.)) / samples
@@ -712,8 +764,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         result["future_hard_bss"] = 1. - result["future_hard_brier"] / (hard_rate * (1. - hard_rate))
     if "risk_bce" in result:
         result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.
-    rmse = math.sqrt(result.pop("mse"))
-    return dict(result, **extra, joint_rmse_rad=rmse, grad_norm=norm,
+    if "mse" in result:
+        extra["joint_rmse_rad"] = math.sqrt(result.pop("mse"))
+    return dict(result, **extra, grad_norm=norm,
                 valid_samples=samples, student_updates=applied)
 
 

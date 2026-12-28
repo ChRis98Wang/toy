@@ -96,8 +96,9 @@ def roles(n, phase, seed, device):
 class PointPolicy:
     """Conditional categorical action at lift. Replay the issued lock, never redraw it."""
 
-    def __init__(self, *, lanes=None, rng=None, replay=None):
+    def __init__(self, *, lanes=None, rng=None, replay=None, record_distribution=False):
         self.lanes, self.rng, self.replay = lanes, rng, replay
+        self.record_distribution = record_distribution or (replay is not None and "issued_point_logprobs" in replay)
 
     def choose(self, scores, support, lift, step):
         feasible = support > 0
@@ -113,13 +114,20 @@ class PointPolicy:
         else:
             index = self.replay["point_index"].long()
             self.active = self.replay["point_active"]
-        chosen = logits.log_softmax(-1).gather(-1, index[..., None]).squeeze(-1)
+        logprobs = logits.log_softmax(-1)
+        if self.record_distribution:
+            # Cache all feasible alternatives for the KL check. Only the
+            # selected log probability below carries a policy gradient.
+            self.logprobs = logprobs.detach()
+        chosen = logprobs.gather(-1, index[..., None]).squeeze(-1)
         self.logp = torch.where(self.active, chosen, 0.).sum(-1)
         return index
 
     def record(self, row):
         row.update(ppo_lane=self.lanes, point_step=self.step, point_index=self.index,
                    point_active=self.active, point_lock=self.lock)
+        if self.record_distribution:
+            row["issued_point_logprobs"] = self.logprobs
 
 
 @torch.no_grad()

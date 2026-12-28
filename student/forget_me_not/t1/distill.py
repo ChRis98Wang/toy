@@ -1588,6 +1588,8 @@ def train(args, root):
         # Seed newly introduced residuals and auxiliary heads before any upgrade.
         torch.manual_seed(args.seed)
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
+    if "rl_finetune" in ck.get("config", {}):
+        raise ValueError("Resume autonomous RL via distill.sh rl-finetune latest.pt --resume")
     adaptive = None
     args.spatial_v2 = False
     if args.adaptive_mix or (args.resume and ck["config"].get("adaptive_distill")):
@@ -2203,7 +2205,7 @@ def main(argv=None):
         _launch(args, root)
 
 
-def _launch(args, root):
+def _launch(args, root, *, runner=None):
     import torch
     import warp as wp
 
@@ -2215,7 +2217,9 @@ def _launch(args, root):
     wp.init()
 
     def run():
-        if args.select_teacher:
+        if runner is not None:
+            runner()
+        elif args.select_teacher:
             select(args)
         elif args.eval:
             evaluate(args)

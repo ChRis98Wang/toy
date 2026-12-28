@@ -140,19 +140,24 @@ class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
     wheel_risk = False
+    rl_only = False
 
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
                  heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
-                 precision_distill=False, dagger_mse=False):
+                 precision_distill=False, dagger_mse=False, rl_only=False):
+        if rl_only and (teacher is not None or not fast_distill or teacher_graph or not ppo
+                        or demo_fraction or precision_distill or dagger_mse or model is None):
+            raise ValueError("RL finetuning requires only the student, packed observations and PPO")
+        self.rl_only = rl_only
         self.dagger_mse = dagger_mse
         if dagger_mse and (teacher is None or model is None or ppo or demo_fraction or precision_distill):
             raise ValueError("Student-only sampling requires a labeling teacher and no demonstrations")
         self.env, self.teacher, self.model = env, teacher, model
         self.measure_forecast = False
-        self.collect_leg_peaks = teacher is not None and getattr(model, "future_risk", None) is not None
+        self.collect_leg_peaks = (rl_only or teacher is not None) and getattr(model, "future_risk", None) is not None
         if self.collect_leg_peaks:
             env.legs.collect_leg_peaks = True
-        self.adaptive = teacher is not None and getattr(model, "adaptive_distill", False)
+        self.adaptive = (rl_only or teacher is not None) and getattr(model, "adaptive_distill", False)
         self.spatial_actor = getattr(model, "action_profile", None) == SPATIAL_ACTOR
         self.wheel_risk = getattr(getattr(model, "spatial_actor", None), "wheel_risk", False)
         if self.spatial_actor and getattr(model, "candidates", None) is not None:
@@ -161,6 +166,7 @@ class Stream:
             env.legs.adaptive_labels = True
             env.legs.spatial_v2 = getattr(model, "candidates", None) is not None
         self.locked_candidates = bool(getattr(getattr(model, "candidates", None), "state_size", 0))
+        self.sample_lock = self.locked_candidates and not getattr(model.candidates, "ablate", False)
         self.precision_distill = precision_distill
         self.fast = fast_distill
         self.clock = None
@@ -171,7 +177,7 @@ class Stream:
         self.ppo = ppo
         self.ppo_lanes = None
         self.fade_distill = False
-        if ppo is not None and (demo_fraction or teacher is None or model is None):
+        if not rl_only and ppo is not None and (demo_fraction or teacher is None or model is None):
             raise ValueError("PPO requires autonomous students and a teacher for labels only")
         n = env.num_envs
         self.reset = torch.ones(n, device=env.device, dtype=torch.bool)
@@ -233,7 +239,7 @@ class Stream:
                                     mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh,
                                     fused_tof=self.fused_tof)
             # Packed collection snapshots every new image before the next tick.
-            self.camera.reuse_image = self.fast and self.teacher is not None
+            self.camera.reuse_image = self.fast and (self.rl_only or self.teacher is not None)
             if getattr(model, "sync_read", False):
                 # The packet model and cold-start history also apply to K,
                 # even though its actor never selects or locks a candidate.
@@ -261,6 +267,16 @@ class Stream:
         if self._student_commands is None:
             raise RuntimeError("No student control audit")
         return self._student_commands.audit()
+
+    def set_rl_roles(self, seed):
+        """Whole layouts of student control. Only sampled actions enter PPO."""
+        from .mix_i import roles
+        if not self.rl_only or self.teacher is not None or self.demo_count:
+            raise RuntimeError("Unexpected teacher in standalone RL")
+        self.takeover, self.ppo_lanes = roles(self.env.num_envs, "late", seed, self.env.device)
+        self.wheel_impact = True
+        self.stable_k = True  # record pre-noise means for the post-step trust check
+        self.motion_k = self.env.legs.motion_k = True  # same fan progress across architectures
 
     def set_mix_i(self, active, seed):
         from .mix_i import roles
@@ -312,16 +328,16 @@ class Stream:
         if self._student_commands is not None:
             # This exit also excludes true motion and all other training labels.
             return self._student_commands.predict(self, obs, self.camera.fresh_ids)
-        if self.teacher is not None and getattr(self.model, "replay_forecasts", False):
+        if (self.rl_only or self.teacher is not None) and getattr(self.model, "replay_forecasts", False):
             # Own just the delivered rows before the in-place student step
             # overwrites the previous forecast. Never cache the learned projection.
             prior = self.model.window_probabilities(self.state).flatten(1)
             obs["risk_write"] = prior.index_select(0, self.camera.fresh_device_ids)
         selection = None
         lanes = getattr(self, "ppo_lanes", None)
-        if lanes is not None and self.locked_candidates:
+        if lanes is not None and self.sample_lock:
             from .mix_i import PointPolicy
-            selection = PointPolicy(lanes=lanes, rng=self.rng)
+            selection = PointPolicy(lanes=lanes, rng=self.rng, record_distribution=self.rl_only)
             mean, self.state, obs["choice"] = self.model.sample_inplace(
                 obs, self.state, self.camera.fresh_device_ids, selection=selection)
             selection.record(obs)
@@ -330,7 +346,7 @@ class Stream:
             mean, self.state, obs["choice"] = self.model.sample_inplace(obs, self.state, self.camera.fresh_device_ids)
         else:
             mean, self.state, obs["choice"] = _sample_action(self.model, obs, self.state, self.camera.fresh_ids)
-        if getattr(self.model, "foot_memory", None) is not None and self.teacher is not None:
+        if getattr(self.model, "foot_memory", None) is not None and (self.rl_only or self.teacher is not None):
             # Own the read before the next in-place tick or lane reset.
             obs["foot_read"] = self.model.foot_memory.cached(self.state).clone()
             if self.spatial_actor or getattr(self.model, "candidates", None) is not None:
@@ -392,7 +408,12 @@ class Stream:
             command, row = self._student(legs, measured, control_steps, state=before)
         else:
             row = {}
-        if self.teacher is not None:
+        if self.rl_only:
+            if self.teacher is not None or beta != 0. or self.ppo_lanes is None:
+                raise RuntimeError("RL requires student-only roles and zero takeover")
+            row.update(takeover=self.takeover,
+                       valid=~legs.external_block & torch.isfinite(command).all(-1))
+        elif self.teacher is not None:
             if self.clock:
                 self.clock.end("other")
             if plan_pair:
@@ -483,7 +504,7 @@ class Stream:
             row["reward"] = traversal_reward(
                 legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False),
                 motion_k=getattr(self, "motion_k", False))
-        if self.model is not None and self.teacher is not None:
+        if self.model is not None and (self.rl_only or self.teacher is not None):
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
             if self.adaptive and legs.did_reset and self.ppo is None and 0. < beta < 1.:
@@ -504,6 +525,9 @@ class Stream:
                          "measured_q", "measured_world_xy", "foot_contact", "landing_rotation", "landing_error_world",
                          "candidate_world", "terrain_target", "contact_target",
                          "teacher_risk", "foothold_delta", "foothold_valid"):
+                if self.rl_only and name in ("teacher_risk", "foothold_delta", "foothold_valid",
+                                              "candidate_world", "landing_error_world"):
+                    continue
                 if name in legs.info:
                     row[name] = legs.info[name]
         if self.model is not None:
@@ -531,10 +555,10 @@ class Stream:
         initial = self.state.detach().clone() if self.fast else self.state.detach()
         rows = []
         frames = DepthFrames() if self.fast else None
-        risk_writes = (DepthFrames() if self.teacher is not None
+        risk_writes = (DepthFrames() if (self.rl_only or self.teacher is not None)
                        and getattr(self.model, "replay_forecasts", False) else None)
         field_grids = (DepthFrames()
-                       if getattr(self.model, "risk_field", None) is not None and self.teacher is not None
+                       if getattr(self.model, "risk_field", None) is not None and (self.rl_only or self.teacher is not None)
                        else None)
         terminals = []
         summaries, demos, full = [], [], []
@@ -620,7 +644,9 @@ class Stream:
             if self.clock:
                 self.clock.end("other")
             label_rows = label_rollout(batch, self.env.legs.task, self.model.foot_memory.frequency,
-                                       locked=self.locked_candidates, support_only=self.spatial_actor,
+                                       locked=self.locked_candidates and not self.rl_only,
+                                       visibility_only=self.rl_only and self.sample_lock,
+                                       support_only=self.spatial_actor or self.rl_only,
                                        wheel_risk=self.wheel_risk)
             if "plan_consistent" in batch and not self.spatial_actor:
                 planned = batch["liftoff"] & batch["foothold_valid"]
@@ -652,10 +678,10 @@ class Stream:
             from .mix_i import impact_costs
             eligible = batch["valid"] & batch["ppo_lane"] & ~batch["takeover"]
             denom = eligible.sum().clamp_min(1)
-            for name, cost in impact_costs(batch, track_landing=not self.spatial_actor).items():
+            for name, cost in impact_costs(batch, track_landing=not (self.spatial_actor or self.rl_only)).items():
                 batch["reward"] -= cost
                 physical["mix_i_cost_" + name] = torch.where(eligible, cost, 0.).sum() / denom
-            if self.locked_candidates:
+            if self.sample_lock:
                 physical["mix_i_point_draws"] = (eligible[..., None] & batch["point_active"]).sum()
             physical["mix_i_ppo_fraction"] = batch["ppo_lane"].float().mean()
         if self.ppo is not None:
@@ -704,6 +730,9 @@ class Stream:
         stats["domain"] = dr
         if self.clock:
             self.clock.end("other")
+        if self.rl_only and not (self.sample_lock or self.spatial_actor):
+            # Older continuous actors have no categorical lock likelihood.
+            batch["explore_lane"] = batch.pop("ppo_lane")
         return initial, batch, stats
 
     @torch.no_grad()

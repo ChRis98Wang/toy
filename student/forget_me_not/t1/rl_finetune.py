@@ -1,0 +1,409 @@
+"""Standalone on-policy RL, initialized from the original student inference contract.
+
+Training-only assets stay out of student.pt. No teacher, no plan cloning,
+no off-policy transitions and no intervening evaluation jobs.
+"""
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+from random import Random
+import time
+
+import torch
+
+from . import distill
+from .action_risk import MULTI, VERSION as ACTION_RISK
+from .distill_mix import MixedLayout
+from .distill_policy import FORMAT
+from .distill_ppo import PPOConfig
+from .distill_protocol import K_INPUTS, SINGLE_LOCK, packet_history
+from .landing_bank import PARALLEL_VERSION, PATH_VERSION
+from .mix_i import LEVELS, SHARES
+from .vision_dr import V25_RAMP_STEPS
+
+VERSION = "student_ppo_v1"
+LAYOUT_ITERS = 25
+STEPS = 128
+# Preserve each inference contract, including models with identical dashboard names.
+MIX = {v: "Mix-" + v for v in ("A", "B", "C", "D", "E", "F", "H")}
+K = {v: v.title() for v in K_INPUTS}
+FORKS = {PARALLEL_VERSION: "K-Footholds-V1", PATH_VERSION: "K-Footholds-V2"}
+RISK = {ACTION_RISK: "Action-Risk", MULTI: "Action-Risk-Multistep"}
+
+
+def experiment(ck):
+    """Resolve *after* strict tensor, actuator and architecture validation."""
+    cfg = ck["config"]
+    variant = cfg.get("mixed_variant")
+    if cfg.get("vision_dr") != "v25" or cfg.get("dr_profile") != "deploy":
+        raise ValueError("Expected the deploy/V25 student contract")
+    if cfg.get("task", distill.TASK) != distill.TASK or not cfg.get("robot_sha256"):
+        raise ValueError("Missing Toy robot identity")
+    if variant == "K":
+        mode = K[cfg.get("k_inputs", "full")]
+        if "parallel_footholds" in cfg:
+            return FORKS[cfg["parallel_footholds"]]
+        if "action_risk" in cfg:
+            return RISK[cfg["action_risk"]] + "-" + mode
+        return ("K-Motion-" if "motion_k" in cfg else "K-") + mode
+    if variant not in MIX:
+        raise ValueError("Unregistered Toy student variant")
+    if ck["profile"] == "m":
+        return "Memory-M"
+    if cfg.get("action_profile") == SINGLE_LOCK:
+        return "Single-Lock"
+    if cfg.get("mix_i"):
+        return f"Mix-I-{variant}-{cfg.get('risk_map_mode', 'legacy')}-{cfg.get('field_rank', 'off')}"
+    return MIX[variant]
+
+
+def layout(iteration, seed):
+    index, tick = divmod(iteration - 1, LAYOUT_ITERS)
+    counts = [*LEVELS, 48, 64, 80]
+    cycle, slot = divmod(index, len(counts))
+    Random((seed << 32) + cycle).shuffle(counts)
+    # Same distribution from the first rollout and after a resume/extension.
+    return MixedLayout(index, tick, counts[slot], 1., 1., 0., "late", 1.)
+
+
+def options(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("student", type=Path, help="Original student.pt or latest.pt")
+    parser.add_argument("--toy-root", type=Path, required=True)
+    parser.add_argument("--plan", action="store_true", help="Read-only CPU checkpoint inspection")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--resume", action="store_true", help="Continue this RL directory's latest.pt")
+    parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
+    parser.add_argument("--robot-mesh-dir", type=Path)
+    parser.add_argument("--batch-envs", type=int, default=32)
+    parser.add_argument("--num-envs", type=int)
+    parser.add_argument("--iters", type=int, default=5000, help="Total RL iterations excluding distillation")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--lr", type=float)
+    parser.add_argument("--std", type=float)
+    parser.add_argument("--target-kl", type=float)
+    args = parser.parse_args(argv)
+    if not args.plan and args.out is None:
+        parser.error("Set --out to a new directory or use --plan")
+    if args.iters < 1 or args.batch_envs < 1:
+        parser.error("Positive iteration and batch sizes required")
+    return args
+
+
+def configure(args, model, ck):
+    cfg = ck["config"]
+    name = experiment(ck)
+    previous = cfg.get("rl_finetune")
+    if args.resume != ("rl_finetune" in cfg):
+        raise ValueError("Use --resume only for an existing RL latest.pt")
+    if args.resume:
+        if (not previous or previous.get("version") != VERSION or "optimizer" not in ck
+                or args.student.name != "latest.pt" or args.student.is_symlink()
+                or (args.out and args.student.resolve().parent != args.out.resolve())):
+            raise ValueError("Resume the original RL run with its own latest.pt and optimizer")
+        if not args.plan and args.iters <= ck["iteration"]:
+            raise ValueError("--iters must exceed the saved RL iteration")
+    old = previous or {}
+    defaults = dict(num_envs=cfg["num_envs"], seed=82517, lr=3e-5,
+                    std=cfg.get("ppo", {}).get("std", .02), target_kl=.02)
+    for key, default in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, old.get(key, default))
+    if not (args.num_envs >= 3 and 0 <= args.seed and args.seed + (args.iters - 1) // LAYOUT_ITERS < 2**31
+            and 0 < args.lr <= .01
+            and 0 < args.std <= .5 and 0 < args.target_kl <= .5):
+        raise ValueError("Invalid sizes, seed, lr, std or target_kl")
+    # One Adam proposal per rollout, with post-update replay/backtracking.
+    ppo = PPOConfig(weight=1., std=args.std, epochs=1, target_kl=args.target_kl)
+    spec = dict(version=VERSION, experiment=name, source_sha256=old.get("source_sha256", ck["sha256"]),
+                source_iteration=old.get("source_iteration", ck["iteration"]),
+                steps=STEPS, layout_iters=LAYOUT_ITERS, ppo=asdict(ppo),
+                risk_grad_mode=cfg.get("risk_grad_mode", "shared") if "motion_k" in cfg else None,
+                risk_field_detach_memory=cfg.get("risk_field_detach_memory", False),
+                **{key: getattr(args, key) for key in defaults})
+    if args.resume and previous != spec:
+        raise ValueError("Cannot change the RL configuration on resume")
+    args.eval = args.eval_teacher = False
+    args.rl_only = args.progressive_dr = True
+    args.lab_graph = args.device.startswith("cuda")
+    args.sync_read = model.sync_read
+    args.packet_dr = packet_history(cfg)
+    args.mix_i = bool(cfg.get("mix_i"))
+    args.start_mode = cfg.get("start_mode", "standard")
+    args.teacher_speed = cfg.get("teacher_speed", .2)
+    args.student_gait = cfg.get("gait")
+    args.adaptive_speed = cfg.get("adaptive_speed", False)
+    args.toy_shapes = cfg.get("toy_shapes", "classic")
+    args.progressive_timeout = cfg.get("progressive_timeout", False)
+    args.finish_lead_m = cfg.get("finish_lead_m", 0.)
+    args.fan_fov_deg = cfg.get("fan_fov_deg", 60)
+    args.contact_cone = distill._student_cone(model.sync_read)
+    args.spatial_v2 = model.candidates is not None or model.spatial_actor is not None
+    args.terrain_weight = cfg.get("terrain_weight", 0.)
+    args.risk_weight = cfg.get("risk_weight", 0.)
+    args.foothold_weight = 0.
+    args.vision_dr = "v25"
+    args.wheel_assembly = cfg.get("k_inputs") == "wheel-risk"
+    args.collect_sole = cfg.get("action_risk") == MULTI or "parallel_footholds" in cfg
+    robot = args.toy_root / "assets/t1.xml"
+    if not args.plan or robot.exists():
+        if cfg["robot_sha256"] != distill.digest(robot):
+            raise ValueError("Wrong T1 robot XML for this student")
+    if not args.plan or args.robot_mesh_dir:
+        distill._vision_geometry(args, cfg)
+    return spec, ppo
+
+
+def modules(model, ck, args):
+    from .distill_aux import MemoryHeads
+    from .train import make_optimizer
+
+    cfg = ck["config"]
+    model.critic.requires_grad_(True)
+    # All action paths, including the legacy plan mapper, must be covered
+    # by actor backtracking. Never add a shared parameter to Adam twice.
+    if model.plan_action is not None:
+        model.plan_action.predictor.requires_grad_(False)
+    optimizer = make_optimizer(model, args.lr)
+    heads = None
+    if args.terrain_weight or args.risk_weight:
+        heads = MemoryHeads(model.actor.memory_dim, args.terrain_weight, args.risk_weight, 0.,
+                            foothold_weight=cfg.get("foothold_weight", 0.),
+                            support=model.adaptive_distill).to(args.device)
+        if model.plan_action is not None:
+            heads.foothold = model.plan_action.predictor
+        if args.resume or "auxiliary" in ck:
+            heads.load_state_dict(ck["auxiliary"], strict=True)
+        if heads.foothold is not None:
+            heads.foothold.requires_grad_(False)
+        optimizer.add_param_group(dict(params=[p for p in heads.parameters() if p.requires_grad]))
+    if "motion_k" in cfg:
+        from .k_guard import separate_risk_group
+        separate_risk_group(optimizer, model)
+    action_risk = None
+    if "action_risk" in cfg:
+        from .action_risk import ActionRiskTrainer
+        action_risk = ActionRiskTrainer(model, ck if args.resume else None, version=cfg["action_risk"])
+        if not args.resume and "action_risk" in ck:
+            action_risk.head.load_state_dict(ck["action_risk"]["head"], strict=True)
+        if action_risk.guide is not None:
+            raise ValueError("No pre-finetune guidance receipt applies to a new policy")
+    if args.resume:
+        optimizer.load_state_dict(ck["optimizer"])
+    return optimizer, heads, action_risk
+
+
+def _module_name(name):
+    if name.startswith("risk_field.paths."):
+        return "path_risk"
+    if name.startswith("spatial_actor."):
+        part = name.split(".")[1]
+        return part if part in ("landing_reader", "map_encoder", "motion") else "spatial_actor"
+    if name.startswith("actor.odo_"):
+        return "odometry"
+    if name.startswith("actor.observation_encoders."):
+        return "depth"
+    if name.startswith(("actor.module.", "actor.residual_encoder.")):
+        return "actor"
+    if name.startswith("actor."):
+        return "transformer"
+    return name.split(".", 1)[0]
+
+
+@torch.no_grad()
+def _audit(model, heads, risk):
+    """Net displacement after backtracking. Not a measure of prediction quality."""
+    groups = {}
+    seen = set()
+    for net, prefix in ((model, ""), (heads, "aux_"), (risk.head if risk else None, "action_risk")):
+        if net is None:
+            continue
+        for name, p in net.named_parameters():
+            if p in seen:
+                continue
+            seen.add(p)
+            key = prefix if prefix == "action_risk" else prefix + _module_name(name)
+            groups.setdefault("rl_delta_" + key + "_l2", []).append((p, p.detach().clone()))
+
+    @torch.no_grad()
+    def report():
+        norms = [torch.stack([(p - old).float().square().sum() for p, old in group]).sum().sqrt()
+                 for group in groups.values()]
+        return dict(zip(groups, torch.stack(norms).tolist()))
+    return report
+
+
+def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk):
+    # Keep the original architecture switches for JointController, play and eval.
+    payload = dict(format=FORMAT, profile=ck["profile"], frequency=ck["frequency"], iteration=iteration,
+                   config=dict(ck["config"], rl_finetune=spec), student=model.state_dict())
+    train = dict(payload, optimizer=optimizer.state_dict(),
+                 steps_collected=iteration * spec["num_envs"] * STEPS)
+    if heads is not None:
+        train["auxiliary"] = heads.state_dict()
+    if risk is not None:
+        train["action_risk"] = risk.state_dict()
+    distill.save(out / "latest.pt", train)
+    distill.save(out / "student.pt", payload)
+
+
+def _resume_metrics(path, start):
+    """Keep any uncheckpointed suffix for diagnosis without duplicate live iterations."""
+    distill._resume_tail(path)
+    if not path.exists():
+        return
+    with path.open("r+b") as log:
+        while line := log.readline():
+            if json.loads(line)["iteration"] > start:
+                log.seek(-len(line), os.SEEK_CUR)
+                tail = log.read()
+                path.with_name("uncommitted-%d.jsonl" % time.time_ns()).write_bytes(tail)
+                log.seek(-len(tail), os.SEEK_CUR)
+                log.truncate()
+                break
+
+
+def train(args, model, ck, spec, ppo):
+    from .distill_env import scene
+    from .distill_loss import update_student
+    from .distill_rollout import Stream
+
+    cfg = ck["config"]
+    start = through = live = ck["iteration"] if args.resume else 0
+    metrics_path = args.out / "metrics.jsonl"
+    if args.resume:
+        if not (args.out / "rl.json").is_file() or json.loads((args.out / "rl.json").read_text()) != spec:
+            raise ValueError("This directory does not match the saved RL manifest")
+        _resume_metrics(metrics_path, start)
+    else:
+        (args.out / "rl.json").write_text(json.dumps(spec, indent=2, allow_nan=False) + "\n")
+    torch.manual_seed(args.seed)
+    model.to(args.device)
+    optimizer, heads, risk = modules(model, ck, args)
+    for key in ("optimizer", "auxiliary", "action_risk"):
+        ck.pop(key, None)
+    motion = "motion_k" in cfg
+    env = stream = None
+    stage = "layout"
+    try:
+        for i in range(start + 1, args.iters + 1):
+            t0 = time.monotonic()
+            active = args.mixed_layout = layout(i, args.seed)
+            seed = args.seed + active.layout
+            if stream is None or active.layout_steps == 0:
+                stage = "layout"
+                distill._progress(args.out, start, through, "running", live_iteration=live, phase=stage,
+                                  layout=active.layout, toys=active.toys, active_iteration=i)
+                torch.manual_seed(seed)
+                env = scene(args, seed, active.toys, None, resident=env)
+                distill._model_limits(model, env.legs)
+                if stream is None:
+                    stream = Stream(env, None, model, seed, args.vision_dr, rl_only=True,
+                                    vision_seed_mode=cfg.get("vision_seed_mode", "legacy"),
+                                    heavy_probability=active.heavy, ppo=ppo, fast_distill=True,
+                                    fused_tof=args.lab_graph)
+                else:
+                    stream.start_layout(seed, active.heavy)
+                stream.set_rl_roles(seed)
+            stage = "collect"
+            env.begin_rollout(i)
+            model.eval()
+            before = env.sim.replays
+            initial, batch, scores = stream.collect(STEPS, V25_RAMP_STEPS + (i - 1) * STEPS, 0.)
+            distill._verify_graph(env, args.lab_graph)
+            t1 = time.monotonic()
+            stage = "update"
+            model.train()
+            for group in optimizer.param_groups:
+                group["lr"] = args.lr * group.get("k_lr_factor", 1.)
+            if risk is not None:
+                risk.begin(i, active.toys, 1., 1.)
+            audit = i == start + 1 or i % 100 == 0
+            deltas = _audit(model, heads, risk) if audit else None
+            metrics = update_student(
+                model, optimizer, initial, batch, args.batch_envs, heads=heads, ppo=ppo, rl_only=True,
+                imitation_scale=0., motion_k=motion, stable_k="stable_k" in cfg,
+                early_warning="early_warning" in cfg, action_risk=risk,
+                packed_odometry=args.lab_graph, audit_history=motion and audit)
+            if deltas is not None:
+                metrics.update(deltas())
+                del deltas
+            del batch, initial
+            if not metrics["student_updates"]:
+                raise RuntimeError("No valid PPO actions in rollout")
+            if args.lab_graph:
+                torch.cuda.current_stream().synchronize()
+            end = time.monotonic()
+            domain = scores.pop("domain")
+            demos = scores.pop("teacher_only")
+            if scores.pop("teacher_fraction") or demos["episodes"]:
+                raise RuntimeError("Unexpected teacher-controlled transition")
+            greedy = {k.removeprefix("mix_i_greedy_"): v for k, v in domain.items()
+                      if k.startswith("mix_i_greedy_")}
+            if "episodes" not in greedy:
+                raise RuntimeError("Missing deterministic student diagnostics")
+            tags = {key: cfg[key] for key in ("mixed_variant", "action_profile", "k_inputs", "motion_k",
+                    "risk_grad_mode", "action_risk", "parallel_footholds", "risk_map_mode", "field_rank",
+                    "risk_field_mode", "risk_field", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
+            record = dict(iteration=i, seed=seed, toys=active.toys, pid=os.getpid(), layout=active.layout,
+                          task=distill.TASK, rl_finetune=VERSION, experiment=spec["experiment"],
+                          source_iteration=spec["source_iteration"], student_phase="ppo", curriculum="mixed",
+                          mixed_phase="late", num_envs=args.num_envs, rollout=STEPS, profile=ck["profile"],
+                          teacher_probability=0., teacher_fraction=0., teacher_only=demos, imitation_scale=0.,
+                          mix_i_greedy_target=SHARES["late"][1], mix_i_ppo_target=SHARES["late"][2],
+                          dr_profile="deploy", vision_dr=args.vision_dr, contact_cone=args.contact_cone,
+                          dr_physics_full_target=active.full, dr_vision_heavy_target=active.heavy,
+                          start_mode=args.start_mode, toy_shapes=args.toy_shapes, student_only=greedy, student_all=scores,
+                          steps=i * STEPS * args.num_envs, sample_s=t1 - t0, update_s=end - t1,
+                          elapsed_s=end - t0, steps_per_second=round(STEPS * args.num_envs / (end - t0)),
+                          learning_rate=metrics["actor_lr_effective"], base_learning_rate=args.lr,
+                          physics_replays_this_iter=env.sim.replays - before,
+                          **tags, **domain, **metrics, **env.fault_stats())
+            line = json.dumps(record, allow_nan=False)
+            with metrics_path.open("a") as f:
+                print(line, file=f)
+            print(line, flush=True)
+            live = i
+            if i % LAYOUT_ITERS == 0 or i == args.iters or i == 1:
+                stage = "save"
+                checkpoint(args.out, model, ck, spec, i, optimizer, heads, risk)
+                through = i
+            distill._progress(args.out, start, through, "running", live_iteration=i, phase="train",
+                              layout=active.layout, toys=active.toys)
+        distill._progress(args.out, start, through, "finished", live_iteration=live)
+    except (Exception, KeyboardInterrupt) as exc:
+        distill._progress(args.out, start, through, "error", exc, live_iteration=live, phase=stage)
+        raise
+    finally:
+        if env is not None:
+            stream = None
+            distill._close(env)
+
+
+def main(argv=None):
+    args = options(argv)
+    model, ck = distill.read_student(args.student)
+    spec, ppo = configure(args, model, ck)
+    if args.plan:
+        # Materialize the exact optimizer/auxiliary configuration, even without Lab.
+        args.device = "cpu"
+        modules(model, ck, args)
+        print(json.dumps(dict(**spec, resume=args.resume, until=args.iters,
+                              robot_checked=(args.toy_root / "assets/t1.xml").exists(),
+                              mesh_required="robot_mesh_sha256" in ck["config"].get("vision_geometry", {}),
+                              auxiliary_restored="auxiliary" in ck, action_risk_restored="action_risk" in ck,
+                              teacher=False, full_dr=True, first_layout=asdict(layout(
+                                  ck["iteration"] + 1 if args.resume else 1, args.seed))), indent=2))
+        return
+    root = distill.resolve_toy(args.toy_root)
+    args.out.mkdir(parents=True, exist_ok=True)
+    with distill._training_lock(args.out):
+        if args.resume and distill.digest(args.student) != ck["sha256"]:
+            raise RuntimeError("RL checkpoint changed before the directory lock. Retry with its latest.pt")
+        distill._launch(args, root, runner=lambda: train(args, model, ck, spec, ppo))
+
+
+if __name__ == "__main__":
+    main()

@@ -68,7 +68,16 @@ def configuration(opts, ck):
     a.mix_i = bool(cfg.get("mix_i"))
     a.packet_dr = packet_history(cfg)
     mixed = None
-    if a.mix_i:
+    if "rl_finetune" in cfg:
+        from .rl_finetune import VERSION as RL_VERSION, LAYOUT_ITERS, layout
+        spec = cfg["rl_finetune"]
+        if (spec["version"] != RL_VERSION or spec["layout_iters"] != LAYOUT_ITERS
+                or ck["iteration"] < 1):
+            raise ValueError("Incompatible standalone RL playback schedule")
+        mixed = layout(ck["iteration"], spec["seed"])
+        if a.seed is None:
+            a.seed = spec["seed"] + mixed.layout
+    elif a.mix_i:
         from .mix_i import MixI, VERSION
         # Mix I saves the completed iteration, not the last MixedLayout. Rebuild
         # that iteration (not the next one) even when overriding the toy count,

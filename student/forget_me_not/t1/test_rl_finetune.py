@@ -1,0 +1,114 @@
+"""Standalone RL handoff with real networks, mocked simulation and no teacher file."""
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from . import distill, distill_play, rl_finetune as rl
+from .distill_policy import JointController
+from .sole_field import pack_sole_labels
+from .test_k_stable_config import _record_issued_means
+from .test_mix_i import JointRollout, _joint_fixture
+
+
+def test_balanced_rl_no_promotion_or_dr_ramp():
+    for seed in (0, 31723):
+        for offset in (1, 301, 601):
+            block = [rl.layout(offset + 25*i, seed) for i in range(12)]
+            assert sorted(x.toys for x in block) == sorted([*rl.LEVELS, 48, 64, 80])
+            for x in block:
+                assert x.full == x.heavy == 1. and x.beta == x.layout_steps == 0
+                assert rl.layout(x.layout*25+25, seed).toys == x.toys
+
+
+@pytest.mark.parametrize("mode,extra,name", [
+    ("full", [], "K-Motion-Full"), ("pure", [], "K-Motion-Pure"),
+    ("concat", [], "K-Motion-Concat"), ("full", ["--action-risk"], "Action-Risk-Full"),
+    ("full", ["--action-risk-multistep"], "Action-Risk-Multistep-Full"),
+    ("full", ["--action-risk-multistep", "--parallel-footholds"], "K-Footholds-V2"),
+])
+def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, name):
+    teacher = _joint_fixture(monkeypatch, tmp_path)
+    _record_issued_means(monkeypatch)
+    collect = JointRollout.collect
+
+    def sample(self, steps, control, beta, profile=False):
+        initial, b, scores = collect(self, steps, control, beta, profile)
+        b["action"] = torch.where(b["ppo_lane"][..., None], b["action"], b["issued_mean"])
+        b["done"][-1] = True
+        b["leg_toy_peak_n"][-1, :, 2] = 75.
+        field = self.model.risk_field
+        if field.sole:
+            sole = torch.zeros_like(b["leg_toy_peak_n"])
+            sole[-1, :, 2] = 5.
+            b.update(sole_toy_peak_n=sole, sole_surface_peak_n=sole.clone(), sole_xy=torch.zeros(*sole.shape, 2))
+            pose = torch.zeros_like(sole)
+            pose[..., 2] = 1.
+            b.update(pack_sole_labels(b, pose, fine=field.path_footholds))
+            b.pop("field_target_frames")
+            b.pop("field_valid_frames")
+        if field.parallel_footholds:
+            for part, cell in (("sole", 92), ("leg", 60)):
+                idx = torch.zeros(12, 3, dtype=torch.long)
+                idx[2] = cell
+                b[f"fork_{part}_index"] = idx
+                b[f"fork_{part}_target"] = idx > 0
+                b[f"fork_{part}_weight"] = (idx > 0).float() * b["valid"].sum() / 3
+            b["fork_sole_rank"] = b["fork_sole_weight"] > 0
+        if not teacher.exists():
+            assert beta == 0. and control >= rl.V25_RAMP_STEPS
+            b["measured_q"] = self.model.decode(b["action"]).detach() + .01
+            for key in ("teacher", "swing", "foothold_delta", "foothold_valid", "landing_error_world",
+                        "foot_contact", "landing_rotation"):
+                b.pop(key)
+            scores.update(teacher_only={"episodes": 0}, domain={"mix_i_greedy_episodes": 123})
+        return initial, b, scores
+
+    monkeypatch.setattr(JointRollout, "collect", sample)
+    original, out = tmp_path/"distilled", tmp_path/"rl"
+    original.mkdir()
+    common = ["--toy-root", str(tmp_path), "--device", "cpu", "--batch-envs", "2"]
+    distill.train(distill.options([*common, "--no-tensorboard", "--profile", "small", "--num-envs", "3",
+                                  "--teacher", str(teacher), "--fresh-k", mode, "--motion-k", *extra,
+                                  "--out", str(original), "--until", "1551", "--stop-after", "1"]), tmp_path)
+    teacher.unlink()
+    source = original/"latest.pt"
+    digest = distill.digest(source)
+    capsys.readouterr()
+    rl.main([*common, str(source), "--plan"])
+    assert json.loads(capsys.readouterr().out)["experiment"] == name and not out.exists()
+
+    def student_roles(self, seed):
+        self.stable_k = True
+        self.set_mix_i(SimpleNamespace(phase="late"), seed)
+    monkeypatch.setattr(JointRollout, "set_rl_roles", student_roles, raising=False)
+    monkeypatch.setattr(distill, "resolve_toy", lambda root: root)
+    monkeypatch.setattr(distill, "_launch", lambda args, root, runner: runner())
+    common += ["--out", str(out)]
+    rl.main([*common, str(source), "--iters", "1"])
+    latest = str(out/"latest.pt")
+    with pytest.raises(ValueError, match="resume"):
+        rl.main([*common, latest, "--iters", "2"])
+    with pytest.raises(ValueError, match="configuration"):
+        rl.main([*common, latest, "--resume", "--lr", "1e-4", "--iters", "2"])
+    rl.main([*common, latest, "--resume", "--iters", "2"])
+    assert distill.digest(source) == digest
+    assert JointController.from_checkpoint(out/"student.pt").policy.spatial_actor is not None
+    for path in (out/"student.pt", out/"latest.pt"):
+        opts = distill_play.options(["--checkpoint", str(path), "--toy-root", str(tmp_path)])
+        play = distill_play.configuration(opts, distill.read_student(path)[1])
+        assert play.seed == 82517 and play.toys == rl.layout(2, play.seed).toys
+        assert play.full_share == play.heavy_probability == 1.
+    rows = [json.loads(row) for row in (out/"metrics.jsonl").read_text().splitlines()]
+    assert [r["iteration"] for r in rows] == [1, 2]
+    for row in rows:
+        assert row["teacher_fraction"] == row["imitation_scale"] == 0.
+        assert row["student_only"]["episodes"] == 123
+        assert row["rl_delta_actor_l2"] > 0. and row["rl_delta_critic_l2"] > 0.
+        assert row["rl_delta_odometry_l2"] > 0. and row["rl_delta_future_risk_l2"] > 0.
+        assert row["rl_delta_depth_l2"] > 0. and row["rl_delta_transformer_l2"] > 0.
+        assert row["rl_delta_aux_foothold_l2"] == 0.
+        assert row["rl_delta_risk_field_l2"] > 0. and row["rl_delta_motion_l2"] > 0.
+        assert row["ppo_exact_kl_after"] <= .02
+        assert "joint_loss" not in row

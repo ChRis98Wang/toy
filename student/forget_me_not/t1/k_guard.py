@@ -1,4 +1,4 @@
-"""Trust check for the joint-only K actor. No changes to collection or inference."""
+"""Trust checks for joint actions and optional stochastic foothold choices."""
 import math
 
 import torch
@@ -27,15 +27,43 @@ def exact_sum(mean, issued, mask, std):
 
 
 @torch.no_grad()
+def point_exact_sum(out, batch, mask):
+    """Sum KL(old || new) over eligible categorical draws in the PPO rollout."""
+    old = batch["issued_point_logprobs"]
+    new = out["point_logprobs"]
+    active = batch["point_active"]
+    if (old.shape != new.shape or old.shape[:-1] != active.shape or active.shape != (*mask.shape, 4)
+            or active.dtype != torch.bool or mask.dtype != torch.bool):
+        raise ValueError("Expected matching per-leg distributions and PPO mask")
+    # Infeasible cells have log p = -inf. Exclude them before subtraction.
+    # Losing any formerly feasible cell still produces a non-finite KL,
+    # rejecting the proposal. No terms from deterministic or invalid lanes.
+    keep = (active & mask[..., None])[..., None] & (old != -torch.inf)
+    old = torch.where(keep, old.float(), 0.)
+    new = torch.where(keep, new.float(), 0.)
+    return (old.exp() * (old - new)).sum(-1).clamp_min_(0.).sum()
+
+
+@torch.no_grad()
 def measure(model, initial, data, chunks, n, ppo, replay, *, guided=0):
     """Replay the actual observations, cache reads, history and reset boundaries."""
     totals = initial.new_zeros(4 if guided else 3, dtype=torch.float32)
     for rows, frames, cuts in chunks:
         batch = {key: value[:, rows] for key, value in data.items()}
-        mean = replay(model, initial[rows], batch, frames, cuts)
+        proposal = replay(model, initial[rows], batch, frames, cuts)
+        locked = "point_active" in batch
+        if locked and ("issued_point_logprobs" not in batch or not isinstance(proposal, dict)):
+            raise ValueError("Locked PPO guard requires issued and replayed point distributions")
+        mean = proposal["mean"] if locked else proposal
         mask = batch["ppo_mask"]
         exact = exact_sum(mean, batch["issued_mean"], mask, ppo.std)
-        log_ratio = torch.where(mask, _log_prob(mean, batch["action"], ppo.std) - batch["logp"], 0.)
+        logp = _log_prob(mean, batch["action"], ppo.std)
+        if locked:
+            # Exact categorical term plus conditional joint KL evaluated
+            # at the actual sampled locks. No new decisions during replay.
+            exact += point_exact_sum(proposal, batch, mask)
+            logp += proposal["point_logp"]
+        log_ratio = torch.where(mask, logp - batch["logp"], 0.)
         delta = torch.expm1(log_ratio)
         metrics = [exact, (delta - log_ratio).sum(), (delta.abs() > ppo.clip).sum()]
         if guided:

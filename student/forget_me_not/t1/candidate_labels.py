@@ -31,7 +31,8 @@ def _rotation(heading):
 
 
 @torch.no_grad()
-def label_rollout(batch, task, frequency, *, locked=False, support_only=False, wheel_risk=False):
+def label_rollout(batch, task, frequency, *, locked=False, support_only=False, wheel_risk=False,
+                  visibility_only=False):
     """Build labels on camera ticks and lift-off, before changing layout.
 
     True pose only transforms queries to world coordinates for the simulator.
@@ -54,7 +55,7 @@ def label_rollout(batch, task, frequency, *, locked=False, support_only=False, w
         goal = pose.new_zeros(valid.numel(), 4, 2)
     rows = selected.flatten().nonzero().flatten()
     clear = valid.new_zeros(valid.numel(), 4, CELLS)
-    if locked:
+    if locked or visibility_only:
         # One signed byte per cell for the rollout. Distances below are
         # computed only on compacted camera/lift rows, in bounded chunks.
         visible = torch.zeros_like(clear, dtype=torch.int8)
@@ -80,16 +81,18 @@ def label_rollout(batch, task, frequency, *, locked=False, support_only=False, w
         terrain[ids] = task.hm.query(patch).flatten(-2)
         if not support_only:
             goal[ids] = (held.flatten(0, 1)[ids] - world) @ yaw
-        if locked:
+        if locked or visibility_only:
             coverage = cell_evidence(batch["foot_read"].flatten(0, 1)[ids], local, task.candidates)
             visible[ids] = coverage.sign().to(torch.int8)
+        if locked:
             # Do not invent a distant substitute for a hidden teacher target.
             # The closest supported clear centre must be within one grid pitch.
             d2 = (task.candidates - goal[ids, :, None]).square().sum(-1)
             near_goal[ids] = (clear[ids] & (coverage > 0.) & (d2 <= .030**2)).any(-1)
+    if locked or visibility_only:
+        batch["candidate_visible"] = visible.view(*valid.shape, 4, CELLS)
     if locked:
-        batch.update(candidate_visible=visible.view(*valid.shape, 4, CELLS),
-                     candidate_near_goal=near_goal.view(*valid.shape, 4))
+        batch["candidate_near_goal"] = near_goal.view(*valid.shape, 4)
     if not support_only:
         batch.update(liftoff=lift, candidate_goal=goal.view(*valid.shape, 4, 2))
     batch.update(candidate_clear=clear.view(*valid.shape, 4, CELLS), terrain_target=terrain.view(*valid.shape, 324))

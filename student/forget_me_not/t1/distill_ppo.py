@@ -97,8 +97,10 @@ def prepare(model, batch, count, config):
 
 def policy_mask(batch):
     mask = batch["valid"] & ~batch["takeover"]
-    if "ppo_lane" in batch:
-        lanes = batch["ppo_lane"]
+    if "ppo_lane" in batch or "explore_lane" in batch:
+        if "ppo_lane" in batch and "explore_lane" in batch:
+            raise ValueError("Ambiguous exploration mask")
+        lanes = batch["ppo_lane"] if "ppo_lane" in batch else batch["explore_lane"]
         if lanes.dtype != torch.bool or lanes.shape != mask.shape:
             raise ValueError("Expected boolean PPO roles per tick and lane")
         mask &= lanes

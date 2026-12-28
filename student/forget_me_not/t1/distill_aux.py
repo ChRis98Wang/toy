@@ -134,7 +134,7 @@ class MemoryHeads(nn.Module):
             prob = torch.where(valid, logits.detach().sigmoid(), 0.)
             stats.update(risk_bce=risk.detach(), risk_brier=(prob - real).square().sum(),
                          risk_predicted_rate=prob.sum(), risk_contact_rate=real.sum())
-        if self.foothold is not None:
+        if self.foothold is not None and (imitation_scale or "foothold_delta" in labels):
             # Both legs of a diagonal swing may be active. Normalize per tick
             # so the objective is invariant to splitting the rollout by lane.
             target = labels["foothold_delta"].detach()

@@ -326,6 +326,9 @@ class JointControl(LegControl):
 
 
 def scene(args, seed, toys, teacher, *, resident=None):
+    rl_only = getattr(args, "rl_only", False)
+    if rl_only and (args.eval or teacher is not None or getattr(args, "foothold_weight", 0.)):
+        raise ValueError("RL finetuning must not construct a teacher or request teacher labels")
     if args.eval and args.eval_teacher != (teacher is not None):
         raise ValueError("Evaluation scene controller mismatch")
     # Toy's standalone teacher evaluator can override the shared deadline for
@@ -355,7 +358,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
     full, heavy = domain_mix(toys, progressive)
     mixed = getattr(args, "mixed_layout", None)
     if mixed is not None:
-        if (args.eval or teacher is None or not progressive or args.vision_dr != "v25"
+        if (args.eval or (teacher is None and not rl_only) or not progressive or args.vision_dr != "v25"
                 or toys != mixed.toys or not (0. <= mixed.full <= 1. and 0. <= mixed.heavy <= 1.)):
             raise ValueError("Invalid mixed training layout or domain probabilities")
         full, heavy = mixed.full, mixed.heavy
@@ -414,7 +417,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
             env.legs._sole_peaks = env.legs.fast_contacts.enable_sole_peaks()
         if sole != (env.legs._sole_peaks is not None):
             raise ValueError("Cannot change sole contact collection on a resident Lab graph")
-        env.legs.collect_body_peaks = args.eval or getattr(args, "mix_i", False) or wheel_assembly
+        env.legs.collect_body_peaks = rl_only or args.eval or getattr(args, "mix_i", False) or wheel_assembly
         if getattr(args, "mix_i", False):
             from . import mix_i_dr
             dynamics = env.legs.dynamics

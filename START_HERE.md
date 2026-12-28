@@ -1,5 +1,22 @@
 # QYRO T1 精准落足实验交接
 
+## 蒸馏学生的独立 PPO 微调
+
+[逐实验网络、梯度和训练手册](docs/Student_RL_Finetune.html) 覆盖 K、K-Motion、Action-Risk、并行落足、Single-Lock、Memory-M 和 Mix 学生。沿用原始机器人资产，优先使用完整蒸馏存档。先只读核对网络和权重，再按分配的 GPU 选择一组启动。
+
+```bash
+SRC=/path/to/distilled/latest.pt
+OUT="runs/rl-$(date +%Y%m%d-%H%M%S)"
+bash distill.sh rl-finetune "$SRC" --plan
+CUDA_VISIBLE_DEVICES=1 bash distill.sh rl-finetune "$SRC" --out "$OUT" --iters 5000
+# 仅恢复同一微调任务，轮次为微调累计目标
+CUDA_VISIBLE_DEVICES=1 bash distill.sh rl-finetune "$OUT/latest.pt" --resume --out "$OUT" --iters 10000
+```
+
+仅用学生控制，全强物理与强 V25 视觉随机域。原版 `finetune` 保留其蒸馏课程约束。新入口从零计微调轮次，首次迁移重建优化器，保留原始蒸馏目录。输出 `student.pt` 供学生回放和评估，`latest.pt` 用于恢复。每次启动首轮和每 100 轮记录各模块的实际参数改变量，效果须用相同布局和密度的确定性评估确认。
+
+## 原有实验入口
+
 [猫步碰撞后继续行走课程](CONTACT_COURSE.md) 由 `bash tools/contact_course.sh 预算秒数` 启动。脚本默认选择 [cat-smooth 精准落地猫步](CAT_GAIT.md)，允许摆腿越过玩具，在落地和承重时检查足底轮廓，按整回合的到达率、碰撞次数和峰值力升降难度。下文的原有 strict 命令仍会在首次超限接触时结束回合。
 
 在 Linux x86_64 上进入此仓库。先按[资产说明](assets/README.md)安装本地仿真资产。使用 Bash、Git、uv 和可联网的 Python 安装环境。无需相邻的 mjlab 工程、Isaac Lab 或原作者账号。大体积第三方依赖由锁定清单安装。回放使用 CPU，窗口需要本地图形桌面。

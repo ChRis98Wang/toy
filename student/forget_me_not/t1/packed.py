@@ -173,7 +173,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     a = model.actor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
-        raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
+        raise ValueError("Packed T1 replay requires the T1 actor with pose tags and attention-score selection")
     candidate_lock = model._candidate_state(initial)
     risk_history = model._risk_history(initial)
     initial, lock = model._split_action_state(initial)
@@ -260,10 +260,17 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     readout = hold(held, a.down_projection(a.final_norm(h)))
     risk_read = None
     if reader is not None:
+        read_history = risk_history
+        if model.profile == "m":
+            _, number, written, _ = a._split_selection(memory)
+            read_history = (batch["choice"], number, written)
         readout = reader.replay(readout, sensors, batch["depth_age_s"],
                                 cache, flags, a._split_pose(memory).transpose(1, 2), new_tokens,
-                                optical, valid, frame_ep, index, episode, motion, risk_history)
-        if risk_history is not None:
+                                optical, valid, frame_ep, index, episode, motion, read_history)
+        if model.profile == "m":
+            readout, sole, context, _ = readout
+            risk_read = (sole, context)
+        elif risk_history is not None:
             readout, risk_read = readout
     if getattr(model.spatial_actor, "map_history", False):
         # Reuse the exact issued sensor summary. Only the map encoder and
@@ -324,6 +331,8 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
                     selection=selection, centres=centres)
                 if selection is not None:
                     out["point_logp"] = selection.logp
+                    if selection.record_distribution:
+                        out["point_logprobs"] = selection.logprobs
             else:
                 logits, scores, index, correction = model.candidates(*inputs)
             out.update(candidate_logits=logits, candidate_scores=scores, candidate_index=index)
