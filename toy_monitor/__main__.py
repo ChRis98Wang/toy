@@ -6,6 +6,7 @@ import gzip
 import json
 import re
 import signal
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +45,7 @@ def options(argv=None):
     )
     p.add_argument("--config", type=Path, help="多机和 GPU 映射 JSON 文件")
     p.add_argument("--tb-dir", type=Path, help="将 Toy 标量另写到本机 TensorBoard 目录")
+    p.add_argument("--report-dir", type=Path, help="在监测机上每满 100 轮保存学生 HTML 汇报和逐轮明细")
     p.add_argument("--tail", type=int, default=500, help="每个任务保留的最近轮数")
     p.add_argument("--interval", type=int, default=10, help="采集间隔（秒）")
     p.add_argument("--stale", type=int, default=180, help="日志滞后提示阈值（秒）")
@@ -80,6 +82,12 @@ def options(argv=None):
         and min(a.timeout, a.interval, a.stale) >= 1
     ):
         p.error("无效范围，请检查深度、间隔、端口、轮数或任务数量")
+    if a.report_dir:
+        if a.demo or a.check or a.tail < 100:
+            p.error("--report-dir 需真实日志和至少 100 轮缓存，不能用于 --check")
+        a.report_dir = a.report_dir.expanduser().resolve()
+        if a.report_dir.is_file():
+            p.error("--report-dir 需要目录")
     if a.demo and (a.config or a.ssh or a.local or a.tb_dir):
         p.error("演示模式不能与真实来源或 TensorBoard 输出混用")
     if a.brief and (a.once or a.check or a.tb_dir):
@@ -281,6 +289,10 @@ def handler(get_view, get_feedback=None, get_export=None):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "risk-pair":
+        from .risk_pair import main as pair
+        return pair(argv[1:])
     a, sources = options(argv)
     if a.demo:
         from .demo import examples

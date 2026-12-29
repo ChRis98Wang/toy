@@ -58,6 +58,19 @@ _DISTILL_STATES = {
     "vision_dr": ("off", "v25"),
     "vision_seed_mode": ("legacy", "layout"),
     "course_reference_rejected": ("faults", "zero_gentle_goals"),
+    "rl_finetune": ("student_ppo_v1",),
+    "critic": ("standard", "privileged", "privileged-split"),
+    "motion_k": ("motion_v1",),
+    "risk_grad_mode": ("shared", "isolated", "partial"),
+    "action_risk": ("action_risk_v1", "action_risk_multistep_sole_v1"),
+    "parallel_footholds": ("parallel_toy_sole_leg_v1", "path_toy_sole_leg_v2"),
+    "risk_field_target": ("sole_toy_on_landing_v1", "sole_achieved_leg_attempted_v1", "sole_20mm_path_200ms"),
+    "landing_memory": ("transformer_v1", "five_channel_transformer_v1", "candidate_transformer_v2"),
+    "motion_decision": ("collect", "passed", "hold", "invalid", "handoff", "promote", "weak", "recover", "legacy_split"),
+    "gait_decision": ("collect", "invalid", "hold", "pass", "fade", "promote", "stable"),
+    "impact_version": ("impact_v2", "impact_v3"),
+    "diagnostic_scope": ("local",),
+    "anticipation_scope": ("global",),
 }
 # FMN counts completed episodes by controller, separately from mixed rollouts.
 _DISTILL_GROUPS = ("student_only", "teacher_only")
@@ -229,6 +242,65 @@ def _open(path):
         os.close(fd)
         raise ValueError("不是普通文件")
     return os.fdopen(fd, "rb")
+
+
+_PAIR_FILE = "toy-risk-pairs.json"
+_PAIR_MASKS = ("memory", "time", "space", "wheel", "latest", "neutral", "shuffle", "sole", "limb")
+_PAIR_METRICS = ("goals", "gentle_goals", "falls", "rear_hard_episodes", "wheel_hard_episodes",
+                 "wheel_assembly_hard_episodes", "events", "per_m", "peak", "speed")
+
+
+def _risk_run_id(path):
+    with _open(path / "metrics.jsonl") as f:
+        line = f.readline(1024*1024)
+    if not line.endswith(b"\n"):
+        raise ValueError("需要完整首行训练日志")
+    return hashlib.sha256(line).hexdigest()
+
+
+def _paired_results(path, notes):
+    """Allow only a small fixed vocabulary and scalar results over SSH."""
+    try:
+        with _open(path / _PAIR_FILE) as f:
+            raw = f.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        data = json.loads(raw)
+        if (data["version"] != 1 or data["run"] != _risk_run_id(path)
+                or not isinstance(data["pairs"], list) or not 1 <= len(data["pairs"]) <= 32):
+            raise ValueError
+        rows, seen = [], set()
+        for x in data["pairs"]:
+            if x["mask"] not in _PAIR_MASKS or x["mode"] not in _DISTILL_STATES["k_inputs"]:
+                raise ValueError
+            row = dict(mask=x["mask"], mode=x["mode"])
+            for k in ("iteration", "toys", "seed", "episodes", "layouts"):
+                if type(x[k]) is not int or not 0 <= x[k] < 2**63:
+                    raise ValueError
+                row[k] = x[k]
+            pair = row["toys"], row["mask"]
+            if pair in seen or not 0 < row["layouts"] <= row["episodes"]:
+                raise ValueError
+            seen.add(pair)
+            for arm in ("on", "off"):
+                row[arm] = {}
+                for k in _PAIR_METRICS:
+                    v = x[arm].get(k)
+                    if v is None and k in ("per_m", "wheel_hard_episodes", "rear_hard_episodes",
+                                           "wheel_assembly_hard_episodes"):
+                        continue
+                    if type(v) not in (float, int) or not -1e12 < v < 1e12:
+                        raise ValueError
+                    if k in _PAIR_METRICS[:6] and not 0 <= v <= 1:
+                        raise ValueError
+                    row[arm][k] = v
+            rows.append(row)
+        return rows
+    except FileNotFoundError:
+        return []
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
+        notes.append("闭环对照无效或与训练日志不符，已忽略")
+        return []
 
 
 def _progress(path):
@@ -529,6 +601,7 @@ def collect(config):
             events=events,
             gpu_ids=[],
             pids=[],
+            risk_pairs=_paired_results(path, notes) if metrics else [],
             warning="。".join(notes),
         )
     gpus = _devices(runs, warnings) if config.get("gpu", True) else []

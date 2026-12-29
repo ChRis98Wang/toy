@@ -29,7 +29,7 @@
         <nav id="scopes" aria-label="实验范围">
           <button data-scope="active" aria-pressed="true">正在训练 <span id="activeCount">—</span></button>
           <button data-scope="student" aria-pressed="false" title="查看在训和已停止的学生任务">
-            学生蒸馏 <span id="studentCount">—</span>
+            蒸馏与 RL <span id="studentCount">—</span>
           </button>
           <button data-scope="history" aria-pressed="false">历史实验 <span id="historyCount">—</span></button>
         </nav>
@@ -149,6 +149,9 @@
                   <button data-trend="block_clean_goal_rate">无碰</button>
                   <button data-trend="rolling_timeout_rate" hidden>超时</button>
                   <button data-trend="reward">奖励</button>
+                  <button data-trend="ppo_reward" hidden>PPO 奖励</button>
+                  <button data-trend="ppo_exact_kl_after" hidden>精确 KL</button>
+                  <button data-trend="action_risk_brier" hidden>动作风险</button>
                   <button data-trend="joint_mae_rad" hidden>关节误差</button>
                   <button data-trend="toys">玩具</button>
                   <button data-trend="teacher_speed" hidden>速度档</button>
@@ -270,7 +273,8 @@
         </div>
         <p id="feedbackHint"></p>
         <div id="scoreboard"></div>
-        <div class="bar transcript"><strong>反馈文本</strong><small>复制后可用于分析训练</small></div>
+        <div class="bar transcript"><strong>反馈文本</strong><small>复制后可用于分析训练</small>
+          <button id="windowReport" type="button" aria-pressed="false" hidden>近 100 轮汇报</button></div>
         <textarea id="feedbackText" readonly spellcheck="false" aria-label="训练反馈文本"></textarea>
       </div>
       <div class="bar dialogActions">

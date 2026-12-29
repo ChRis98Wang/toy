@@ -247,6 +247,7 @@ def snapshot_card(source, run, rows, skew, mirror_name, stale):
     # are final. Recent log writes alone cannot prove process liveness.
     return {
         "id": run_id(source["name"], path),
+        "_risk_pairs": run.get("risk_pairs", []),
         "name": source.get("task_names", {}).get(path, Path(path).name).strip(),
         "path": path,
         "host": source["name"],
@@ -452,6 +453,7 @@ class Source:
             and Path(source["root"]).expanduser().resolve().is_relative_to(args.tb_dir)
         ):
             raise ValueError("请将 --tb-dir 指定为独立于训练日志的目录")
+        self.report_dir = getattr(args, "report_dir", None)
         self.mirror = mirror
         self._publish_lock = threading.Lock()
         self.cursors = {}
@@ -563,6 +565,13 @@ class Source:
                     and len(k) < 160
                 }
             )
+            if self.report_dir and card.get("distill") and run["rows"] and len(rows) >= 100:
+                try:
+                    # Include delayed scalar corrections and boundaries skipped between polls.
+                    start = max(0, len(rows) - 99 - len(run["rows"]))
+                    distill.risk_review.archive(self.report_dir, card, rows[start:], distill._aggregate)
+                except (OSError, ValueError, TypeError) as exc:
+                    host["warnings"].append(f"100 轮归档失败 · {str(exc)[:140]}")
             pairs.append((card, rows, keys))
         # Publish the new tails together with their matching offsets. An
         # export can then take a shallow copy without locking either scan.
@@ -718,6 +727,7 @@ def _export_source(source, demo):
         source.args = copy.copy(source.args)
         source.args.limit = None
         source.mirror = None
+        source.report_dir = None
         cached_host, cached_rows = source.public
         source.poll()
         host, group = source.public

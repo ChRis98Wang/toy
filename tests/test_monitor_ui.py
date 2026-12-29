@@ -315,6 +315,36 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(record["K 初始化"], "从零训练")
         self.assertEqual(float(record["末轮实际学习率"]), .00003)
 
+    def test_rl_review_window_from_batch_and_csv(self):
+        from playwright.sync_api import expect
+        args, _ = options(["--demo"])
+        src = Source({"name": "4004", "root": "/runs"}, args)
+        row = dict(task="toys-distill", mixed_variant="K", k_inputs="concat", curriculum="mixed",
+                   rl_finetune="student_ppo_v1", student_phase="ppo", motion_k="motion_v1",
+                   ppo_reward=.01, ppo_samples=10, ppo_exact_kl_after=.008, critic="privileged-split",
+                   mix_i_ppo_target=.6, toys=48, student_only=dict(episodes=10, goals=8, gentle_goals=1))
+        rows = [dict(row, iteration=i) for i in range(1, 102)]
+        rows[99].update(action_probe_steps=32, action_history_mae_rad=.001)
+        src.ingest(dict(time=100, gpus=[], runs=[dict(path="/runs/K", mtime=99, events=False, rows=rows)]))
+        state = view([src], args, scope="active")
+        p = self.page
+        p.route("**/api/state?*", lambda route: route.fulfill(json=state))
+        p.reload()
+        expect(p.locator("#studentFocus")).to_contain_text("动作回放 #100")
+        p.click("#exportBatch")
+        full = p.input_value("#feedbackText")
+        p.click("#windowReport")
+        short = p.input_value("#feedbackText")
+        for label in ("#2–101", "1000 局", "特权三头", "动作回放 #100", "每步净奖励"):
+            self.assertIn(label, short)
+        self.assertNotIn("学生蒸馏", short)
+        self.assertNotEqual(full, short)
+        p.click("#windowReport")
+        self.assertEqual(full, p.input_value("#feedbackText"))
+        record, = self._download_csv()
+        self.assertEqual(int(record["动作回放轮次"]), 100)
+        self.assertEqual(int(record["近100轮学生局"]), 1000)
+
     def test_k_memory_lead_window_focus_and_export(self):
         from playwright.sync_api import expect
         args, _ = options(["--demo"])

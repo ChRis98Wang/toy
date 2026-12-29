@@ -491,7 +491,8 @@ def _experiment(card, row):
     for label, key in (
         ("Lab 任务", "lab_task"), ("课程类型", "curriculum"), ("混采变体", "mixed_variant"),
         ("模型规格", "profile"), ("动作模式", "action_profile"), ("K 输入", "k_inputs"),
-        ("地图", "risk_map_mode"), ("风险图模式", "risk_field_mode"), ("扫掠评分", "field_rank"),
+        ("梯度", "risk_grad_mode"), ("风险目标", "risk_field_target"),
+        ("落足记忆版本", "landing_memory"), ("地图", "risk_map_mode"), ("风险图模式", "risk_field_mode"), ("扫掠评分", "field_rank"),
         ("步态", "gait"), ("奖励配置", "reward_profile"), ("DR", "dr_profile"),
         ("视觉 DR", "vision_dr"), ("目标模式", "waypoint_mode"), ("起步模式", "start_mode"),
         ("玩具形状", "toy_shapes"), ("接触锥", "contact_cone"), ("风险模式", "toy_risk"),
@@ -577,7 +578,15 @@ def export_snapshot(card, rows, details=None):
     row = rows[-1] if rows else {}
     if details is None:
         details = distill.details(card, rows) if distill.matches(row) else _details(card, rows)
-    return dict(feedback=feedback_text(card, rows, details), result_row=_result_row(card, row, details))
+    text = feedback_text(card, rows, details)
+    result = dict(feedback=text, result_row=_result_row(card, row, details))
+    if details.get("review"):
+        labels = distill.lines(row, details)
+        result["short_feedback"] = "\n".join(filter(None, [
+            *text.splitlines()[:2], labels[0], details.get("gate"),
+            *distill.risk_review.lines(details["review"]),
+        ]))
+    return result
 
 
 def _result_row(card, row, details):
@@ -690,4 +699,5 @@ def _result_row(card, row, details):
         "末轮梯度范数": row.get("grad_norm" if student else "policy_grad"),
         "末轮步/s": row.get("steps_per_s") if student else _scalar(row, "steps_per_s"),
         "末轮耗时(s)": _scalar(row, "elapsed_s"),
+        **details.get("review", {}).get("csv", {}),
     }

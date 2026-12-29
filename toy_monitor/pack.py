@@ -19,6 +19,8 @@ def pack(target: Path):
             "feedback.py",
             "pace.py",
             "distill.py",
+            "risk_review.py",
+            "risk_pair.py",
             "gates.py",
             "episode_stats.py",
             "signals.py",

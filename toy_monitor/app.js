@@ -96,6 +96,34 @@
     ppo_samples: 'PPO 自主样本',
     ppo_epochs: 'PPO 更新轮数',
     ppo_reward: 'PPO 奖励',
+    ppo_exact_kl_before: '更新前精确 KL',
+    ppo_exact_kl_after: '更新后精确 KL',
+    ppo_guard_kl_after: '验收 KL',
+    ppo_kl_proposed: '提议 KL',
+    ppo_backtracks: '回退次数',
+    ppo_step_scale: '策略更新比例',
+    risk_lr_effective: '风险学习率',
+    actor_lr_effective: 'Actor 学习率',
+    risk_head_grad_norm: '风险头梯度范数',
+    action_risk_samples: '动作风险拟合样本',
+    action_risk_guided_samples: '动作风险直接引导样本',
+    action_risk_brier: '动作条件风险 Brier',
+    action_risk_pred: '动作条件预测风险',
+    action_risk_rate: '动作条件实测率',
+    action_risk_base_gain: '相对零偏移的 Brier 改善',
+    action_risk_mirror_gain: '相对镜像的 Brier 改善',
+    multi_base_gain: '多步零偏移 Brier 改善',
+    multi_mirror_gain: '多步镜像 Brier 改善',
+    sole_field_brier: '实落足底 Brier',
+    sole_field_pred: '足底碰玩具预测率',
+    sole_field_actual: '足底碰玩具实测率',
+    fork_sole_concordance: '分叉足底排序一致率',
+    fork_leg_concordance: '分叉整腿排序一致率',
+    global_steps_per_second: '全局吞吐 / 步每秒',
+    max_sync_fraction: '最大同步占比',
+    ppo_value_navigation_loss: '导航价值损失',
+    ppo_value_fall_loss: '跌倒价值损失',
+    ppo_value_toy_loss: '玩具价值损失',
     ppo_approx_kl: 'PPO 近似 KL',
     ppo_clip_fraction: 'PPO 裁剪比例',
     ppo_policy_loss: 'PPO 策略损失',
@@ -190,6 +218,11 @@
     for (const [key, label] of Object.entries({ rate: '实测率', pred: '预测率', brier: 'Brier' }))
       studentMetrics['future_' + ms + 'ms_hard_' + key] = ms + ' ms 重碰' + label
   }
+  for (const [k, name] of Object.entries({
+    time: '时间风险', hard: '时间重碰', field: '风险场', history: '逐腿记忆', history_hard: '记忆重碰',
+    map: '风险图', map_history: '旧图', map_sole: '足底图', map_limb: '整腿图', map_shuffle: '地图乱序',
+    wheel: '后轮总成', writes: '本段风险写入',
+  })) studentMetrics['action_' + k + '_mae_rad'] = '屏蔽' + name + ' · 动作 MAE / rad'
   for (const n of toyCounts) studentMetrics['mix_v2_stage_' + n] = n + ' 玩具档阶段'
   for (const leg of ['FL', 'FR', 'RL', 'RR']) {
     for (const [key, label] of Object.entries({ recall: '召回率', precision: '精确率', fpr: '误报率' }))
@@ -353,7 +386,7 @@
   const isRate = (k) =>
     futureRate(k) ||
     (k !== 'learning_rate' && /_rate$|_share$|gait_agreement$|teacher_probability$|(?:teacher|demo|mix_i_ppo)_fraction$/.test(k)) ||
-    ['mix_g_base_beta', 'mix_g_assist', 'ppo_clip_fraction', 'foot_query_coverage'].includes(k) ||
+    ['action_risk_pred', 'sole_field_pred', 'sole_field_actual', 'fork_sole_concordance', 'fork_leg_concordance', 'max_sync_fraction', 'mix_g_base_beta', 'mix_g_assist', 'ppo_clip_fraction', 'foot_query_coverage'].includes(k) ||
     k === 'stance_duty' ||
     k === 'dr_vision_ramp' ||
     k === 'dr_vision_strength_mean'
@@ -521,7 +554,7 @@
         <span class="score"><span><small>${!r.distill && isRate(k) ? '本窗' : ''}${label}</small>
           <b>${value(k, v)}</b><span class="deltarow">${change}<span>${num(n) ? fmt(n) + ' 回合' : r.distill ? '' : esc(r.phase)}</span></span></span>
           ${miniChart(r, k)}</span>
-        ${r.distill ? `<span class="studentAction"><span>教师实控 ${pct(x.teacher_fraction)}</span><span>关节 MAE ${unit(x.joint_mae_rad, ' rad', 3)}</span></span>` : ''}
+        ${x.rl_finetune ? `<span class="studentAction"><span>奖励 ${fmt(x.ppo_reward, 4)}</span><span>精确 KL ${fmt(x.ppo_exact_kl_after, 4)}</span></span>` : r.distill ? `<span class="studentAction"><span>教师实控 ${pct(x.teacher_fraction)}</span><span>关节 MAE ${unit(x.joint_mae_rad, ' rad', 3)}</span></span>` : ''}
         ${paceCard(r)}
         <span class="windowReadout"><span><b>${fmt(x.iteration)}</b> 轮</span><strong>${num(d.progress) ? '窗口 ' + pct(d.progress) : esc(r.phase)}</strong></span>
         ${r.distill && !num(d.progress) ? '' : progressBar(d.progress)}
@@ -573,7 +606,9 @@
     for (const tab of $('trendTabs').children) {
       const key = tab.dataset.trend
       tab.hidden =
-        key === 'joint_mae_rad' || key === 'rolling_timeout_rate'
+        ['ppo_reward', 'ppo_exact_kl_after', 'action_risk_brier'].includes(key)
+          ? !group.some((r) => r.distill && curve(r, key).some(([, v]) => num(v)))
+          : key === 'joint_mae_rad' || key === 'rolling_timeout_rate'
           ? !hasStudents
           : ['teacher_speed', 'pace_mps', 'route_along_mps'].includes(key)
             ? !group.some((r) => !r.distill && curve(r, key).some(([, v]) => num(v)))
@@ -601,7 +636,7 @@
     if (isRate(metric) && hasStudents)
       caption += list.some((s) => s.k.startsWith('rolling_'))
         ? ' · 学生仅计自主回合，同档近 100 轮按回合汇总'
-        : ' · 蒸馏只计学生自主回合'
+        : ' · 只计学生自主回合'
     else if (metric.startsWith('block_')) caption += ' · 仅碰后继续'
     $('trendNote').textContent =
       (relative ? '末轮对齐' : '实际轮次') + ' · 近 150 轮' + caption + ' · 点曲线看该轮'
@@ -676,7 +711,7 @@
         : [
             [rolling ? '同档到达' : '本轮到达', pct(v)],
             ['轻碰达标', pct(gentle)],
-            ['教师实控', pct(x.teacher_fraction)],
+            x.rl_finetune ? ['精确 KL', fmt(x.ppo_exact_kl_after, 4)] : ['教师实控', pct(x.teacher_fraction)],
           ]
     return r.course === '—'
       ? [
@@ -715,7 +750,7 @@
         : '',
       num(x.teacher_speed) ? '冻结教师档 ' + mps(x.teacher_speed) + ' m/s' : '',
       num(x.gait_hz) ? unit(x.gait_hz, ' Hz', 2) : '',
-      num(x.teacher_toys) ? '教师存档 ' + fmt(x.teacher_toys) + ' 玩具' : '',
+      !x.rl_finetune && num(x.teacher_toys) ? '教师存档 ' + fmt(x.teacher_toys) + ' 玩具' : '',
     ].filter(Boolean)
     const period =
       n > 0
@@ -730,7 +765,7 @@
       )
       .join('')
     const supervision = [
-      ['教师实控', pct(x.teacher_fraction)],
+      ...(x.rl_finetune ? readings(x, ['ppo_reward', 'ppo_exact_kl_after', 'ppo_clip_fraction']) : [['教师实控', pct(x.teacher_fraction)]]),
       ...readings(x, ['learning_rate']),
       ...(joint(x) ? readings(x, ['mix_i_ppo_fraction', 'mix_i_ppo_goal_rate', 'mix_i_ppo_gentle_goal_rate',
         'mix_i_point_draws', 'candidate_top1_safe_rate', 'landing_observed_error_cm', 'dr_tof_stress_share',
@@ -744,9 +779,11 @@
       ...(adaptive(x) ? readings(x, ['teacher_probability', 'mix_g_assist', 'mix_g_gentle_gap',
         'mix_g_event_ratio', 'mix_g_peak_gap_n', 'mix_g_extra_demo_episodes',
         'landing_observed_error_cm', 'fk_touchdown_xy_error_cm', 'fk_measured_xy_error_cm']) : []),
-      ['关节 MAE', unit(x.joint_mae_rad, ' rad', 4)],
-      ['复制上帧 MAE', unit(x.copy_mae_rad, ' rad', 4)],
-      ['较复制误差降低', pct(improvement)],
+      ...(x.rl_finetune ? [] : [
+        ['关节 MAE', unit(x.joint_mae_rad, ' rad', 4)],
+        ['复制上帧 MAE', unit(x.copy_mae_rad, ' rad', 4)],
+        ['较复制误差降低', pct(improvement)],
+      ]),
       ...readings(x, ['lead80_threshold', ...leadRates, 'lead80_bss']),
       ...readings(x, warningRates),
       ...readings(x, ['future_contact_rate', 'future_contact_pred', 'future_hard_rate', 'future_hard_pred',
@@ -762,7 +799,10 @@
       <div class="studentStats">
         <div><small>${period}</small><dl>${outcome}</dl></div>
         <div><small>最新一轮 · ${esc(r.phase)}${dr.length ? ' · ' + dr.join(' · ') : ''}</small>${stats(supervision)}</div>
-      </div>`
+      </div>
+      <div class="riskReview">${(r.diagnosis.review?.panels || []).map(({title, lines}) =>
+        `<section><h3>${esc(title)}</h3>${lines.map(line => `<p>${esc(line)}</p>`).join('')}</section>`
+      ).join('')}</div>`
   }
   function spotlight(r) {
     $('spot').style.setProperty('--accent', col(r))
@@ -777,7 +817,7 @@
         ? fmt(n) + ' / ' + fmt(x.strict_window) + ' 回合'
         : fmt(x.block_elapsed_s) + ' / ' + fmt(x.block_min_seconds) + ' 秒'
     const titleText = r.distill
-      ? '学生蒸馏 · ' + esc(r.phase)
+      ? (x.rl_finetune ? '学生强化学习 · ' : '学生蒸馏 · ') + esc(r.phase)
       : r.course === '—'
         ? '训练进度'
         : '课程窗口 · ' + label
@@ -804,7 +844,7 @@
       : trainingReadings(x, strict)
     const pairs = [...common, ...values].filter(([, v]) => v !== '—' && v != null)
     $('measurements').innerHTML =
-      `<div class="bar"><h2>${r.distill ? '蒸馏指标' : '运行指标'}</h2><small>${esc(title(r))} · ${r.distill ? '最新记录' : '最新日志与课程窗'}</small></div>${stats(pairs)}`
+      `<div class="bar"><h2>${x.rl_finetune ? '强化学习指标' : r.distill ? '蒸馏指标' : '运行指标'}</h2><small>${esc(title(r))} · ${r.distill ? '最新记录' : '最新日志与课程窗'}</small></div>${stats(pairs)}`
   }
   function trainingReadings(x, strict) {
     const preciseRate = (v) => (num(v) ? fmt(v * 100, 3) + '%' : '—')
@@ -883,7 +923,7 @@
         '当前筛选 · ' +
           rows.length +
           ' 项 · 各自训练窗，非统一评估。轻碰达标含无碰撞到达。' +
-          (rows.some((r) => r.distill) ? '蒸馏仅计学生自主回合。' : '') +
+          (rows.some((r) => r.distill) ? '学生报告按控制通道分别统计。' : '') +
           (rows.some((r) => r.course === '严格') ? '严格只计起点回合。' : ''),
         ...data.hosts.filter((h) => h.online === false).map((h) => h.name + ' 离线'),
         ...rows.map((r) => r.diagnosis.brief),
@@ -1658,7 +1698,7 @@
       '<details ' +
       (open ? 'open' : '') +
       '><summary>' +
-      (r.distill ? '课程记录、蒸馏耗时与数据来源' : '分段耗时、步态与数据来源') +
+      (r.distill ? '课程记录、训练耗时与数据来源' : '分段耗时、步态与数据来源') +
       '</summary>' +
       history +
       stats(times) +
@@ -1731,11 +1771,11 @@
       : scope === 'active'
         ? '暂无在训任务'
         : scope === 'student'
-          ? '暂无蒸馏记录。请核对采集目录是否包含学生任务的 metrics.jsonl。'
+          ? '暂无学生训练记录。请核对采集目录是否包含学生任务的 metrics.jsonl。'
           : '暂无历史实验'
     if (!visible.length && !data.runs.length && scope === 'active' && data.student_count > 0) {
       const jump = document.createElement('button')
-      jump.textContent = '查看学生蒸馏记录 · ' + fmt(data.student_count)
+      jump.textContent = '查看学生蒸馏与 RL · ' + fmt(data.student_count)
       jump.onclick = () => document.querySelector('[data-scope="student"]').click()
       $('empty').append(jump)
     }
@@ -1745,7 +1785,7 @@
           ? '对比任务'
           : '训练任务'
         : scope === 'student'
-          ? '学生蒸馏 · 含历史'
+          ? '学生蒸馏与 RL · 含历史'
           : '历史任务') +
       ' · ' +
       visible.length
@@ -1967,6 +2007,7 @@
     $('reportControls').hidden = true
     $('feedbackHint').textContent = ''
     $('scoreboard').replaceChildren()
+    $('windowReport').hidden = true
     $('feedbackText').value = ''
     reportRows = []
     statusReport('正在汇总…')
@@ -2051,6 +2092,15 @@
     $('copyReport').disabled = $('saveReport').disabled = !$('feedbackText').value
     $('saveCsv').disabled = !reportRows.length || !reportRows.every(Boolean)
   }
+  let reportFull = '', reportWindow = ''
+  function setReportFormat(short) {
+    const button = $('windowReport')
+    button.setAttribute('aria-pressed', String(short))
+    button.textContent = short ? '返回完整汇报' : '近 100 轮汇报'
+    $('feedbackText').value = short ? reportWindow : reportFull
+    $('feedbackText').scrollTop = 0
+  }
+  $('windowReport').onclick = () => setReportFormat($('windowReport').getAttribute('aria-pressed') !== 'true')
   function showReport(records) {
     reportRows = records.map((record) => record.result_row)
     const parts = [
@@ -2067,7 +2117,7 @@
     const hasTraining = records.some(({ r }) => !r.distill)
     if (records.length > 1 && hasTraining)
       parts.push('按实验分别记录。严格与碰后继续的到达率口径不同，需结合玩具数、布局和训练阶段比较。')
-    if (hasJoint) parts.push('联合训练的主指标仅统计确定性学生，PPO 探索另计。')
+    if (hasJoint) parts.push('分通道训练的主指标仅统计确定性学生，PPO 探索另计。')
     if (hasStudents)
       parts.push(
         '蒸馏升档只统计学生自主完成的回合。请结合教师接管比例、关节模仿误差和课程门槛，分析学生瓶颈并建议下一轮验证。',
@@ -2082,6 +2132,9 @@
       parts.push(
         '请根据强化学习记录分析训练瓶颈和奖励分项，区分步态、课程和模型误差，给出下一轮奖励调整及验证建议。',
       )
+    const head = parts.slice()
+    if (records.some(item => item.short_feedback))
+      head.push('各取连续最近 100 轮，缺轮或版本切换处截断。无窗口数据的任务保留原文。')
     $('scoreboard').innerHTML = records
       .map(({ r, feedback, latest: x }) => {
         const rateKey = num(x.strict_success_rate)
@@ -2127,14 +2180,17 @@
       <div class="readouts">${raw.map((k) => `<div><small>${esc(friendly(k))}</small><b>${value(k, x[k])}</b></div>`).join('') || '没有有效记录'}</div></section>`
       })
       .join('')
-    $('feedbackText').value = parts.join('\n')
-    $('feedbackText').scrollTop = 0
+    reportFull = parts.join('\n')
+    reportWindow = [...head, ...records.map(item => '\n' + (item.short_feedback || item.feedback))].join('\n')
+    $('windowReport').hidden = !records.some(item => item.short_feedback)
+    setReportFormat(false)
     statusReport(data.demo ? '模拟数据 · 仅供预览' : '快照已固定，刷新不影响本次导出')
   }
   async function loadReport(debounce = false) {
     clearTimeout(reportTimer)
     const id = ++reportVersion
     reportRows = []
+    $('windowReport').hidden = true
     $('feedbackText').value = ''
     $('scoreboard').replaceChildren()
     statusReport('正在生成…')
@@ -2145,7 +2201,7 @@
         const end = points.at(-1)
         if (end && end[0] === latest.iteration) latest[k] = end[1]
       }
-      return { r, feedback: r.feedback, result_row: r.result_row, latest }
+      return { r, feedback: r.feedback, short_feedback: r.short_feedback, result_row: r.result_row, latest }
     }
     if (!r || !r.series.length) return showReport((r ? [r] : reportRuns).map(current))
     const step = $('reportStep').valueAsNumber

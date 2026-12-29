@@ -6,13 +6,43 @@
 
 ## 快速使用
 
-运行发布包时直接用 Python 打开 ZIP，无需解压。使用仓库源码时，在本分支根目录把命令中的 `python3 ToyMonitor_v4_4.zip` 换成 `python3 -m toy_monitor`。监测端建议 Python 3.10 及以上，实测 Python 3.12。基础功能只用标准库和 OpenSSH。
+运行发布包时直接用 Python 打开 ZIP，无需解压。使用仓库源码时，在本分支根目录把命令中的 `python3 ToyMonitor_v5.zip` 换成 `python3 -m toy_monitor`。监测端建议 Python 3.10 及以上，实测 Python 3.12。基础功能只用标准库和 OpenSSH。
 
 ```bash
-python3 ToyMonitor_v4_4.zip --demo
+python3 ToyMonitor_v5.zip --demo
 ```
 
-打开 <http://127.0.0.1:8765>。演示包含五个在训模拟任务和两个独立的历史实验，不连接训练机。按 Ctrl+C 退出。只看本机日志可用 `python3 ToyMonitor_v4_4.zip --local ~/toy/runs`。
+打开 <http://127.0.0.1:8765>。演示包含五个在训模拟任务和两个独立的历史实验，不连接训练机。按 Ctrl+C 退出。只看本机日志可用 `python3 ToyMonitor_v5.zip --local ~/toy/runs`。
+
+## V5 · 汇报与训练诊断
+
+沿用正在使用的配置和端口，仅更新监控机。替换下例中的本地配置路径。
+
+```bash
+python3 ToyMonitor_v5.zip --config ~/toy-monitor.json --port 16007 --tail 500 --report-dir ~/toy-reports
+```
+
+在「蒸馏与 RL」中选中任务，点击「批量导出筛选结果」或「批量导出全部 Toy 实验」，切换「近 100 轮汇报」后复制文本。CSV 同时保留末轮和汇总列。新汇总比率按 0 到 1 记录，pp 列为百分点。窗口从所选轮向前取连续 100 轮，在缺轮或实验配置变更处截止，展示实际长度。混采总计按结算局数加权，同一玩具数按物理与视觉随机目标分组。旧数据缺字段时显示缺项。
+
+可选的 `--report-dir` 在监控机保存独立 HTML，每组包含摘要及 100 条逐轮明细。每到第 100、200、300 等整百轮时归档。首次启动也会补存缓存内的完整分组，超出缓存的更早记录需调整 `--tail`。不补造缺轮，不覆盖旧文件，不回填晚到的独立模拟。关掉服务后不会继续写。网页和导出按钮不会触发仿真或归档。
+
+| 检查 | 读法 |
+| --- | --- |
+| 学生是否学会 | 确定性自主、教师、探索分开。多卡主日志的回合为全局数据，普通风险诊断和奖励取记录卡，KL 取多卡最大值。 |
+| 强化学习奖励 | PPO 净奖励按有效探索步汇总，三项已扣代价另列。按同一回报口径比较价值损失，三头损失之和与合计回报损失含义不同。优势权重以日志为准。 |
+| 预测是否可信 | 使用带计数的实测率、预测率、Brier、BSS 和分窗预警。BSS 的参照是该窗口的实测频率。召回率和误报率由计数重新计算。没有发出警报时，精确率未知。 |
+| 动作条件风险 | 分开看拟合与直接引导样本。零偏移与镜像复用同一个标签，只检查预测是否利用了动作。V2 同点两条弧线的真实结果能不同，当前整腿头对同点共享分数。 |
+| 风险是否改变动作 | 同状态回放给出关节变化和重碰前的变化，并标出回放轮次。缺少回放时不判断。即便动作变化明显，仍需独立闭环对照。 |
+
+## 闭环对照 · 可选，单独占用仿真资源
+
+在已具备仿真依赖和对应模型资源的训练机，使用匹配该学生的 Toy 代码与 Python 环境。先指定 `RUN` 为包含 `student.pt` 和 `metrics.jsonl` 的可信训练目录，`GPU` 为已分配给评估的卡号。在训练仓库根目录运行，替换 ZIP 路径。
+
+```bash
+CUDA_VISIBLE_DEVICES="$GPU" python3 /path/to/ToyMonitor_v5.zip risk-pair --toy-root "$PWD" --run "$RUN" --toys 48 80 --layouts 8 --num-envs 32
+```
+
+可选 `--robot-mesh-dir` 指向与训练一致的网格。Concat 默认屏蔽风险记忆，Full 分别屏蔽时间、空间输入，V2 分别屏蔽足底、整腿。空间组含几何输入。训练程序不更改，评估先固定一份学生快照，使用标准起步、全物理和 V25 强视觉、相同布局种子与学生控制审计。每个档位每个条件默认 256 局。权重校验、配对或纯学生审计失败时不发布。对照目录 `risk-audit-*` 保存快照、原始输出和 `paired.json`，成功后更新该实验的 `toy-risk-pairs.json`，监控只读取后者。看板差值均为屏蔽减正常。正的每米碰撞差表示正常输入组更少碰撞，应同时检查速度、跌倒和到达率。此实验只衡量当前策略对输入的依赖，不能替代同状态多动作的物理监督。
 
 ## Toy 学生蒸馏
 
@@ -22,7 +52,7 @@ python3 ToyMonitor_v4_4.zip --demo
 python3 -m toy_monitor --ssh 'box-a:/data/forget-me-not-*/runs' --port 16007
 ```
 
-打开「学生蒸馏」即可一起查看在训和已停的学生。点击任务卡，可以选轮次、对比曲线和导出简报。监控器优先读取原目录的 `metrics.jsonl`，也识别原生 TensorBoard 的 `train/*`、`student_only/*` 和 `teacher_only/*`。不会读取权重。旧版保存轮次缺失时保留未知，历史点的简报不引用之后的日志。旧任务未显示时检查采集根目录和每个来源的 `--limit`，默认只扫描最近 30 个任务。
+打开「蒸馏与 RL」即可一起查看在训和已停的学生。点击任务卡，可以选轮次、对比曲线和导出简报。监控器优先读取原目录的 `metrics.jsonl`，也识别原生 TensorBoard 的 `train/*`、`student_only/*` 和 `teacher_only/*`。不会读取权重。旧版保存轮次缺失时保留未知，历史点的简报不引用之后的日志。旧任务未显示时检查采集根目录和每个来源的 `--limit`，默认只扫描最近 30 个任务。
 
 ```bash
 python3 -m toy_monitor --config ~/toy-monitor.json --brief --student --limit 100
@@ -49,7 +79,7 @@ python3 -m toy_monitor --config ~/toy-monitor.json --brief --student --limit 100
 下例中 `box-a` 和 `box-b` 是工作站的 SSH 别名，路径换成各机的任务输出根目录。先确认能非交互登录、主机密钥已验证且可运行 Python。远端读 Toy JSONL 只需系统 Python 3.8+。用单引号保留远端 `~` 和 `*`。
 
 ```bash
-python3 ToyMonitor_v4_4.zip \
+python3 ToyMonitor_v5.zip \
   --ssh 'box-a:/data/toy-*/runs' \
   --ssh 'box-b:~/toy/runs' \
   --local ~/toy/runs
@@ -60,16 +90,16 @@ python3 ToyMonitor_v4_4.zip \
 - 通过 NVIDIA 物理卡 UUID 和进程 PID 关联当前用户的训练进程，核对输出目录与进程工作目录。`cuda:0` 可能经过映射，不用它推断物理卡号。无 `nvidia-smi`、容器 PID 不同、未使用 `--out` 或 `--log-dir` 时，任务仍可显示。已结束任务可能没有卡号。
 - 每个来源有唯一名字，同一台机器的多个根目录优先用通配路径。符号链接会跳过，请填实际路径。共享存储中避免重复配置同一批任务，否则吞吐会重复统计。
 
-将 [配置示例](monitor.example.json) 中的卡号、路径和别名替换成真实值。可以复制 [monitor.example.json](monitor.example.json) 到仓库外，用 `python3 ToyMonitor_v4_4.zip --config ~/toy-monitor.json` 启动。`host` 省略时读本机，`python` 可选远程虚拟环境的绝对解释器路径，`port` 是可选 SSH 端口。`gpu_map` 用完整目录路径或目录名的 shell 匹配规则指定物理卡，自动检测到的进程优先。`gpu: false` 关闭设备查询。请勿在配置文件里写密码、私钥或令牌。
+将 [配置示例](monitor.example.json) 中的卡号、路径和别名替换成真实值。可以复制 [monitor.example.json](monitor.example.json) 到仓库外，用 `python3 ToyMonitor_v5.zip --config ~/toy-monitor.json` 启动。`host` 省略时读本机，`python` 可选远程虚拟环境的绝对解释器路径，`port` 是可选 SSH 端口。`gpu_map` 用完整目录路径或目录名的 shell 匹配规则指定物理卡，自动检测到的进程优先。`gpu: false` 关闭设备查询。请勿在配置文件里写密码、私钥或令牌。
 
 ## 卡号核验
 
 `task_names` 的键使用 `--once` 输出的完整目录，值为页面上显示的任务名称。显示名称不参与 GPU 匹配。`gpu_map` 表示独立的部署计划，每个键对应一个活跃目录。值可以是单个卡号或同一任务的卡号数组。推荐使用精确路径，含通配字符的路径先用 Python `glob.escape` 转义。
 
 ```bash
-python3 ToyMonitor_v4_4.zip --config ~/toy-monitor.json --once
-python3 ToyMonitor_v4_4.zip --config ~/toy-monitor.json --check
-python3 ToyMonitor_v4_4.zip --config ~/toy-monitor.json --check --require-plan
+python3 ToyMonitor_v5.zip --config ~/toy-monitor.json --once
+python3 ToyMonitor_v5.zip --config ~/toy-monitor.json --check
+python3 ToyMonitor_v5.zip --config ~/toy-monitor.json --check --require-plan
 ```
 
 - `--check` 只读采集一次，输出 JSON 和 `checks`。未发现活跃任务的来源、错卡、映射歧义、指定目录缺失或无进程证据会返回 1。无独立计划但有进程时允许通过。命令行和配置错误返回 2。
@@ -94,7 +124,7 @@ python3 ToyMonitor_v4_4.zip --config ~/toy-monitor.json --check --require-plan
 点击“训练摘要”的单行可展开证据。“复制摘要”使用当前页的搜索和筛选结果，在训页不带入临时对比的历史任务。下载链接包含该页全部任务，不受搜索条件影响。右上角导出按钮仅处理勾选项。
 
 ```bash
-python3 ToyMonitor_v4_4.zip --config ~/toy-monitor.json --brief
+python3 ToyMonitor_v5.zip --config ~/toy-monitor.json --brief
 curl -fsS http://127.0.0.1:8765/summary.txt
 ```
 
@@ -127,7 +157,7 @@ curl -fsS http://127.0.0.1:8765/summary.txt
 
 ```bash
 python3 -m pip install 'tensorboard>=2.16,<3'
-python3 ToyMonitor_v4_4.zip --ssh 'box-a:/data/toy-*/runs' --tb-dir ~/.cache/toy-events
+python3 ToyMonitor_v5.zip --ssh 'box-a:/data/toy-*/runs' --tb-dir ~/.cache/toy-events
 tensorboard --logdir ~/.cache/toy-events --host 127.0.0.1 --port 6006
 ```
 
@@ -151,8 +181,8 @@ tensorboard --logdir ~/.cache/toy-events --host 127.0.0.1 --port 6006
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_monitor*.py'
-python3 -m toy_monitor.pack dist/ToyMonitor_v4_4.zip
-python3 dist/ToyMonitor_v4_4.zip --demo --once
+python3 -m toy_monitor.pack dist/ToyMonitor_v5.zip
+python3 dist/ToyMonitor_v5.zip --demo --once
 ```
 
 安装 TensorBoard 后可运行完整事件读写测试。如需同时验证浏览器交互，在测试环境安装 Playwright，设置 `TOY_TEST_CHROMIUM` 指向 Chromium 可执行文件，再运行上面的测试。测试使用临时目录和合成数据，不加载仿真或启动训练。

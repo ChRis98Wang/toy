@@ -2132,3 +2132,40 @@ dialog#historyPicker {
 .paceLevels .passed { background: color-mix(in srgb, var(--accent) 10%, white); color: var(--accent); }
 .paceLevels .now { background: var(--accent); color: white; }
 #trendTabs { flex-wrap: wrap; }
+
+/* The upper cards retain the same-level snapshot. This grid crosses layout changes. */
+.riskReview {
+  margin-top: 14px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.riskReview section {
+  padding: 13px 15px;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  min-width: 0;
+}
+.riskReview h3 {
+  font-size: 13px;
+  margin: 0 0 9px;
+  color: var(--accent);
+}
+.riskReview p {
+  font-size: 12px;
+  line-height: 1.65;
+  color: #475d78;
+  margin: 5px 0;
+}
+.riskReview p:first-of-type {
+  color: var(--ink);
+  font-weight: 600;
+}
+.riskReview p + p {
+  border-top: 1px solid #e5ebf3;
+  padding-top: 5px;
+}
+#windowReport { margin-left: auto; font-size: 13px; }
+#windowReport[aria-pressed=true] { background: var(--blue); color: white; }
