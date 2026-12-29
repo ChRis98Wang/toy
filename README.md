@@ -1,3 +1,7 @@
+## V4 · 单机两卡同步训练一个学生
+
+[Teacher V2 #5000 启动与验证](K_V4.md) · [整段摆腿风险引导与梯度](docs/T1_V4_Full_Swing.html)
+
 # T1 · K-Trajectory-Risk
 
 [V3 蒸馏、同点双轨迹物理验证、独立 PPO 对照和 ONNX 导出](K_TRAJECTORY_RISK.md)

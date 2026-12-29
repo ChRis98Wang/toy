@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T1 · V4 整段摆腿风险引导</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f6;color:#142e39;font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}main,header>div{max-width:1120px;margin:auto;padding:0 4%}header{background:#102f3c;color:white;padding:48px 0 42px}header p{color:#d1e4e9;max-width:770px;margin-bottom:0}.eyebrow,small{font:600 12px/1.7 ui-monospace,monospace;letter-spacing:.12em;color:#6adaaf}h1{font-size:clamp(28px,4.7vw,49px);line-height:1.28;margin:14px 0}h2{font-size:clamp(21px,3.5vw,30px);line-height:1.35;margin:0 0 14px}h3{font-size:18px;line-height:1.45;margin:10px 0}p{margin:8px 0 14px}section{padding:32px 0;border-bottom:1px solid #c8d9dc}a{color:#136b61;text-decoration:none}nav{display:flex;flex-wrap:wrap;gap:8px 26px;padding:16px 0;font-weight:650;font-size:14px}b{color:#08675b}.tag{color:#0e765f;font-weight:700;font-size:14px;letter-spacing:.07em;margin-bottom:8px}.cols{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}article,.box{background:white;border:1px solid #dbe6e7;border-radius:12px;padding:20px}article p:last-child{margin-bottom:0}.box{overflow:auto;margin:18px 0}svg{display:block;width:100%;min-width:780px}.nd{fill:#eef5fa;stroke:#96aec6;stroke-width:1.2}.risk{fill:#e2f5eb;stroke:#5aa88e}.mem{fill:#fff2d8;stroke:#da9b43}.deep{fill:#133f4e;stroke:#133f4e}svg text{fill:#152f3c;font-size:16px;font-weight:650}svg .sub{font-size:13px;fill:#365360;font-weight:400}svg text.white{fill:white}.arr{fill:none;stroke:#688593;stroke-width:1.8;marker-end:url(#a)}.r{stroke:#008774;marker-end:url(#b)}.dash{stroke-dasharray:5 4}.hint{font-size:14px;color:#506671}.note{background:#e2f3ee;border-left:4px solid #108774;padding:14px 18px}.math{font:16px/1.9 ui-monospace,monospace;background:#133e4c;color:#edfffa;border-radius:10px;padding:14px 20px;overflow:auto}input{width:100%;accent-color:#117964}#display{font:600 15px ui-monospace,monospace}.chart{display:flex;height:148px;align-items:flex-end;gap:8px;border-bottom:1px solid #9cb3bd;padding:4px 0}.col{text-align:center;flex:1;position:relative;min-width:0;border-radius:5px 5px 0 0;color:#133a44;background:#41b798}.col span{position:absolute;left:0;right:0;top:-24px;font:12px/20px ui-monospace,monospace}.axis{display:flex;gap:8px;text-align:center;font-size:12px}.axis>*{flex:1}table{width:100%;border-collapse:collapse;font-size:14px;text-align:left}th,td{padding:11px 12px;border-bottom:1px solid #dbe5e8;vertical-align:top}th{background:#e4eeee}td:first-child{font-weight:650}code,pre{font:14px/1.65 ui-monospace,monospace}code{overflow-wrap:anywhere}pre{overflow:auto;color:#d8efea;background:#113444;padding:18px;border-radius:10px}footer{padding:25px 0 40px;font-size:13px;color:#506671}@media(max-width:720px){.cols{grid-template-columns:1fr}.box,article{padding:12px}body{font-size:15px}table{min-width:610px}header{padding:30px 0}.col span,.axis{font-size:10px}.chart,.axis{gap:3px}}@media print{section{break-before:auto}.box,article,svg{break-inside:avoid}svg{min-width:0}nav{display:none}body{font-size:12px}*{print-color-adjust:exact}}
+</style>
+<header><div><div class="eyebrow">TOY / T1　·　K-TRAJECTORY V4　/　2026.12.29</div>
+<h1>把一次风险判断带到摆腿结束</h1>
+<p>每条腿只记住风险改变了哪些特征。后续每 20 ms，学生重新读取本体反馈、视觉记忆和剩余引导，直接输出 12 个关节目标。支撑相开始时，该腿的短时记忆归零。</p></div></header>
+<main>
+<nav><a href="#net">01 学生网络</a><a href="#phase">02 摆腿记忆</a><a href="#risk">03 物理监督</a><a href="#grad">04 梯度</a><a href="#train">05 课程与双卡</a><a href="#check">06 检验</a></nav>
+<section id="net"><div class="tag">01 / STUDENT</div><h2>两套长期输入，一份逐腿短时记忆</h2>
+<p>视觉特征保留场景上下文，落足概率图保留曾经看见的地面。轨迹头根据当前运动状态重算每个备选动作的风险。V4 只在逐腿注意力读取时增加偏置，不给关节指令叠加外部修正。</p>
+<div class="box">
+<svg viewBox="0 0 960 685" role="img" aria-label="学生网络。上方主视觉记忆与安全图分开保存，左侧本体反馈进入运动融合，中央逐腿 Transformer 接收摆腿短时记忆，最终只有 Action Head 输出控制。">
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#688593"/></marker><marker id="b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#008774"/></marker></defs>
+<g class="arr"><path d="M275 51H353"/><path d="M604 51H682"/><path d="M470 85V157"/><path d="M920 85V157"/><path d="M275 197H352"/><path d="M475 233V299"/><path d="M365 233V249H333V433H418V493"/><path d="M816 233V265H585V299"/><path d="M145 233V493"/><path d="M480 375V493"/><path d="M277 526H352"/><path d="M604 526H682"/><path d="M815 565V606"/><path d="M604 193H682"/><path d="M394 233V257H190V301"/></g>
+<path class="arr r dash" d="M603 323H683"/><path class="arr r" d="M683 360H605"/>
+<path class="arr" d="M240 375V457H378V493"/><path class="arr" d="M313 197V286H362V299"/>
+<g text-anchor="middle">
+<rect class="nd" x="23" y="16" width="252" height="69" rx="9"/><text x="149" y="44">主 ToF 深度</text><text class="sub" x="149" y="67">288 × 190 → 72 × 42 · 光轴 Z</text>
+<rect class="nd" x="353" y="16" width="251" height="69" rx="9"/><text x="478" y="44">视觉 CNN 与帧编码</text><text class="sub" x="478" y="67">新深度曝光更新 · 无新帧复用</text>
+<rect class="nd risk" x="682" y="16" width="254" height="69" rx="9"/><text x="809" y="44">足底安全图 → 8 帧记忆</text><text class="sub" x="809" y="67">2 cm 网格 · 可见性 · 位姿 · 帧龄</text>
+<rect class="nd" x="23" y="157" width="252" height="76" rx="9"/><text x="149" y="184">本体 44 + 航点 5</text><text class="sub" x="149" y="205">时钟、IMU、关节、前次指令</text><text class="sub" x="149" y="222">独立 GRU 提供位移估计</text>
+<rect class="nd" x="353" y="157" width="251" height="76" rx="9"/><text x="478" y="184">FMN Memory + Transformer</text><text class="sub" x="478" y="205">40 近期 + 160 长期 · 相对位姿</text><text class="sub" x="478" y="222">6 层 × 4 头 · 宽 128 · FFN 512</text>
+<rect class="nd risk" x="682" y="157" width="254" height="76" rx="9"/><text x="809" y="184">逐腿轨迹风险解码器</text><text class="sub" x="809" y="205">运动状态 30 维 + 候选 12 维</text><text class="sub" x="809" y="222">5 点 × 2 弧线 × 3 个事件</text>
+<rect class="nd risk" x="169" y="301" width="148" height="74" rx="9"/><text x="243" y="330">时序预警头</text><text class="sub" x="243" y="353">4 窗 × 4 腿 × 2</text>
+<rect class="nd risk" x="353" y="299" width="251" height="76" rx="9"/><text x="478" y="325">逐腿落足 Transformer</text><text class="sub" x="478" y="346">10 × 16 维候选 · 4 头 × 8 维</text><text class="sub" x="478" y="364">前 2 头接受风险引导 · 输出 16 维</text>
+<rect class="nd mem" x="683" y="299" width="253" height="76" rx="9"/><text x="809" y="325">V4 · 单次摆腿记忆</text><text class="sub" x="809" y="346">写入 Δu 与相位元数据</text><text class="sub" x="809" y="364">4 腿 × 18 个 FP32 · 288 B</text>
+<text class="sub" x="642" y="315">写一次</text><text class="sub" x="642" y="385">衰减读</text>
+<rect class="nd" x="23" y="493" width="254" height="72" rx="9"/><text x="150" y="521">50 Hz 快速运动通路</text><text class="sub" x="150" y="545">49 维 + 位移速度 3 维 → 128</text>
+<rect class="nd" x="353" y="493" width="251" height="72" rx="9"/><text x="478" y="521">运动与场景门控融合</text><text class="sub" x="478" y="545">快速特征 128 + 场景特征 128</text>
+<rect class="nd deep" x="682" y="493" width="254" height="72" rx="9"/><text class="white" x="809" y="521">Action Head</text><text class="sub white" x="809" y="545">由最新状态重算 · 每 20 ms</text>
+<rect class="nd deep" x="682" y="606" width="254" height="61" rx="9"/><text class="white" x="809" y="642">12 维绝对关节目标</text>
+<text class="sub" x="789" y="125">逐点查最近有效观测 · 5 × 5 邻域</text>
+<text class="sub" x="557" y="419">拼接稀疏落足证据</text><text class="sub" x="557" y="438">共享投影 → 4 × 32</text>
+</g></svg>
+<p class="hint">结构示意。蓝色为感知与运动，绿色为风险特征，浅黄为新增状态。主干还向场景融合传递运动上下文。推理无需教师、物理分叉、Critic 或在线 IK 选点。</p></div>
+<div class="cols"><article><h3>视觉记忆保存“看到过什么”</h3><p>深度帧进入视觉编码，Transformer 读取近期与长期槽位。里程计估计相对变换，帮助对齐脚下已离开视野的区域。未收到新曝光时，控制仍按 50 Hz 工作。</p></article><article><h3>安全图保存“哪里可落脚”</h3><p>网络预测足底安全图，独立保存 8 帧。查找每个目标最近的有效观测及周围 5 × 5 格的均值、最小值和覆盖率。观测超过 2.4 s 失效。缺测单独编码，禁止填成低风险。</p></article></div></section>
+<section id="phase"><div class="tag">02 / SWING MEMORY</div><h2>起摆写入，按剩余相位衰减</h2>
+<p>对同一条腿，记普通注意力为 A，加入风险代价后的注意力为 Aᵣ，V 为候选值向量。只对四个头中的前两个计算差值，另外两个头保留原读法。</p>
+<div class="math">C = (p<sub>sole</sub> + p<sub>leg</sub> + 2p<sub>hard</sub>) / 4<br>Aᵣ = softmax(QKᵀ / √8 − β C)　　Δu = (Aᵣ − A)V<br>u<sub>t</sub> = u<sub>base,t</sub> + g<sub>write</sub> · clamp((0.40 − φ<sub>t</sub>) / (0.40 − φ<sub>write</sub>), 0, 1) · Δu</div>
+<p>C 用于排序，三个事件相互重叠，不能把 C 当作任一事件发生的概率。每腿保存 16 维 Δu、上次相位标记及衰减系数。写入发生在摆腿前半段首次满足条件的时刻。若起摆就有证据，立即写入。若整个前半段均缺证据，本次摆腿沿用基础读取。</p>
+<div class="box"><h3>引导系数随相位变化</h3><p class="hint">公式演示，假设起摆对齐第一个控制窗，写入置信度为 1。Trot 3.2 Hz、支撑 60%，一次摆腿长约 125 ms。拖动滑块可模拟晚获得证据。</p>
+<label for="tick">首次有效证据　<output id="display">0 ms</output></label>
+<input type="range" id="tick" min="0" max="3" step="1" value="0">
+<div class="chart" id="plot" aria-label="0 至 140 ms 引导系数"></div>
+<div class="axis"><span>0 ms</span><span>20</span><span>40</span><span>60</span><span>80</span><span>100</span><span>120</span><span>140</span></div>
+<p id="summary" class="hint">0 ms 写入时，120 ms 尚余 4%，下一控制窗已进入支撑。</p>
+</div>
+<div class="cols"><article><h3>写入条件</h3><p>至少 2 条有效候选轨迹，概率可用、未过期。最大与最小代价差从 0.02 到 0.10 线性放开，最小代价从 0.70 到 0.85 线性抑制。两项相乘得到写入门值。可信度不足时本步不写。</p></article>
+<article><h3>保持和清除</h3><p>同一摆腿内不会重写，后段轨迹头关闭或临时遮挡仍可继续读。没有当前有效键时仅投影剩余差值。按下一控制指令对应的步态相位判断支撑，支撑首步清零。回合重置或时钟跳变也会使旧引导失效。</p></article></div>
+<p class="note">缓存的是特征差值。Actor 可根据新反馈调整甚至抵消它。相位系数单调下降，并不要求最终关节角也单调变化。提前物理触地与计划支撑相切换可能存在时间差。</p></section>
+<section id="risk"><div class="tag">03 / MATCHED PHYSICS</div><h2>预测同一条腿换一种摆法会怎样</h2>
+<p>同一早摆状态、同一条腿、相同延迟与外力。用原轨迹和重复轨迹做两次复现校验，再并行模拟十种候选。固定的是起始状态，实际落在哪里由仿真结果决定。</p>
+<div class="box"><table><thead><tr><th>物理干预</th><th>原弧线</th><th>峰高增加 3 cm</th><th>要区分的原因</th></tr></thead><tbody>
+<tr><td>中心</td><td>候选 1</td><td>候选 2</td><td>同一目标的摆腿净空</td></tr>
+<tr><td>前、后各 4.5 cm</td><td>候选 3、5</td><td>候选 4、6</td><td>步幅与轮胎滚过区域</td></tr>
+<tr><td>左、右各 4.5 cm</td><td>候选 7、9</td><td>候选 8、10</td><td>侧向空间与轴壳干涉</td></tr>
+</tbody></table></div>
+<p>逐腿共享解码器接收 30 维运动上下文和 12 维轨迹描述。每个候选拼接 3 个独立 sigmoid 概率和 1 个动态有效位，形成 16 维 token。预测器学习指定落点与弧线的风险，尚不能解释任意 12 维关节动作的因果效果。</p>
+<div class="box"><table><thead><tr><th>事件</th><th>监督信号</th><th>适用时间</th></tr></thead><tbody>
+<tr><td>足底踩玩具</td><td>足底或轮胎与玩具接触超过 0.5 N</td><td>首次承重时刻</td></tr>
+<tr><td>整腿碰玩具</td><td>同腿任何部件含轮胎与轴壳，接触玩具超过 0.5 N</td><td>10 个控制窗，含落地后</td></tr>
+<tr><td>玩具重碰</td><td>同腿玩具峰值接触力超过 60 N</td><td>同一 200 ms 轨迹</td></tr></tbody></table></div>
+<p>普通地面仅协助识别着地。未承重、提前结束或异常截断不能生成安全负例。只允许使用有效前缀内确实观测到的正例。排序在同一组完整轨迹的正负候选之间进行，包含同点不同高度。</p>
+<div class="math">L<sub>rank</sub> = max(0, 0.5 + z<sub>safe</sub> − z<sub>hit</sub>)<br>L<sub>traj</sub> = 0.01 × mean<sub>3 事件</sub>(BCE + 0.2 L<sub>rank</sub>)</div></section>
+<section id="grad"><div class="tag">04 / BACKPROPAGATION</div><h2>允许动作损失回到写入时刻，禁止它改写风险概率</h2>
+<div class="box"><table><thead><tr><th>来源</th><th>允许更新</th><th>截断位置</th></tr></thead><tbody>
+<tr><td>模仿与 PPO</td><td>12 维动作头、运动与场景融合、逐腿注意力 Q/K/V、共享主干</td><td>候选 token、风险概率、时间预警、物理标签和位姿估计的动作侧输入</td></tr>
+<tr><td>摆腿后段损失</td><td>同一回放段内回到写入帧的 Δu，更新该帧注意力和 V 投影</td><td>进入新段先 detach 原缓存。相位函数、β 和置信度无梯度</td></tr>
+<tr><td>物理 BCE 与排序</td><td>共享轨迹解码器参数</td><td>输入状态、采样位置、真实接触结果与仿真过程</td></tr>
+<tr><td>安全图与时间预警</td><td>各自预测头</td><td>isolated 模式隔离共享表征。历史图以观测值读取</td></tr>
+<tr><td>教师与 Critic</td><td>教师冻结。价值损失训练 Critic</td><td>评估与部署中移除两者</td></tr>
+</tbody></table></div>
+<p class="note">这里用风险改变注意力分配。控制损失仍能训练“怎样使用读到的特征”，动作梯度无法通过预测器把碰撞概率改小。没有训练额外的门控网络，也没有把梯度传进物理仿真。</p></section>
+<section id="train"><div class="tag">05 / TWO GPUS · ONE STUDENT</div><h2>两张卡合并训练信号，只保存一个学生</h2>
+<div class="cols"><article><h3>卡 0 · 独立场景</h3><p>逻辑 rank 0，种子从 31517 开始。1,024 环境 × 128 步。保存合并后的课程、主日志及存档。</p></article><article><h3>卡 1 · 独立场景</h3><p>逻辑 rank 1，种子从 1031520 开始。相同难度与随机域档位，不同布局。保留本地轨迹诊断。</p></article></div>
+<p>每轮共 262,144 步。模型参数广播一次，各卡本地采样和回放，合并梯度与优势统计，使用两卡较大的 KL 判断回退。相机图像和长期记忆留在各自卡上。同步只训练一个学生，物理卡号由 GPUS 指定。</p>
+<h3>教师与场景</h3><p>固定 Teacher V2 #5000，要求来自 Trot Precision #24361 的 96 玩具迁移，检查存档身份、规划版本和步态。教师训练时为 mixed-v2。学生保持可复现的 rich 单几何前方方阵，训练档位为 4、8、12、16、24、32、48、64、80。保留 deploy 与 ToF V25，按 12 个布局一批交替采用 75% 全物理 / 70% 强视觉，以及 100% / 100%。两代教师仍需同场留出评估。</p>
+<div class="box"><table><thead><tr><th>运动课程</th><th>教师示范</th><th>确定性学生</th><th>PPO 探索</th><th>场景</th></tr></thead><tbody>
+<tr><td>预热</td><td>80%</td><td>20%</td><td>0%</td><td>4–12 玩具</td></tr>
+<tr><td>早期</td><td>30%</td><td>50%</td><td>20%</td><td>4–12 玩具</td></tr>
+<tr><td>中期</td><td>10%</td><td>50%</td><td>40%</td><td>4–32 玩具</td></tr>
+<tr><td>后期</td><td>0%</td><td>40%</td><td>60%</td><td>4–80 玩具，加重高密度</td></tr>
+</tbody></table></div>
+<h3>两个判断分别运行</h3>
+<p><b>运动晋级</b>　25 轮换布局，12 个布局结算一次。只用确定性学生。低档到达至少 70%，跌倒至多 10%，越界至多 20%。中档对应为 65%、12%、22%。每个参与结算的布局至少 256 局，无数值故障。连续通过两窗，最早第 600 轮末退出预热。中、后期分别不早于 1,500 和 3,000 轮，另受模仿权重等约束。晋级不代表已满足轻碰标准。</p>
+<p><b>引导强度 β</b>　只取先前已完成的 12 个布局批次。对每个起点，仅比较有效且实际代价不同、预测代价差超过 0.02 的候选对。同起点先平均，两卡合并起点，再对有效批次等权。至少 8 个有效批次、64 个有效起点、平均排序 ≥55%，且至少 75% 有效批次高于 50%。退出预热并满足条件后每批加 1/6，最大为 2。失守后下一批归零。阈值是待验证的训练设置，不是泛化保证。</p>
+<pre>export MODE=sync ENVS=1024 ITERS=50000
+export OUT="$PWD/runs/k-v4-sync-$(date +%Y%m%d-%H%M%S)"
+bash tools/train_k_v4.sh --plan &amp;&amp; bash tools/train_k_v4.sh --run
+python3 tools/k_training_check.py "$OUT/normal/train" --last 100</pre>
+<p class="hint">先设置 TEACHER 的绝对路径与 GPUS 两个空闲物理卡号，接入私有 assets/t1.xml，沿用 PY 和 MESH。单机只运行一次。新目录从零训练，无中途自动评估。脚本及详细评估命令见仓库 K_V4.md。</p></section>
+<section id="check"><div class="tag">06 / VERIFICATION</div><h2>用同一个权重拆开三个问题</h2>
+<div class="box"><table><thead><tr><th>问题</th><th>同场检查</th><th>如何解释</th></tr></thead><tbody>
+<tr><td>有没有读到引导</td><td>查看 v4_beta、前窗有效起点、关闭偏置后的动作 MAE</td><td>β 为零时没有额外引导。β 大于零仍须看实际动作变化</td></tr>
+<tr><td>持续记忆有没有用</td><td>normal 对 v4-first，后者只在写入帧使用引导</td><td>比较整段与单帧的真实玩具碰撞及峰力</td></tr>
+<tr><td>方向对不对</td><td>normal 对 v4-off 与 v4-shuffle</td><td>分别排除额外引导、破坏风险与轨迹的配对。基础风险输入保留</td></tr></tbody></table></div>
+<p>同一快照、相同留出布局和起步、全强度物理与视觉随机，每档分开看。轻碰达标要求到达、玩具碰撞不超过 2 次、玩具接触峰力不超过 60 N。同步比较每米碰撞、后轮重碰、到达、跌倒、越界与净前速，防止用减速或早退换取低碰撞。</p>
+<p class="hint">这是技术说明。合成权重可验证前向、梯度、重置与导出等价性。真实训练效果、端侧延迟及实机运行仍需分别验证。</p></section>
+<footer>T1 / K-TRAJECTORY V4　·　单一学生控制器　·　trajectory_bias.py　/　trajectory_guard.py　/　landing_transformer.py</footer></main>
+<script>
+const control=document.querySelector('#tick');
+function refresh(){
+ const k=Number(control.value),plot=document.querySelector('#plot');
+ document.querySelector('#display').textContent=(20*k)+' ms';
+ plot.replaceChildren();
+ for(let i=0;i<8;i++){
+  const amount=i<k?0:Math.max(0,(125-20*i)/(125-20*k));
+  const bar=document.createElement('div'),label=document.createElement('span');
+  bar.className='col';bar.style.height=Math.max(2,amount*110)+'px';
+  bar.style.background=i===7?'#ba6845':i===k?'#067361':amount?'#5ebda0':'#a5bab9';
+  label.textContent=i===7?'支撑':i<k?'待写':(amount*100).toFixed(1)+'%';
+  bar.append(label);plot.append(bar)
+ }
+ document.querySelector('#summary').textContent=(20*k)+' ms 写入，120 ms 剩余 '+(500/(125-20*k)).toFixed(1)+'%，140 ms 控制窗已进入支撑，缓存清空。'
+}
+control.addEventListener('input',refresh);refresh()
+</script></html>
