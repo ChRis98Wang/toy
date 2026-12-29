@@ -2,13 +2,14 @@
 
 从 `72c46c1` 单独分叉。先用冻结的 Trot Precision 第 24,361 轮教师，从零蒸馏新学生。V2 存档仍用 V2 的网络。V3 新增的轨迹头只有 1,955 个可训练参数，所有腿和所有候选共享。控制端保留一条 12 维关节输出路径。仿真、教师、排序损失、Critic 均不进部署包。
 
-## 在一张空闲卡上启动
+## 四卡同步蒸馏一个 V3 学生
 
-用原 Toy 训练环境。保留私有简化 `assets/t1.xml`。将 TEACHER 设为原 96 玩具教师的绝对路径，GPU 设为空闲物理卡号。有私有网格的训练沿用原 MESH 路径。第一行命令只预检，第二行才会检查卡并启动后台任务。脚本拒绝覆盖旧目录或占用已有训练的卡。
+用原 Toy 训练环境。保留私有简化 `assets/t1.xml`。将 TEACHER 设为原 96 玩具教师的绝对路径，GPUS 设为四张空闲物理卡号。有私有网格的训练沿用原 MESH 路径。--plan 只做 CPU 预检，--run 检查空闲卡并启动后台任务。脚本拒绝覆盖旧目录或占用已有训练的卡。
 
 ```bash
+export GPUS=0,1,2,3  # 按实际空卡填写
 export OUT="$PWD/runs/k-trajectory-$(date +%Y%m%d-%H%M%S)"
-bash tools/train_k_trajectory.sh
+bash tools/train_k_trajectory.sh --plan
 bash tools/train_k_trajectory.sh --run
 ```
 
@@ -17,7 +18,23 @@ tail -n 10 "$OUT/full/train.log"
 python3 tools/k_training_check.py "$OUT" --last 100
 ```
 
-默认 1,024 环境，每轮 128 步，50,000 轮，种子 31517。保留起点前方方阵、deploy、ToF V25 和 K-Motion 课程。新脚本默认 `compact`，6 层 × 4 头，宽 128，FFN 512。命令前设 `PROFILE=paper` 可对齐原 6 层 × 8 头、宽 256、FFN 1024 的对照规格。两者保留 40 个近期槽和 160 个长期槽，独立的 8 帧落足安全图记忆，以及相同的传感器接口。比较 V2 与 V3 的轨迹监督时请固定容量和梯度配置。旧的启动命令不变。
+每卡默认 1,024 环境，四卡共 4,096 环境，每轮 128 步，50,000 轮，种子 31517。保留起点前方方阵、deploy、ToF V25 和 K-Motion 课程。新脚本默认 `compact`，6 层 × 4 头，宽 128，FFN 512。命令前设 `PROFILE=paper` 可对齐原 6 层 × 8 头、宽 256、FFN 1024 的对照规格。两者保留 40 个近期槽和 160 个长期槽，独立的 8 帧落足安全图记忆，以及相同的传感器接口。比较 V2 与 V3 的轨迹监督时请固定容量和梯度配置。旧的启动命令不变。
+
+只启动一个协调进程，四张卡各自运行一个物理仿真进程。每轮 524,288 步。四卡采用相同玩具数和随机域档位，布局种子相隔 1,000,003。有效样本加权合并梯度，PPO 优势跨卡标准化，按各卡最大 KL 回退。主进程写入唯一存档和全局回合指标，风险诊断按卡保留。检查 world_size、global_envs、global_steps_per_second、max_sync_fraction、gpu_peak_mib 和 layout_seeds。卡忙或型号环境不支持 NCCL 时不自动改成独立训练。单卡仍可设 GPU 并取消 GPUS。
+
+## 另一组四卡单独做 Action-Risk Full 三头微调
+
+保留现有三头任务。等另外四张卡空闲后再启动。使用已固定的 Action-Risk-Full 蒸馏 latest.pt 完整副本。禁止用只有推理权重的 student.pt、旧 RL 权重或 V3 代替。脚本检查模型类型、文件摘要和动作风险头，复用 B 组入口。--run 为前台任务，请用训练机的持久会话。以下卡号仅为例子。
+
+```bash
+export GPUS=4,5,6,7
+export OUT="$PWD/runs/action-risk-three-$(date +%Y%m%d-%H%M%S)"
+export SRC=/path/to/pinned/action-risk-full/latest.pt
+bash tools/train_action_risk_three.sh --plan
+bash tools/train_action_risk_three.sh --run
+```
+
+每卡 640 环境，128 步，5,000 轮。全物理和强视觉随机，教师退出。共享特权 Critic 的导航、跌倒、玩具三项分别估计价值，按 1、1、1.25 合成优势后全局标准化一次。可用 NAV_WEIGHT、FALL_WEIGHT、TOY_WEIGHT 匹配原实验。保持真实碰玩具代价和预警监督，未自动放开未经验证的风险梯度引导。Actor 结构继承存档，此路线仍需单独评估模型体积。
 
 ## 怎样学习安全轨迹
 
@@ -35,7 +52,7 @@ python3 tools/k_training_check.py "$OUT" --last 100
 PAIR="$OUT/paired-$(date +%Y%m%d-%H%M%S)"
 mkdir "$PAIR"
 cp "$OUT/full/train/latest.pt" "$PAIR/source.pt"
-base=(bash distill.sh rl-finetune "$PAIR/source.pt" --gpus "${GPU:?}" --trajectory-toys 48)
+base=(bash distill.sh rl-finetune "$PAIR/source.pt" --gpus "${GPUS:?}" --trajectory-toys 48)
 if [[ -n "${MESH:-}" ]]; then base+=(--robot-mesh-dir "$MESH"); fi
 "${base[@]}" --trajectory-mode verify --out "$PAIR/verify"
 cat "$PAIR/verify/trajectory-validation-0.json"
@@ -59,3 +76,6 @@ bash distill.sh export-onnx "$OUT/full/train/student.pt" --out "$OUT/onnx" --tic
 ```
 
 RL 后也可传该组的 `latest.pt`，每次选新目录。V3 的 fresh.onnx 与 hold.onnx 共用同目录 weights.bin。保留 manifest.json 与随包 runner 及深度预处理文件。逐字节去重，权重、计算和状态保持 FP32。需要独立内嵌的两张图可加 `--inline`。请比较整包字节数。导出必须通过两次重置的状态与动作回放校验。未验证板端性能或实机安全。
+
+
+compact 对整个导出目录执行 15,000,000 字节上限。共享文件必须与两张图一起移动。体积约束不保证 20 ms 时限。RK3576 离线转换使用独立 RKNN-Toolkit2 环境，运行 `python tools/export_rk3576.py "$OUT/onnx" --out "$OUT/rk3576"`。Toolkit2 2.3.2 尚未完成两张整图的编译。可选 --blocks 仅用于独立测试视觉编码器和动作头，缺失记忆、Transformer、风险和关节解码，不能用于接管。

@@ -244,7 +244,9 @@ class ForgetMeNotMemory(TransformerXLModule):
         old = kept_valid & (age >= self.span_floor_entries)
         protected = old & (old.sum(dim=1, keepdim=True) == 1)
         has_empty = (~kept_valid).any(dim=1)
-        first_empty = torch.argmax((~kept_valid).to(torch.int64), dim=1)
+        # ORT 1.19 CPU lacks int64 ArgMax(13). The mask contains only exact 0/1.
+        dtype = torch.float32 if torch.onnx.is_in_onnx_export() else torch.int64
+        first_empty = torch.argmax((~kept_valid).to(dtype), dim=1)
         eligible = kept_valid & ~protected
         key = torch.where(eligible, score, torch.full_like(score, math.inf))
         lowest = key.min(dim=1).values

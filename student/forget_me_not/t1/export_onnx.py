@@ -171,6 +171,10 @@ def export(checkpoint, out, ticks=250, *, inline=False):
         manifest.write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
         meta["verification"] = verify(c, stage, ticks)
         manifest.write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
+        # Account for every shipped file, including the two standalone Python helpers.
+        total = sum(f.stat().st_size for f in stage.iterdir() if f.is_file())
+        if ck["profile"] == "compact" and total > 15_000_000:
+            raise ValueError(f"Compact bundle exceeds 15 MB ({total} bytes). Use shared FP32 weights.")
         stage.rename(out)
     return meta
 

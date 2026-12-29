@@ -19,6 +19,7 @@ from .distill_protocol import K_INPUTS, K_MODES, SPATIAL_ACTOR
 
 
 TASK = "toys-distill"
+_SEED_STRIDE = 1000003
 SYNC_PRESET = "trot-precision-sync"
 DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05, foothold_weight=0.)
 VISION_SEED_MODES = ("legacy", "layout")
@@ -109,6 +110,7 @@ def options(argv=None):
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
     parser.add_argument("--trajectory-risk", action="store_true",
                         help="Fresh K-Motion Full with ten distinct trajectory queries per leg")
+    parser.add_argument("--gpus", help="Synchronize one fresh trajectory student, e.g. 0,1,2,3. Envs are per GPU.")
     parser.add_argument("--parallel-footholds", action="store_true",
                         help="Train a fine sole bank and conditional path risks with matched MJWarp trials")
     parser.add_argument("--action-risk-multistep", action="store_true",
@@ -235,6 +237,16 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.gpus is not None:
+        from .rl_parallel import devices
+        if not args.trajectory_risk or args.device != "cuda:0":
+            parser.error("--gpus requires a fresh --trajectory-risk run with CUDA")
+        try:
+            args.gpus = devices(args.gpus)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        args.gpus = ()
     if args.trajectory_risk:
         if args.risk_grad_mode not in (None, "isolated"):
             parser.error("--trajectory-risk isolates both spatial and temporal prediction gradients")
@@ -508,6 +520,10 @@ def options(argv=None):
                 args.anneal_iters, args.layout_iters, args.layouts) < 1 or not math.isfinite(args.lr)
             or args.lr <= 0 or (args.steps < 2 and args.lab_graph)):
         parser.error("Invalid size, schedule, seed, learning rate or toy count")
+    if args.gpus:
+        last_layout = (args.until - 1) // args.layout_iters
+        if last_layout >= _SEED_STRIDE or args.seed + (len(args.gpus) - 1) * _SEED_STRIDE + last_layout >= 2**31:
+            parser.error("Overlapping or out-of-range GPU layout seeds")
     if not args.eval and not args.curriculum:
         print("Fixed difficulty (--toys). Omit --toys on a new run for the student curriculum.", flush=True)
     if args.resume:
@@ -1598,7 +1614,30 @@ def _adaptive_schedule(args, ck, model):
     return model, variant, spec, adaptive
 
 
-def train(args, root):
+def _parallel_scores(team, args, metrics, scores, sample, update, seed, local_episodes):
+    """Reduce episode counts before the shared gate. Keep raw heads local."""
+    from . import rl_parallel
+    domain = scores["domain"]
+    greedy = {k.removeprefix("mix_i_greedy_"): v for k, v in domain.items()
+              if k.startswith("mix_i_greedy_")}
+    if not {"episodes", "goals", "falls", "outside", "faults"} <= greedy.keys():
+        raise RuntimeError("Missing deterministic student diagnostics")
+    local_episodes += greedy["episodes"]
+    perf = rl_parallel.performance(team, args, metrics, scores, greedy, sample, update, domain)
+    domain.update({"mix_i_greedy_" + key: value for key, value in greedy.items()})
+    rows = team.gather([local_episodes, scores["teacher_fraction"],
+                        *rl_parallel._episode_values(scores["teacher_only"])])
+    totals = [sum(column) for column in zip(*rows)]
+    scores["teacher_only"] = rl_parallel._episodes(totals[2:])
+    scores["teacher_fraction"] = totals[1] / team.size
+    perf.update(rank=team.rank, diagnostic_scope="local", episode_scope="global", kl_scope="rank_max",
+                gpu_ids=args.gpus, physical_gpu=args.gpus[team.rank],
+                layout_seeds=[seed + (i - team.rank) * _SEED_STRIDE for i in range(team.size)],
+                gpu_layout_greedy_episodes=[int(row[0]) for row in rows])
+    return perf, local_episodes
+
+
+def train(args, root, team=None):
     import torch
     from . import distill_assist
     from .distill_env import scene
@@ -1607,6 +1646,18 @@ def train(args, root):
     from .distill_policy import ADAPTIVE_VERSION, ADAPTIVE_V2, FORMAT, JointStudent
     from .distill_rollout import Stream
 
+    rank = team.rank if team else 0
+    primary = rank == 0
+    if team:
+        if not args.trajectory_risk or args.resume or len(args.gpus) != team.size:
+            raise ValueError("Synchronized distillation requires a new trajectory student")
+        # Every worker must pass _launch's empty-directory guard before any
+        # worker creates a file. Only rank zero pins the teacher snapshot.
+        team.verify(str(args.out.resolve()))
+        if not primary:
+            args.out = args.out / f"rank-{rank:02d}"
+            args.out.mkdir()
+    metrics_path = args.out / ("metrics.jsonl" if primary else "worker.jsonl")
     parent = args.init_student or args.ppo_from
     if parent and args.adaptive_mix:
         # Seed newly introduced residuals and auxiliary heads before any upgrade.
@@ -1667,7 +1718,14 @@ def train(args, root):
     vision_seed_mode = _vision_seed_mode(args, saved)
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
-    teacher = _training_teacher(args)
+    if primary:
+        teacher = _training_teacher(args)
+    if team:
+        team.barrier()
+        if not primary:
+            from .distill_teacher import load_teacher
+            teacher = load_teacher(args.out.parent / "frozen_teacher.pt", risk=args.risk_weight > 0)
+            _check_teacher(args, teacher)
     if args.preset:
         objective.update(toy_shapes=args.toy_shapes, finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg)
     if args.toy_shapes is None:
@@ -1848,7 +1906,10 @@ def train(args, root):
         course.add_reference(path, teacher.sha256)
     if args.resume:
         _resume_tail(args.out / "metrics.jsonl")
-    if args.tensorboard:
+    if team:
+        config["distill_world_size"] = team.size
+        team.verify(json.dumps(config, sort_keys=True))
+    if primary and args.tensorboard:
         from torch.utils.tensorboard import SummaryWriter
         writer = SummaryWriter(str(args.out), purge_step=start + 1 if start else None)
     print(json.dumps(dict(out=str(args.out), **config, course=asdict(course) if course else None)), flush=True)
@@ -1865,10 +1926,13 @@ def train(args, root):
         progress("starting", "starting")
         last = args.stop_after or args.until
         prev_start = None
+        run_start = time.perf_counter()
         packed_odometry, probe = False, {}
         for iteration in range(start + 1, last + 1):
             stage = "schedule"
             wall_start = time.perf_counter()
+            if team:
+                team.start()
             layout_build_s = 0.
             if mix:
                 active = adaptive.current(iteration) if adaptive else schedule(mix, args.seed, args.layout_iters, iteration)
@@ -1882,8 +1946,9 @@ def train(args, root):
                 toys = course.toys if course else args.toys
                 full, heavy = domain_mix(toys, args.progressive_dr)
                 new_map = course.layout_steps == 0 if course else (iteration - 1) % args.layout_iters == 0
-            seed = args.seed + layout
+            seed = args.seed + layout + rank * _SEED_STRIDE
             if stream is None or new_map:
+                local_episodes = 0
                 stage = "layout"
                 progress("layout")
                 print(f"Layout {layout} | pid={os.getpid()} | iteration={iteration} | "
@@ -1923,6 +1988,8 @@ def train(args, root):
                             model.spatial_actor.motion.risk_grad_mode = config["risk_grad_mode"]
                         model.critic.requires_grad_(True)
                     optimizer, heads = _training_modules(model, args, teacher)
+                    if team:
+                        team.initialize(optimizer)
                     if "action_risk" in config:
                         from .action_risk import ActionRiskTrainer
                         action_risk = ActionRiskTrainer(model, version=config["action_risk"])
@@ -1958,6 +2025,8 @@ def train(args, root):
                 model.train()
                 packed_odometry, probe = benchmark_odometry(
                     model.actor, args.steps, min(args.num_envs, args.batch_envs))
+                if team:
+                    packed_odometry = not team.maximum(int(not packed_odometry))[0]
                 print(f"Odometry packed={packed_odometry} {probe}", flush=True)
             stage = "collect"
             progress("train")
@@ -2005,7 +2074,7 @@ def train(args, root):
             if action_risk is not None:
                 action_risk.begin(iteration, toys, full, heavy, warmup=active.phase == "warmup")
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
-                                     action_risk=action_risk,
+                                     action_risk=action_risk, team=team,
                                      early_warning="early_warning" in config, stable_k=stable, motion_k=motion_k,
                                      # 101 is coprime with 25, so probes rotate through the layout.
                                      audit_history=config.get("mixed_variant") == "K" and
@@ -2023,11 +2092,23 @@ def train(args, root):
                 torch.cuda.current_stream().synchronize()
             t2 = time.perf_counter()
             stage = "metrics"
+            perf = {}
+            if team:
+                perf, local_episodes = _parallel_scores(team, args, metrics, scores, t1 - t0, t2 - t1,
+                                                        seed, local_episodes)
+                perf["wall_steps_per_second"] = round(
+                    (iteration - start) * args.steps * perf["global_envs"] / (time.perf_counter() - run_start))
             if adaptive:
                 evidence = scores
                 if args.spatial_v2:
                     evidence = {**scores, **{key: value for key, value in metrics.items()
                                              if key.startswith("landing_")}}
+                if team and active.layout_steps + 1 == args.layout_iters:
+                    from .k_motion_course import _MIN_EPISODES
+                    if min(perf["gpu_layout_greedy_episodes"]) < _MIN_EPISODES:
+                        # Keep the actual global log. A missing/short shard must
+                        # still invalidate the layout for promotion on every rank.
+                        evidence = dict(evidence, domain={})
                 decision = adaptive.advance(iteration, evidence, scores["teacher_only"])
                 following = adaptive.current(iteration + 1)
             speed = stream.clock.seconds() if profile else {}
@@ -2043,7 +2124,8 @@ def train(args, root):
                              torch_reserved_peak_mib=round(torch.cuda.max_memory_reserved() / 2**20, 1))
                 if memory is not None:
                     speed.update(memory.after_update(free_after_update, following.layout != layout))
-            collected = previously_collected + (iteration - start) * args.num_envs * args.steps
+            speed.update(perf)
+            collected = previously_collected + (iteration - start) * perf.get("global_envs", args.num_envs) * args.steps
             fraction = scores.pop("teacher_fraction")
             if "candidate_geometry_rows" in scores:
                 speed["candidate_geometry_rows"] = scores.pop("candidate_geometry_rows")
@@ -2180,10 +2262,11 @@ def train(args, root):
             if "plan_lock" in config:
                 record["plan_lock"] = config["plan_lock"]
             line = json.dumps(record, allow_nan=False)
-            with (args.out / "metrics.jsonl").open("a") as f:
+            with metrics_path.open("a") as f:
                 print(line, file=f)
             live = iteration
-            print(line, flush=True)
+            if primary:
+                print(line, flush=True)
             if writer:
                 for group, entries in (("train", record), ("student_only", scores), ("teacher_only", demos)):
                     for name, value in entries.items():
@@ -2193,7 +2276,8 @@ def train(args, root):
                             writer.add_scalar(f"ToyState/{name}", TB_STATES[name].index(value), iteration)
             decided = following.layout != layout if mix else (course and window["course_decision"] != "collect")
             resized = args.resize_mixed_from is not None and iteration == start + 1
-            if resized or decided or iteration == last or iteration % args.save_every == 0 or iteration == 1:
+            saving = resized or decided or iteration == last or iteration % args.save_every == 0 or iteration == 1
+            if saving and primary:
                 stage = "save"
                 progress("save")
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
@@ -2221,6 +2305,9 @@ def train(args, root):
                 if window.get("mix_v2_ppo_ready"):
                     # A later layout may revoke eligibility. Keep this exact qualified policy.
                     save(args.out / "ppo-ready.pt", resume)
+            if saving and team:
+                team.barrier()
+            if saving:
                 through = iteration
             progress("train")
         if args.smoke:
@@ -2244,7 +2331,17 @@ def main(argv=None):
     root = resolve_toy(args.toy_root)
     args.out.mkdir(parents=True, exist_ok=True)
     with nullcontext() if args.eval else _training_lock(args.out):
-        _launch(args, root)
+        if args.gpus:
+            from . import rl_parallel
+            args.plan = False
+            rl_parallel.launch(_execute_distill, args)
+        else:
+            _launch(args, root)
+
+
+def _execute_distill(args, team):
+    root = resolve_toy(args.toy_root)
+    _launch(args, root, runner=lambda: train(args, root, team))
 
 
 def _launch(args, root, *, runner=None):

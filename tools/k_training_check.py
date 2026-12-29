@@ -166,8 +166,25 @@ def multistep_report(rows):
 
 
 def report(rows, gate):
-    multistep_report(rows)
     r = rows[-1]
+    if r.get("world_size", 1) > 1:
+        sync = [x for x in rows if x.get("world_size") == r["world_size"] and
+                x.get("gpu_ids") == r.get("gpu_ids")]
+
+        def middle(key, fmt):
+            values = [x[key] for x in sync if x.get(key) is not None]
+            return format(median(values), fmt) if values else "—"
+
+        print(f"  {r['world_size']} 卡同步  GPU {r.get('gpu_ids', '—')}  全局环境 {r.get('global_envs', '—')}  "
+              f"末轮全局有效/PPO 样本 {r.get('global_valid_samples', '—')}/{r.get('global_ppo_samples', '—')}")
+        print(f"  全局采样与更新步/s 中位 {middle('global_steps_per_second', '.0f')}  "
+              f"从开训累计步/s {r.get('wall_steps_per_second', '—')}  "
+              f"各轮最高同步耗时占比中位 {middle('max_sync_fraction', '.2%')}")
+        print(f"  末轮各卡步/s {r.get('gpu_steps_per_second', '—')}  "
+              f"各卡峰值显存 MiB {r.get('gpu_peak_mib', '—')}")
+        if r.get("diagnostic_scope") == "local":
+            print(f"  回合汇总跨卡，更新后 KL 取最差卡。风险与轨迹诊断仅来自 rank {r.get('rank', '—')}。")
+    multistep_report(rows)
     end = r.get("motion_warmup_end")
     handoff = "—" if end is None else ("未交接" if not end else f"#{end}")
     if end == 500:

@@ -105,7 +105,8 @@ def holdout_seeds(cfg, args, start, workers):
     seeds = range(19000000 + start * 16, 19000000 + start * 16 + count)
     # At most one new layout per training iteration. Keep even this loose
     # upper bound out of the verification block.
-    ranges = [(cfg["seed"], cfg["seed"] + cfg["mixed_schedule"]["end"])]
+    ranges = [(cfg["seed"] + r*1000003, cfg["seed"] + r*1000003 + cfg["mixed_schedule"]["end"])
+              for r in range(cfg.get("distill_world_size", 1))]
     ranges += [(args.seed + r*1000003, args.seed + r*1000003 + args.iters) for r in range(workers)]
     if seeds[-1] >= 2**31 or any(a <= seeds[-1] and b >= seeds[0] for a, b in ranges):
         raise ValueError("Trajectory holdout overlaps a training seed range")

@@ -1,4 +1,4 @@
-"""Plan up to six fresh K students. Only --run starts processes, one per idle GPU."""
+"""Plan fresh K students, or one synchronized V3 student. Only --run starts processes."""
 import argparse
 from contextlib import ExitStack
 import fcntl
@@ -57,7 +57,8 @@ def plan(args):
     mesh = args.robot_mesh_dir.expanduser().resolve(strict=True) if args.robot_mesh_dir else None
     geometry = distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh))
     jobs = []
-    for variant, gpu in zip(args.variants, args.gpus, strict=True):
+    sync = getattr(args, "trajectory_risk", False) and len(args.gpus) > 1
+    for variant, gpu in zip(args.variants, args.gpus[:1] if sync else args.gpus, strict=True):
         grad_mode = variant if variant in GRADIENT_ARMS else "shared"
         if getattr(args, "trajectory_risk", False):
             if variant != "full":
@@ -70,6 +71,8 @@ def plan(args):
                  "--num-envs", str(getattr(args, "num_envs", 1024)), "--steps", "128", "--seed", str(args.seed)]
         if getattr(args, "motion_k", False):
             flags.extend(["--motion-k", "--risk-grad-mode", grad_mode])
+        if sync:
+            flags.extend(["--gpus", ",".join(map(str, args.gpus))])
         if getattr(args, "profile", "paper") == "compact":
             flags.extend(["--profile", "compact"])
         if getattr(args, "parallel_footholds", False):
@@ -96,6 +99,9 @@ def plan(args):
                       "K requires fresh students and the full deploy/V25 schedule")
         jobs.append(dict(gpu=gpu, variant=variant, log=str(out / variant / "train.log"),
                          argv=[sys.executable, "-m", "forget_me_not.t1.distill", *flags]))
+        if sync:
+            jobs[-1].update(sync_gpus=args.gpus, global_envs=opts.num_envs * len(args.gpus),
+                            steps_per_iteration=opts.num_envs * opts.steps * len(args.gpus))
         if opts.motion_k:
             jobs[-1].update(k_inputs=inputs, risk_grad_mode=grad_mode)
         if opts.action_risk:
@@ -131,19 +137,23 @@ def reserve(jobs, stack):
 
 
 def run(study):
-    """Pin one teacher snapshot and let each trainer inherit its own physical-GPU lock."""
+    """Pin one teacher. The synchronized coordinator handles its own lifetime locks."""
     out = Path(study["out"])
     jobs = study["jobs"]
+    sync = jobs[0].get("sync_gpus")
+    cards = [dict(gpu=gpu) for gpu in sync] if sync else jobs
     with ExitStack() as stack:
-        handles = reserve(jobs, stack)
+        handles = reserve(cards, stack)
         out.mkdir(parents=True, exist_ok=False)
         snapshot = out / "teacher.pt"
         batch.pin(Path(study["teacher"]), snapshot)
         batch.require(batch.digest(snapshot) == study["teacher_sha256"], "Teacher changed during launch")
         batch.require(batch.digest(ROOT / "assets/t1.xml") == study["robot_sha256"], "Robot XML changed")
-        for job in jobs:
-            gpu = job["gpu"]
-            batch.require(batch.gpu_uuid(gpu) == job["gpu_uuid"], f"GPU {gpu} changed during launch")
+        for card in cards:
+            gpu = card["gpu"]
+            batch.require(batch.gpu_uuid(gpu) == card["gpu_uuid"], f"GPU {gpu} changed during launch")
+        if sync:
+            jobs[0]["gpu_uuids"] = [card["gpu_uuid"] for card in cards]
         pythonpath = os.pathsep.join(filter(None, (str(ROOT / "student"), str(ROOT), os.getenv("PYTHONPATH"))))
         env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONSAFEPATH="1", PYTHONUNBUFFERED="1",
                    PYTHONPATH=pythonpath)
@@ -151,18 +161,25 @@ def run(study):
         env.setdefault("MKL_NUM_THREADS", "1")
         batch.write(out / "manifest.json", study)
         for job in jobs:
-            uid = job["gpu_uuid"]
+            if sync:
+                # Rechecked and reserved together by rl_parallel.launch before
+                # spawning any worker. Keep the entire UUID allowlist visible.
+                stack.close()
+                visible, fds = ",".join(job["gpu_uuids"]), ()
+            else:
+                visible = job["gpu_uuid"]
+                fds = (handles[visible].fileno(),)
             trial = out / job["variant"]
             trial.mkdir()
             with Path(job["log"]).open("x") as log:
-                process = subprocess.Popen(job["argv"], cwd=ROOT, env=dict(env, CUDA_VISIBLE_DEVICES=uid),
+                process = subprocess.Popen(job["argv"], cwd=ROOT, env=dict(env, CUDA_VISIBLE_DEVICES=visible),
                                            stdin=subprocess.DEVNULL,
                                            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                           pass_fds=(handles[uid].fileno(),))
+                                           pass_fds=fds)
             job["pid"] = process.pid
             batch.write(trial / "manifest.json", {**job, "teacher_sha256": study["teacher_sha256"]})
             batch.write(out / "manifest.json", study)
-            print(f"GPU {job['gpu']} {job['variant']} PID {process.pid} -> {job['log']}", flush=True)
+            print(f"GPU {sync or job['gpu']} {job['variant']} PID {process.pid} -> {job['log']}", flush=True)
 
 
 def main(argv=None):
@@ -172,7 +189,8 @@ def main(argv=None):
     parser.add_argument("--teacher-toys", type=int, help="Check the toy count in the frozen teacher checkpoint")
     parser.add_argument("--teacher-sha256", type=str.lower, help="Require the SHA256 from the teacher evaluation")
     parser.add_argument("--out", required=True, type=Path, help="New study directory")
-    parser.add_argument("--gpus", type=gpu_list, required=True, help="Comma-separated indices in --variants order")
+    parser.add_argument("--gpus", type=gpu_list, required=True,
+                        help="Physical indices in --variants order. V3 uses all indices for one student.")
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
                              + ". Use --motion-k --variants full,isolated,partial for the gradient comparison.")
@@ -191,9 +209,13 @@ def main(argv=None):
     parser.add_argument("--until", type=int, default=50000)
     parser.add_argument("--seed", type=int, default=31517)
     parser.add_argument("--robot-mesh-dir", type=Path)
-    parser.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true", help="Check inputs on CPU only (default)")
+    mode.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
     if args.trajectory_risk:
+        if args.variants != ("full",):
+            parser.error("--trajectory-risk requires --variants full for one shared student")
         if args.action_risk_multistep:
             parser.error("--trajectory-risk already trains a conditional risk model")
         args.parallel_footholds = True
@@ -210,7 +232,7 @@ def main(argv=None):
         parser.error("isolated and partial require --motion-k")
     if args.num_envs < 3:
         parser.error("Need at least three environments per process")
-    if len(args.variants) != len(args.gpus):
+    if not args.trajectory_risk and len(args.variants) != len(args.gpus):
         parser.error("Provide exactly one --gpus index per variant, in the same order")
     if args.until <= 0 or args.until % 25:
         parser.error("--until must end on a complete 25-iteration layout")
@@ -222,7 +244,12 @@ def main(argv=None):
                  " · stable K, clean early warning" if args.stable_k else
                  " · early warning enabled" if args.early_warning else ""))
         for job in study["jobs"]:
-            print(f"GPU {job['gpu']} {job['variant']} -> {job['log']}")
+            if "sync_gpus" in job:
+                print(f"GPU {job['sync_gpus']} · one synchronized {args.profile} V3 student · "
+                      f"{args.num_envs} envs/GPU · {job['global_envs']} global envs · "
+                      f"{job['steps_per_iteration']} steps/iteration -> {job['log']}")
+            else:
+                print(f"GPU {job['gpu']} {job['variant']} -> {job['log']}")
         if args.run:
             run(study)
         else:

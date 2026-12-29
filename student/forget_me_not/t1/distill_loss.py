@@ -369,8 +369,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     Mix C, D and F use uniform action MSE (rad²) on student rollouts. The FMN pose
     tags remain detached and the odometer has its own optimizer group.
     """
-    if team is not None and not rl_only:
-        raise ValueError("Synchronized training needs teacher-free PPO")
+    sync_distill = team is not None and not rl_only
+    if sync_distill and not (motion_k and stable_k and ppo is not None and ppo.weight and action_risk is None
+                             and not dagger_mse and getattr(getattr(model, "risk_field", None),
+                                                           "trajectory_footholds", False)):
+        raise ValueError("Synchronized training needs trajectory distillation or teacher-free PPO")
     if batch_envs < 1:
         raise ValueError("batch_envs must be positive")
     shape = batch["valid"].shape
@@ -489,6 +492,16 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("Student-only Mix cannot train on teacher-controlled samples")
     samples = int(valid.sum())
     windows = int(host_flags["windows"].sum()) if predict else 0
+    normalizer = samples
+    if sync_distill:
+        # Local losses are means over each shard. Weight them by valid rows
+        # before averaging gradients. PPO has its own exploration denominator.
+        counts = team.gather([samples, int(host_flags["autonomous"].sum())])
+        if any(n == 0 for n, _ in counts):
+            raise ValueError("A distillation worker has no valid data")
+        if len({p > 0 for _, p in counts}) != 1:
+            raise ValueError("Workers disagree on PPO sample availability")
+        normalizer = sum(n for n, _ in counts) / team.size
     if team is not None and not samples:
         raise ValueError("An RL worker has no valid data")
     if not samples:
@@ -551,6 +564,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("RL batch contains no on-policy student actions")
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo, team=team))
+    ppo_factor = team.ppo_factor if team is not None and autonomous else 1.
+    if sync_distill and autonomous:
+        ppo_factor = ppo_factor * (normalizer / samples)
     # Validation and preference construction consume these before replay.
     consumed = {"bootstrap", "issued_lead80", "issued_alarms", "issued_onsets",
                 "traj_forecast", "traj_first", "traj_other_peak"}
@@ -614,12 +630,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 model, initial[rows], chunk, frames, cuts, heads, frame_scale, swing_weight,
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
-                ppo_factor=team.ppo_factor if team is not None else 1.,
+                ppo_factor=ppo_factor,
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
                 window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning,
                 probe=probe, action_risk=action_risk, fit_scale=samples / fit_count if fit_count else 0.,
                 guide_scale=guide_scale)
-            (loss / samples).backward()
+            (loss / normalizer).backward()
             names, values = _pack_metrics(metrics)
             if totals is None:
                 keys, totals = names, values
@@ -639,7 +655,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             from .k_guard import guarded_step, measure
             # The rollout policy must reproduce itself *before* learning.
             before = max(result["ppo_exact_kl_before"], result.get("action_risk_greedy_kl_before", 0.)) / samples
-            if before > min(1.e-4, .01 * ppo.target_kl) or result["ppo_approx_kl"] / samples > 1.e-4:
+            approx = result["ppo_approx_kl"] / samples
+            if sync_distill:
+                before, approx = team.maximum(before, approx)
+            if before > min(1.e-4, .01 * ppo.target_kl) or approx > 1.e-4:
                 raise RuntimeError(f"K rollout/replay mismatch before Adam (exact KL {before:g})")
             audit = None
             if motion_k and audit_history:

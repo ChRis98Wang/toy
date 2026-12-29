@@ -58,7 +58,7 @@ def _launch(fn, args, ids):
             os.environ["CUDA_VISIBLE_DEVICES"] = ids[0]
         return fn(args, None)
     if not dist.is_nccl_available():
-        raise RuntimeError("Multi-GPU RL requires a CUDA PyTorch build with NCCL")
+        raise RuntimeError("Multi-GPU training requires a CUDA PyTorch build with NCCL")
     # Local file rendezvous avoids port collisions across concurrent experiments.
     # spawn propagates the first worker failure and stops its siblings.
     with tempfile.TemporaryDirectory(prefix="toy-rl-") as tmp:
@@ -71,6 +71,9 @@ class Team:
         self.device = torch.device(device)
         self.rank, self.size = dist.get_rank(), dist.get_world_size()
         self.start()
+
+    def barrier(self):
+        dist.barrier()
 
     def start(self):
         self.events = []
