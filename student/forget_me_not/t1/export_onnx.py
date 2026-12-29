@@ -163,6 +163,8 @@ def export(checkpoint, out, ticks=250, *, inline=False):
                     command=["x_h_m", "y_h_m", "sin_dyaw", "cos_dyaw", "remaining_s"],
                     outputs=onnx_runner.OUTPUTS, max_age_s=c.max_age_s, timeout_s=c.timeout_s,
                     versions=dict(torch=str(torch.__version__), onnx=onnx.__version__, ort=onnxruntime.__version__))
+        if "v4_bias" in cfg:
+            meta.update(v4_bias=cfg["v4_bias"], v4_beta=model.spatial_actor.landing_reader.v4_beta.item())
         if weights:
             meta["weights"] = weights
         meta["inline_bytes"] = before

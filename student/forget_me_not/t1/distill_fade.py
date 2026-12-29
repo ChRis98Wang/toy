@@ -28,6 +28,10 @@ def validate(cfg):
             raise ValueError("Sole map requires K-Motion Full")
         if cfg["action_risk"] not in (ACTION_RISK, MULTI) or "motion_k" not in cfg:
             raise ValueError("Unknown action-risk contract or missing K-Motion")
+    if "v4_bias" in cfg:
+        from .landing_bank import TRAJECTORY_VERSION
+        if cfg["v4_bias"] not in ("normal", "off") or cfg.get("parallel_footholds") != TRAJECTORY_VERSION:
+            raise ValueError("V4 requires isolated ten-query trajectory risk")
     if "parallel_footholds" in cfg:
         from .action_risk import MULTI
         from .landing_bank import PARALLEL_VERSION, PATH_VERSION, TRAJECTORY_VERSION

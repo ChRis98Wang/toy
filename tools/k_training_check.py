@@ -74,13 +74,13 @@ def multistep_report(rows):
               f"动作探索 {rows[-1].get('action_risk_updates', '—')}")
     groups = {}
     for r in rows:
-        path = r.get("landing_memory") in ("candidate_transformer_v2", "trajectory_transformer_v3")
+        path = r.get("landing_memory") in ("candidate_transformer_v2", "trajectory_transformer_v3", "trajectory_transformer_v4")
         if path or "multi_pretrain" in r:
             key = tuple(r.get(k) for k in ("toys", "dr_physics_full_target", "dr_vision_heavy_target",
                                             "multi_pretrain", "action_risk_guided", "landing_memory"))
             groups.setdefault(key, []).append(r)
     for (toys, physics, vision, warm, guided, memory), group in groups.items():
-        trajectory = memory == "trajectory_transformer_v3"
+        trajectory = memory in ("trajectory_transformer_v3", "trajectory_transformer_v4")
         path = trajectory or memory == "candidate_transformer_v2"
         name = "配对轨迹" if path else ("预热" if warm else ("探索与引导" if guided else "探索"))
         fit = "fork_groups" if path else ("multi_pretrain_samples" if warm else "action_risk_samples")
@@ -109,7 +109,7 @@ def multistep_report(rows):
         if any(r.get(probe) and "action_map_mae_rad" in r for r in group):
             print(f"      动作变化 MAE rad  安全概率置中 {mean('action_map_mae_rad', probe)}  "
                   f"仅保留最新图 {mean('action_map_history_mae_rad', probe)}")
-        if any("parallel_footholds" in r for r in group):
+        if path or any("parallel_footholds" in r for r in group):
             def count(key):
                 return int(sum(r.get("fork_" + key, 0) for r in group))
             print(f"      并行落点  采样 {count('sampled')}  合格原轨迹 {count('eligible')}  "
@@ -131,16 +131,30 @@ def multistep_report(rows):
             if not count("groups") or not count("multi_cell_groups"):
                 print("      本组尚无多实落格证据，检查可用学生数、起摆、复现与求解器")
         if trajectory:
+            version = memory[-2:].upper()
+            if version == "V4":
+                last = group[-1]
+                active = sum(r.get("v4_beta", 0) > 0 for r in group)
+                print(f"      V4 {last.get('v4_bias', '—')}  #{last['iteration']}  "
+                      f"β {last.get('v4_beta', '—')}  β>0 {active}/{len(group)}  "
+                      f"前窗有效布局 {last.get('v4_prior_layouts', '—')}  "
+                      f"有效起点 {last.get('v4_prior_groups', '—')}  "
+                      f"顺序命中 {pct(last.get('v4_prior_order'))}")
+                print(f"      同状态动作 MAE rad  关闭偏置 {mean('action_v4_off_mae_rad', probe)}  "
+                      f"只用首帧 {mean('action_v4_first_mae_rad', probe)}  "
+                      f"打乱风险 {mean('action_v4_shuffle_mae_rad', probe)}  "
+                      f"重碰前关闭偏置 {mean('action_v4_off_prehard_rad', 'action_probe_prehard_legs')}")
             for head, name in (("sole", "落地踩玩具"), ("leg", "整腿碰玩具"), ("hard", "玩具重碰")):
                 key = "traj_" + head + "_"
                 values = " / ".join(mean(key + k, key + "count") for k in ("actual", "pred", "brier"))
                 pairs = sum(r.get(key + "height_pairs", 0) for r in group)
-                print(f"      V3 {name} 实测/预测/Brier  {values}  排序 "
+                print(f"      {version} {name} 实测/预测/Brier  {values}  排序 "
                       f"{mean(key + 'concordance', key + 'pairs')}  同点不同高度 "
                       f"{mean(key + 'height_concordance', key + 'height_pairs')}（{pairs} 对）")
             direct = sum(r.get("trajectory_global_guided_samples", r.get("trajectory_guided_samples", 0))
                          for r in group)
-            print(f"      轨迹偏好引导 {direct} 条  模式 {group[-1].get('trajectory_mode', '蒸馏')}")
+            if version == "V3":
+                print(f"      轨迹偏好引导 {direct} 条  模式 {group[-1].get('trajectory_mode', '蒸馏')}")
         if path:
             print(f"      同点双轨迹 {count('path_pairs')} 对  改变结果 {count('path_changed')}  "
                   f"抬高后避开/新增 {count('path_better')}/{count('path_worse')}  "

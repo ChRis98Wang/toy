@@ -312,6 +312,8 @@ class JointStudent(T1Policy):
             from . import spatial_actor
             spatial_actor.install(model, ck["frequency"], inputs=cfg.get("k_inputs", "full"),
                                   motion_k="motion_k" in cfg)
+            if "v4_bias" in cfg:
+                model.spatial_actor.landing_reader.enable_bias(cfg["v4_bias"], ck["frequency"])
             if "motion_k" in cfg:
                 model.spatial_actor.motion.risk_grad_mode = cfg.get("risk_grad_mode", "shared")
         elif "field_rank" in cfg:
@@ -342,6 +344,10 @@ class JointStudent(T1Policy):
                     label = "spatial actor" if spatial else "single-lock"
                     raise ValueError(f"Invalid {label} checkpoint marker")
         model.load_state_dict(ck["student"], strict=True)
+        if "v4_bias" in cfg:
+            beta = model.spatial_actor.landing_reader.v4_beta.item()
+            if not 0. <= beta <= 2. or (cfg["v4_bias"] == "off" and beta != 0.):
+                raise ValueError("Invalid V4 attention bias strength")
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
                 other = ck["auxiliary"].get("foothold." + name)

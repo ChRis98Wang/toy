@@ -47,7 +47,15 @@ class LandingTransformer(nn.Module):
         self.ff = nn.Sequential(nn.Linear(DIM, 64), nn.ELU(), nn.Linear(64, DIM))
         self.output = nn.Sequential(nn.LayerNorm(DIM), nn.Linear(DIM, OUTPUT))
 
-    def forward(self, head, sensors, read):
+    def enable_bias(self, mode, frequency):
+        """V4 changes two read heads only. Keep the issued strength in the checkpoint."""
+        if (mode not in ("normal", "off") or not self.path or self.points != 10
+                or self.token_width != 16 or frequency != 3.2):
+            raise ValueError("V4 requires the ten-query Trot Precision reader")
+        self.bias_mode = mode
+        self.register_buffer("v4_beta", self.query.weight.new_zeros(()))
+
+    def forward(self, head, sensors, read, *, cache=None, done=None, bias_mode=None):
         shape = head.shape[:-1]
         if self.path:
             # Compare actual alternatives along the attention axis. The first
@@ -56,7 +64,7 @@ class LandingTransformer(nn.Module):
                 raise ValueError(f"Expected {self.points} aligned candidate tokens per leg")
             tokens = read.detach().reshape(-1, self.points, self.token_width)
             valid = (tokens[..., :1] >= 0.) & (tokens[..., :1] <= 1.)
-            return self.attend(head, sensors, tokens.masked_fill(~valid, 0.), valid)
+            return self.attend(head, sensors, tokens.masked_fill(~valid, 0.), valid, cache, done, bias_mode)
         if read is None or read.shape != (*shape, self.read_width):
             raise ValueError("Missing or malformed causal landing bank read")
         # Always train from exactly the issued, quantized input. The FMN
@@ -70,7 +78,7 @@ class LandingTransformer(nn.Module):
                               meta.masked_fill(~valid, 0.)), -1)
         return self.attend(head, sensors, features, valid)
 
-    def attend(self, head, sensors, features, valid):
+    def attend(self, head, sensors, features, valid, cache=None, done=None, bias_mode=None):
         shape, count = head.shape[:-1], features.shape[1]
         keys, values = self.kv(self.embed(features)).chunk(2, dim=-1)
         query = self.query(torch.cat((head, sensors), -1)).reshape(-1, DIM)
@@ -82,6 +90,19 @@ class LandingTransformer(nn.Module):
         # Empty history yields an exact zero, including biases and gradients.
         w = F.softmax(logits.float().masked_fill(~valid, -1.e9), dim=1).masked_fill(~valid, 0.)
         ctx = (w.to(values)[:, :, :, None] * values).sum(1).flatten(1)
+        if hasattr(self, "bias_mode"):
+            from .trajectory_bias import biased_read
+            extra, updated = biased_read(logits, values, features, valid, w, sensors, cache, done,
+                                         self.v4_beta, mode=bias_mode or self.bias_mode)
+            ctx = ctx + extra.to(ctx)
         x = self.norm(query + self.mix(ctx))
-        result = self.output(x + self.ff(x)).masked_fill(~valid.any(1), 0.)
-        return result.reshape(*shape, 4, OUTPUT)
+        result = self.output(x + self.ff(x))
+        if hasattr(self, "bias_mode"):
+            # No current key during an occlusion: project only the remaining
+            # advice. Do not turn on a query-only baseline or add a motor bias.
+            residual = F.linear(self.mix(extra.to(ctx)), self.output[-1].weight)
+            result = torch.where(valid.any(1), result, residual)
+        else:
+            result = result.masked_fill(~valid.any(1), 0.)
+        result = result.reshape(*shape, 4, OUTPUT)
+        return (result, updated) if hasattr(self, "bias_mode") else result

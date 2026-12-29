@@ -66,13 +66,33 @@ def load_teacher(path, *, risk=False):
             or learner.get("fpm_active") is not True
             or record.get("training_phase", "learned_scan") != "learned_scan"):
         raise ValueError("Teacher must have finished WM and FPM warm-up with learned scans active")
-    return Teacher(iteration, task, learner, record, fingerprint, risk=risk)
+    v2 = record.get("teacher_v2", False)
+    if type(v2) is not bool:
+        raise ValueError("Invalid teacher_v2 flag")
+    if v2 and (ck.get("backend") != "isaaclab" or ck.get("lab_task") != "trot-waypoint-c-dr"
+               or ck.get("init_iteration") != 24361 or record.get("init_iteration", 24361) != 24361
+               or record.get("iteration", iteration) != iteration or record.get("toy_shapes") != "mixed-v2"
+               or record.get("contact_cone") not in ("pyramidal", "elliptic")
+               or learner.get("physics_mode") != "timed" or gait != "trot-precision"):
+        raise ValueError("Expected the Teacher V2 mixed-v2 Isaac Lab transfer from #24361")
+    return Teacher(iteration, task, learner, record, fingerprint, risk=risk,
+                   init_iteration=ck.get("init_iteration"))
+
+
+def require_v2_5000(teacher):
+    """Check the V4 teacher identity independently of filename or directory."""
+    if (not teacher.teacher_v2 or teacher.iteration != 5000 or teacher.toys != 96
+            or teacher.init_iteration != 24361 or teacher.trained_toy_shapes != "mixed-v2"
+            or teacher.settings["speed"] != 1. or not teacher.adaptive_speed
+            or teacher.fan_fov_deg != 112 or teacher.finish_lead_m != .15
+            or teacher.episode_seconds != 18):
+        raise ValueError("Expected Teacher V2 #5000, 96 toys, mixed-v2 from Trot Precision #24361")
 
 
 class Teacher:
     """Carry frozen networks across layouts. Each scene owns its own planner state."""
 
-    def __init__(self, iteration, task, learner, record, fingerprint, *, risk=False):
+    def __init__(self, iteration, task, learner, record, fingerprint, *, risk=False, init_iteration=None):
         from t1.eth.foothold import FootholdPredictor
         from t1.eth.networks import Policy
 
@@ -80,7 +100,13 @@ class Teacher:
         self.iteration = iteration
         self.episode_seconds = record.get("episode_seconds", 18)
         self.toys = task.get("toys", record.get("toys"))
-        self.toy_shapes = record.get("toy_shapes", "classic")
+        self.teacher_v2 = record.get("teacher_v2", False)
+        self.init_iteration = init_iteration
+        self.contact_cone = record.get("contact_cone", "pyramidal")
+        self.trained_toy_shapes = record.get("toy_shapes", "classic")
+        # V2 learned on mixed-v2. The resident student pool uses its single-geom
+        # rich subset so that every renderer, contact ID and fork stays aligned.
+        self.toy_shapes = "rich" if self.teacher_v2 else self.trained_toy_shapes
         if self.toy_shapes not in ("classic", "rich"):
             raise ValueError("Unknown teacher toy shapes")
         self.adaptive_speed = record.get("adaptive_speed", False)
@@ -117,6 +143,9 @@ class Teacher:
         if (gait_key(legs.settings) != gait_key(self.settings) or legs.task.waypoint_mode != "fan"
                 or legs.task.patch.shape != (81, 2)):
             raise ValueError("Toy scene differs from teacher gait, waypoint or 9x9 scan contract")
+
+        if self.teacher_v2 != getattr(legs.task, "teacher_v2", False):
+            raise ValueError("Frozen teacher and resident Toy planner version differ")
 
         class FrozenActor(Learner):
             """Use Toy's original act, proprio and scan functions without a training learner."""

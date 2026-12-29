@@ -174,6 +174,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 actor with pose tags and attention-score selection")
+    bias_cache = model._bias_state(initial)
     candidate_lock = model._candidate_state(initial)
     risk_history = model._risk_history(initial)
     initial, lock = model._split_action_state(initial)
@@ -351,7 +352,8 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
         if model.future_risk is not None:
             out["mean"], result = model._risk_action(
                 out["mean"], hidden, memory_features, sensors,
-                batch["foot_read"], batch.get("field_features"), risk_read=risk_read, step=increment, auxiliary=out if not action_only else None)
+                batch["foot_read"], batch.get("field_features"), risk_read=risk_read, step=increment,
+                auxiliary=out if not action_only else None, bias_cache=bias_cache, done=done)
             logits, correction = result[:2]
             if len(result) == 3:
                 out["risk_windows"] = result[2]
@@ -361,7 +363,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
                 if motor_trace is not None:
                     motor_trace.update(head=hidden, sensors=sensors, step=increment, windows=result[2],
                                        evidence=batch["foot_read"], field=batch.get("field_features"),
-                                       risk_read=risk_read)
+                                       risk_read=risk_read, bias_cache=bias_cache, done=done)
                 # The shared support diagnostic also reports correction size.
                 out["foot_delta"] = out["risk_delta"]
     return out

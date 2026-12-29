@@ -105,3 +105,14 @@ def test_multistep_uses_landing_counts_and_separates_hard_hits(capsys):
     assert "有效落点 10" in text and "0.1 / 0.2 / 0.15" in text
     assert ">60 N" in text and ">0.5 N" in text and "仅学原动作轨迹" in text
     assert "安全概率置中 0.1  仅保留最新图 0.05" in text
+
+
+def test_v4_report_distinguishes_strength_and_effect(capsys):
+    from tools.k_training_check import multistep_report
+    rows = [dict(iteration=i, landing_memory="trajectory_transformer_v4", v4_bias="normal",
+                 v4_beta=i-1, action_probe_steps=i, action_v4_off_mae_rad=.003*(i-1),
+                 v4_prior_groups=84, v4_prior_order=.7) for i in (1, 2)]
+    multistep_report(rows)
+    report = capsys.readouterr().out
+    assert "V4 normal" in report and "β>0 1/2" in report and "顺序命中 70.00%" in report
+    assert "关闭偏置 0.002" in report and "V4 玩具重碰" in report and "V3" not in report

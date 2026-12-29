@@ -44,8 +44,13 @@ def test_fork_launch_precheck(study, trajectory):
     assert opt.profile == ("compact" if trajectory else "paper")
 
 
-def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("v4", [False, True])
+def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys, v4):
     teacher = _joint_fixture(monkeypatch, tmp_path)
+    if v4:
+        from . import distill_teacher
+        vars(distill_teacher.load_teacher(teacher)).update(
+            teacher_v2=True, trained_toy_shapes="mixed-v2", init_iteration=24361, iteration=5000, toys=96)
     _record_issued_means(monkeypatch)
     collect = JointRollout.collect
 
@@ -70,6 +75,15 @@ def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):
             batch[f"fork_{name}_weight"] = (idx > 0).float() * batch["valid"].sum() / 3
             batch[f"fork_{name}_index"] = idx
         batch["fork_sole_rank"] = batch["fork_sole_weight"] > 0
+        if v4:
+            from .trajectory_risk import pack_trials
+            complete = torch.ones(3, 12, dtype=torch.bool)
+            y = torch.zeros(3, 12, 3, dtype=torch.bool)
+            y[:, 2] = True
+            forecast = torch.rand(3, 10, 4)
+            forecast[..., 3] = 1
+            batch.update(pack_trials(batch["valid"].sum(), 3, 0, torch.arange(3), torch.zeros(3, dtype=torch.long),
+                                     complete, complete, y, forecast, torch.zeros(3, 12, 12)))
         return initial, batch, stats
 
     monkeypatch.setattr(JointRollout, "collect", sample)
@@ -78,10 +92,23 @@ def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):
     seed = next(i for i in range(31517, 32517) if _pack(i, 5, 1)[1:3] == [24, 24])
     base = ["--seed", str(seed), "--toy-root", str(tmp_path), "--device", "cpu", "--no-tensorboard", "--profile", "small",
             "--num-envs", "3", "--batch-envs", "2"]
-    distill.train(distill.options([*base, "--teacher", str(teacher), "--fresh-k", "full", "--motion-k",
-                                  "--action-risk-multistep", "--parallel-footholds",
+    route = ["--action-risk-multistep", "--parallel-footholds"]
+    if v4:
+        base[base.index("small")] = "compact"
+        route = ["--trajectory-risk", "--v4-bias", "normal"]
+    distill.train(distill.options([*base, "--teacher", str(teacher), "--fresh-k", "full", "--motion-k", *route,
                                   "--out", str(out), "--until", "1551", "--stop-after", "1"]), tmp_path)
     ck = torch.load(out/"latest.pt", weights_only=True)
+    if v4:
+        from .rl_finetune import experiment
+        assert experiment(ck) == "K-Trajectory-V4-normal"
+        policy = JointController.from_checkpoint(out/"student.pt").policy
+        assert policy.spatial_actor.landing_reader.v4_beta.item() == 0.
+        row = json.loads((out/"metrics.jsonl").read_text())
+        assert row["v4_bias"] == "normal" and row["v4_prior_layouts"] == 0 and not row["v4_ready"]
+        assert row["teacher_v2"] and row["landing_memory"] == "trajectory_transformer_v4"
+        assert row["traj_hard_count"] > 0
+        return
     assert ck["config"]["parallel_footholds"] == PATH_VERSION
     assert "action_risk" not in ck and "action_risk" not in ck["config"]
     assert ck["config"]["risk_field_detach_memory"] is True

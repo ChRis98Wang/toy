@@ -1,4 +1,4 @@
-"""Plan fresh K students, or one synchronized V3 student. Only --run starts processes."""
+"""Plan fresh K students, paired V4 controls or synchronized training. Only --run starts processes."""
 import argparse
 from contextlib import ExitStack
 import fcntl
@@ -51,14 +51,24 @@ def plan(args):
     distill.resolve_toy(ROOT)
     source = args.teacher.expanduser().resolve(strict=True)
     teacher = load_teacher(source)
+    v4 = getattr(args, "v4", None)
+    if v4:
+        from forget_me_not.t1.distill_teacher import require_v2_5000
+        require_v2_5000(teacher)
     if args.teacher_sha256 is not None:
         batch.require(teacher.sha256 == args.teacher_sha256,
                       "Teacher SHA256 differs from the reference evaluation")
     mesh = args.robot_mesh_dir.expanduser().resolve(strict=True) if args.robot_mesh_dir else None
     geometry = distill._vision_geometry(SimpleNamespace(sync_read=True, robot_mesh_dir=mesh))
     jobs = []
-    sync = getattr(args, "trajectory_risk", False) and len(args.gpus) > 1
-    for variant, gpu in zip(args.variants, args.gpus[:1] if sync else args.gpus, strict=True):
+    sync = getattr(args, "trajectory_risk", False) and len(args.gpus) > 1 and v4 != "paired"
+    # V4 varies only the attention bias. Both arms use fresh K-Motion Full
+    # with the same teacher, initial RNG, sensors, DR and curriculum rules.
+    labels = args.variants
+    if v4:
+        labels = ("off", "normal") if v4 == "paired" else ("normal",)
+    for label, gpu in zip(labels, args.gpus[:1] if sync else args.gpus, strict=True):
+        variant = "full" if v4 else label
         grad_mode = variant if variant in GRADIENT_ARMS else "shared"
         if getattr(args, "trajectory_risk", False):
             if variant != "full":
@@ -67,12 +77,14 @@ def plan(args):
         inputs = "full" if variant in GRADIENT_ARMS else variant
         flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", inputs,
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
-                 "--out", str(out / variant / "train"), "--until", str(args.until),
+                 "--out", str(out / label / "train"), "--until", str(args.until),
                  "--num-envs", str(getattr(args, "num_envs", 1024)), "--steps", "128", "--seed", str(args.seed)]
         if getattr(args, "motion_k", False):
             flags.extend(["--motion-k", "--risk-grad-mode", grad_mode])
         if sync:
             flags.extend(["--gpus", ",".join(map(str, args.gpus))])
+        if v4:
+            flags.extend(["--v4-bias", label])
         if getattr(args, "profile", "paper") == "compact":
             flags.extend(["--profile", "compact"])
         if getattr(args, "parallel_footholds", False):
@@ -97,8 +109,10 @@ def plan(args):
                       and opts.progressive_dr and opts.layout_iters == 25
                       and not (opts.resume or opts.init_student or opts.ppo_from),
                       "K requires fresh students and the full deploy/V25 schedule")
-        jobs.append(dict(gpu=gpu, variant=variant, log=str(out / variant / "train.log"),
+        jobs.append(dict(gpu=gpu, variant=label, log=str(out / label / "train.log"),
                          argv=[sys.executable, "-m", "forget_me_not.t1.distill", *flags]))
+        if v4:
+            jobs[-1].update(v4_mode=v4, v4_bias=label, profile=opts.profile, teacher_iteration=teacher.iteration)
         if sync:
             jobs[-1].update(sync_gpus=args.gpus, global_envs=opts.num_envs * len(args.gpus),
                             steps_per_iteration=opts.num_envs * opts.steps * len(args.gpus))
@@ -111,9 +125,13 @@ def plan(args):
         if opts.parallel_footholds:
             from forget_me_not.t1.landing_bank import PATH_VERSION, TRAJECTORY_VERSION
             jobs[-1]["parallel_footholds"] = TRAJECTORY_VERSION if opts.trajectory_risk else PATH_VERSION
-    return dict(out=str(out), teacher=str(source), teacher_sha256=teacher.sha256,
-                teacher_iteration=teacher.iteration, robot_sha256=batch.digest(ROOT / "assets/t1.xml"),
-                vision_geometry=geometry, seed=args.seed, until=args.until, jobs=jobs)
+    study = dict(out=str(out), teacher=str(source), teacher_sha256=teacher.sha256,
+                 teacher_iteration=teacher.iteration, robot_sha256=batch.digest(ROOT / "assets/t1.xml"),
+                 vision_geometry=geometry, seed=args.seed, until=args.until, jobs=jobs)
+    if v4:
+        study.update(v4_mode=v4, teacher_trained_shapes=teacher.trained_toy_shapes,
+                     student_shapes=teacher.toy_shapes, teacher_init_iteration=teacher.init_iteration)
+    return study
 
 
 def reserve(jobs, stack):
@@ -190,7 +208,9 @@ def main(argv=None):
     parser.add_argument("--teacher-sha256", type=str.lower, help="Require the SHA256 from the teacher evaluation")
     parser.add_argument("--out", required=True, type=Path, help="New study directory")
     parser.add_argument("--gpus", type=gpu_list, required=True,
-                        help="Physical indices in --variants order. V3 uses all indices for one student.")
+                        help="Physical indices. V3 and V4 sync share one student. V4 paired runs off then normal.")
+    parser.add_argument("--v4", choices=("paired", "sync"),
+                        help="Two GPUs with Teacher V2 #5000. Paired runs two students, sync runs one.")
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
                              + ". Use --motion-k --variants full,isolated,partial for the gradient comparison.")
@@ -213,6 +233,14 @@ def main(argv=None):
     mode.add_argument("--plan", action="store_true", help="Check inputs on CPU only (default)")
     mode.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
+    if args.v4:
+        if len(args.gpus) != 2:
+            parser.error("--v4 requires exactly two distinct physical GPU indices")
+        if not (args.trajectory_risk and args.motion_k and args.profile == "compact" and args.variants == ("full",)):
+            parser.error("--v4 requires --trajectory-risk --motion-k --profile compact --variants full")
+        if args.teacher_iteration not in (None, 5000) or args.teacher_toys not in (None, 96):
+            parser.error("--v4 requires Teacher V2 #5000 trained with 96 toys")
+        args.teacher_iteration, args.teacher_toys = 5000, 96
     if args.trajectory_risk:
         if args.variants != ("full",):
             parser.error("--trajectory-risk requires --variants full for one shared student")
@@ -243,11 +271,18 @@ def main(argv=None):
               + (" · K-Motion, performance-gated curriculum" if args.motion_k else
                  " · stable K, clean early warning" if args.stable_k else
                  " · early warning enabled" if args.early_warning else ""))
+        if args.v4:
+            print(f"V4 {args.v4} · Teacher V2 from #{study['teacher_init_iteration']} "
+                  f"({study['teacher_trained_shapes']}) · student layouts {study['student_shapes']}")
         for job in study["jobs"]:
             if "sync_gpus" in job:
-                print(f"GPU {job['sync_gpus']} · one synchronized {args.profile} V3 student · "
+                version = "V4 normal" if args.v4 else "V3"
+                print(f"GPU {job['sync_gpus']} · one synchronized {args.profile} {version} student · "
                       f"{args.num_envs} envs/GPU · {job['global_envs']} global envs · "
                       f"{job['steps_per_iteration']} steps/iteration -> {job['log']}")
+            elif args.v4:
+                print(f"GPU {job['gpu']} · independent {args.profile} V4 {job['v4_bias']} · "
+                      f"{args.num_envs} envs -> {job['log']}")
             else:
                 print(f"GPU {job['gpu']} {job['variant']} -> {job['log']}")
         if args.run:

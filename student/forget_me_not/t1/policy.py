@@ -149,7 +149,7 @@ class T1Policy(nn.Module):
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         extra = HISTORY * 3 if self.sync_reader is not None else 0
-        extra += self._side_size + getattr(self.plan_action, "state_size", 0)
+        extra += self._bias_size + self._side_size + getattr(self.plan_action, "state_size", 0)
         extra += getattr(self.risk_field, "state_size", 0)
         extra += getattr(self.candidates, "state_size", 0)
         if self.foot_memory is not None:
@@ -190,6 +190,21 @@ class T1Policy(nn.Module):
             return state.detach()[:, start:start + self._side_size].view(len(state), RECENT, -1)
         return None
 
+    @property
+    def _bias_size(self):
+        if hasattr(getattr(self.spatial_actor, "landing_reader", None), "bias_mode"):
+            from .trajectory_bias import CACHE
+            return 4 * CACHE
+        return 0
+
+    def _bias_state(self, state):
+        # After the field, before the foot bank. No change to the FMN or map offsets.
+        width = self._bias_size
+        if width:
+            end = -self.foot_memory.state_size
+            return state[:, end - width:end].unflatten(-1, (4, width // 4))
+        return None
+
     def _candidate_state(self, state):
         width = getattr(self.candidates, "state_size", 0)
         if width:
@@ -200,7 +215,7 @@ class T1Policy(nn.Module):
     def _risk_field_state(self, state):
         width = getattr(self.risk_field, "state_size", 0)
         if width:
-            end = -(self.foot_memory.state_size + getattr(self.candidates, "state_size", 0))
+            end = -(self.foot_memory.state_size + self._bias_size + getattr(self.candidates, "state_size", 0))
             return state[:, end - width:end]
         return None
 
@@ -211,7 +226,7 @@ class T1Policy(nn.Module):
         offset even when a rollout starts halfway through a swing.
         """
         if self.foot_memory is not None:
-            tail = (self.foot_memory.state_size + self._side_size
+            tail = (self.foot_memory.state_size + self._side_size + self._bias_size
                     + getattr(self.candidates, "state_size", 0)
                     + getattr(self.risk_field, "state_size", 0))
             state = state[:, :-tail]
@@ -247,7 +262,8 @@ class T1Policy(nn.Module):
             previous = torch.zeros_like(previous)
         return self.risk_writer(previous.detach())
 
-    def _risk_action(self, mean, head, memory, sensors, evidence, field, *, risk_read=None, step=None, auxiliary=None):
+    def _risk_action(self, mean, head, memory, sensors, evidence, field, *, risk_read=None,
+                     step=None, auxiliary=None, bias_cache=None, done=None):
         """One inference/replay contract for the forecast and its action path."""
         # K forecasts before acting. Reuse the normalized previous command
         # (part of real proprioception) in the old proposal input columns.
@@ -260,11 +276,12 @@ class T1Policy(nn.Module):
         result = self.future_risk(memory, sensors, evidence, context, field_features=field)
         if self.spatial_actor is None:
             return mean + result[1] / self.joint_scale, result
-        action = self._forecast_motor(head, sensors, step, result[2], evidence, field, risk_read, auxiliary=auxiliary)
+        action = self._forecast_motor(head, sensors, step, result[2], evidence, field, risk_read,
+                                      auxiliary=auxiliary, bias_cache=bias_cache, done=done)
         return action, result
 
     def _forecast_motor(self, head, sensors, step, windows, evidence, field, risk_read, *,
-                        auxiliary=None, mask=None):
+                        auxiliary=None, mask=None, bias_cache=None, done=None, bias_mode=None):
         """Shared by online control, training replay and fixed-input sensitivity reads."""
         if self.spatial_actor.landing_bank:
             # Sole logits -> detached bank -> map Transformer -> spatial
@@ -281,7 +298,14 @@ class T1Policy(nn.Module):
                     # fill validation scores from a post-update training replay.
                     self.risk_field._last_trajectory = tokens[..., -4:].detach()
                 risk_read = mask_tokens(tokens, mask)
-            field = self.spatial_actor.landing_reader(head, sensors, risk_read)
+            reader = self.spatial_actor.landing_reader
+            if hasattr(reader, "bias_mode"):
+                field, next_bias = reader(head, sensors, risk_read, cache=bias_cache,
+                                          done=done, bias_mode=bias_mode)
+                if auxiliary is not None:
+                    auxiliary["v4_cache"] = next_bias
+            else:
+                field = reader(head, sensors, risk_read)
             if self.spatial_actor.mask_input == "memory":
                 field = torch.zeros_like(field)
         elif risk_read is not None:
@@ -559,9 +583,17 @@ class T1Policy(nn.Module):
                     updated = torch.cat((updated, current), -1)
             if self.future_risk is not None:
                 from .future_risk import probabilities
+                bias_cache = self._bias_state(storage)
                 mean, result = self._risk_action(
                     mean, head, memory_features, features[..., :49], evidence, field_features,
-                    risk_read=risk_read, step=step, auxiliary=aux if self.profile == "m" else None)
+                    risk_read=risk_read, step=step, bias_cache=bias_cache,
+                    auxiliary=aux if self.profile == "m" or bias_cache is not None else None)
+                if bias_cache is not None:
+                    next_bias = aux.pop("v4_cache")
+                    if inplace:
+                        bias_cache.copy_(next_bias)
+                    else:
+                        updated = torch.cat((updated, next_bias.flatten(1)), -1)
                 if len(result) == 3:
                     aux["risk_windows"] = result[2]
                     aux["future_prob"] = result[2][..., 2, :, :]  # 120 ms reference

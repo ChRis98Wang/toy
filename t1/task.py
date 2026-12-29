@@ -101,7 +101,7 @@ class Task:
         self, device="cpu", seed=7, toys=112, frequency=None, duty=None, speed=None, lift=None,
         *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, gait="trot",
         finish_lead_m=FINISH_LEAD_M, fan_fov_deg=FAN_FOV_DEG, toy_shapes="classic", adaptive_speed=False,
-        front_square=False,
+        front_square=False, teacher_v2=False,
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
@@ -120,6 +120,7 @@ class Task:
         self.half_width = course_half_width(waypoint_mode)
         self.toy_shapes = toy_shapes
         self.front_square = front_square
+        self.teacher_v2 = teacher_v2
         self.toys = layout(seed, toys, dr_profile, self.half_width, toy_shapes, front_square=front_square)
         self.adaptive_speed = adaptive_speed
         self.toy_footprint = ToyFootprint(self.toys, device)
@@ -276,6 +277,9 @@ class Task:
             rear = candidates[..., 2:, :, :]
             along = 0.055 * rot[..., None, None, 0, :]
             rim = torch.minimum(self.landing_clearance.field.query(rear + along), self.landing_clearance.field.query(rear - along))
+            if self.landing_clearance.hub_field is not None:
+                # Use the same centre-line scale as Teacher V2's rear tyre score.
+                rim = torch.minimum(rim, self.landing_clearance.hub_gap(rear, rot) + .018)
             clearance[..., 2:, :] = torch.minimum(clearance[..., 2:, :], rim)
             score = score - 1.5 * ((0.036 - clearance) / 0.036).clamp(0., 1.)
         # Prefer natural width among legal footholds, never veto evasive offsets.

@@ -108,6 +108,8 @@ def options(argv=None):
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
     parser.add_argument("--motion-k", action="store_true",
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
+    parser.add_argument("--v4-bias", choices=("off", "normal"),
+                        help="V4 compact distillation, off preserves the V3 readout")
     parser.add_argument("--trajectory-risk", action="store_true",
                         help="Fresh K-Motion Full with ten distinct trajectory queries per leg")
     parser.add_argument("--gpus", help="Synchronize one fresh trajectory student, e.g. 0,1,2,3. Envs are per GPU.")
@@ -160,7 +162,8 @@ def options(argv=None):
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     _spatial_options(parser)
-    parser.add_argument("--mask-k-input", choices=("time", "space", "memory", "wheel", "latest", "neutral", "shuffle", "sole", "limb"),
+    parser.add_argument("--mask-k-input", choices=("time", "space", "memory", "wheel", "latest", "neutral", "shuffle",
+                                                    "sole", "limb", "v4-off", "v4-first", "v4-shuffle"),
                         help="Full-DR K eval only. Mask a K input or intervene on the V2 landing memory")
     parser.add_argument("--ablate-foot-action", action="store_true",
                         help="Eval only. Suppress the foot-memory joint residual but keep spatial evidence")
@@ -247,6 +250,8 @@ def options(argv=None):
             parser.error(str(exc))
     else:
         args.gpus = ()
+    if args.v4_bias and (not args.trajectory_risk or args.profile != "compact"):
+        parser.error("--v4-bias requires --trajectory-risk and --profile compact")
     if args.trajectory_risk:
         if args.risk_grad_mode not in (None, "isolated"):
             parser.error("--trajectory-risk isolates both spatial and temporal prediction gradients")
@@ -577,6 +582,9 @@ def _vision_geometry(args, parent=None):
 
 
 def _check_teacher(args, teacher):
+    if getattr(args, "v4_bias", None):
+        from .distill_teacher import require_v2_5000
+        require_v2_5000(teacher)
     if getattr(args, "fresh_k", None) and teacher.episode_seconds != 18:
         raise ValueError("K requires the original Toy teacher's 18 s waypoint countdown")
     if getattr(args, "teacher_iteration", None) is not None and teacher.iteration != args.teacher_iteration:
@@ -824,7 +832,13 @@ def _apply_spatial_options(model, args):
                 (args.mask_k_input == "space" and not spec.spatial) or
                 (args.mask_k_input == "time" and spec.temporal == "off")):
             raise ValueError(f"K-{inputs} has no {args.mask_k_input} input to mask")
-        model.spatial_actor.mask_input = args.mask_k_input
+        if args.mask_k_input.startswith("v4-"):
+            reader = getattr(model.spatial_actor, "landing_reader", None)
+            if getattr(reader, "bias_mode", None) != "normal":
+                raise ValueError("V4 ablations require a guided V4 student")
+            reader.bias_mode = args.mask_k_input[3:]
+        else:
+            model.spatial_actor.mask_input = args.mask_k_input
     if getattr(args, "ablate_foot_action", False):
         head = getattr(model, "candidates", None)
         if (memory is None or memory.read_mode != "all" or not memory.local_read or head is None
@@ -1012,6 +1026,10 @@ def evaluate(args):
                             summary=aggregate, layouts=rows))
         if getattr(model, "spatial_actor", None) is not None:
             results[-1]["k_inputs"] = model.spatial_actor.inputs
+            if "v4_bias" in ck["config"]:
+                reader = model.spatial_actor.landing_reader
+                results[-1].update(v4_bias=ck["config"]["v4_bias"], v4_read_mode=reader.bias_mode,
+                                   v4_beta=reader.v4_beta.item())
             if hasattr(model.spatial_actor, "motion"):
                 results[-1]["motion_k"] = ck["config"]["motion_k"]
                 results[-1]["risk_grad_mode"] = model.spatial_actor.motion.risk_grad_mode
@@ -1460,6 +1478,8 @@ def _objectives(args, saved):
         version = TRAJECTORY_VERSION if getattr(args, "trajectory_risk", False) else PATH_VERSION
         config.update(parallel_footholds=saved.get("parallel_footholds", version),
                       risk_field_detach_memory=True)
+    if getattr(args, "v4_bias", None) or "v4_bias" in saved:
+        config["v4_bias"] = saved.get("v4_bias") or args.v4_bias
     if getattr(args, "action_risk_pairs", None) is not None and "action_risk" not in saved:
         raise ValueError("Paired guidance needs an existing K-Motion Action Risk checkpoint")
     if "initial_student" in saved:
@@ -1663,6 +1683,8 @@ def train(args, root, team=None):
         # Seed newly introduced residuals and auxiliary heads before any upgrade.
         torch.manual_seed(args.seed)
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
+    if "v4_bias" in ck.get("config", {}):
+        raise ValueError("V4 distillation requires a fresh run, without resume or transfer.")
     if "rl_finetune" in ck.get("config", {}):
         if "gait_schedule" in ck["config"]["rl_finetune"]:
             raise ValueError("Resume gait RL via distill.sh rl-gait --out DIR --resume")
@@ -1755,6 +1777,9 @@ def train(args, root, team=None):
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
     config.update(auxiliary, **imitation, **objective, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
+    if getattr(teacher, "teacher_v2", False):
+        config.update(teacher_v2=True, teacher_trained_shapes=teacher.trained_toy_shapes,
+                      teacher_init_iteration=teacher.init_iteration)
     if args.front_square or "front_square" in saved:
         config["front_square"] = args.front_square
     if not args.resume or "start_mode" in saved:
@@ -1913,6 +1938,10 @@ def train(args, root, team=None):
         from torch.utils.tensorboard import SummaryWriter
         writer = SummaryWriter(str(args.out), purge_step=start + 1 if start else None)
     print(json.dumps(dict(out=str(args.out), **config, course=asdict(course) if course else None)), flush=True)
+    v4_guard = None
+    if "v4_bias" in config:
+        from .trajectory_guard import Guard
+        v4_guard = Guard(config["v4_bias"])
     through = start or None
     live = start
     iteration = layout = toys = None
@@ -1984,6 +2013,8 @@ def train(args, root, team=None):
                     if args.fresh_k:
                         from .spatial_actor import install
                         install(model, teacher.frequency, inputs=args.fresh_k, motion_k="motion_k" in config)
+                        if "v4_bias" in config:
+                            model.spatial_actor.landing_reader.enable_bias(config["v4_bias"], teacher.frequency)
                         if "motion_k" in config:
                             model.spatial_actor.motion.risk_grad_mode = config["risk_grad_mode"]
                         model.critic.requires_grad_(True)
@@ -2051,7 +2082,11 @@ def train(args, root, team=None):
             elif ppo is not None:
                 from .vision_dr import V25_RAMP_STEPS
                 control_steps += V25_RAMP_STEPS
+            if v4_guard is not None and new_map:
+                v4_guard.activate(model.spatial_actor.landing_reader, active.phase == "warmup")
             initial, batch, scores = stream.collect(args.steps, control_steps, beta, profile)
+            if v4_guard is not None:
+                v4_guard.observe(batch, active.layout_steps + 1 == args.layout_iters, team)
             _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None,
                           ticks_before=ticks_before)
             if args.device.startswith("cuda"):
@@ -2214,6 +2249,10 @@ def train(args, root, team=None):
                 if model.risk_field.trajectory_footholds:
                     record.update(risk_field_target="sole_20mm_trajectory_200ms",
                                   landing_memory="trajectory_transformer_v3")
+                    if v4_guard is not None:
+                        record.update(v4_guard.stats, landing_memory="trajectory_transformer_v4",
+                                      teacher_v2=True, teacher_trained_shapes=teacher.trained_toy_shapes,
+                                      teacher_init_iteration=teacher.init_iteration)
             if prev_start is not None:
                 # Start-to-start includes JSON/progress writes, checkpoint and cache trimming.
                 record["previous_iteration_s"] = round(wall_start - prev_start, 5)

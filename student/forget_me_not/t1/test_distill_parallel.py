@@ -1,4 +1,4 @@
-"""Fresh V3 synchronization. Exercise the real policy, warmup, PPO and checkpoint writer on CPU."""
+"""Fresh V3 and V4 synchronization. Exercise the real policy, warmup, PPO and checkpoint writer on CPU."""
 from dataclasses import replace
 import json
 from types import SimpleNamespace
@@ -55,10 +55,26 @@ def test_global_counts_and_timing():
     assert perf["global_steps_per_second"] == 4*1024*128//8
 
 
-def _exercise(tmp_path, monkeypatch, team):
+def _exercise(tmp_path, monkeypatch, team, *, v4=False):
     root = tmp_path / f"fixture-{team.rank}"
     root.mkdir()
     teacher = _joint_fixture(monkeypatch, root)
+    if v4:
+        from . import distill_teacher
+        from .trajectory_guard import Guard
+        vars(distill_teacher.load_teacher(teacher)).update(
+            teacher_v2=True, trained_toy_shapes="mixed-v2", init_iteration=24361, iteration=5000, toys=96)
+        # The two CPU ranks have different outcomes. Simulate a prior valid window
+        # so the second update exercises a nonzero, synchronized bias.
+        orig = Guard.__init__
+        def seeded(self, mode):
+            orig(self, mode)
+            self.rows = [[6., 5.]] * 11
+        aggregate = Guard.observe
+        def close_first(self, batch, end, team=None):
+            aggregate(self, batch, True, team)
+        monkeypatch.setattr(Guard, "observe", close_first)
+        monkeypatch.setattr(Guard, "__init__", seeded)
     _record_issued_means(monkeypatch)
     collect = JointRollout.collect
 
@@ -82,8 +98,11 @@ def _exercise(tmp_path, monkeypatch, team):
         full = torch.ones(3, 12, dtype=torch.bool)
         events = torch.zeros(3, 12, 3, dtype=torch.bool)
         events[:, 2 + team.rank] = True
+        forecast = torch.ones(3, 10, 4)
+        if v4:
+            forecast[..., :3] = events[:, 2:].float()
         b.update(pack_trials(b["valid"].sum(), 3, 2, torch.arange(3), torch.zeros(3, dtype=torch.long),
-                             full, full, events, torch.ones(3, 10, 4), torch.zeros(3, 12, 12)))
+                             full, full, events, forecast, torch.zeros(3, 12, 12)))
         greedy = dict(episodes=300, goals=250, outside=30, falls=20, faults=0)
         scores["domain"] = {"mix_i_greedy_" + k: v for k, v in greedy.items()}
         return initial, b, scores
@@ -99,9 +118,10 @@ def _exercise(tmp_path, monkeypatch, team):
     monkeypatch.setattr(JointRollout, "collect", sample)
     out = tmp_path / "student"
     out.mkdir(exist_ok=True)
+    sync = ["--gpus", "0,1", "--v4-bias", "normal"] if v4 else ["--gpus", "0,1,2,3"]
     args = distill.options(["--no-tensorboard", "--profile", "compact", "--num-envs", "3", "--batch-envs", "2",
                             "--toy-root", str(root), "--teacher", str(teacher), "--fresh-k", "full", "--motion-k",
-                            "--trajectory-risk", "--gpus", "0,1,2,3", "--out", str(out), "--stop-after", "2"])
+                            "--trajectory-risk", *sync, "--out", str(out), "--stop-after", "2"])
     args.device, args.lab_graph, args.fused_tof, args.teacher_graph = "cpu", False, False, False
     args.profile_every = 0
     distill.train(args, root, team)
@@ -127,3 +147,23 @@ def test_synchronized_v3_warmup_and_joint_update(tmp_path, monkeypatch):
     ck = torch.load(out / "latest.pt", weights_only=True)
     assert ck["config"]["distill_world_size"] == 4 and ck["steps_collected"] == joint["steps"]
     assert ck["mix_g"]["counts"][0] == 2400
+
+
+def test_synchronized_v4_two_shards(tmp_path, monkeypatch):
+    # One real CPU worker with two identical shards. No socket or GPU dependency.
+    team = rl_parallel.Team.__new__(rl_parallel.Team)
+    team.rank, team.size, team.device = 0, 2, torch.device("cpu")
+    team.start()
+    monkeypatch.setattr(team, "barrier", lambda: None)
+    monkeypatch.setattr(team, "gather", lambda row: [row]*2)
+    monkeypatch.setattr(rl_parallel.dist, "broadcast", lambda *a, **kw: None)
+    monkeypatch.setattr(team, "_reduce", lambda x, op=None: x if op == rl_parallel.dist.ReduceOp.MAX else x*2)
+    out = _exercise(tmp_path, monkeypatch, team, v4=True)
+    warm, joint = [json.loads(line) for line in (out/"metrics.jsonl").read_text().splitlines()]
+    assert warm["v4_beta"] == 0 and warm["global_ppo_samples"] == 0
+    assert joint["v4_beta"] == pytest.approx(2/12) and joint["v4_prior_groups"] == 72
+    assert joint["global_envs"] == 6 and joint["global_ppo_samples"] == 18
+    assert joint["ppo_guard_kl_after"] <= .02 and joint["kl_scope"] == "rank_max"
+    ck = torch.load(out/"student.pt", weights_only=True)
+    assert ck["config"]["distill_world_size"] == 2
+    assert ck["student"]["spatial_actor.landing_reader.v4_beta"].item() == pytest.approx(2/12)

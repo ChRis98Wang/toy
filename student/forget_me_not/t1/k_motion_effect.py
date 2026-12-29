@@ -25,6 +25,10 @@ def _counterfactuals(model, initial, inputs, trace):
         yield "time", motor(windows=torch.zeros_like(trace["windows"]))
         yield "hard", motor(windows=_without_hard(trace["windows"]))
     if getattr(model.risk_field, "path_footholds", False):
+        if hasattr(model.spatial_actor.landing_reader, "bias_mode"):
+            yield "v4_off", motor(bias_mode="off")
+            yield "v4_first", motor(bias_mode="first")
+            yield "v4_shuffle", motor(bias_mode="shuffle")
         for name, mask in (("map", "neutral"), ("map_sole", "sole"), ("map_limb", "limb"),
                            ("map_history", "latest"), ("map_shuffle", "shuffle")):
             yield name, motor(mask=mask)

@@ -12,8 +12,8 @@ from .distill_rollout import Stream
 from .distill_teacher import Teacher
 
 
-@pytest.fixture
-def scene(monkeypatch):
+@pytest.fixture(params=[False, True], ids=["original", "teacher-v2"])
+def scene(monkeypatch, request):
     """Real planner, feedback and control step. No Isaac process or solver."""
     if not (Path(__file__).resolve().parents[3] / "assets/t1.xml").is_file():
         pytest.skip("private T1 asset required for CPU kinematics")
@@ -32,7 +32,8 @@ def scene(monkeypatch):
 
     monkeypatch.setenv("TOY_NET_PRECISION", "fp32")
     settings = dict(seed=31517, toys=80, **gait_settings("trot-precision"))
-    record = dict(toy_shapes="rich", adaptive_speed=True, fan_fov_deg=112, finish_lead_m=.15)
+    record = dict(toy_shapes="rich", adaptive_speed=True, fan_fov_deg=112, finish_lead_m=.15,
+                  teacher_v2=request.param)
     task = Task("cpu", **settings, **record, waypoint_mode="fan", dr_profile="deploy")
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         torch.manual_seed(814)
@@ -44,7 +45,9 @@ def scene(monkeypatch):
             norm.mean.uniform_(-.12, .12)
             norm.var.uniform_(.5, 1.5)
     weights = dict(policy=reference.policy.state_dict(), fpm=reference.fpm.state_dict())
-    teacher = Teacher(22408, settings, weights, record, "synthetic")
+    if request.param:
+        record.update(toy_shapes="mixed-v2")
+    teacher = Teacher(5000 if request.param else 22408, settings, weights, record, "synthetic")
 
     phase = torch.tensor([.02, .52, .21, .75, .93, .39])
     n = len(phase)

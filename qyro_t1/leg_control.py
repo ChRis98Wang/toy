@@ -30,6 +30,7 @@ class LegControl:
         self.task = Task(self.device, **settings, dr_profile=cfg.dr_profile, waypoint_mode=cfg.waypoint_mode,
                          toy_shapes=getattr(cfg, "toy_shapes", "classic"),
                          front_square=getattr(cfg, "front_square", False),
+                         teacher_v2=getattr(cfg, "teacher_v2", False),
                          adaptive_speed=getattr(cfg, "adaptive_speed", False),
                          finish_lead_m=getattr(cfg, "finish_lead_m", waypoints.FINISH_LEAD_M),
                          fan_fov_deg=getattr(cfg, "fan_fov_deg", waypoints.FAN_FOV_DEG))

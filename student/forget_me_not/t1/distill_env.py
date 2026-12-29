@@ -37,7 +37,6 @@ class StudentLabEnv(LabEnv):
         from t1.feedback import Feedback
         from t1.course import fields, layout
         from t1.foothold_safety import refresh_index
-        from t1.precision import LandingClearance
         from t1.task import ToyFootprint
         from t1.wheel_geometry import WheelGeometry
 
@@ -59,10 +58,10 @@ class StudentLabEnv(LabEnv):
             task.hm.support.copy_(hm.support)
             task.hm.toy_margin.copy_(hm.toy_margin)
             task.toy_field.h.copy_(hm.h.masked_fill(hm.h == 0, -1.))
-            task.landing_clearance.field.h.copy_(LandingClearance(task).field.h)
+            same_fields = task.landing_clearance.refresh(task)
             task.toy_footprint = ToyFootprint(task.toys, self.device)
             task.wheel_geometry = WheelGeometry(task.toys, self.device)
-            self.reuse_planner = refresh_index(task, self.device)
+            self.reuse_planner = refresh_index(task, self.device) and same_fields
             wired.fan = waypoints.FanSampler(seed, False, self.device, finish_lead_m=cfg.finish_lead_m,
                                             fan_fov_deg=cfg.fan_fov_deg)
         ids = install_layout(self.sim, wired.task.toys, cfg.toy_shapes,
@@ -367,6 +366,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
     cfg = SimpleNamespace(device=args.device, num_envs=args.num_envs, out=args.out, start_mode=start_mode,
                           dr_profile="deploy", waypoint_mode="fan", gait=gait,
                           front_square=getattr(args, "front_square", False),
+                          teacher_v2=getattr(teacher, "teacher_v2", False),
                           teacher_speed=speed, adaptive_speed=adaptive, episode_seconds=seconds,
                           toy_shapes=getattr(args, "toy_shapes", None) or getattr(teacher, "toy_shapes", "classic"),
                           finish_lead_m=getattr(args, "finish_lead_m", .15),
@@ -396,6 +396,8 @@ def scene(args, seed, toys, teacher, *, resident=None):
         raise ValueError("Only mixed students may reuse a Lab scene")
     env = StudentLabEnv(cfg, seed, toys, warming=False) if resident is None else resident
     try:
+        if getattr(env.legs.task, "teacher_v2", False) != cfg.teacher_v2:
+            raise ValueError("Cannot switch teacher planner in a resident Lab scene")
         if getattr(env.legs.task, "front_square", False) != cfg.front_square:
             raise ValueError("Cannot switch Toy geometry in a resident Lab scene")
         if cfg.resident_mix and getattr(env, "resident_capacity", 80) != cfg.resident_capacity:
@@ -483,6 +485,9 @@ def scene(args, seed, toys, teacher, *, resident=None):
                           episode_seconds=seconds, finish_lead_m=cfg.finish_lead_m, contact_cone=cfg.contact_cone,
                           fan_fov_deg=cfg.fan_fov_deg, toy_shapes=cfg.toy_shapes, teacher_speed=speed, gait=cfg.gait,
                           adaptive_speed=adaptive, teacher_only=args.eval_teacher, continue_on_contact=True)
+                if cfg.teacher_v2:
+                    dr.update(teacher_v2=True, teacher_trained_toy_shapes=teacher.trained_toy_shapes,
+                              teacher_contact_cone=teacher.contact_cone, teacher_init_iteration=teacher.init_iteration)
                 if not args.eval_teacher and getattr(args, "sync_read", False):
                     from .distill_navigation import describe
                     dr["student_navigation_dr"] = describe(getattr(args, "packet_dr", False))

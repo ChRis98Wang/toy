@@ -44,6 +44,8 @@ def experiment(ck):
         raise ValueError("Missing Toy robot identity")
     if variant == "K":
         mode = K[cfg.get("k_inputs", "full")]
+        if "v4_bias" in cfg:
+            return "K-Trajectory-V4-" + cfg["v4_bias"]
         if "parallel_footholds" in cfg:
             return FORKS[cfg["parallel_footholds"]]
         if "action_risk" in cfg:
@@ -201,6 +203,8 @@ def configure(args, model, ck):
         spec["world_size"] = nproc
     if cfg.get("parallel_footholds") == TRAJECTORY_VERSION:
         args.trajectory_mode = args.trajectory_mode or old.get("trajectory_mode", "learn")
+        if "v4_bias" in cfg and args.trajectory_mode == "guided":
+            raise ValueError("V4 attention isolation excludes additional V3 action-preference guidance")
         args.trajectory_toys = args.trajectory_toys or old.get("trajectory_toys", 48)
         spec.update(trajectory_mode=args.trajectory_mode, trajectory_toys=args.trajectory_toys)
         if args.trajectory_mode != "learn":
@@ -562,6 +566,9 @@ def train(args, model, ck, spec, ppo, team=None):
             if trajectory:
                 tags.update(trajectory_mode=trajectory, trajectory_toys=args.trajectory_toys,
                             landing_memory="trajectory_transformer_v3")
+                if "v4_bias" in cfg:
+                    tags.update(landing_memory="trajectory_transformer_v4", v4_bias=cfg["v4_bias"],
+                                v4_beta=model.spatial_actor.landing_reader.v4_beta.item())
                 metrics.setdefault("trajectory_guided_samples", 0)
             if args.critic != "standard":
                 tags.update({f"adv_{k}_weight": w for k, w in zip(rl_critic.HEADS, args.adv_weights, strict=True)})
