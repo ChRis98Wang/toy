@@ -28,6 +28,11 @@ def validate(cfg):
             raise ValueError("Sole map requires K-Motion Full")
         if cfg["action_risk"] not in (ACTION_RISK, MULTI) or "motion_k" not in cfg:
             raise ValueError("Unknown action-risk contract or missing K-Motion")
+    if "v5_foot_rank" in cfg:
+        from .foot_rank import VERSION as FOOT_RANK
+        if (cfg["v5_foot_rank"] != FOOT_RANK or cfg.get("v4_bias") != "normal"
+                or cfg.get("profile") != "compact"):
+            raise ValueError("Invalid V5 four-foot trajectory contract")
     if "v4_bias" in cfg:
         from .landing_bank import TRAJECTORY_VERSION
         if cfg["v4_bias"] not in ("normal", "off") or cfg.get("parallel_footholds") != TRAJECTORY_VERSION:

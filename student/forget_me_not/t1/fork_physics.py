@@ -142,6 +142,7 @@ class ParallelPhysics:
         poses = ctrl.new_empty((*shape, 21))
         sole = ctrl.new_empty((*shape, 2, 4))
         leg = ctrl.new_empty((*shape, 4))
+        foot = torch.empty_like(leg)
         with wp.ScopedDevice(self.device):
             for t in range(len(ctrl)):
                 if self.device.is_cuda and self._primed and self._graph is None:
@@ -159,6 +160,8 @@ class ParallelPhysics:
                 self._primed = True
                 poses[t].copy_(self._qpos)
                 sole[t].copy_(self._sole_view)
+                # FOOT geometry, including side contact. Housing is a shank geometry.
+                foot[t].copy_(self._body[..., :4])
                 leg[t].copy_(self._body[..., :12].unflatten(-1, (3, 4)).amax(-2))
                 # Broad/narrow phase share storage across trials. On fatal
                 # overflow, other lanes' missing contacts cannot certify safety.
@@ -172,4 +175,4 @@ class ParallelPhysics:
         fault |= ~(torch.isfinite(leg).all(-1) & torch.isfinite(sole).all((-2, -1))
                    & torch.isfinite(xy).all((-2, -1)))
         return dict(sole_toy_peak_n=sole[..., 0, :], sole_surface_peak_n=sole[..., 1, :],
-                    leg_toy_peak_n=leg, sole_xy=xy, base=base, upright=R[..., 2, 2], fault=fault)
+                    foot_toy_peak_n=foot, leg_toy_peak_n=leg, sole_xy=xy, base=base, upright=R[..., 2, 2], fault=fault)

@@ -26,6 +26,8 @@ def _counterfactuals(model, initial, inputs, trace):
         yield "hard", motor(windows=_without_hard(trace["windows"]))
     if getattr(model.risk_field, "path_footholds", False):
         if hasattr(model.spatial_actor.landing_reader, "bias_mode"):
+            if getattr(model.risk_field, "v5_foot_rank", False):
+                yield "v5_foot", motor(mask="v5-foot")
             yield "v4_off", motor(bias_mode="off")
             yield "v4_first", motor(bias_mode="first")
             yield "v4_shuffle", motor(bias_mode="shuffle")

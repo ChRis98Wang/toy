@@ -528,6 +528,8 @@ class Stream:
                 self.failed_student = self.reset & ~self.takeover & ~successful & ~legs.info["numeric_reset"]
             if self.collect_leg_peaks:
                 row["leg_toy_peak_n"] = legs.info["leg_toy_peak_n"].clone()
+                if getattr(self, "v5_foot_rank", False):
+                    row["foot_toy_peak_n"] = legs.info["foot_toy_peak_n"].clone()
             if "step_dx_m" in legs.info:
                 row["step_dx_m"] = legs.info["step_dx_m"]
             if self.precision_distill:
@@ -584,7 +586,8 @@ class Stream:
         if field_grids is not None and getattr(self.model.risk_field, "parallel_footholds", False):
             from .fork_supervision import Collector
             if getattr(self, "_forks", None) is None:
-                self._forks = Collector(self.env, path=self.model.risk_field.path_footholds)
+                self._forks = Collector(self.env, path=self.model.risk_field.path_footholds,
+                                        foot_rank=getattr(self, "v5_foot_rank", False))
             forks = self._forks
             forks.schedule(steps, control_steps)
         if self.adaptive:
@@ -645,6 +648,10 @@ class Stream:
                 batch.update(pack_sole_labels(batch, pose_src, fine=self.model.risk_field.path_footholds))
                 if forks is not None:
                     forks.finish(self.env, batch, pose_src, physical)
+                    if getattr(self, "v5_foot_rank", False):
+                        from .foot_rank import live_metrics
+                        physical.update(live_metrics(batch))
+                        del batch["foot_toy_peak_n"]
                     if self.clock:
                         self.clock.end("parallel_physics")
             else:
@@ -796,6 +803,7 @@ class Stream:
         results = []
         impact_peaks = {"rear": [], "wheel": [], "wheel_assembly": []}
         impact_valid = []
+        foot_impacts = []
         motion = []
         self.measure_forecast = getattr(self.model, "future_risk", None) is not None
         self.measure_field = getattr(self.model, "risk_field", None) is not None
@@ -818,6 +826,8 @@ class Stream:
             # Rear leg peaks include the wheel, shank and upper limb. Keep
             # separate wheel measurements even when the policy has no forecast.
             rear = info.get("leg_toy_peak_n")
+            if "foot_toy_peak_n" in info:
+                foot_impacts.append(info["foot_toy_peak_n"])
             wheels = getattr(self.env.legs, "wheel_peak_n", None)
             if rear is not None or wheels is not None:
                 impact_valid.append(pending & ~info["numeric_reset"])
@@ -861,6 +871,12 @@ class Stream:
             valid = torch.stack(impact_valid)
             counts = {f"{name}_hard_episodes": ((torch.stack(values) > 60.) & valid).any(0).sum()
                       for name, values in impact_peaks.items() if len(values) == len(results)}
+            if len(foot_impacts) == len(results):
+                from .foot_rank import FEET
+                foot = torch.stack(foot_impacts)
+                for key, threshold in (("hit", .5), ("hard", 60.)):
+                    per_foot = ((foot > threshold) & valid[..., None]).any(0).sum(0)
+                    counts.update({f"foot_{f}_{key}_episodes": per_foot[i] for i, f in enumerate(FEET)})
             if counts:
                 self.hard_contacts = dict(zip(counts, torch.stack(list(counts.values())).tolist()))
         if self.measure_forecast:

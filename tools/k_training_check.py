@@ -1,6 +1,7 @@
 """Read-only K training health check. Run on metrics.jsonl files or run directories."""
 import argparse
 import json
+import math
 from pathlib import Path
 from statistics import median
 
@@ -68,6 +69,60 @@ def warnings(rows):
     return counts
 
 
+FOOT_RANK = "foot_toy_200ms_v1"
+
+
+def foot_rank_report(rows, title):
+    """Count paired outcomes and deterministic foot-ticks on their own reported rows."""
+    def coverage(n):
+        return f"（记录 {n}/{len(rows)} 轮）" if n < len(rows) else ""
+
+    def fraction(prefix, num, den):
+        good, total, n = 0., 0., 0
+        for row in rows:
+            a, b = row.get(prefix + num), row.get(prefix + den)
+            if a is None or b is None:
+                continue
+            if not (math.isfinite(b) and 0 <= a <= b):
+                raise ValueError(f"Invalid {prefix}{num}/{den} counts at #{row['iteration']}")
+            good, total, n = good + a, total + b, n + 1
+        if not n:
+            return "—"
+        # An equal-logit pair earns half credit. Keep it when summing across iterations.
+        return f"{good:.15g}/{total:.15g} {ratio(good, total)}{coverage(n)}"
+
+    veto = [r["v5_veto_pairs"] for r in rows if r.get("v5_veto_pairs") is not None]
+    if not all(math.isfinite(n) and n >= 0 for n in veto):
+        raise ValueError("Invalid V5 veto counts")
+    filtered = f"{sum(veto):.15g}{coverage(len(veto))}" if veto else "—"
+    print(f"      V5 {title}  {len(rows)} 轮  足端排序过滤对数 {filtered}")
+    replay = [(r["action_v5_foot_mae_rad"], r["action_probe_steps"]) for r in rows
+              if r.get("action_v5_foot_mae_rad") is not None and r.get("action_probe_steps")]
+    steps = sum(n for _, n in replay)
+    sensitivity = "—"
+    if steps:
+        mae = sum(value * n for value, n in replay) / steps
+        sensitivity = f"{mae:.5g}（{steps:.15g} 步）{coverage(len(replay))}"
+    print(f"        同状态回放  仅置中轨迹足端概率  关节 MAE rad {sensitivity}  只反映动作变化")
+    for leg in ("fl", "fr", "rl", "rr"):
+        key = f"v5_{leg}_"
+        print(f"        {leg.upper()}  足端排序正确/有效对 {fraction(key, 'correct', 'pairs')}  "
+              f"确定性学生碰玩具步/有效步 {fraction(key, 'hit_steps', 'steps')}  "
+              f"重碰步/有效步 {fraction(key, 'hard_steps', 'steps')}")
+
+
+def foot_gate_report(last):
+    """The prior window is shared across curriculum bands. Never add successive snapshots."""
+    def score(leg):
+        n = last.get(f"v5_{leg}_prior_groups")
+        order = last.get(f"v5_{leg}_prior_order") if n else None
+        return f"{leg.upper()} {n if n is not None else '—'}/{pct(order)}"
+
+    ready = {True: "通过", False: "未通过", None: "—"}[last.get("v4_ready")]
+    print(f"      V5 最新门控 #{last['iteration']}  {ready}  前窗各足有效起点/排序命中率  "
+          + "  ".join(score(leg) for leg in ("fl", "fr", "rl", "rr")))
+
+
 def multistep_report(rows):
     if any("multi_pretrain" in r for r in rows):
         print(f"  多步头累计更新  确定性预热 {rows[-1].get('multi_pretrain_updates', '—')}  "
@@ -77,9 +132,14 @@ def multistep_report(rows):
         path = r.get("landing_memory") in ("candidate_transformer_v2", "trajectory_transformer_v3", "trajectory_transformer_v4")
         if path or "multi_pretrain" in r:
             key = tuple(r.get(k) for k in ("toys", "dr_physics_full_target", "dr_vision_heavy_target",
-                                            "multi_pretrain", "action_risk_guided", "landing_memory"))
+                                            "multi_pretrain", "action_risk_guided", "landing_memory", "v5_foot_rank"))
             groups.setdefault(key, []).append(r)
-    for (toys, physics, vision, warm, guided, memory), group in groups.items():
+    v5 = [r for r in rows if r.get("v5_foot_rank") == FOOT_RANK]
+    if v5:
+        foot_gate_report(v5[-1])
+    if v5 and sum(k[-1] == FOOT_RANK for k in groups) > 1:
+        foot_rank_report(v5, "跨档合计")
+    for (toys, physics, vision, warm, guided, memory, rank), group in groups.items():
         trajectory = memory in ("trajectory_transformer_v3", "trajectory_transformer_v4")
         path = trajectory or memory == "candidate_transformer_v2"
         name = "配对轨迹" if path else ("预热" if warm else ("探索与引导" if guided else "探索"))
@@ -126,17 +186,21 @@ def multistep_report(rows):
                 print(f"      {title}  样本 {count(plane + '_count')}  玩具接触实测/预测/Brier  {values}  "
                       f"同状态可区分正负对 {count(plane + '_pairs')}  "
                       f"排序正确率 {mean(key + 'concordance', key + 'pairs')}")
-            print(f"      分别置中后动作 MAE rad  足底 {mean('action_map_sole_mae_rad', probe)}  "
-                  f"整腿 {mean('action_map_limb_mae_rad', probe)}")
+            channels = "轨迹三通道" if trajectory else "整腿"
+            print(f"      同状态回放  分别置中后动作 MAE rad  足底图 {mean('action_map_sole_mae_rad', probe)}  "
+                  f"{channels} {mean('action_map_limb_mae_rad', probe)}")
             if not count("groups") or not count("multi_cell_groups"):
                 print("      本组尚无多实落格证据，检查可用学生数、起摆、复现与求解器")
         if trajectory:
-            version = memory[-2:].upper()
-            if version == "V4":
+            version = "V5" if rank == FOOT_RANK else memory[-2:].upper()
+            if version == "V5":
+                foot_rank_report(group, "本档合计")
+            if version in ("V4", "V5"):
                 last = group[-1]
-                active = sum(r.get("v4_beta", 0) > 0 for r in group)
-                print(f"      V4 {last.get('v4_bias', '—')}  #{last['iteration']}  "
-                      f"β {last.get('v4_beta', '—')}  β>0 {active}/{len(group)}  "
+                betas = [r["v4_beta"] for r in group if r.get("v4_beta") is not None]
+                active = f"{sum(b > 0 for b in betas)}/{len(betas)}" if betas else "—"
+                print(f"      {version} {last.get('v4_bias', '—')}  #{last['iteration']}  "
+                      f"β {last.get('v4_beta', '—')}  β>0 {active}  "
                       f"前窗有效布局 {last.get('v4_prior_layouts', '—')}  "
                       f"有效起点 {last.get('v4_prior_groups', '—')}  "
                       f"顺序命中 {pct(last.get('v4_prior_order'))}")
@@ -144,7 +208,8 @@ def multistep_report(rows):
                       f"只用首帧 {mean('action_v4_first_mae_rad', probe)}  "
                       f"打乱风险 {mean('action_v4_shuffle_mae_rad', probe)}  "
                       f"重碰前关闭偏置 {mean('action_v4_off_prehard_rad', 'action_probe_prehard_legs')}")
-            for head, name in (("sole", "落地踩玩具"), ("leg", "整腿碰玩具"), ("hard", "玩具重碰")):
+            foot = "200 ms 足端碰玩具" if version == "V5" else "落地踩玩具"
+            for head, name in (("sole", foot), ("leg", "整腿碰玩具"), ("hard", "玩具重碰")):
                 key = "traj_" + head + "_"
                 values = " / ".join(mean(key + k, key + "count") for k in ("actual", "pred", "brier"))
                 pairs = sum(r.get(key + "height_pairs", 0) for r in group)

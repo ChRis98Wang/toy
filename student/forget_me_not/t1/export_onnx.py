@@ -165,6 +165,8 @@ def export(checkpoint, out, ticks=250, *, inline=False):
                     versions=dict(torch=str(torch.__version__), onnx=onnx.__version__, ort=onnxruntime.__version__))
         if "v4_bias" in cfg:
             meta.update(v4_bias=cfg["v4_bias"], v4_beta=model.spatial_actor.landing_reader.v4_beta.item())
+        if "v5_foot_rank" in cfg:
+            meta["v5_foot_rank"] = cfg["v5_foot_rank"]
         if weights:
             meta["weights"] = weights
         meta["inline_bytes"] = before

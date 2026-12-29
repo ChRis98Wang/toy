@@ -304,6 +304,7 @@ class JointControl(LegControl):
         if self._leg_peaks is not None:
             if self.collect_body_peaks:
                 # Final substep has been sampled. Keep peaks through Lab autoreset.
+                self.info["foot_toy_peak_n"] = self._leg_peaks.foot_peaks()
                 peaks, self.wheel_peak_n, self.body_peak_n = self._leg_peaks.finish_step(include_body=True)
                 if self._housing_peaks is not None:
                     # Keep tire-only metrics unchanged and own the combined snapshot.

@@ -506,6 +506,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("An RL worker has no valid data")
     if not samples:
         return dict(valid_samples=0, student_updates=0)
+    if "v5_allowed" in batch and team is not None:
+        from .foot_rank import rank_scales
+        batch = dict(batch, traj_rank_scale=rank_scales(batch, normalizer, team))
     window_scale = None
     window_counts = {}
     if predict and model.future_risk.windows is not None:
@@ -752,6 +755,15 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             if not n:
                 for name in ("loss", "brier", "actual", "pred"):
                     result.pop(prefix + name)
+    if "v5_veto_pairs" in result:
+        from .foot_rank import FEET
+        extra["v5_veto_pairs"] = int(result.pop("v5_veto_pairs"))
+        for foot in FEET:
+            prefix = f"v5_{foot}_"
+            count = extra[prefix + "pairs"] = int(result.pop(prefix + "pairs"))
+            wins = extra[prefix + "correct"] = result.pop(prefix + "correct")
+            if count:
+                extra[prefix + "concordance"] = wins / count
     if "risk_write_count" in result:
         n = extra["risk_write_count"] = int(result.pop("risk_write_count"))
         extra["risk_write_rms"] = math.sqrt(result.pop("risk_write_power") / max(1, n))

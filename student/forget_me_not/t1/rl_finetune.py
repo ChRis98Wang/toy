@@ -44,6 +44,8 @@ def experiment(ck):
         raise ValueError("Missing Toy robot identity")
     if variant == "K":
         mode = K[cfg.get("k_inputs", "full")]
+        if "v5_foot_rank" in cfg:
+            return "K-Trajectory-V5-Foot-Rank"
         if "v4_bias" in cfg:
             return "K-Trajectory-V4-" + cfg["v4_bias"]
         if "parallel_footholds" in cfg:
@@ -432,6 +434,12 @@ def train(args, model, ck, spec, ppo, team=None):
     run_start = time.monotonic()
     previous_start = None
     trajectory = spec.get("trajectory_mode")
+    # A trainable V5 risk model must continue to earn its bias on new RL
+    # layouts. Never alter the saved beta for inference or frozen validation.
+    foot_guard = None
+    if "v5_foot_rank" in cfg and trajectory == "learn":
+        from .trajectory_guard import Guard
+        foot_guard = Guard(cfg["v4_bias"])
 
     def start_layout(active, seed):
         nonlocal env, stream
@@ -445,6 +453,7 @@ def train(args, model, ck, spec, ppo, team=None):
                             heavy_probability=active.heavy, ppo=ppo, fast_distill=True,
                             fused_tof=args.lab_graph)
             stream.anticipate_toys = args.anticipate_toys
+            stream.v5_foot_rank = "v5_foot_rank" in cfg
         else:
             stream.start_layout(seed, active.heavy)
         stream.set_rl_roles(seed)
@@ -497,6 +506,8 @@ def train(args, model, ck, spec, ppo, team=None):
                 distill._progress(args.out, start, through, "running", live_iteration=live, phase=stage,
                                   layout=active.layout, toys=active.toys, active_iteration=i)
                 start_layout(active, seed)
+                if foot_guard is not None:
+                    foot_guard.activate(model.spatial_actor.landing_reader, False)
             if course:
                 stream.gait_weight = course.weight
                 stream.ppo = ppo
@@ -505,6 +516,8 @@ def train(args, model, ck, spec, ppo, team=None):
             model.eval()
             before = env.sim.replays
             initial, batch, scores = stream.collect(STEPS, V25_RAMP_STEPS + (i - 1) * STEPS, 0.)
+            if foot_guard is not None:
+                foot_guard.observe(batch, active.layout_steps + 1 == LAYOUT_ITERS, team)
             distill._verify_graph(env, args.lab_graph)
             t1 = time.monotonic()
             stage = "update"
@@ -562,13 +575,15 @@ def train(args, model, ck, spec, ppo, team=None):
                 perf.update(ppo_std=ppo.std, **{k: v for k, v in scores.items() if k.startswith("gait_")})
             tags = {key: cfg[key] for key in ("mixed_variant", "action_profile", "k_inputs", "motion_k",
                     "risk_grad_mode", "action_risk", "parallel_footholds", "risk_map_mode", "field_rank",
-                    "risk_field_mode", "risk_field", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
+                    "risk_field_mode", "risk_field", "v5_foot_rank", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
             if trajectory:
                 tags.update(trajectory_mode=trajectory, trajectory_toys=args.trajectory_toys,
                             landing_memory="trajectory_transformer_v3")
                 if "v4_bias" in cfg:
                     tags.update(landing_memory="trajectory_transformer_v4", v4_bias=cfg["v4_bias"],
                                 v4_beta=model.spatial_actor.landing_reader.v4_beta.item())
+                if foot_guard is not None:
+                    tags.update(foot_guard.stats, risk_field_target="sole_20mm_foot_leg_hard_200ms")
                 metrics.setdefault("trajectory_guided_samples", 0)
             if args.critic != "standard":
                 tags.update({f"adv_{k}_weight": w for k, w in zip(rl_critic.HEADS, args.adv_weights, strict=True)})

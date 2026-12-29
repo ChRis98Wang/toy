@@ -38,6 +38,12 @@ def mask_read(read, mask):
 
 def mask_tokens(tokens, mask):
     """Intervene on one set of probabilities after conditioning the path model."""
+    if mask == "v5-foot":
+        if tokens.size(-1) != 16:
+            raise ValueError("Expected a trajectory token for a foot-only ablation")
+        out = tokens.clone()
+        out[..., 12].masked_fill_(out[..., 15] > .5, .5)
+        return out
     if mask not in ("sole", "limb"):
         return tokens
     out = tokens.clone()

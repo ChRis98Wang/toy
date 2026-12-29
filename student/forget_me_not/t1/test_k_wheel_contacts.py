@@ -69,6 +69,7 @@ def test_rear_assembly_peaks(reset_controller, monkeypatch, enabled):
     step()
     assert legs.wheel_peak_n[:3].tolist() == [[60., 30.], [71., 0.], [0., 0.]]
     assert legs.info["leg_toy_peak_n"][:3, 2:].tolist() == [[100., 61.], [71., .5], [180., 190.]]
+    assert legs.info["foot_toy_peak_n"][:3].tolist() == [[0., 0., 60., 30.], [0., 0., 71., 0.], [0.]*4]
     assert legs.body_peak_n[:3].tolist() == [100., 71., 190.]
     if not enabled:
         assert fast.housing_peaks is None and not hasattr(legs, "wheel_assembly_peak_n")

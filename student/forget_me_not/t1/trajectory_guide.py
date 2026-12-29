@@ -44,8 +44,21 @@ def evidence(batch):
     gain = ((collapsed-y.float()).square() - (p-y.float()).square()) * keep
     out = {"trials": valid.sum(), "groups": valid.any(0).sum()}
 
-    def compare(key, yes, no, delta):
+    allowed = None
+    if "v5_allowed" in batch:
+        from .foot_rank import FEET
+        from .trajectory_guard import scores
+        # Per-foot state votes match the online gate, but are from holdout only.
+        foot = scores(batch)
+        for idx, name in enumerate(FEET):
+            out[name + "_groups"] = foot[2+idx]
+            out[name + "_wins"] = foot[6+idx]
+        allowed = batch["v5_allowed"].transpose(1, 2)
+
+    def compare(key, yes, no, delta, eligibility=allowed):
         pairs = yes & no
+        if eligibility is not None:
+            pairs &= eligibility
         out[key + "_n"] = pairs.sum()
         out[key + "_correct"] = ((delta.sign() + 1.) * .5 * pairs).sum()
 
@@ -58,8 +71,11 @@ def evidence(batch):
     safe = valid & ~hit
     compare("combined", hit[:, None], safe[None, :], score[:, None] - score[None, :])
     delta = score[::2] - score[1::2]
-    compare("raised_safer", hit[::2], safe[1::2], delta)
-    compare("base_safer", hit[1::2], safe[::2], -delta)
+    even = torch.arange(0, QUERIES, 2, device=p.device)
+    compare("raised_safer", hit[::2], safe[1::2], delta,
+            None if allowed is None else allowed[even, even+1])
+    compare("base_safer", hit[1::2], safe[::2], -delta,
+            None if allowed is None else allowed[even+1, even])
     return out
 
 
@@ -78,6 +94,14 @@ def decide(rows):
             raise ValueError("Non-finite validation statistic " + k)
         return value
 
+    if "fl_groups" in rows[0]:
+        from .foot_rank import FEET, VERSION
+        report["v5_foot_rank"] = VERSION
+        for foot in FEET:
+            groups, votes = total(foot + "_groups"), total(foot + "_wins")
+            report[foot] = dict(groups=groups, order=votes/groups if groups else None)
+            if groups < 8 or votes <= .5 * groups:
+                failed.append("foot_" + foot)
     report["trials"] = total("trials")
     report["groups"] = total("groups")
     for name in (*HEADS, "combined", "raised_safer", "base_safer"):

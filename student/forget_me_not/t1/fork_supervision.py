@@ -72,7 +72,7 @@ def _path_stats(stats, leg, valid, hit, late, intended, actual, read_address, pa
 
 @torch.no_grad()
 def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop, *,
-         read_address=None, patch_address=None, forecast=None, first=None):
+         read_address=None, patch_address=None, forecast=None, first=None, foot_rank=False):
     """Use only the last pre-intervention frame. No post-intervention depth or map.
 
     lane is unique even for inactive padding. Positives observed before a fall
@@ -85,6 +85,8 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
     anchor = slice(start, start + TICKS)
     dynamic = feasible.shape == (len(lane), len(PATH_ARMS))
     trajectory = forecast is not None
+    if foot_rank and not trajectory:
+        raise ValueError("Four-foot ranking needs matched trajectory trials")
     if trajectory != (first is not None) or (trajectory and not dynamic):
         raise ValueError("Trajectory trials need issued predictions and matching commands")
     arms = len(PATH_ARMS) if dynamic else len(ARMS)
@@ -124,6 +126,17 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
                                  batch["leg_toy_peak_n"][anchor, lane, leg])
         same &= hard[:, :, 0] == hard[:, :, 1]
         live &= hard[:, :, 0] == (measured > HARD_N)
+    if foot_rank:
+        from .foot_rank import parity
+        aa, measured_match = parity(batch, trial, anchor, lane, prefix)
+        same &= aa[None]
+        live &= measured_match[None]
+        foot = _selected(trial["foot_toy_peak_n"], leg)
+        fault |= ~torch.isfinite(foot) | (foot < 0.)
+        # FOOT is a subset of leg. Cover fixtures as well as real solver samples.
+        foot = torch.maximum(foot, toy)
+        limb = torch.maximum(limb, foot)
+        hard = limb > HARD_N
     live &= ~stop[:, :, 0] | done[anchor, lane]
     same &= stop[:, :, 0] == stop[:, :, 1]
     same = ((same & ~fault[:, :, :2].any(2)) | ~prefix).all(0)
@@ -161,7 +174,10 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
         # censored negative from the V3 forks enters this map either.
         landed &= complete | sole_hit
         sole_mask = landed & (arm >= 2)
-        events = torch.stack((sole_hit, leg_hit, (alive & hard).any(0)), -1)
+        # Keep the static map conditioned on first bottom support. Only the
+        # trajectory head covers all toe, tread and sidewall hits over 200 ms.
+        first_event = (alive & (foot > CONTACT_N)).any(0) if foot_rank else sole_hit
+        events = torch.stack((first_event, leg_hit, (alive & hard).any(0)), -1)
     elif dynamic:
         # The query describes one *attempt*, even if the realised landing
         # misses the target. A safe label requires all ten ticks and a load.
@@ -181,6 +197,10 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
     planes = [("sole", sole_mask, sole_index, sole_hit)]
     if trajectory:
         labels.update(pack_trials(valid.sum(), n, start, lane, leg, useful, complete, events, forecast, first))
+        if foot_rank:
+            from .foot_rank import valid_comparisons, rank_scales
+            labels["v5_allowed"] = valid_comparisons(trial, leg, alive, complete, events, n, lane)
+            labels["traj_rank_scale"] = rank_scales(labels, valid.sum().float())
         other = torch.maximum(trial["sole_toy_peak_n"], trial["leg_toy_peak_n"]).amax(0)[:, 2:]
         other = other.masked_fill(leg[:, None, None] == torch.arange(4, device=lane.device), 0.)
         peaks = other.new_zeros(arms - 2, n, 4)
@@ -273,7 +293,8 @@ def fork_sums(logits, batch, path_logits=None):
 class Collector:
     """One rotating anchor per rollout. The solver lives as long as the resident scene."""
 
-    def __init__(self, env, *, path=False):
+    def __init__(self, env, *, path=False, foot_rank=False):
+        self.foot_rank = foot_rank
         from .fork_physics import ParallelPhysics
         self.path = path
         self.forecast = None
@@ -297,11 +318,16 @@ class Collector:
                      & ~previous["ppo_lane"])[:, None]
         # Sample with a private generator so physics, policy and DR streams stay untouched.
         rng = torch.Generator(device=eligible.device).manual_seed(51413 + self.iteration)
-        score = torch.rand(eligible.shape, device=eligible.device, generator=rng) + 2.*eligible
-        best, foot = score.max(-1)
-        values, lane = torch.topk(best, self.groups)
-        self.lane, self.active = lane, values >= 2.
-        self.leg = foot[lane]
+        if self.foot_rank:
+            from .foot_rank import balanced_sources
+            lane, self.leg, self.active = balanced_sources(eligible, rng, self.groups)
+        else:
+            score = torch.rand(eligible.shape, device=eligible.device, generator=rng) + 2.*eligible
+            best, foot = score.max(-1)
+            values, lane = torch.topk(best, self.groups)
+            self.active = values >= 2.
+            self.leg = foot[lane]
+        self.lane = lane
         self.td = touchdown_tick(legs, TICKS)[lane, self.leg]
         self.previous = legs.feedback.previous_target[lane]
         self.delay = legs.feedback.cmd_ticks[lane]
@@ -374,7 +400,8 @@ class Collector:
         labels, stats = pack(batch, pose, self.start, self.lane, self.leg, self.active,
                              feasible, intended, trial, stop, read_address=self.read_address,
                              patch_address=self.patch_address, forecast=self.forecast,
-                             first=commands[3] if self.forecast is not None else None)
+                             first=commands[3] if self.forecast is not None else None,
+                             foot_rank=self.foot_rank)
         batch.update(labels)
         if self.path:
             stats.update(fork_query_known=self.query_known, fork_query_total=self.query_total)

@@ -63,11 +63,19 @@ def trajectory_sums(logits, batch):
     bce = (costs * weight).sum((0, 1))
     pos, neg = full[..., None] & y, full[..., None] & ~y
     pairs = pos[:, None] & neg[None, :]
+    v5 = "v5_allowed" in batch
+    if v5:
+        from .foot_rank import RANK_COST, rank_metrics
+        pairs &= batch["v5_allowed"].transpose(1, 2)[..., None]
     gap = z[:, None] - z[None, :]
     hinge = (F.relu(MARGIN - gap) * pairs).sum((0, 1))
     rank = (hinge * batch["traj_rank_scale"][0].detach()).sum(0)
     # Keep the overall path budget independent of the number of outputs.
-    loss = (bce + RANK_WEIGHT * rank).mean()
+    if v5:
+        # BCE remains a per-event likelihood. Only the pairwise term changes weight.
+        loss = bce.mean() + RANK_WEIGHT * (rank * rank.new_tensor(RANK_COST)).sum() / sum(RANK_COST)
+    else:
+        loss = (bce + RANK_WEIGHT * rank).mean()
     with torch.no_grad():
         p = z.sigmoid()
         hit = (gap.sign() + 1.) * .5
@@ -80,4 +88,6 @@ def trajectory_sums(logits, batch):
                        height_pairs=height.sum((0, 1, 2)), height_correct=(height * hit).sum((0, 1, 2)))
         scores = {"traj_" + head + "_" + name: v[i] for name, v in metrics.items()
                   for i, head in enumerate(HEADS)}
+        if v5:
+            scores.update(rank_metrics(batch, pairs, hit))
     return loss, scores

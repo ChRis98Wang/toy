@@ -90,6 +90,9 @@ def test_parallel_trials_real_t1_cpu():
         assert out["sole_toy_peak_n"][0, 0, 0, 2] > .5
         assert out["leg_toy_peak_n"][0, 1, 0, 2] > .5
         assert out["sole_toy_peak_n"][0, 1, 0, 2] == 0
+        assert out["foot_toy_peak_n"][0, 0, 0, 2] > .5
+        assert out["foot_toy_peak_n"][0, 1, 0, 2] == 0
+        assert not out["foot_toy_peak_n"][:, 2].any()
         assert out["sole_surface_peak_n"][0, 2, 0].max() > .5
         assert not out["leg_toy_peak_n"][:, 2].any()
         with pytest.raises(RuntimeError):

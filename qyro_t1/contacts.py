@@ -27,6 +27,12 @@ class LegToyPeaks:
         else:
             torch.maximum(self._peak, by_body, out=self._peak)
 
+    def foot_peaks(self):
+        """Only toy forces on FOOT bodies, before the step buffer is released."""
+        if self._peak is None:
+            raise RuntimeError("No toy force samples in this control interval")
+        return self._peak[:, :4]
+
     def finish_step(self, *, include_body=False):
         """Optionally return the two wheel peaks and the peak across all 13 bodies."""
         if self._peak is None:

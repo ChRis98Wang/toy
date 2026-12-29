@@ -66,7 +66,7 @@ def test_invalid_centres_and_delay_are_isolated():
             assert torch.equal(ctrl[:, j, g], delayed if j < count else expected[:, g])
 
 
-@pytest.mark.parametrize("leg,xy", [(0, (-.36, -.1355)), (2, (0., -.030))])
+@pytest.mark.parametrize("leg,xy", [(0, (-.36, -.1355)), (1, (-.36, .2868)), (2, (0., -.030)), (3, (0., .1813))])
 def test_paired_t1_physics_cpu(leg, xy):
     """A controlled positive/negative test of the path hypothesis, not a policy score."""
     from .test_fork_physics import _scene, wp, ParallelPhysics
@@ -148,6 +148,21 @@ def test_paired_t1_physics_cpu(leg, xy):
     discordant = (normal != high)
     assert (grad[:, ::2][paired][discordant] * grad[:, 1::2][paired][discordant] < 0).all()
 
+    # V5 reuses the solver. First-load labels stay fixed, but the dynamic
+    # first channel now sees FOOT geometries throughout the physical trial.
+    b["foot_toy_peak_n"] = torch.cat((out["foot_toy_peak_n"][:1, :, 0], out["foot_toy_peak_n"][:, :, 0]))
+    v5, info = pack(b, pose, 1, torch.arange(n), torch.full((n,), leg), valid[0],
+                    feasible.expand(n, -1), goal + shifts[:, None], out, torch.zeros_like(out["fault"]),
+                    forecast=torch.ones(n, 10, 4), first=first.expand(n, -1, -1), foot_rank=True)
+    assert info["fork_groups"] == n
+    toe = (out["foot_toy_peak_n"][:, :, 2:, leg] > .5).any(0)
+    assert torch.equal(v5["traj_target"][..., 0].T, toe)
+    assert torch.equal(v5["fork_sole_target"], labels["fork_sole_target"])
+    cost, report = trajectory_sums(logits, v5)
+    v5grad = torch.autograd.grad(cost, logits)[0][1, :, leg, :, 0]
+    assert toe.any() and (v5grad[toe] < 0.).all()
+    print(dict(v5_leg=leg, foot_hits=int(toe.sum()), filtered=int(report["v5_veto_pairs"]),
+               ranked_pairs=int(report["traj_sole_pairs"])))
     # Does the finer output actually separate contradictory first loads?
     # Quantify the trade-off against tracking error with perfect visibility.
     from . import landing_bank as bank

@@ -116,3 +116,62 @@ def test_v4_report_distinguishes_strength_and_effect(capsys):
     report = capsys.readouterr().out
     assert "V4 normal" in report and "β>0 1/2" in report and "顺序命中 70.00%" in report
     assert "关闭偏置 0.002" in report and "V4 玩具重碰" in report and "V3" not in report
+
+
+def test_v5_counts_last_n_separately_from_v4_and_by_density(tmp_path, capsys):
+    path = tmp_path / "metrics.jsonl"
+    old = dict(landing_memory="trajectory_transformer_v4", v4_bias="normal", toys=24)
+    v5 = dict(old, v5_foot_rank="foot_toy_200ms_v1")
+    write(path, [dict(v5, iteration=1, v5_fl_pairs=400, v5_fl_correct=400, v5_veto_pairs=400),
+                 dict(old, iteration=2, v5_fl_pairs=700, v5_fl_correct=700, v5_veto_pairs=700),
+                 dict(v5, iteration=3, v5_fl_correct=1.5, v5_fl_pairs=2, v5_veto_pairs=1,
+                      v5_fl_hit_steps=1, v5_fl_hard_steps=0, v5_fl_steps=10),
+                 dict(v5, iteration=4, toys=48, v5_fl_correct=0, v5_fl_pairs=8, v5_veto_pairs=6,
+                      v5_fl_hit_steps=4, v5_fl_hard_steps=1, v5_fl_steps=90)])
+    main([str(path), "--last", "3"])
+    text = capsys.readouterr().out
+    assert text.count("V4 normal") == 1 and text.count("V5 normal") == 2
+    assert text.count("V5 本档合计") == 2 and "V5 跨档合计  2 轮" in text
+    assert "V5 200 ms 足端碰玩具" in text and "V4 落地踩玩具" in text
+    assert "过滤对数 7\n" in text and "过滤对数 1\n" in text and "过滤对数 6\n" in text
+    assert "1.5/10 15.00%" in text and "5/100 5.00%" in text
+    assert "重碰步/有效步 1/100 1.00%" in text
+    assert "1.5/2 75.00%" in text and "0/8 0.00%" in text
+
+
+def test_v5_never_treats_missing_components_as_zero(capsys):
+    from tools.k_training_check import multistep_report
+    base = dict(landing_memory="trajectory_transformer_v4", v5_foot_rank="foot_toy_200ms_v1")
+    rows = [dict(base, iteration=1, v5_fr_pairs=10, v5_fr_correct=4,
+                 v5_rl_pairs=0, v5_rl_correct=0, v5_rr_hit_steps=0, v5_rr_steps=2),
+            dict(base, iteration=2, v5_fr_pairs=100, v5_rr_hit_steps=10, v5_rr_steps=None)]
+    multistep_report(rows)
+    text = capsys.readouterr().out
+    assert "过滤对数 —" in text and "β>0 —" in text
+    assert "仅置中轨迹足端概率  关节 MAE rad —" in text
+    assert "最新门控 #2  —" in text and "FL —/—" in text
+    assert "FL  足端排序正确/有效对 —" in text
+    assert "4/10 40.00%（记录 1/2 轮）" in text
+    assert "0/0 —（记录 1/2 轮）" in text and "0/2 0.00%（记录 1/2 轮）" in text
+    rows[1].update(v5_rl_pairs=2, v5_rl_correct=3)
+    with pytest.raises(ValueError, match="v5_rl"):
+        multistep_report(rows)
+
+
+def test_v5_fixed_replay_weighted_by_steps_and_latest_gate_only(capsys):
+    from tools.k_training_check import multistep_report
+    base = dict(landing_memory="trajectory_transformer_v4", v5_foot_rank="foot_toy_200ms_v1")
+    rows = [dict(base, iteration=88, toys=4, action_v5_foot_mae_rad=.002, action_probe_steps=8,
+                 v5_fl_prior_groups=14, v5_fl_prior_order=.75, v5_rr_prior_groups=10, v5_rr_prior_order=.6),
+            dict(base, iteration=89, toys=24, action_v5_foot_mae_rad=.006, action_probe_steps=2,
+                 action_map_limb_mae_rad=.009, v4_ready=True),
+            dict(base, iteration=90, toys=24, action_probe_steps=1000, v4_ready=False,
+                 v5_fl_prior_groups=12, v5_fl_prior_order=.625, v5_fr_prior_groups=0,
+                 v5_rl_prior_groups=11, v5_rl_prior_order=0.)]
+    multistep_report(rows)
+    text = capsys.readouterr().out
+    assert "关节 MAE rad 0.0028（10 步）（记录 2/3 轮）" in text
+    assert "轨迹三通道 0.009" in text and "整腿 0.009" not in text
+    assert text.count("最新门控") == 1 and "最新门控 #90  未通过" in text
+    assert "FL 12/62.50%  FR 0/—  RL 11/0.00%  RR —/—" in text
+    assert "FL 14/" not in text and "RR 10/" not in text

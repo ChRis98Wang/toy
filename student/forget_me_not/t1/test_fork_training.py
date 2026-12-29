@@ -44,7 +44,7 @@ def test_fork_launch_precheck(study, trajectory):
     assert opt.profile == ("compact" if trajectory else "paper")
 
 
-@pytest.mark.parametrize("v4", [False, True])
+@pytest.mark.parametrize("v4", [False, True, "v5"])
 def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys, v4):
     teacher = _joint_fixture(monkeypatch, tmp_path)
     if v4:
@@ -84,6 +84,10 @@ def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys, v4):
             forecast[..., 3] = 1
             batch.update(pack_trials(batch["valid"].sum(), 3, 0, torch.arange(3), torch.zeros(3, dtype=torch.long),
                                      complete, complete, y, forecast, torch.zeros(3, 12, 12)))
+            if v4 == "v5":
+                from .foot_rank import rank_scales
+                batch["v5_allowed"] = torch.ones(10, 3, 10, dtype=torch.bool)
+                batch["traj_rank_scale"] = rank_scales(batch, batch["valid"].sum())
         return initial, batch, stats
 
     monkeypatch.setattr(JointRollout, "collect", sample)
@@ -96,18 +100,25 @@ def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys, v4):
     if v4:
         base[base.index("small")] = "compact"
         route = ["--trajectory-risk", "--v4-bias", "normal"]
+        if v4 == "v5":
+            route.append("--v5-foot-rank")
     distill.train(distill.options([*base, "--teacher", str(teacher), "--fresh-k", "full", "--motion-k", *route,
                                   "--out", str(out), "--until", "1551", "--stop-after", "1"]), tmp_path)
     ck = torch.load(out/"latest.pt", weights_only=True)
     if v4:
         from .rl_finetune import experiment
-        assert experiment(ck) == "K-Trajectory-V4-normal"
+        assert experiment(ck) == ("K-Trajectory-V5-Foot-Rank" if v4 == "v5" else "K-Trajectory-V4-normal")
         policy = JointController.from_checkpoint(out/"student.pt").policy
         assert policy.spatial_actor.landing_reader.v4_beta.item() == 0.
         row = json.loads((out/"metrics.jsonl").read_text())
         assert row["v4_bias"] == "normal" and row["v4_prior_layouts"] == 0 and not row["v4_ready"]
         assert row["teacher_v2"] and row["landing_memory"] == "trajectory_transformer_v4"
         assert row["traj_hard_count"] > 0
+        if v4 == "v5":
+            assert row["v5_fl_pairs"] == 27 and row["v5_veto_pairs"] == 0
+            assert row["v5_foot_rank"] == "foot_toy_200ms_v1"
+            assert policy.risk_field.v5_foot_rank
+            assert "action_v5_foot_mae_rad" in row
         return
     assert ck["config"]["parallel_footholds"] == PATH_VERSION
     assert "action_risk" not in ck and "action_risk" not in ck["config"]

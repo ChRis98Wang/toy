@@ -110,6 +110,8 @@ def options(argv=None):
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
     parser.add_argument("--v4-bias", choices=("off", "normal"),
                         help="V4 compact distillation, off preserves the V3 readout")
+    parser.add_argument("--v5-foot-rank", action="store_true",
+                        help="Four-foot balanced toy contact ranking on the compact V4 student")
     parser.add_argument("--trajectory-risk", action="store_true",
                         help="Fresh K-Motion Full with ten distinct trajectory queries per leg")
     parser.add_argument("--gpus", help="Synchronize one fresh trajectory student, e.g. 0,1,2,3. Envs are per GPU.")
@@ -163,7 +165,7 @@ def options(argv=None):
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     _spatial_options(parser)
     parser.add_argument("--mask-k-input", choices=("time", "space", "memory", "wheel", "latest", "neutral", "shuffle",
-                                                    "sole", "limb", "v4-off", "v4-first", "v4-shuffle"),
+                                                    "sole", "limb", "v5-foot", "v4-off", "v4-first", "v4-shuffle"),
                         help="Full-DR K eval only. Mask a K input or intervene on the V2 landing memory")
     parser.add_argument("--ablate-foot-action", action="store_true",
                         help="Eval only. Suppress the foot-memory joint residual but keep spatial evidence")
@@ -252,6 +254,8 @@ def options(argv=None):
         args.gpus = ()
     if args.v4_bias and (not args.trajectory_risk or args.profile != "compact"):
         parser.error("--v4-bias requires --trajectory-risk and --profile compact")
+    if args.v5_foot_rank and args.v4_bias != "normal":
+        parser.error("--v5-foot-rank requires --v4-bias normal")
     if args.trajectory_risk:
         if args.risk_grad_mode not in (None, "isolated"):
             parser.error("--trajectory-risk isolates both spatial and temporal prediction gradients")
@@ -832,6 +836,8 @@ def _apply_spatial_options(model, args):
                 (args.mask_k_input == "space" and not spec.spatial) or
                 (args.mask_k_input == "time" and spec.temporal == "off")):
             raise ValueError(f"K-{inputs} has no {args.mask_k_input} input to mask")
+        if args.mask_k_input == "v5-foot" and not getattr(model.risk_field, "v5_foot_rank", False):
+            raise ValueError("v5-foot is specific to a V5 student")
         if args.mask_k_input.startswith("v4-"):
             reader = getattr(model.spatial_actor, "landing_reader", None)
             if getattr(reader, "bias_mode", None) != "normal":
@@ -923,12 +929,15 @@ def evaluate(args):
             distance = sum(row["first_dx_m"] for row in rows)
             metrics.update(first_dx_m=distance, first_seconds=seconds,
                            first_forward_mps=distance / seconds if seconds else None)
-        for group in ("rear", "wheel", "wheel_assembly"):
-            key = f"{group}_hard_episodes"
+        from .foot_rank import FEET
+        names = ["rear_hard", "wheel_hard", "wheel_assembly_hard"]
+        names += [f"foot_{f}_{event}" for f in FEET for event in ("hit", "hard")]
+        for name in names:
+            key = f"{name}_episodes"
             if all(key in row for row in rows):
                 metrics[key] = sum(row[key] for row in rows)
                 episodes = metrics["episodes"]
-                metrics[f"{group}_hard_rate"] = metrics[key] / episodes if episodes else None
+                metrics[f"{name}_rate"] = metrics[key] / episodes if episodes else None
 
     results = []
     vision_seed_mode = None
@@ -1028,6 +1037,8 @@ def evaluate(args):
             results[-1]["k_inputs"] = model.spatial_actor.inputs
             if "v4_bias" in ck["config"]:
                 reader = model.spatial_actor.landing_reader
+                if "v5_foot_rank" in ck["config"]:
+                    results[-1]["v5_foot_rank"] = ck["config"]["v5_foot_rank"]
                 results[-1].update(v4_bias=ck["config"]["v4_bias"], v4_read_mode=reader.bias_mode,
                                    v4_beta=reader.v4_beta.item())
             if hasattr(model.spatial_actor, "motion"):
@@ -1480,6 +1491,9 @@ def _objectives(args, saved):
                       risk_field_detach_memory=True)
     if getattr(args, "v4_bias", None) or "v4_bias" in saved:
         config["v4_bias"] = saved.get("v4_bias") or args.v4_bias
+    if getattr(args, "v5_foot_rank", False) or "v5_foot_rank" in saved:
+        from .foot_rank import VERSION
+        config["v5_foot_rank"] = saved.get("v5_foot_rank", VERSION)
     if getattr(args, "action_risk_pairs", None) is not None and "action_risk" not in saved:
         raise ValueError("Paired guidance needs an existing K-Motion Action Risk checkpoint")
     if "initial_student" in saved:
@@ -2008,6 +2022,7 @@ def train(args, root, team=None):
                         model.risk_field.sole = args.collect_sole
                         if "parallel_footholds" in config:
                             model.risk_field.enable_parallel_footholds(config["parallel_footholds"])
+                            model.risk_field.v5_foot_rank = "v5_foot_rank" in config
                         if config.get("field_rank") == "swept_v1":
                             model.enable_sweep()
                     if args.fresh_k:
@@ -2043,6 +2058,7 @@ def train(args, root, team=None):
                     stream.wheel_impact = config["ppo_reward"] == "impact_v3"
                     stream.stable_k = "stable_k" in config
                     stream.motion_k = "motion_k" in config
+                    stream.v5_foot_rank = "v5_foot_rank" in config
                     stream.set_mix_i(active, seed)
                     if config.get("k_scratch"):
                         # Once per layout, after graph capture and several delayed feedback samples.
@@ -2253,6 +2269,9 @@ def train(args, root, team=None):
                         record.update(v4_guard.stats, landing_memory="trajectory_transformer_v4",
                                       teacher_v2=True, teacher_trained_shapes=teacher.trained_toy_shapes,
                                       teacher_init_iteration=teacher.init_iteration)
+                        if "v5_foot_rank" in config:
+                            record.update(v5_foot_rank=config["v5_foot_rank"],
+                                          risk_field_target="sole_20mm_foot_leg_hard_200ms")
             if prev_start is not None:
                 # Start-to-start includes JSON/progress writes, checkpoint and cache trimming.
                 record["previous_iteration_s"] = round(wall_start - prev_start, 5)
