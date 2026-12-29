@@ -8,6 +8,7 @@ import math
 
 import torch
 
+from . import rl_critic
 from .distill_protocol import SPATIAL_ACTOR
 
 
@@ -40,8 +41,7 @@ def value(model, proprio, command, privileged=None):
     """No gradients through actor inputs. Missing privileged state is a contract error."""
     net = getattr(model, "training_value", None)
     if net is not None:
-        from .rl_critic import WIDTH
-        if privileged is None or privileged.shape != (*proprio.shape[:-1], WIDTH):
+        if privileged is None or privileged.shape != (*proprio.shape[:-1], rl_critic.WIDTH):
             raise ValueError("Missing or malformed pre-action privileged state")
         with torch.no_grad():
             x = torch.cat((proprio * model.scale, model.encode_command(command), privileged), -1)
@@ -100,16 +100,21 @@ def prepare(model, batch, count, config, *, team=None):
     mask = policy_mask(batch)
     old = value(model, batch["proprio"], batch["command"], batch.get("privileged"))
     reward, done, keep = batch["reward"], batch["done"], mask
-    if split:
-        from .rl_critic import split_reward
+    weights = getattr(net, "adv_weights", rl_critic.EQUAL)
+    if split or weights != rl_critic.EQUAL:
         if "critic_parts" not in batch or batch["critic_parts"].shape != (*shape, 2):
-            raise ValueError("Split critic needs navigation and fall rewards")
-        reward = split_reward(reward, batch["critic_parts"])
-        done, keep = done.unsqueeze(-1), mask.unsqueeze(-1)
+            raise ValueError("Split or weighted critic needs navigation and fall rewards")
+        parts = rl_critic.split_reward(reward, batch["critic_parts"])
+        if split:
+            # Value targets stay in physical reward units for each head.
+            reward = parts
+            done, keep = done.unsqueeze(-1), mask.unsqueeze(-1)
+        else:
+            reward = rl_critic.combine(parts, weights)
     adv, returns = gae(reward, old, batch["bootstrap"], done, keep, config.gamma, config.lam)
     if split:
         # Linearity of GAE at common gamma/lambda. Never normalize or clip by head.
-        adv = adv.sum(-1)
+        adv = rl_critic.combine(adv, weights)
     if team is not None:
         adv = team.advantages(adv, mask, count)
     elif count > 1:
@@ -156,11 +161,17 @@ def loss_sums(model, mean, batch, config, point_logp=None):
                        ppo_approx_kl=(ratio - 1 - log_ratio).sum(),
                        ppo_clip_fraction=((ratio - 1).abs() > config.clip).float().sum(),
                        ppo_reward=torch.where(mask, batch["reward"], 0.).sum())
+        net = getattr(model, "training_value", None)
+        weights = getattr(net, "adv_weights", rl_critic.EQUAL)
+        if net is not None:
+            # Preserve the unweighted physical reward for longitudinal comparison.
+            objective = batch["reward"] if weights == rl_critic.EQUAL else rl_critic.combine(
+                rl_critic.split_reward(batch["reward"], batch["critic_parts"]), weights)
+            metrics["ppo_weighted_reward"] = torch.where(mask, objective, 0.).sum()
         if split:
-            from .rl_critic import HEADS
-            for name, delta in zip(HEADS, error.unbind(-1)):
+            for name, delta in zip(rl_critic.HEADS, error.unbind(-1)):
                 metrics["ppo_value_" + name + "_loss"] = .5 * delta.square().sum()
-            metrics["ppo_value_total_loss"] = .5 * error.sum(-1).square().sum()
+            metrics["ppo_value_total_loss"] = .5 * rl_critic.combine(error, weights).square().sum()
         else:
             metrics["ppo_value_total_loss"] = critic.detach()
     return config.weight * policy + config.value_weight * critic, metrics

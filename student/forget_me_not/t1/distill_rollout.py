@@ -511,9 +511,11 @@ class Stream:
             row["reward"] = traversal_reward(
                 legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False),
                 motion_k=getattr(self, "motion_k", False))
-            if "critic_state" in row and self.model.training_value[-1].out_features == 3:
-                from .rl_critic import reward_parts
-                row["critic_parts"] = reward_parts(legs.info)
+            if "critic_state" in row:
+                from .rl_critic import EQUAL, reward_parts
+                net = self.model.training_value
+                if net[-1].out_features == 3 or net.adv_weights != EQUAL:
+                    row["critic_parts"] = reward_parts(legs.info)
             if self.gait_weight is not None:
                 row["gait_sample"] = legs.info["gait_sample"]
         if self.model is not None and (self.rl_only or self.teacher is not None):

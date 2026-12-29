@@ -94,3 +94,27 @@ def test_migration_excludes_old_episodes(tmp_path):
         rows[-1]["front_square"] = True
         log.write_text("".join(json.dumps(row) + "\n" for row in rows))
     assert compare(a, b)["iterations"] == [3, 3]
+
+
+def test_matched_weighted_objective(tmp_path):
+    a, b = _fixture(tmp_path / "a", 1), _fixture(tmp_path / "b", 3)
+    coefficients = [1., 1., 1.25]
+    for root in (a, b):
+        spec = root / "rl.json"
+        spec.write_text(json.dumps(dict(json.loads(spec.read_text()), adv_weights=coefficients)))
+        if root == a:
+            with pytest.raises(ValueError, match="Different RL settings.*adv_weights"):
+                compare(a, b)
+    with pytest.raises(ValueError, match="Unexpected adv_weights"):
+        compare(a, b)
+    for root in (a, b):
+        log = root / "metrics.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()[:3]]
+        for row in rows:
+            row.update(adv_navigation_weight=1., adv_fall_weight=1., adv_toy_weight=1.25)
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert compare(a, b)["adv_weights"] == coefficients
+    log = b / "metrics.jsonl"
+    log.write_text(log.read_text().replace('"adv_toy_weight": 1.25', '"adv_toy_weight": 1', 1))
+    with pytest.raises(ValueError, match="Unexpected adv_weights"):
+        compare(a, b)

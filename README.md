@@ -71,13 +71,15 @@ PY="$(command -v python)" bash distill.sh export-onnx "${PT:?}" --out "${BUNDLE:
 
 建议从同一份冻结的 K-Motion-Full 蒸馏快照开始。A、B 都用相同的动作前特权状态和逐腿玩具碰撞预警监督。A 预测总价值，B 用共享主干分别预测导航、跌倒、玩具接触的折扣回报。每组四卡同步训练一个学生，5,000 轮，保留完整物理和视觉随机域。未指定选项的原有训练仍使用原 Critic。
 
+两组可使用同一个 `--adv-weights 导航 跌倒 玩具`，默认 `1 1 1`。三个系数须为有限正数。示例把玩具项调到 1.25，作为待验证的设置。玩具项同时包含轻碰达标奖励和实际碰玩具的代价，平地着地力不算玩具碰撞。单头先给三项回报加权再算 GAE。三头各自拟合原始分项，计算 GAE 后加权求和。两组都只在合成后跨卡标准化一次，优势不回传梯度，预测辅助损失的系数保持原值。日志中 `ppo_reward` 保留原口径，`ppo_weighted_reward` 给出实际优化的每步奖励。配对脚本会核对训练配置和逐轮权重。旧存档沿用等权，同一训练中不能换权重。
+
 在同一提交的工作目录执行。将 SRC 设为原始蒸馏快照的绝对路径，SHA 设为两台机器共同核对的 SHA-256。若原模型需要网格，另设 MESH。按各自空闲卡号调整示例。默认只做预检，单独给每条启动命令追加 `--run` 才会开始训练。
 
 ```bash
-bash tools/run_critic_ab.sh A "$SRC" "$SHA" 0,1,2,3 runs/critic-A
-bash tools/run_critic_ab.sh B "$SRC" "$SHA" 4,5,6,7 runs/critic-B
+bash tools/run_critic_ab.sh A "$SRC" "$SHA" 0,1,2,3 runs/critic-A --adv-weights 1 1 1.25
+bash tools/run_critic_ab.sh B "$SRC" "$SHA" 4,5,6,7 runs/critic-B --adv-weights 1 1 1.25
 # 在能同时读取两组主日志和 rl.json 的位置执行
-python tools/compare_rl_critics.py runs/critic-A runs/critic-B --last 600
+python tools/compare_rl_critics.py runs/critic-A runs/critic-B --last 100
 ```
 
 按共同轮次和玩具密度配对的训练指标仅用于诊断。最终比较用两组相同的留出布局和确定性学生。新增特权价值权重只随训练存档保存，不输入部署策略。

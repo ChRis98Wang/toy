@@ -91,6 +91,8 @@ def options(argv=None):
     parser.add_argument("--std", type=float)
     parser.add_argument("--target-kl", type=float)
     parser.add_argument("--critic", choices=rl_critic.MODES, help="Training-only RL value function")
+    parser.add_argument("--adv-weights", type=float, nargs=3, metavar=("NAV", "FALL", "TOY"),
+                        help="Privileged A/B objective weights, in navigation, fall, toy order. Default 1 1 1.")
     parser.add_argument("--anticipate-toys", action="store_true", default=None,
                         help="Additional per-leg first-contact and hard-impact timing supervision")
     args = parser.parse_args(argv)
@@ -170,7 +172,14 @@ def configure(args, model, ck):
         args.anticipate_toys = old.get("anticipate_toys", False)
     if args.critic not in rl_critic.MODES or (args.direct_gait and args.critic != "standard"):
         raise ValueError("Privileged critic modes are for rl-finetune without gait shaping")
+    requested = getattr(args, "adv_weights", None)
+    if args.critic == "standard" and requested is not None:
+        raise ValueError("--adv-weights requires --critic privileged or privileged-split")
+    args.adv_weights = rl_critic.weights(old.get("adv_weights", rl_critic.EQUAL) if requested is None else requested)
     if args.critic != "standard":
+        # Legacy checkpoints omitted the field and always used equal weights.
+        if not args.resume or "adv_weights" in old or args.adv_weights != rl_critic.EQUAL:
+            spec["adv_weights"] = list(args.adv_weights)
         spec.update(critic=args.critic, critic_features=rl_critic.VERSION, privileged_width=rl_critic.WIDTH,
                     batch_envs=args.batch_envs,
                     value_heads=3 if args.critic == "privileged-split" else 1)
@@ -232,7 +241,8 @@ def modules(model, ck, args):
     if args.critic != "standard":
         if args.resume and not isinstance(ck.get("training_value"), dict):
             raise ValueError("Missing privileged critic in RL checkpoint")
-        rl_critic.attach(model, args.critic, ck["training_value"] if args.resume else None)
+        rl_critic.attach(model, args.critic, ck["training_value"] if args.resume else None,
+                         adv_weights=getattr(args, "adv_weights", rl_critic.EQUAL))
     else:
         model.critic.requires_grad_(True)
     # All action paths, including the legacy plan mapper, must be covered
@@ -487,6 +497,8 @@ def train(args, model, ck, spec, ppo, team=None):
             tags = {key: cfg[key] for key in ("mixed_variant", "action_profile", "k_inputs", "motion_k",
                     "risk_grad_mode", "action_risk", "parallel_footholds", "risk_map_mode", "field_rank",
                     "risk_field_mode", "risk_field", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
+            if args.critic != "standard":
+                tags.update({f"adv_{k}_weight": w for k, w in zip(rl_critic.HEADS, args.adv_weights, strict=True)})
             record = dict(iteration=i, seed=seed, toys=active.toys, pid=os.getpid(), layout=active.layout,
                           task=distill.TASK, rl_finetune=VERSION, experiment=spec["experiment"],
                           critic=args.critic, anticipate_toys=args.anticipate_toys,

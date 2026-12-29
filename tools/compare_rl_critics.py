@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from collections import Counter, deque
 from pathlib import Path
 
@@ -19,6 +20,10 @@ def _plan(root, heads):
         or not spec.get("source_sha256")
     ):
         raise ValueError(f"Expected 4-GPU {expected} with toy anticipation at {root}")
+    weights = spec.setdefault("adv_weights", [1., 1., 1.])
+    if (not isinstance(weights, list) or len(weights) != 3
+            or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in weights)):
+        raise ValueError("Invalid adv_weights")
     return spec
 
 
@@ -30,6 +35,11 @@ def _rows(root, plan, critic):
                 break
             row = json.loads(line)
             i = row["iteration"]
+            weights = [row.get(f"adv_{name}_weight") for name in ("navigation", "fall", "toy")]
+            if weights == [None] * 3:
+                weights = [1., 1., 1.]  # legacy runs
+            if weights != plan["adv_weights"]:
+                raise ValueError(f"Unexpected adv_weights at {i} in {root}")
             if (
                 i != previous + 1
                 or row["critic"] != critic
@@ -148,6 +158,7 @@ def compare(a, b, last=600):
         }
     return {
         "scope": "training_only",
+        "adv_weights": plan["adv_weights"],
         "source_sha256": plan["source_sha256"],
         "iterations": [history[0][0], history[-1][0]],
         "by_toys": rows,

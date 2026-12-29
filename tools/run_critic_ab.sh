@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run *one* synchronized four-GPU arm. Both machines must use the same SHA.
 set -euo pipefail
-if [[ $# -lt 5 || $# -gt 6 || ( $# == 6 && "$6" != --run ) ]]; then
-  echo 'Usage: bash tools/run_critic_ab.sh A|B SRC SHA256 GPU_IDS OUT [--run]' >&2
+if [[ $# -lt 5 ]]; then
+  echo 'Usage: bash tools/run_critic_ab.sh A|B SRC SHA256 GPU_IDS OUT [--adv-weights NAV FALL TOY] [--run]' >&2
   exit 2
 fi
 case "$1" in
@@ -16,6 +16,15 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cmd=(bash "$root/distill.sh" rl-finetune "$2" --source-sha256 "$3"
      --critic "$mode" --anticipate-toys --gpus "$4" --out "$5"
      --num-envs 640 --batch-envs 32 --iters 5000 --seed 82517 --lr 3e-5 --target-kl .02)
+shift 5
+if [[ ${1:-} == --adv-weights && $# -ge 4 ]]; then
+  cmd+=(--adv-weights "$2" "$3" "$4")
+  shift 4
+fi
+if [[ $# -gt 1 || ( $# == 1 && "${1:-}" != --run ) ]]; then
+  echo 'Expected [--adv-weights NAV FALL TOY] [--run]' >&2
+  exit 2
+fi
 if [[ -n "${MESH:-}" ]]; then cmd+=(--robot-mesh-dir "$MESH"); fi
 "${cmd[@]}" --plan
-if [[ "${6:-}" == --run ]]; then exec "${cmd[@]}"; fi
+if [[ "${1:-}" == --run ]]; then exec "${cmd[@]}"; fi

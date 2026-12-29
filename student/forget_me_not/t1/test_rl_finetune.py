@@ -25,6 +25,7 @@ def test_balanced_rl_no_promotion_or_dr_ramp():
 @pytest.mark.parametrize("mode,extra,name", [
     ("full", [], "K-Motion-Full"), ("pure", [], "K-Motion-Pure"),
     ("full", [], "privileged"), ("full", [], "privileged-split"),
+    ("full", ["--action-risk"], "privileged"), ("full", ["--action-risk"], "privileged-split"),
     ("concat", [], "K-Motion-Concat"), ("full", ["--action-risk"], "Action-Risk-Full"),
     ("full", ["--action-risk-multistep"], "Action-Risk-Multistep-Full"),
     ("full", ["--action-risk-multistep", "--parallel-footholds"], "K-Footholds-V2"),
@@ -32,7 +33,8 @@ def test_balanced_rl_no_promotion_or_dr_ramp():
 def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, name):
     critic_mode = name if name.startswith("privileged") else None
     if critic_mode:
-        name = "K-Motion-Full"
+        name = "Action-Risk-Full" if extra else "K-Motion-Full"
+        weighted = bool(extra) or critic_mode == "privileged-split"
     teacher = _joint_fixture(monkeypatch, tmp_path)
     _record_issued_means(monkeypatch)
     collect = JointRollout.collect
@@ -67,8 +69,10 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
                 dims = b["done"].shape
                 b.update(privileged=torch.rand(*dims, rl.rl_critic.WIDTH),
                          issued_onsets=torch.zeros(*dims, 2, 4, 2))
+                if weighted:
+                    b["critic_parts"] = torch.randn(*dims, 2)
                 if critic_mode == "privileged-split":
-                    b.update(critic_parts=torch.randn(*dims, 2), bootstrap=torch.zeros(dims[1], 3))
+                    b["bootstrap"] = torch.zeros(dims[1], 3)
             b["measured_q"] = self.model.decode(b["action"]).detach() + .01
             for key in ("teacher", "swing", "foothold_delta", "foothold_valid", "landing_error_world",
                         "foot_contact", "landing_rotation"):
@@ -96,9 +100,12 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
         with pytest.raises(ValueError, match="sha256"):
             rl.main([*common, str(source), "--source-sha256", "mismatch", "--plan"])
         flags = ["--critic", critic_mode, "--anticipate-toys", "--source-sha256", digest]
+        if weighted:
+            flags += ["--adv-weights", "1", "1", "1.25"]
         rl.main(["--toy-root", str(tmp_path), *flags, str(source), "--plan", "--gpus", "1,3,4,5", "--num-envs", "640"])
         plan = json.loads(capsys.readouterr().out)
         assert plan["global_envs"] == 2560 and plan["critic"] == critic_mode and plan["anticipate_toys"]
+        assert plan["adv_weights"] == ([1., 1., 1.25] if weighted else [1., 1., 1.])
         assert plan["value_heads"] == (1 if critic_mode == "privileged" else 3)
     rl.main([*common, str(source), "--plan"])
     assert json.loads(capsys.readouterr().out)["experiment"] == name and not out.exists()
@@ -119,6 +126,8 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
         assert not any(k.startswith("training_value.") for k in student["student"])
         with pytest.raises(ValueError, match="configuration"):
             rl.main([*common, latest, "--resume", "--critic", "standard", "--iters", "2"])
+        with pytest.raises(ValueError, match="configuration"):
+            rl.main([*common, latest, "--resume", "--adv-weights", "1", "1", "2", "--iters", "2"])
     with pytest.raises(ValueError, match="resume"):
         rl.main([*common, latest, "--iters", "2"])
     with pytest.raises(ValueError, match="configuration"):
@@ -158,4 +167,8 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
         assert "joint_loss" not in row
         if critic_mode:
             assert row["critic"] == critic_mode and row["anticipate_toys"]
+            assert row["adv_toy_weight"] == (1.25 if weighted else 1.)
+            assert "ppo_weighted_reward" in row and "ppo_reward" in row
+            if extra:
+                assert row["action_risk_guided_samples"] == 0
             assert row["toy_anticipation_loss"] > 0. and "toy_80_120_hard_samples" in row

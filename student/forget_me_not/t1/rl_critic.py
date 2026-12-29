@@ -1,6 +1,7 @@
 """Optional asymmetric value estimation. Simulator state never enters policy replay."""
 
 from functools import cache
+import math
 
 import torch
 from torch import nn
@@ -9,6 +10,7 @@ from .wheel_geometry import HUB_OFFSET, TIRE_RADIUS
 
 MODES = ("standard", "privileged", "privileged-split")
 HEADS = ("navigation", "fall", "toy")
+EQUAL = (1., 1., 1.)
 VERSION = "pre_action_t1_v1"
 # Body-heading offsets in metres. Read the static layout once per rollout,
 # relative to each pre-action point, including the blind area at the rear.
@@ -105,11 +107,31 @@ def encode(raw, hm):
     return features.reshape(*raw.shape[:-1], WIDTH)
 
 
+def weights(values):
+    if (not isinstance(values, (list, tuple)) or len(values) != len(HEADS)
+            or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in values)):
+        raise ValueError("Expected three finite positive advantage weights: navigation, fall, toy")
+    return tuple(map(float, values))
+
+
+def combine(parts, coefficients):
+    """Same objective for the scalar critic, split policy gradient and total-value diagnostic."""
+    if parts.shape[-1] != len(HEADS):
+        raise ValueError("Expected navigation, fall and toy components")
+    if coefficients == EQUAL:
+        return parts.sum(-1)
+    # Scalar multipliers avoid constructing a CUDA tensor in each minibatch.
+    nav, fall, toy = parts.unbind(-1)
+    a, b, c = coefficients
+    return a * nav + b * fall + c * toy
+
+
 @torch.no_grad()
-def attach(model, mode, saved=None):
+def attach(model, mode, saved=None, *, adv_weights=EQUAL):
     """Start both arms with the same summed value and preserve the deploy state dict."""
     if mode not in MODES[1:] or hasattr(model, "training_value"):
         raise ValueError("Expected one privileged value network per RL run")
+    coefficients = weights(adv_weights)
     base = model.critic
     count = len(HEADS) if mode == MODES[2] else 1
     shared = model.scale.numel() + model.command_dim
@@ -127,9 +149,13 @@ def attach(model, mode, saved=None):
         for new, old in zip(net[-1].parameters(), base[-1].parameters()):
             new.zero_()
             new[:1].copy_(old)
+            if count == 1 and coefficients[0] != 1.:
+                # Match the initial weighted sum of the three value estimates.
+                new[:1].mul_(coefficients[0])
     else:
         net.load_state_dict(saved, strict=True)
     model.critic.requires_grad_(False)
+    net.adv_weights = coefficients  # training metadata, never a policy input
     model.training_value = net
 
 

@@ -60,13 +60,14 @@ def test_geometry_tracks_axle_and_counters_are_pre_action():
     assert not diff[:, 2, 1].any() and not diff[:, 5, 1].any()
 
 
-def test_split_gae_equals_scalar_across_done_and_invalid_gaps():
+@pytest.mark.parametrize("weights", [critic.EQUAL, (1., 1., 1.25), (.8, 1.3, 1.6)])
+def test_split_gae_equals_scalar_across_done_and_invalid_gaps(weights):
     torch.manual_seed(73)
     single = _student("motion")
     split = deepcopy(single)
     before = torch.get_rng_state()
-    critic.attach(single, "privileged")
-    critic.attach(split, "privileged-split")
+    critic.attach(single, "privileged", adv_weights=weights)
+    critic.attach(split, "privileged-split", adv_weights=weights)
     assert torch.equal(before, torch.get_rng_state())
     n = (12, 5)
     b = {
@@ -86,15 +87,20 @@ def test_split_gae_equals_scalar_across_done_and_invalid_gaps():
         ppo.value(single, b["proprio"], b["command"])
     assert torch.allclose(
         ppo.value(single, b["proprio"], b["command"], b["privileged"]),
-        ppo.value(split, b["proprio"], b["command"], b["privileged"]).sum(-1),
+        critic.combine(ppo.value(split, b["proprio"], b["command"], b["privileged"]), weights),
     )
     mask = ppo.policy_mask(b)
     b["critic_parts"][~mask] = float("nan")
     boot = torch.randn(5, 3)
-    a = ppo.prepare(single, dict(b, bootstrap=boot.sum(-1)), int(mask.sum()), ppo.PPOConfig())
+    a = ppo.prepare(single, dict(b, bootstrap=critic.combine(boot, weights)), int(mask.sum()), ppo.PPOConfig())
     c = ppo.prepare(split, dict(b, bootstrap=boot), int(mask.sum()), ppo.PPOConfig())
     torch.testing.assert_close(a["ppo_adv"], c["ppo_adv"])
-    torch.testing.assert_close(a["ppo_returns"], c["ppo_returns"].sum(-1))
+    torch.testing.assert_close(a["ppo_returns"], critic.combine(c["ppo_returns"], weights))
+    assert not c["ppo_adv"].requires_grad and not c["ppo_returns"].requires_grad
+    if weights != critic.EQUAL:
+        with pytest.raises(ValueError, match="weighted"):
+            ppo.prepare(single, dict({k: v for k, v in b.items() if k != "critic_parts"}, bootstrap=boot.sum(-1)),
+                        int(mask.sum()), ppo.PPOConfig())
     assert not c["ppo_adv"][~mask].any()
     # The value error cannot train sensors, memory, policy or the original value net.
     inputs = [b[k].requires_grad_() for k in ("proprio", "command", "privileged")]
@@ -105,7 +111,8 @@ def test_split_gae_equals_scalar_across_done_and_invalid_gaps():
 
 
 @pytest.mark.parametrize("mode", critic.MODES[1:])
-def test_student_stream_with_privileged_update(geometry, monkeypatch, mode):  # noqa: F811
+@pytest.mark.parametrize("weights", [critic.EQUAL, (1., 1., 1.25)])
+def test_student_stream_with_privileged_update(geometry, monkeypatch, mode, weights):  # noqa: F811
     from .test_distill_d_replay import FootMemoryReplayTest
 
     fixture = FootMemoryReplayTest()
@@ -117,7 +124,7 @@ def test_student_stream_with_privileged_update(geometry, monkeypatch, mode):  # 
     env.legs.state = lambda: pose
     env.legs.plan_inputs = lambda: (None, pose)
     cfg = ppo.PPOConfig(weight=1.0, epochs=1, std=0.02)
-    args = SimpleNamespace(critic=mode, resume=False, lr=1.0e-5, terrain_weight=0.0, risk_weight=0.0)
+    args = SimpleNamespace(critic=mode, adv_weights=weights, resume=False, lr=1.0e-5, terrain_weight=0.0, risk_weight=0.0)
     opt, _, _ = rl_finetune.modules(model, {"config": {"motion_k": True}}, args)
     assert set(opt.param_groups[1]["params"]) == set(model.training_value.parameters())
     stream = distill_rollout.Stream(
@@ -159,4 +166,34 @@ def test_student_stream_with_privileged_update(geometry, monkeypatch, mode):  # 
     assert metrics["toy_anticipation_loss"] > 0.0
     assert "toy_80_120_rear_hard_samples" in metrics
     assert ("ppo_value_toy_loss" in metrics) == split
+    assert metrics["ppo_weighted_reward"] == pytest.approx(metrics["ppo_reward"] - (weights[2]-1.)*.25, abs=1.e-5)
     assert model.training_value[0].weight[:, 49:].abs().sum() > 0.0
+
+
+@pytest.mark.parametrize("bad", [(1., 1.), (1., 1., 0.), (-1., 1., 1.), (1., float("inf"), 1.),
+                                 (1., 1., float("nan")), (True, 1., 1.)])
+def test_invalid_advantage_weights(bad):
+    with pytest.raises(ValueError, match="finite positive"):
+        critic.weights(bad)
+
+
+def test_weight_tilts_policy_but_preserves_unscaled_split_targets():
+    model = _student("motion")
+    critic.attach(model, "privileged-split")
+    for p in model.training_value.parameters():
+        p.detach().zero_()
+    n = (1, 3)
+    parts = torch.tensor([[[1., 0.], [0., -1.], [0., 0.]]])
+    reward = torch.tensor([[1., -1., -1.]], requires_grad=True)
+    b = dict(reward=reward, critic_parts=parts, valid=torch.ones(n, dtype=torch.bool),
+             done=torch.ones(n, dtype=torch.bool), takeover=torch.zeros(n, dtype=torch.bool),
+             proprio=torch.zeros(*n, 44), command=torch.zeros(*n, 5), action=torch.zeros(*n, 12),
+             privileged=torch.zeros(*n, critic.WIDTH), logp=torch.zeros(n), bootstrap=torch.zeros(3, 3))
+    baseline = ppo.prepare(model, b, 3, ppo.PPOConfig())
+    model.training_value.adv_weights = (1., 1., 1.25)
+    result = ppo.prepare(model, b, 3, ppo.PPOConfig())
+    torch.testing.assert_close(result["ppo_returns"], baseline["ppo_returns"])
+    expected = torch.tensor([[1., -1., -1.25]])
+    torch.testing.assert_close(result["ppo_adv"], (expected-expected.mean()) / expected.std(unbiased=False))
+    assert result["ppo_adv"][0, 2] < result["ppo_adv"][0, 1]
+    assert not result["ppo_adv"].requires_grad
