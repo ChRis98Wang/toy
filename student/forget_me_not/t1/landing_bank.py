@@ -23,6 +23,10 @@ PATH_READ_WIDTH = 4 * len(POINTS) * 8
 def fine_seen(seen):
     """Four predictions share one 4 cm input evidence bit."""
     if seen.shape[-2:] == (H, W):
+        if torch.jit.is_tracing():
+            # Avoid the legacy ONNX repeat_interleave lowering mutating
+            # shared negative dimension constants used by later operators.
+            return seen[..., None, :, None].expand(-1, -1, 2, -1, 2).reshape(-1, FINE_H, FINE_W)
         return seen.repeat_interleave(2, -2).repeat_interleave(2, -1)
     if seen.shape[-2:] != (FINE_H, FINE_W):
         raise ValueError("Malformed landing visibility mask")
@@ -50,7 +54,11 @@ def update(history, step, probability, seen, ids, *, inplace=False):
     x, y, yaw, age = pose.float().unbind(-1)
     dx, dy, turn = step.float()[:, None].unbind(-1)
     c, s = yaw.cos(), yaw.sin()
-    pose.copy_(torch.stack((x + c * dx - s * dy, y + s * dx + c * dy, yaw + turn, age + DT), -1))
+    updated = torch.stack((x + c * dx - s * dy, y + s * dx + c * dy, yaw + turn, age + DT), -1)
+    if torch.jit.is_tracing():
+        out = torch.cat((out[..., :-4], updated.to(out.dtype)), -1)
+    else:
+        pose.copy_(updated)
     if not len(ids):
         return out
 
@@ -70,6 +78,8 @@ def update(history, step, probability, seen, ids, *, inplace=False):
     previous = out if full else out.index_select(0, ids)
     shifted = torch.cat((previous[:, 1:], fresh[:, None]), 1)
     if full:
+        if torch.jit.is_tracing():
+            return shifted
         out.copy_(shifted)
     else:
         out.index_copy_(0, ids, shifted)

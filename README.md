@@ -1,3 +1,45 @@
+# T1 · 前方方形布局与学生回放
+
+新增的学生训练、RL 微调和直接 RL 共用前方 2.20 m 见方的玩具区。X 从 0.70 到 2.90 m，Y 从 −1.10 到 1.10 m。标准起点为 −0.45 m，助跑起点为 −0.95 m。16 × 16 格无放回抽样，格内抖动，外缘留在格内。首排远离脚边，后排可能相互遮挡。终点、时限、玩具接触判定和随机域保持原设置。相同数量的玩具密度增加约 18.2%，请把新旧布局的成绩分开。
+
+旧存档默认保留原场地。K 混采蒸馏与 RL 首次迁移时在原续训命令加 `--front-square`，保留原配置、优化器和轮次。K-Motion 清空旧场地的晋级统计。使用原训练目录中的 latest.pt，等原进程保存并退出后执行。新存档会记住新场地。Play 和 eval 可用 `--front-square` 或 `--no-front-square` 显式覆盖。
+
+```bash
+# 先设 PT 为学生存档路径，GPU 为空闲卡号。MESH 沿用原模型设置。
+mesh=()
+if [[ -n "${MESH:-}" ]]; then mesh=(--robot-mesh-dir "$MESH"); fi
+CUDA_VISIBLE_DEVICES="${GPU:?}" bash distill.sh play --checkpoint "${PT:?}" \
+  --front-square --random-layout --toys 80 --start-mode mixed \
+  --camera top --tof --full-dr --once "${mesh[@]}"
+```
+
+每次启动抽一张图。用 `--seed 31871` 替换 `--random-layout` 固定布局。空格开始，V 切换镜头，T 切换深度面板，R 在同一布局重置。方形线只显示在查看器中。无桌面可加 `--headless --steps 50 --dump-tof /tmp/toy-first.npz`。
+
+```bash
+# K 为原 K 学生训练目录。下面使用 2560 个环境、128 步、初始种子 31517 的原配置。
+CUDA_VISIBLE_DEVICES="${GPU:?}" bash distill.sh resume --resume "${K:?}/latest.pt" \
+  --front-square --preset trot-precision-sync --fast-distill \
+  --num-envs 2560 --steps 128 --seed 31517 "${mesh[@]}"
+
+# 单头和三头对照各用本组 RL 原目录和四个物理卡号，GPUS 用逗号分隔。
+cmd=(bash distill.sh rl-finetune "${RL:?}/latest.pt" --resume --front-square
+     --out "$RL" --gpus "${GPUS:?}" --num-envs 640 --batch-envs 32
+     --iters 5000 "${mesh[@]}")
+"${cmd[@]}" --plan
+# 核对 source_sha256、front_square_from 及预检配置后，执行 "${cmd[@]}" 开始续训。
+```
+
+## 学生 ONNX 离线导出
+
+在原 Toy Python 环境及相同的 T1 XML 下执行。支持 K-Motion Concat、Full 和 K-Footholds V2。输出到新目录。原模型权重和训练进程不受影响。
+
+```bash
+python -m pip install onnx onnxruntime
+PY="$(command -v python)" bash distill.sh export-onnx "${PT:?}" --out "${BUNDLE:?}" --ticks 1050
+```
+
+单机器人、FP32、opset 18。每拍只运行一张图。新曝光使用 fresh.onnx，其余时刻用 hold.onnx。随包的 onnx_runner.py 处理 ToF 光轴深度、帧龄、记忆、相位和上一拍指令。50 Hz 调用 OnnxStudent.step，输出 12 个绝对关节目标角（rad）。回合边界 reset。关节顺序、状态宽度、图校验值和与 PyTorch 的连续帧误差在 manifest.json 中。仅用于离线推理，没有电机接口，未验证 RKNN 和板端时延。
+
 # T1 · Toy 学生 RL 微调对照
 
 [单头与三头 Critic 技术报告、独立网络图和训练命令](docs/T1_Toy_Risk_Critics.html)

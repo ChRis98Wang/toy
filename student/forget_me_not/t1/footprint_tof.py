@@ -120,8 +120,13 @@ class ToFFootprints(nn.Module):
         # Vetoes may occur on the image edge. Require a second elevated
         # return nearby to avoid converting isolated range noise to a toy.
         raised = (visible & (relief > .012)).reshape_as(image)
-        count = F.avg_pool2d(raised[:, None].float(), 3, stride=1, padding=1,
-                             divisor_override=1).squeeze(1)
+        if torch.jit.is_tracing():
+            # ONNX AveragePool ignores divisor_override. Keep this an exact 3x3 count.
+            mask = raised[:, None].float()
+            count = F.conv2d(mask, mask.new_ones(1, 1, 3, 3), padding=1).squeeze(1)
+        else:
+            count = F.avg_pool2d(raised[:, None].float(), 3, stride=1, padding=1,
+                                 divisor_override=1).squeeze(1)
         return x_img, y_img, relief.reshape_as(image), visible.reshape_as(image), confidence, raised, count, core
 
     @torch.no_grad()

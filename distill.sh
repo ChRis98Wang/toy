@@ -10,6 +10,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREAD
 case "${1:-}" in
     spatial-actor) shift; exec "$py" -m tools.fork_risk_map --spatial-actor --run "$@" ;;
     single-lock) shift; exec "$py" -m tools.fork_risk_map --single-lock --run "$@" ;;
+    export-onnx) shift; exec "$py" -m forget_me_not.t1.export_onnx "$@" ;;
     check-deploy) shift; exec "$py" -m forget_me_not.t1.deploy_check "$@" ;;
     pair) shift; module=distill_pair ;;
     recover) shift; module=distill_pair; set -- --recover "$@" ;;

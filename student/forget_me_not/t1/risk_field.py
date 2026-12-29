@@ -206,7 +206,12 @@ def anchored_grid(history, step, sensor, depth, gravity_history, window, age_s, 
     source = uv + shift.flip(-1)[:, None, None] * (2. / SIDE)
     reference = F.grid_sample(old, source, mode="nearest", align_corners=False)
     life = reference[:, 1:2]
-    life.sub_(DT / TTL)
+    if torch.jit.is_tracing():
+        # ONNX has no shared-storage slices. Write the aged plane back explicitly.
+        life = life - DT / TTL
+        reference = torch.cat((reference[:, :1], life), 1)
+    else:
+        life.sub_(DT / TTL)
     reference.masked_fill_(life <= 1e-5, 0.)
     if len(ids):
         x, y, relief, support, valid, age = _returns(sensor, depth, gravity_history, window, age_s, ids, projection)
