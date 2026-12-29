@@ -31,7 +31,7 @@ class FootMemoryPlayTest(unittest.TestCase):
     def test_layer_selection(self):
         cli = ["--toy-root", ".", "--checkpoint", "student.pt"]
         defaults = options(cli)
-        self.assertEqual((defaults.footholds, defaults.veto), ("all", True))
+        self.assertEqual((defaults.footholds, defaults.veto), ("off", True))
         for mode, expected in (("latest", [True]), ("history", [False]), ("off", [])):
             args = options(cli + ["--footholds", mode, "--no-veto"])
             _, new, veto = _project_footholds(self.points, self.qpos, args.footholds, args.veto)

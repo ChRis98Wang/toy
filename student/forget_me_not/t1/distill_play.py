@@ -9,7 +9,8 @@ from pathlib import Path
 import time
 
 HELP = "Space pause/run   Right step   T ToF   V camera   R reset"
-MEMORY_HELP = "   M memory view   X vetoes"
+NETWORK_HELP = "   N network map"
+MEMORY_HELP = "   M geometry   X vetoes"
 MEMORY_VIEWS = ("all", "latest", "history", "off")
 
 
@@ -30,9 +31,15 @@ def options(argv=None):
     p.add_argument("--full-dr", action="store_true", help="Require full deploy physics and strong V25 on every reset")
     _spatial_options(p, play=True)
     p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True,
-                   help="Show ToF panel and, for sole-labelled students, landing safety map (T)")
-    p.add_argument("--footholds", choices=MEMORY_VIEWS, default="all",
-                   help="Mix D/F ground samples from the student's ToF memory (M)")
+                   help="Show the ToF and network panel (T)")
+    p.add_argument("--network-map", action=argparse.BooleanOptionalAction, default=True,
+                   help="Project the learned field onto the floor (N), if present")
+    p.add_argument("--require-safety-map", action="store_true",
+                   help="Require a sole/tire touchdown probability head, not a proximity score")
+    p.add_argument("--pause-on-miss", action="store_true",
+                   help="Pause after a toy touchdown scored at least 90%% safe. Requires a sole head")
+    p.add_argument("--footholds", choices=MEMORY_VIEWS, default="off",
+                   help="Optional geometric ToF samples, separate from network predictions (M)")
     p.add_argument("--veto", action=argparse.BooleanOptionalAction, default=True,
                    help="Show rejected Mix D/F samples with red centres (X)")
     p.add_argument("--dump-tof", type=Path, help="Write aligned raw and policy depth, plus spatial memory and F forecasts when present, to .npz")
@@ -46,6 +53,10 @@ def options(argv=None):
     if a.random_layout:
         import secrets
         a.seed = secrets.randbelow(2**31)
+    if a.pause_on_miss:
+        if a.headless:
+            p.error("--pause-on-miss needs a viewer")
+        a.require_safety_map = True
     if a.headless and a.paused:
         p.error("Cannot pause a headless run")
     if a.full_dr and a.vision_dr == "off":
@@ -208,32 +219,64 @@ def _safety_panel(canvas, d, frame):
     from PIL import Image
     from tools.overlay import label, AQUA, AMBER, MUTED
 
-    seen = frame["foothold_observed"]
-    rgb = _safety_rgb(frame["foothold_safety"], seen)
+    from .play_risk import display_field
+
+    sole = "foothold_safety" in frame
+    green, seen = display_field(frame)
+    rgb = _safety_rgb(green, seen)
     d.line((12, 288, 600, 288), fill="#33465c")
     canvas.paste(Image.fromarray(rgb).resize((192, 256), Image.Resampling.NEAREST), (12, 302))
-    label(d, (224, 302), "FOOTHOLD SAFETY   /   TOYS ONLY", AQUA, 16, True)
-    label(d, (224, 332), "P(no toy hit at sole / tire touchdown)", size=14)
+    label(d, (224, 302), "NN SAFETY   /   TOYS ONLY" if sole else "NN TOY PROXIMITY", AQUA, 16, True)
+    label(d, (224, 332), "P(no toy hit at sole / tire touchdown)" if sole else "Learned score from toy distance", size=14)
     scale = np.linspace(1., 0., 330)[None, :]
     bar = _safety_rgb(scale, np.ones_like(scale, dtype=bool))
     canvas.paste(Image.fromarray(bar).resize((330, 12)), (224, 367))
-    label(d, (224, 384), "0%  hit", size=13)
-    label(d, (469, 384), "100%  clear", size=13)
+    label(d, (224, 384), "0%  hit" if sole else "1.0  near", size=13)
+    label(d, (469, 384), "100%  clear" if sole else "0.0  far", size=13)
     d.rectangle((224, 415, 239, 430), fill=(95, 106, 122))
     label(d, (249, 413), f"Unknown    /    {seen.mean():.0%} observed", MUTED, 14)
     label(d, (224, 448), f"Top = front   Left = +Y   {128/seen.shape[0]:g} cm cells", size=14)
     label(d, (224, 473), "Last delivery   X -36..92   Y -48..48 cm" if seen.shape[0] == 64 else "X -36..92 cm      Y -48..48 cm", MUTED, 14)
-    label(d, (224, 508), "Does not check reachability,", AMBER, 14, True)
-    label(d, (224, 532), "leg or axle clearance.", AMBER, 14, True)
+    label(d, (224, 508), "Does not check reachability," if sole else "No touchdown probability", AMBER, 14, True)
+    label(d, (224, 532), "leg or axle clearance." if sole else "head in this checkpoint.", AMBER, 14, True)
 
 
-def panel(frame):
+def _landing_panel(canvas, d, check):
+    """Show the exact prior raster for the latest scored touchdown, never a later frame."""
+    from PIL import Image
+    from tools.overlay import label, AQUA, AMBER, MUTED
+
+    d.line((12, 573, 600, 573), fill="#33465c")
+    stats, event = check.reader.report(), check.last
+    n = stats["sole_field_count"]
+    label(d, (166, 588), f"TOUCHDOWN    {n} scored / {stats['sole_field_aligned_count']} aligned", AQUA, 15, True)
+    if event is None:
+        label(d, (166, 625), "Waiting for a landing in an observed cell.", MUTED, 14)
+        return
+    rgb = _safety_rgb(event["field"], event["seen"])
+    canvas.paste(Image.fromarray(rgb).resize((132, 176), Image.Resampling.NEAREST), (14, 586))
+    i, j = event["cell"]
+    h, w = event["seen"].shape
+    x, y = 14 + 132 * (1. - (j + .5) / w), 586 + 176 * (1. - (i + .5) / h)
+    for r, color in ((8, "black"), (6, "white")):
+        d.ellipse((x-r, y-r, x+r, y+r), outline=color, width=2)
+    label(d, (166, 615), f"Map #{event['source_tick']}   /   {event['leg']} landed #{event['tick']}", MUTED, 14)
+    actual = "TOY HIT" if event["hit"] else "CLEAR"
+    label(d, (166, 642), f"Predicted safe {event['safety']:.1%}    {actual}",
+          "#ff826e" if event["hit"] else "#6be0ab", 17, True)
+    label(d, (166, 679), f"Mean safe {1.-stats['sole_field_pred']:.1%}    Measured {1.-stats['sole_field_actual']:.1%}", size=15)
+    label(d, (166, 706), f"Brier {stats['sole_field_brier']:.4f}    Lower is better", size=14)
+    count, hits, _ = check.bins[-1]
+    label(d, (166, 734), f"Predicted >=90% safe    {int(hits)} toy hits / {int(count)} landings", AMBER, 14)
+
+
+def panel(frame, check=None):
     import numpy as np
     from PIL import Image, ImageDraw
     from tools.overlay import label, AQUA, AMBER, MUTED
 
-    sole = "foothold_safety" in frame
-    canvas = Image.new("RGB", (612, 572 if sole else 288), "#0c1627")
+    has_field = "foothold_safety" in frame or "risk_field_prob" in frame
+    canvas = Image.new("RGB", (612, 776 if check is not None else 572 if has_field else 288), "#0c1627")
     d = ImageDraw.Draw(canvas)
     label(d, (12, 10), "TOF   /   OPTICAL Z", AQUA, 14, True)
     flag = "NEW" if frame["fresh"] else "HOLD"
@@ -251,8 +294,10 @@ def panel(frame):
     label(d, (253, 258), "6 m", size=12)
     d.rectangle((313, 260, 325, 272), fill="black", outline="#677589")
     label(d, (333, 258), "Invalid / no return", MUTED, 12)
-    if sole:
+    if has_field:
         _safety_panel(canvas, d, frame)
+    if check is not None:
+        _landing_panel(canvas, d, check)
     return canvas
 
 
@@ -284,7 +329,7 @@ def _draw_footholds(scene, points, qpos, mode, veto):
     from tools.overlay import CYAN, G, GOLD, shape
 
     if mode == "off":
-        return "ToF memory off"
+        return "Geometric points hidden"
     xy, latest, blocked = _project_footholds(points, qpos, mode, veto)
     for (x, y), new, rejected in zip(xy, latest, blocked):
         radius, height, color = (.017, .008, CYAN) if new else (.012, .003, GOLD)
@@ -293,28 +338,63 @@ def _draw_footholds(scene, points, qpos, mode, veto):
             shape(scene, G.mjGEOM_CYLINDER, (.65 * radius, .001, 0.),
                   (x, y, height + .0025), (1., .04, .05, 1.))
     status = f"red veto {blocked.sum()}" if veto else "vetoes hidden"
-    return (f"ToF memory [{mode}]   cyan latest {latest.sum()}   "
+    return (f"ToF geometry [{mode}]   cyan latest {latest.sum()}   "
             f"gold history {(~latest).sum()}   {status}")
 
 
-def show(window, model, data, env, step, title, camera, changed, paused, frame,
-         *, points=None, mode="all", veto=True):
+def _present_panel(window, frame, check):
     import mujoco
     import numpy as np
     from PIL import Image
+
+    view = window.viewport
+    size = (view.width, view.height) if view else None
+    if frame is None or not size or min(size) < 100:
+        window.clear_images()
+        return 0
+    image = panel(frame, check)
+    height_fraction = .85 if check is not None else .63 if "risk_field_prob" in frame else .33
+    scale = min(1.2, .42 * view.width / image.width, height_fraction * view.height / image.height)
+    w, h = int(image.width * scale) // 4 * 4, int(image.height * scale)
+    rect = mujoco.MjrRect(view.width - w - 10, view.height - h - 10, w, h)
+    window.set_images((rect, np.asarray(image.resize((w, h), Image.Resampling.NEAREST))))
+    return w
+
+
+def _review_miss(window, frame, check, keys):
+    """Keep the original pre-action scene, even when Lab auto-resets on that tick."""
+    import mujoco
+
+    _present_panel(window, frame, check)
+    title = f"TOY HIT   {check.last['leg']} predicted {check.last['safety']:.1%} safe   /   Pre-action view   /   Space resume"
+    window.set_texts([(int(mujoco.mjtFont.mjFONT_SHADOW), int(mujoco.mjtGridPos.mjGRID_TOPLEFT), title, "")])
+    while window.is_running():
+        window.sync()
+        while keys:
+            if keys.popleft() in (32, 262):
+                return
+        time.sleep(.04)
+
+
+def show(window, model, data, env, step, title, camera, changed, paused, frame,
+         *, points=None, mode="off", veto=True, network=None, check=None):
+    import mujoco
+    import numpy as np
+    from . import play_risk
     from tools.lab_play import mirror
     from tools.overlay import draw_front_square, draw_waypoint
     from tools.sim_play import set_camera
 
     view = window.viewport
     size = (view.width, view.height) if view and view.width and view.height else None
+    panel_width = _present_panel(window, frame, check)
     with window.lock():
         mirror(data, env.legs.state(), step, env.step_dt)
         mujoco.mj_forward(model, data)
         pos = data.qpos[:3]
         if changed:
             set_camera(window.cam, camera, pos, panel=frame is not None, viewport=size, half_width=env.legs.task.half_width,
-                       front_square=env.legs.task.front_square)
+                       front_square=env.legs.task.front_square, panel_width=panel_width)
         elif camera == "follow":
             window.cam.lookat[:] = pos + [.2, 0., -.13]
         window.user_scn.ngeom = 0
@@ -322,31 +402,27 @@ def show(window, model, data, env, step, title, camera, changed, paused, frame,
             draw_front_square(window.user_scn)
         x, y, yaw = env.legs.route[0, :3].tolist()
         draw_waypoint(window.user_scn, pos, target=(x, y), yaw=yaw, half_width=env.legs.task.half_width - .14)
+        if network is not None:
+            map_legend = play_risk.draw(window.user_scn, network, data.qpos, _safety_rgb)
         if points is not None:
             legend = _draw_footholds(window.user_scn, points, data.qpos, mode, veto)
     text = (title + f"\n{'PAUSED' if paused else 'RUN'}   {step}   {data.time:.2f} s"
             f"   X {pos[0]:.2f} m   vx {data.qvel[0]:.2f} m/s")
-    if points is not None:
+    if network is not None:
+        text += "\n" + map_legend
+    if points is not None and mode != "off":
         text += "\n" + legend
     if frame is not None and "future_prob" in frame:
         text += "\n120 ms  contact / >60 N   " + "   ".join(
             f"{leg} {p:.1%}/{hard:.1%}" for leg, (p, hard) in zip(("FL", "FR", "RL", "RR"), frame["future_prob"]))
     grid, font = mujoco.mjtGridPos, int(mujoco.mjtFont.mjFONT_SHADOW)
     window.set_texts([(font, int(grid.mjGRID_TOPLEFT), text, ""),
-                      (font, int(grid.mjGRID_BOTTOMLEFT), HELP + (MEMORY_HELP if points is not None else ""), "")])
-    if frame is None or not size or min(size) < 100:
-        window.clear_images()
-    else:
-        image = panel(frame)
-        height_fraction = .58 if "foothold_safety" in frame else .33
-        scale = min(1.2, .42 * view.width / image.width, height_fraction * view.height / image.height)
-        w, h = int(image.width * scale) // 4 * 4, int(image.height * scale)
-        rect = mujoco.MjrRect(view.width - w - 10, view.height - h - 10, w, h)
-        window.set_images((rect, np.asarray(image.resize((w, h), Image.Resampling.NEAREST))))
+                      (font, int(grid.mjGRID_BOTTOMLEFT), HELP + NETWORK_HELP + (MEMORY_HELP if points is not None else ""), "")])
     window.sync()
 
 
 def play(env, model, a, title):
+    from . import play_risk
     from .distill_rollout import Stream
     from .vision_dr import V25_RAMP_STEPS
 
@@ -365,7 +441,9 @@ def play(env, model, a, title):
     keys = deque()
     paused, camera, changed, visible = a.paused, a.camera, True, a.tof
     has_memory = getattr(model, "foot_memory", None) is not None
-    mode, veto = a.footholds, a.veto
+    mode, veto, network = a.footholds, a.veto, a.network_map
+    field = getattr(model, "risk_field", None)
+    sole = bool(getattr(field, "sole", False))
     overrides = {name: getattr(a, name) for name in ("ablate_candidate", "foot_read") if getattr(a, name)}
     policy = "override" if overrides else "checkpoint"
     title = f"STUDENT ONLY   {title}   {a.sha256[:12]}"
@@ -373,7 +451,9 @@ def play(env, model, a, title):
     if action_profile:
         title += f"   Actions {action_profile}"
     if getattr(model, "risk_field", None) is not None:
-        title += f"   Map {model.risk_field.map_mode}"
+        title += f"   Map {field.map_mode}"
+        if getattr(getattr(model, "spatial_actor", None), "inputs", None) == "pure":
+            title += "   Map: aux only"
     if overrides:
         title += "\nOVERRIDE   " + "   ".join(f"{key}={value}" for key, value in overrides.items())
     one_episode = a.once or a.headless or bool(a.dump_tof)
@@ -398,7 +478,10 @@ def play(env, model, a, title):
                       goal=reason == "goal", gentle_goal=reason == "goal" and events <= 2 and peak <= 60.)
         field = getattr(model, "risk_field", None)
         if field is not None:
-            result.update(map_mode=field.map_mode, field_rank=field.sweep is not None)
+            result.update(map_mode=field.map_mode, field_rank=field.sweep is not None,
+                          field_target="sole_toy_touchdown" if sole else "toy_proximity")
+        if check is not None:
+            result["landing_check"] = check.report()
         if has_memory:
             result["foot_read"] = model.foot_memory.read_mode
         if a.dump_tof and frames:
@@ -416,7 +499,7 @@ def play(env, model, a, title):
             display = copy.copy(env.sim.mj_model)
             data = mujoco.MjData(display)
             window = stack.enter_context(open_viewer(display, data, keys.append))
-            print(HELP + (MEMORY_HELP if has_memory else ""), flush=True)
+            print(HELP + NETWORK_HELP + (MEMORY_HELP if has_memory else ""), flush=True)
         reset, episode, result = True, 0, None
         while not episode or window is None or window.is_running():
             start = time.monotonic()
@@ -430,6 +513,8 @@ def play(env, model, a, title):
                 elif key == ord("T"):
                     visible = not visible
                     changed = True
+                elif key == ord("N"):
+                    network = not network
                 elif key == ord("M") and has_memory:
                     mode = MEMORY_VIEWS[(MEMORY_VIEWS.index(mode) + 1) % len(MEMORY_VIEWS)]
                 elif key == ord("X") and has_memory:
@@ -451,6 +536,8 @@ def play(env, model, a, title):
                                      vision_seed_mode=a.vision_seed_mode, heavy_probability=a.heavy_probability)
                 stream.require_student_only()
                 stream.camera.enable_preview()
+                stream.measure_field = sole
+                check = play_risk.LandingCheck(stream.reset) if sole else None
                 step, frames, prepared, reset = 0, [], False, False
             tick = V25_RAMP_STEPS + step
             if not prepared:
@@ -468,28 +555,20 @@ def play(env, model, a, title):
                 # Snapshot the memory used for this exact action before physics advances.
                 # Pausing or toggling an overlay must never tick the student again.
                 points = None
-                if frame is not None and getattr(getattr(model, "risk_field", None), "sole", False):
-                    safety, seen = model.foothold_safety_map(stream.state)
-                    frame["foothold_safety"] = safety[0].cpu().numpy().copy()
-                    frame["foothold_observed"] = seen[0].cpu().numpy().copy()
+                if frame is not None:
+                    play_risk.capture(model, stream.state, frame)
                 if frame is not None and has_memory:
                     points = model.foothold_points(stream.state)[0].detach().float().cpu().numpy().copy()
-                    if model.future_risk is not None:
-                        frame["future_prob"] = model.risk_probabilities(stream.state)[0].detach().cpu().numpy().copy()
                     if a.dump_tof:
                         read = model.foot_memory.cached(stream.state)[0].reshape(-1, 4)
                         frame["foot_bank"] = points
                         frame["foot_read"] = read.detach().float().cpu().numpy().copy()
-                        if getattr(model, "risk_field", None) is not None:
-                            rf_prob, rf_obs = model.risk_field_map(stream.state)
-                            frame["risk_field_prob"] = rf_prob[0].detach().float().cpu().numpy().copy()
-                            frame["risk_field_obs"] = rf_obs[0].detach().float().cpu().numpy().copy()
                 prepared = True
             if window:
                 if not window.is_running():
                     break
                 show(window, display, data, env, step, header, camera, changed, paused, frame if visible else None,
-                     points=points, mode=mode, veto=veto)
+                     points=points, mode=mode, veto=veto, network=frame if network else None, check=check)
                 changed = False
                 delay = .04 if paused else env.step_dt / a.speed
                 time.sleep(max(0., delay - (time.monotonic() - start)))
@@ -498,6 +577,11 @@ def play(env, model, a, title):
                 if paused and not single:
                     continue
             row = stream._step(tick, None)
+            if check is not None:
+                missed = check.record(row, env.legs.info, step, frame if a.dump_tof else None)
+                if missed and a.pause_on_miss:
+                    _review_miss(window, frame, check, keys)
+                    visible = changed = True
             if a.dump_tof:
                 frames.append(frame)
             step += 1
@@ -537,6 +621,10 @@ def main(argv=None):
         model, ck = read_student(opts.checkpoint.expanduser())
         a = configuration(opts, ck)
         _apply_spatial_options(model, a)
+        if a.require_safety_map and not a.collect_sole:
+            raise ValueError("No learned sole/tire touchdown probability in this checkpoint. "
+                             "Use K-Footholds V2 or omit --require-safety-map and --pause-on-miss "
+                             "to see the available predictions.")
         a.iteration = ck["iteration"]
         a.sha256 = ck["sha256"]
         model.to(a.device).eval()

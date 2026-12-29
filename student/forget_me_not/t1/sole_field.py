@@ -110,9 +110,13 @@ def sole_sums(logits, batch):
                       sole_field_actual=(y * weight).sum(), sole_field_pred=(p * weight).sum())
 
 
+def _scored(aligned, observed, prob):
+    return aligned & observed & torch.isfinite(prob) & (prob >= 0.) & (prob <= 1.)
+
+
 def _scores(aligned, observed, prob, target):
     """Unknown cells are counted for coverage only, never for skill."""
-    keep = aligned & observed & torch.isfinite(prob) & (prob >= 0.) & (prob <= 1.)
+    keep = _scored(aligned, observed, prob)
     p = torch.where(keep, prob, 0.).double()
     y = (target & keep).double()
     return torch.stack((aligned, keep, y, p, (p - y).square())).reshape(5, -1, 4).sum(1)
@@ -154,7 +158,7 @@ class SoleEvaluator:
         self.totals = torch.zeros(5, 4, dtype=torch.float64, device=lanes.device)
 
     @torch.no_grad()
-    def record(self, row, info, valid, done):
+    def record(self, row, info, valid, done, *, inspect=False):
         """Consume the measured outcome only after issuing this student command."""
         fresh = row["fresh"]
         if "takeover" in row:
@@ -190,6 +194,10 @@ class SoleEvaluator:
         live = valid & ~done
         self.remaining = torch.where(live, (ttl - 1).clamp_min(0), 0)
         self.air = live[:, None] & (surface >= 0.) & (surface <= CONTACT_N)
+        if inspect:
+            # Play can inspect the exact event scored by eval, including a
+            # terminal touchdown, even if the live network has already reset.
+            return cell, _scored(aligned, seen, prob), prob, toy > CONTACT_N
 
     def report(self):
         return _report(self.totals, self.prob is not None and self.prob.shape[-2:] == (FINE_H, FINE_W))

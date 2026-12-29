@@ -191,14 +191,16 @@ def configuration(args):
     return ck, cfg
 
 
-def set_camera(cam, name, pos, panel=False, viewport=None, *, half_width=0.55, front_square=False):
+def set_camera(cam, name, pos, panel=False, viewport=None, *, half_width=0.55, front_square=False, panel_width=None):
     cam.distance, cam.azimuth, cam.elevation = VIEWS[name]
     if name == "follow":
         cam.lookat[:] = pos + np.array([0.20, 0.0, -0.13])
     else:
         # Leave room for the telemetry panel on the right of the finish gate.
         width, height = viewport or (1280, 720)
-        covered = min(420, int(0.37 * width)) + 12 if panel and width >= 360 and height >= 210 else 0
+        if panel_width is None:
+            panel_width = min(420, int(0.37 * width))
+        covered = panel_width + 12 if panel and width >= 360 and height >= 210 else 0
         available = max(1, width - covered)
         cam.distance = max(3.1, 3.0 * half_width, 5.55 * height / available)
         cam.lookat[:] = (1.34 + 2.25 * covered / available, 0.0, 0.09)

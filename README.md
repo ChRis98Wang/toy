@@ -15,6 +15,31 @@ CUDA_VISIBLE_DEVICES="${GPU:?}" bash distill.sh play --checkpoint "${PT:?}" \
 
 每次启动抽一张图。用 `--seed 31871` 替换 `--random-layout` 固定布局。空格开始，V 切换镜头，T 切换深度面板，R 在同一布局重置。方形线只显示在查看器中。无桌面可加 `--headless --steps 50 --dump-tof /tmp/toy-first.npz`。
 
+### 看学生预测，再核对实际触地
+
+Play 默认将网络图叠在地面上。N 切换地面图，T 切换右侧面板，M 单独打开几何证据，X 切换几何禁落点。几何层默认隐藏，显示开关不会改变学生输入、记忆或动作。空格暂停或继续，右方向键单步。
+
+* 带足底标签的学生（如 K-Footholds V2）显示 **NN SAFETY**。每格表示给定在此触地，足底或轮胎不碰玩具的预测概率。绿色高、红色低、灰色未知。这里不判断整腿、轴壳、可达性或全程是否轻碰达标。V2 显示最近一次交付的 64×48 图，用学生估计的相对运动将它画回地面。
+* 仅有距离监督的学生显示 **NN TOY PROXIMITY**，红色近、绿色远。逐腿 120 ms 接触和重碰预测单独显示。缺少网络图时不会用几何点代替。加 `--require-safety-map` 可在载入时拒绝没有落足安全概率的存档。
+
+```bash
+CUDA_VISIBLE_DEVICES="${GPU:?}" bash distill.sh play --checkpoint "${PT:?}" \
+  --front-square --toys 80 --seed 31871 --full-dr --camera top --no-paused \
+  --network-map --require-safety-map --pause-on-miss "${mesh[@]}"
+```
+
+**TOUCHDOWN CHECK** 与 eval 共用判定。先保存控制前最新交付的预测，再用该步物理仿真的实际足端位置查格。离地后首次表面接触超过 0.5 N 才算一次触地，只有同一控制步足底或轮胎接触玩具超过 0.5 N 才算踩中。普通地面力只标记触地。只用当前或此前九步内的图，跨回合、数值故障、格外或未知位置不打分。图的覆盖率会影响可评分样本量。
+
+白圈标出最近一次可评分触地在当时预测图中的位置。多腿同时触地均计分，面板优先展示预测很安全却踩中的例子。`--pause-on-miss` 在预测安全 ≥90% 却踩中时冻结该步动作前的画面，空格继续。这一阈值仅用于查看。每局结束的 `landing_check.safety_bins` 给出各档数量、踩中次数、平均预测和实测安全率，`sole_field_brier` 越小越好。零样本没有准确率。对照只覆盖真实踩过的格子。
+
+无窗口时去掉 `--pause-on-miss`，加 `--headless --dump-tof /tmp/toy-check.npz`。按 `landing_scored[t,leg]` 筛选，`landing_map_tick` 是源图下标，`landing_cell` 是其行优先展平下标。读取 `landing_safety` 和 `landing_hit` 核对预测和结果。腿序为 FL、FR、RL、RR。多布局测试可用以下命令，逐布局查看 `evaluation.json` 的 `risk_field_report` 中的 `sole_field_count`、`sole_field_observed_coverage`、`sole_field_brier` 和 `sole_field_bss`（两类都有时）。`sole_field_actual` 和 `sole_field_pred` 采用踩中概率，与安全概率互补。
+
+```bash
+CUDA_VISIBLE_DEVICES="${GPU:?}" bash distill.sh eval "${PT:?}" --front-square \
+  --toys 80 --seed 31871 --eval-full-dr --num-envs 128 --layouts 10 \
+  --out "runs/sole-check-$(date +%Y%m%d-%H%M%S)" "${mesh[@]}"
+```
+
 ```bash
 # K 为原 K 学生训练目录。下面使用 2560 个环境、128 步、初始种子 31517 的原配置。
 CUDA_VISIBLE_DEVICES="${GPU:?}" bash distill.sh resume --resume "${K:?}/latest.pt" \
