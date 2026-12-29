@@ -72,7 +72,7 @@ def _path_stats(stats, leg, valid, hit, late, intended, actual, read_address, pa
 
 @torch.no_grad()
 def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop, *,
-         read_address=None, patch_address=None):
+         read_address=None, patch_address=None, forecast=None, first=None):
     """Use only the last pre-intervention frame. No post-intervention depth or map.
 
     lane is unique even for inactive padding. Positives observed before a fall
@@ -84,6 +84,9 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
     student = valid & ~batch["takeover"] & ~batch["ppo_lane"]
     anchor = slice(start, start + TICKS)
     dynamic = feasible.shape == (len(lane), len(PATH_ARMS))
+    trajectory = forecast is not None
+    if trajectory != (first is not None) or (trajectory and not dynamic):
+        raise ValueError("Trajectory trials need issued predictions and matching commands")
     arms = len(PATH_ARMS) if dynamic else len(ARMS)
     if (not 1 <= start <= len(valid) - TICKS or feasible.shape != (len(lane), arms)
             or intended.shape != (len(lane), arms, 2) or stop.shape != (TICKS, len(lane), arms)):
@@ -114,6 +117,13 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
         same &= present[:, :, 0] == present[:, :, 1]
         measured = batch[key][anchor, lane, leg]
         live &= (present[:, :, 0] == (measured > CONTACT_N)) & torch.isfinite(measured) & (measured >= 0)
+    if trajectory:
+        from .trajectory_risk import HARD_N, pack_trials
+        hard = torch.maximum(toy, limb) > HARD_N
+        measured = torch.maximum(batch["sole_toy_peak_n"][anchor, lane, leg],
+                                 batch["leg_toy_peak_n"][anchor, lane, leg])
+        same &= hard[:, :, 0] == hard[:, :, 1]
+        live &= hard[:, :, 0] == (measured > HARD_N)
     live &= ~stop[:, :, 0] | done[anchor, lane]
     same &= stop[:, :, 0] == stop[:, :, 1]
     same = ((same & ~fault[:, :, :2].any(2)) | ~prefix).all(0)
@@ -142,7 +152,17 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
     leg_cell, leg_inside = _landing_cell(intended, origin, fine=dynamic)
     landed = useful & reached & sole_inside
     sole_mask = landed & (arm >= 2)
-    if dynamic:
+    if trajectory:
+        complete = useful & reached & alive[-1] & ~stop[-1] & ~done[start+TICKS-1, lane, None]
+        known = useful & (leg_hit | complete)
+        leg_mask = known & (arm >= 2)
+        sole_index = frame[:, None] * (FINE_H * FINE_W) + sole_cell
+        # Spatial map labels still use the realized contact cell. No
+        # censored negative from the V3 forks enters this map either.
+        landed &= complete | sole_hit
+        sole_mask = landed & (arm >= 2)
+        events = torch.stack((sole_hit, leg_hit, (alive & hard).any(0)), -1)
+    elif dynamic:
         # The query describes one *attempt*, even if the realised landing
         # misses the target. A safe label requires all ten ticks and a load.
         known = useful & (leg_hit | (reached & alive[-1]))
@@ -158,8 +178,17 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
         leg_index = frame[:, None] * PIXELS + leg_cell + (leg[:, None]+1)*CELLS
 
     labels = {}
-    for name, mask, index, y in (("sole", sole_mask, sole_index, sole_hit),
-                                 ("leg", leg_mask, leg_index, leg_hit)):
+    planes = [("sole", sole_mask, sole_index, sole_hit)]
+    if trajectory:
+        labels.update(pack_trials(valid.sum(), n, start, lane, leg, useful, complete, events, forecast, first))
+        other = torch.maximum(trial["sole_toy_peak_n"], trial["leg_toy_peak_n"]).amax(0)[:, 2:]
+        other = other.masked_fill(leg[:, None, None] == torch.arange(4, device=lane.device), 0.)
+        peaks = other.new_zeros(arms - 2, n, 4)
+        peaks[:, lane] = other.transpose(0, 1)
+        labels["traj_other_peak"] = peaks
+    else:
+        planes.append(("leg", leg_mask, leg_index, leg_hit))
+    for name, mask, index, y in planes:
         weight = mask.float() * (valid.sum().float() / mask.sum().clamp_min(1))
         # Include the nominal landing for matched ordering only. It already
         # contributes to the natural-landing likelihood at its own source time.
@@ -199,17 +228,25 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
 
 def fork_sums(logits, batch, path_logits=None):
     """Gather sole scores at pre-action frame, path scores at exact intervention tick."""
+    from .trajectory_risk import HEADS, QUERIES, trajectory_sums
     dynamic = path_logits is not None
+    trajectory = "traj_index" in batch
+    if trajectory and not dynamic:
+        raise ValueError("Missing trajectory predictions")
     if dynamic:
+        shape = (QUERIES, len(HEADS)) if trajectory else (len(POINTS),)
         if (logits.ndim != 4 or logits.shape[2:] != (FINE_H, FINE_W)
-                or path_logits.shape[1:] != (logits.shape[1], 4, len(POINTS))
+                or path_logits.shape[1:] != (logits.shape[1], 4, *shape)
                 or "fork_sole_rank" not in batch):
-            raise ValueError("Expected fine sole logits and [T,N,4,5] matched path logits")
+            raise ValueError("Expected fine sole logits and matched path logits")
     elif logits.ndim != 5 or logits.shape[2:] != (CHANNELS, H, W):
         raise ValueError("Expected five-channel landing logits [F,N,5,32,24]")
     lane = torch.arange(logits.shape[1], device=logits.device)
     scores, terms = {}, []
-    for name in ("fork_sole_", "fork_leg_"):
+    if trajectory:
+        loss, scores = trajectory_sums(path_logits, batch)
+        terms.append(FORK_WEIGHT * loss)
+    for name in (("fork_sole_",) if trajectory else ("fork_sole_", "fork_leg_")):
         idx, y, w = (batch[name+k].detach() for k in ("index", "target", "weight"))
         table = (path_logits if dynamic and name == "fork_leg_" else logits).flatten(2)
         width = table.shape[-1]
@@ -239,6 +276,7 @@ class Collector:
     def __init__(self, env, *, path=False):
         from .fork_physics import ParallelPhysics
         self.path = path
+        self.forecast = None
         self.centres = self.read_address = self.patch_address = None
         arms = len(PATH_ARMS) if path else len(ARMS)
         self.groups = min(env.num_envs, MAX_GROUPS * len(ARMS) // arms)
@@ -281,6 +319,9 @@ class Collector:
         tokens = field._last_map_read.detach().reshape(-1, 4, len(POINTS), 8)
         safety = tokens[self.lane, self.leg, :, 0]
         known = (safety >= 0.) & (safety <= 1.)
+        if getattr(field, "trajectory_footholds", False):
+            self.forecast = field._last_trajectory[self.lane, self.leg].clone()
+            self.forecast[..., 3] *= known.repeat_interleave(2, dim=1)
         self.query_known = (known & self.active[:, None]).sum()
         self.query_total = self.active.sum() * len(POINTS)
 
@@ -318,9 +359,11 @@ class Collector:
         tick = torch.arange(TICKS, device=targets.device)[:, None]
         idx = torch.where(keep, tick, 0).cummax(0).values
         g = torch.arange(self.groups, device=targets.device)
-        ctrl, feasible, intended = create(
+        commands = create(
             targets[idx, g], base[idx, g], rotation[idx, g], self.leg, env.legs.lo,
-            env.legs.hi, self.delay, self.previous, touchdown=self.td, centres=self.centres)
+            env.legs.hi, self.delay, self.previous, touchdown=self.td, centres=self.centres,
+            return_first=self.forecast is not None)
+        ctrl, feasible, intended = commands[:3]
         xfrc = torch.where(keep[:, None, :, None, None], xfrc, 0.)
         feasible &= torch.isfinite(xfrc).all((0, 1, 3, 4))[:, None]
         trial = self.physics.run(ctrl, xfrc.nan_to_num(nan=0., posinf=0., neginf=0.))
@@ -330,7 +373,8 @@ class Collector:
                 | (x < self.rear[:, None]) | (x > FINISH + .22) | ((tick+1) >= self.remaining)[..., None])
         labels, stats = pack(batch, pose, self.start, self.lane, self.leg, self.active,
                              feasible, intended, trial, stop, read_address=self.read_address,
-                             patch_address=self.patch_address)
+                             patch_address=self.patch_address, forecast=self.forecast,
+                             first=commands[3] if self.forecast is not None else None)
         batch.update(labels)
         if self.path:
             stats.update(fork_query_known=self.query_known, fork_query_total=self.query_total)

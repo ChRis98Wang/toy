@@ -16,9 +16,21 @@ from .test_k_stable_config import _record_issued_means
 from .test_mix_i import JointRollout, _joint_fixture
 
 
-def test_fork_launch_precheck(study):
+@pytest.mark.parametrize("trajectory", [False, True])
+def test_fork_launch_precheck(study, trajectory):
     argv, out, calls = study
-    flags = [*argv[:-1], "3", "--variants", "full", "--motion-k", "--parallel-footholds", "--run"]
+    from .landing_bank import TRAJECTORY_VERSION
+    flags = [*argv[:-1], "3", "--variants", "full", "--motion-k",
+             "--trajectory-risk" if trajectory else "--parallel-footholds", "--run"]
+    if trajectory:
+        from pathlib import Path
+        checkpoint = torch.load(Path(argv[1]), weights_only=True)
+        checkpoint["iteration"] = 24361
+        checkpoint["task"]["toys"] = 96
+        torch.save(checkpoint, argv[1])
+        flags.extend(["--teacher-iteration", "24361", "--teacher-toys", "96", "--profile", "compact"])
+        with pytest.raises(SystemExit):
+            six.main([*flags, "--action-risk-multistep"])
     with pytest.raises(SystemExit):
         six.main([*flags, "--action-risk"])
     six.main(flags)
@@ -26,7 +38,10 @@ def test_fork_launch_precheck(study):
     assert opt.parallel_footholds and not opt.action_risk_multistep and not opt.action_risk
     assert opt.motion_k and opt.stable_k and opt.fresh_k == "full"
     assert opt.progressive_dr and opt.vision_dr == "v25"
-    assert six.batch.read(out / "full/manifest.json")["parallel_footholds"] == PATH_VERSION
+    version = TRAJECTORY_VERSION if trajectory else PATH_VERSION
+    assert six.batch.read(out / "full/manifest.json")["parallel_footholds"] == version
+    assert opt.risk_grad_mode == ("isolated" if trajectory else "shared")
+    assert opt.profile == ("compact" if trajectory else "paper")
 
 
 def test_fork_joint_update_and_reload(tmp_path, monkeypatch, capsys):

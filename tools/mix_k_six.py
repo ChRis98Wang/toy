@@ -59,6 +59,10 @@ def plan(args):
     jobs = []
     for variant, gpu in zip(args.variants, args.gpus, strict=True):
         grad_mode = variant if variant in GRADIENT_ARMS else "shared"
+        if getattr(args, "trajectory_risk", False):
+            if variant != "full":
+                raise ValueError("Trajectory Risk has one variant: full")
+            grad_mode = "isolated"
         inputs = "full" if variant in GRADIENT_ARMS else variant
         flags = ["--toy-root", str(ROOT), "--device", "cuda:0", "--fresh-k", inputs,
                  "--teacher", str(out / "teacher.pt"), "--teacher-sha256", teacher.sha256,
@@ -66,8 +70,10 @@ def plan(args):
                  "--num-envs", str(getattr(args, "num_envs", 1024)), "--steps", "128", "--seed", str(args.seed)]
         if getattr(args, "motion_k", False):
             flags.extend(["--motion-k", "--risk-grad-mode", grad_mode])
+        if getattr(args, "profile", "paper") == "compact":
+            flags.extend(["--profile", "compact"])
         if getattr(args, "parallel_footholds", False):
-            flags.append("--parallel-footholds")
+            flags.append("--trajectory-risk" if getattr(args, "trajectory_risk", False) else "--parallel-footholds")
         elif getattr(args, "action_risk_multistep", False):
             flags.append("--action-risk-multistep")
         elif getattr(args, "action_risk", False):
@@ -97,8 +103,8 @@ def plan(args):
             if opts.action_risk_multistep:
                 jobs[-1]["action_risk_multistep"] = True
         if opts.parallel_footholds:
-            from forget_me_not.t1.landing_bank import PATH_VERSION
-            jobs[-1]["parallel_footholds"] = PATH_VERSION
+            from forget_me_not.t1.landing_bank import PATH_VERSION, TRAJECTORY_VERSION
+            jobs[-1]["parallel_footholds"] = TRAJECTORY_VERSION if opts.trajectory_risk else PATH_VERSION
     return dict(out=str(out), teacher=str(source), teacher_sha256=teacher.sha256,
                 teacher_iteration=teacher.iteration, robot_sha256=batch.digest(ROOT / "assets/t1.xml"),
                 vision_geometry=geometry, seed=args.seed, until=args.until, jobs=jobs)
@@ -170,6 +176,9 @@ def main(argv=None):
     parser.add_argument("--variants", type=variant_list, default=K_SIX,
                         help="Comma-separated K modes, one per GPU. Default: " + ",".join(K_SIX)
                              + ". Use --motion-k --variants full,isolated,partial for the gradient comparison.")
+    parser.add_argument("--trajectory-risk", action="store_true",
+                        help="Fresh K-Motion Full with ten distinct trajectory queries per leg")
+    parser.add_argument("--profile", choices=("paper", "compact"), default="paper")
     parser.add_argument("--parallel-footholds", action="store_true",
                         help="Train a fine sole bank and conditional path risks with matched MJWarp trials")
     parser.add_argument("--action-risk-multistep", action="store_true",
@@ -184,6 +193,10 @@ def main(argv=None):
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--run", action="store_true", help="Check GPU availability and start selected jobs in background")
     args = parser.parse_args(argv)
+    if args.trajectory_risk:
+        if args.action_risk_multistep:
+            parser.error("--trajectory-risk already trains a conditional risk model")
+        args.parallel_footholds = True
     if args.parallel_footholds:
         if not args.motion_k or args.action_risk:
             parser.error("--parallel-footholds requires fresh K-Motion Full without --action-risk")

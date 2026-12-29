@@ -76,13 +76,14 @@ class ReducedReadout(_Readout, nn.Module):
 class SpatialReadout(_Readout, nn.Linear):
     """Project each leg separately, sharing weights across the four legs."""
 
-    def __init__(self, inputs="full", *, landing_context=None, parallel_footholds=False, path=False):
+    def __init__(self, inputs="full", *, landing_context=None, parallel_footholds=False, path=False, trajectory=False):
         # Sparse support + veto (two signs, four quadrants, four values),
         # plus the landing Transformer read or the legacy field triplet.
         from .landing_transformer import LandingTransformer, OUTPUT
         super().__init__(2 * 4 * 4 + (OUTPUT if landing_context else 3), LEG_WIDTH)
         if landing_context:
-            self.landing_reader = LandingTransformer(landing_context, parallel_footholds=parallel_footholds, path=path)
+            self.landing_reader = LandingTransformer(landing_context, parallel_footholds=parallel_footholds,
+                                                     path=path, trajectory=trajectory)
         self.inputs = inputs
         self.mask_input = None  # Evaluation override, never persisted.
         self.register_buffer("units", torch.tensor([1., 1., 1., 1. / TTL] * 8), persistent=False)
@@ -133,7 +134,8 @@ def install(model, frequency, inputs="full", *, motion_k=False):
         if field.sole and (inputs != "full" or not motion_k):
             raise ValueError("Landing memory requires K-Motion Full")
         readout = (SpatialReadout(inputs, landing_context=shared if field.sole else None,
-                                  parallel_footholds=field.parallel_footholds, path=field.path_footholds)
+                                  parallel_footholds=field.parallel_footholds, path=field.path_footholds,
+                                  trajectory=field.trajectory_footholds)
                    if spec.spatial else ReducedReadout(inputs))
         if spec.map_history:
             from .risk_field import RES

@@ -14,6 +14,7 @@ READ_WIDTH = 4 * RECENT * 12
 PARALLEL_SLOT = 5 * CELLS + 4  # shared sole, FL/FR/RL/RR limb, one shared pose and age
 PARALLEL_READ_WIDTH = 4 * RECENT * 21
 PATH_VERSION = "path_toy_sole_leg_v2"
+TRAJECTORY_VERSION = "trajectory_toy_sole_leg_hard_v3"
 FINE_H, FINE_W = 2 * H, 2 * W
 PATH_SLOT = FINE_H * FINE_W + 4  # only static sole safety survives across ticks
 PATCH_RADIUS = 2

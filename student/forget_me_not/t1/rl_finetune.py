@@ -19,7 +19,7 @@ from .distill_mix import MixedLayout
 from .distill_policy import FORMAT
 from .distill_ppo import PPOConfig
 from .distill_protocol import K_INPUTS, SINGLE_LOCK, packet_history
-from .landing_bank import PARALLEL_VERSION, PATH_VERSION
+from .landing_bank import PARALLEL_VERSION, PATH_VERSION, TRAJECTORY_VERSION
 from .mix_i import LEVELS, SHARES
 from .vision_dr import V25_RAMP_STEPS
 
@@ -29,7 +29,8 @@ STEPS = 128
 # Preserve each inference contract, including models with identical dashboard names.
 MIX = {v: "Mix-" + v for v in ("A", "B", "C", "D", "E", "F", "H")}
 K = {v: v.title() for v in K_INPUTS}
-FORKS = {PARALLEL_VERSION: "K-Footholds-V1", PATH_VERSION: "K-Footholds-V2"}
+FORKS = {PARALLEL_VERSION: "K-Footholds-V1", PATH_VERSION: "K-Footholds-V2",
+         TRAJECTORY_VERSION: "K-Trajectory-Risk"}
 RISK = {ACTION_RISK: "Action-Risk", MULTI: "Action-Risk-Multistep"}
 
 
@@ -70,6 +71,10 @@ def layout(iteration, seed):
 
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trajectory-mode", choices=("learn", "verify", "control", "guided"),
+                        help="Trajectory V3 only. Default learns predictions without a preference term.")
+    parser.add_argument("--trajectory-toys", type=int, choices=LEVELS,
+                        help="Validate and guide only this density (default 48)")
     parser.add_argument("--direct-gait", action="store_true", help="Fresh V2 PPO with soft Trot guidance")
     parser.add_argument("--gpus", type=rl_parallel.devices, default=(),
                         help="Physical GPU IDs, e.g. 1,3. --num-envs is per GPU.")
@@ -194,6 +199,15 @@ def configure(args, model, ck):
         if args.seed + (nproc-1) * 1000003 + (args.iters-1)//LAYOUT_ITERS >= 2**31:
             raise ValueError("Multi-GPU seed out of range")
         spec["world_size"] = nproc
+    if cfg.get("parallel_footholds") == TRAJECTORY_VERSION:
+        args.trajectory_mode = args.trajectory_mode or old.get("trajectory_mode", "learn")
+        args.trajectory_toys = args.trajectory_toys or old.get("trajectory_toys", 48)
+        spec.update(trajectory_mode=args.trajectory_mode, trajectory_toys=args.trajectory_toys)
+        if args.trajectory_mode != "learn":
+            from .trajectory_guide import holdout_seeds
+            holdout_seeds(cfg, args, ck["iteration"] if args.resume else 0, nproc)
+    elif getattr(args, "trajectory_mode", None) or getattr(args, "trajectory_toys", None):
+        raise ValueError("Trajectory experiments require a distilled K-Trajectory-Risk checkpoint")
     args.gait_guidance = args.direct_gait
     if args.direct_gait:
         spec.update(gait_schedule=rl_gait_course.VERSION, initialization="random", experiment=name + "-RL-Gait")
@@ -265,6 +279,10 @@ def modules(model, ck, args):
     if "motion_k" in cfg:
         from .k_guard import separate_risk_group
         separate_risk_group(optimizer, model)
+        if getattr(args, "trajectory_mode", None) in ("control", "guided", "verify"):
+            # Preserve optimizer group order on resume. With grad=None Adam
+            # leaves the weights and moment clocks of the frozen field alone.
+            model.risk_field.requires_grad_(False)
     action_risk = None
     if "action_risk" in cfg:
         from .action_risk import ActionRiskTrainer
@@ -409,7 +427,57 @@ def train(args, model, ck, spec, ppo, team=None):
     stage = "layout"
     run_start = time.monotonic()
     previous_start = None
+    trajectory = spec.get("trajectory_mode")
+
+    def start_layout(active, seed):
+        nonlocal env, stream
+        args.mixed_layout = active
+        torch.manual_seed(seed)
+        env = scene(args, seed, active.toys, None, resident=env)
+        distill._model_limits(model, env.legs)
+        if stream is None:
+            stream = Stream(env, None, model, seed, args.vision_dr, rl_only=True,
+                            vision_seed_mode=cfg.get("vision_seed_mode", "legacy"),
+                            heavy_probability=active.heavy, ppo=ppo, fast_distill=True,
+                            fused_tof=args.lab_graph)
+            stream.anticipate_toys = args.anticipate_toys
+        else:
+            stream.start_layout(seed, active.heavy)
+        stream.set_rl_roles(seed)
+
+    def holdout(seed, step):
+        # Reuse the resident scene, but reset the episode, all memory and
+        # sensor generators before each held-out layout and before training.
+        if step == 0:
+            active = replace(layout(1, args.seed), toys=args.trajectory_toys)
+            start_layout(active, seed)
+            stream.ppo_lanes.zero_()
+        env.begin_rollout(step + 1)
+        model.eval()
+        _, trials, checks = stream.collect(STEPS, V25_RAMP_STEPS + step * STEPS, 0.)
+        distill._verify_graph(env, args.lab_graph)
+        if checks["teacher_fraction"] or trials["ppo_lane"].any() or trials["takeover"].any():
+            raise RuntimeError("Trajectory verification requires deterministic student control")
+        return trials
+
     try:
+        if trajectory in ("verify", "guided", "control"):
+            from .trajectory_guide import holdout_seeds, verify
+            stage = "trajectory_validation"
+            seeds = holdout_seeds(cfg, args, start, team.size if team else 1)
+            report = verify(seeds, team, holdout)
+            report.update(checkpoint=ck["sha256"], toys=args.trajectory_toys, full_dr=True,
+                          mode=trajectory, starting_iteration=start)
+            path = args.out / f"trajectory-validation-{start}.json"
+            path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+            if primary:
+                print(json.dumps(report, allow_nan=False), flush=True)
+            if trajectory == "verify":
+                distill._progress(args.out, start, through, "finished", live_iteration=live)
+                return
+            if trajectory == "guided" and not report["passed"]:
+                raise RuntimeError(f"Trajectory validation failed before any RL update. See {path}")
+            run_start = time.monotonic()
         for i in range(start + 1, args.iters + 1):
             t0 = time.monotonic()
             if team:
@@ -420,22 +488,11 @@ def train(args, model, ck, spec, ppo, team=None):
             seed = args.seed + active.layout + rank * 1000003
             if course:
                 ppo = replace(ppo, std=course.std(args.std))
-            if stream is None or active.layout_steps == 0:
+            if i == start + 1 or active.layout_steps == 0:
                 stage = "layout"
                 distill._progress(args.out, start, through, "running", live_iteration=live, phase=stage,
                                   layout=active.layout, toys=active.toys, active_iteration=i)
-                torch.manual_seed(seed)
-                env = scene(args, seed, active.toys, None, resident=env)
-                distill._model_limits(model, env.legs)
-                if stream is None:
-                    stream = Stream(env, None, model, seed, args.vision_dr, rl_only=True,
-                                    vision_seed_mode=cfg.get("vision_seed_mode", "legacy"),
-                                    heavy_probability=active.heavy, ppo=ppo, fast_distill=True,
-                                    fused_tof=args.lab_graph)
-                    stream.anticipate_toys = args.anticipate_toys
-                else:
-                    stream.start_layout(seed, active.heavy)
-                stream.set_rl_roles(seed)
+                start_layout(active, seed)
             if course:
                 stream.gait_weight = course.weight
                 stream.ppo = ppo
@@ -448,6 +505,11 @@ def train(args, model, ck, spec, ppo, team=None):
             t1 = time.monotonic()
             stage = "update"
             model.train()
+            if trajectory in ("control", "guided"):
+                model.risk_field.eval()
+                if trajectory == "guided" and active.toys == args.trajectory_toys:
+                    from .trajectory_guide import preferences
+                    batch.update(preferences(batch))
             for group in optimizer.param_groups:
                 group["lr"] = args.lr * group.get("k_lr_factor", 1.)
             if risk is not None:
@@ -497,6 +559,10 @@ def train(args, model, ck, spec, ppo, team=None):
             tags = {key: cfg[key] for key in ("mixed_variant", "action_profile", "k_inputs", "motion_k",
                     "risk_grad_mode", "action_risk", "parallel_footholds", "risk_map_mode", "field_rank",
                     "risk_field_mode", "risk_field", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
+            if trajectory:
+                tags.update(trajectory_mode=trajectory, trajectory_toys=args.trajectory_toys,
+                            landing_memory="trajectory_transformer_v3")
+                metrics.setdefault("trajectory_guided_samples", 0)
             if args.critic != "standard":
                 tags.update({f"adv_{k}_weight": w for k, w in zip(rl_critic.HEADS, args.adv_weights, strict=True)})
             record = dict(iteration=i, seed=seed, toys=active.toys, pid=os.getpid(), layout=active.layout,

@@ -47,7 +47,7 @@ def touchdown_tick(legs, steps=10):
 
 
 @torch.no_grad()
-def create(targets, base, rotation, leg, lo, hi, cmd_ticks, previous, *, touchdown, centres=None):
+def create(targets, base, rotation, leg, lo, hi, cmd_ticks, previous, *, touchdown, centres=None, return_first=False):
     """Build [T,5,G,K,12] delayed commands, [G,K] eligibility, intended world XY.
 
     targets[T,G,12] is the recorded bounded nominal command before latency.
@@ -134,4 +134,7 @@ def create(targets, base, rotation, leg, lo, hi, cmd_ticks, previous, *, touchdo
     history = torch.cat((previous[None, :, None].expand(1, -1, sequence.size(2), -1), sequence[:-1]))
     delayed = torch.arange(SUBSTEPS, device=device)[:, None] < cmd_ticks
     ctrl = torch.where(delayed[None, :, :, None, None], history[:, None], sequence[:, None])
-    return ctrl, feasible, intended.nan_to_num()
+    result = ctrl, feasible, intended.nan_to_num()
+    # The Actor issues a target before the command-delay queue. At long
+    # latency the first applied substep may be identical for every arm.
+    return (*result, sequence[0]) if return_first else result

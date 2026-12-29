@@ -37,6 +37,15 @@ class OnnxStudent:
         self.sessions = {}
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
+        if "weights" in meta:
+            weights = meta["weights"]
+            if weights["file"] != "weights.bin":
+                raise ValueError("Invalid external weights file")
+            with (root / "weights.bin").open("rb") as src:
+                if hashlib.file_digest(src, "sha256").hexdigest() != weights["sha256"]:
+                    raise ValueError("Shared weights do not match manifest")
+        elif (root / "weights.bin").exists():
+            raise ValueError("Unexpected shared weights without manifest entry")
         for name in ("fresh", "hold"):
             path = root / (name + ".onnx")
             with path.open("rb") as src:

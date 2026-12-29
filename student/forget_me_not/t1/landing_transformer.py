@@ -18,11 +18,13 @@ OUTPUT = 16
 
 class LandingTransformer(nn.Module):
     """One query per leg over aligned candidates (V2) or historical patches (V1)."""
-    def __init__(self, shared, *, parallel_footholds=False, path=False):
+    def __init__(self, shared, *, parallel_footholds=False, path=False, trajectory=False):
         super().__init__()
         self.path = path
-        self.points = 5 if path else (18 if parallel_footholds else 9)
-        self.token_width = 13 if path else self.points + 3
+        if trajectory and not path:
+            raise ValueError("Trajectory attention requires the aligned path reader")
+        self.points = (10 if trajectory else 5) if path else (18 if parallel_footholds else 9)
+        self.token_width = (16 if trajectory else 13) if path else self.points + 3
         from .landing_bank import PATH_READ_WIDTH
         self.read_width = PATH_READ_WIDTH if path else 4 * RECENT * self.token_width
         self.query = nn.Linear(shared + 49, 4 * DIM)
@@ -50,9 +52,9 @@ class LandingTransformer(nn.Module):
         if self.path:
             # Compare actual alternatives along the attention axis. The first
             # value is safety, with -1 reserved for missing evidence.
-            if read.shape != (*shape, 4, 5, self.token_width):
-                raise ValueError("Expected five aligned candidate tokens per leg")
-            tokens = read.detach().reshape(-1, 5, self.token_width)
+            if read.shape != (*shape, 4, self.points, self.token_width):
+                raise ValueError(f"Expected {self.points} aligned candidate tokens per leg")
+            tokens = read.detach().reshape(-1, self.points, self.token_width)
             valid = (tokens[..., :1] >= 0.) & (tokens[..., :1] <= 1.)
             return self.attend(head, sensors, tokens.masked_fill(~valid, 0.), valid)
         if read is None or read.shape != (*shape, self.read_width):

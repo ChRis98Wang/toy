@@ -29,6 +29,7 @@ def test_balanced_rl_no_promotion_or_dr_ramp():
     ("concat", [], "K-Motion-Concat"), ("full", ["--action-risk"], "Action-Risk-Full"),
     ("full", ["--action-risk-multistep"], "Action-Risk-Multistep-Full"),
     ("full", ["--action-risk-multistep", "--parallel-footholds"], "K-Footholds-V2"),
+    ("full", ["--trajectory-risk"], "K-Trajectory-Risk"),
 ])
 def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, name):
     critic_mode = name if name.startswith("privileged") else None
@@ -62,6 +63,22 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
                 b[f"fork_{part}_target"] = idx > 0
                 b[f"fork_{part}_weight"] = (idx > 0).float() * b["valid"].sum() / 3
             b["fork_sole_rank"] = b["fork_sole_weight"] > 0
+        if field.trajectory_footholds:
+            from .trajectory_risk import pack_trials
+            events = torch.zeros(3, 12, 3, dtype=torch.bool)
+            events[:, 2] = True
+            events[:, 5, 1:] = True
+            issued = torch.ones(3, 10, 4)
+            issued[..., :3] = .05 + .9 * events[:, 2:]
+            complete = torch.ones(3, 12, dtype=torch.bool)
+            commands = self.model.decode(b["issued_mean"][2]).detach()[:, None].expand(-1, 12, -1).clone()
+            commands[:, 2, 0] += .04
+            commands[:, 3, 0] -= .04
+            b.update(pack_trials(b["valid"].sum(), 3, 2, torch.arange(3), torch.zeros(3, dtype=torch.long),
+                                 complete, complete, events, issued, commands),
+                     traj_other_peak=torch.zeros(10, 3, 4))
+            for key in ("index", "target", "weight"):
+                b.pop("fork_leg_" + key)
         if not teacher.exists():
             assert beta == 0. and control >= rl.V25_RAMP_STEPS
             if critic_mode:
@@ -84,7 +101,8 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
     original, out = tmp_path/"distilled", tmp_path/"rl"
     original.mkdir()
     common = ["--toy-root", str(tmp_path), "--device", "cpu", "--batch-envs", "2"]
-    distill.train(distill.options([*common, "--no-tensorboard", "--profile", "small", "--num-envs", "3",
+    profile = "compact" if "--trajectory-risk" in extra else "small"
+    distill.train(distill.options([*common, "--no-tensorboard", "--profile", profile, "--num-envs", "3",
                                   "--teacher", str(teacher), "--fresh-k", mode, "--motion-k", *extra,
                                   "--out", str(original), "--until", "1551", "--stop-after", "1"]), tmp_path)
     teacher.unlink()
@@ -113,12 +131,40 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
     def student_roles(self, seed):
         self.stable_k = True
         self.set_mix_i(SimpleNamespace(phase="late"), seed)
+        self.ppo_lanes = self.explore
     monkeypatch.setattr(JointRollout, "set_rl_roles", student_roles, raising=False)
     monkeypatch.setattr(distill, "resolve_toy", lambda root: root)
     monkeypatch.setattr(distill, "_launch", lambda args, root, runner: runner())
+    if "--trajectory-risk" in extra:
+        from . import trajectory_guide
+        from tools.k_training_check import multistep_report
+        record = json.loads((original / "metrics.jsonl").read_text().splitlines()[-1])
+        assert record["traj_leg_height_pairs"] > 0 and record["traj_sole_rank_loss"] >= 0.
+        assert record["risk_to_memory_scale"] == 0.
+        multistep_report([record])
+        assert "同点不同高度" in capsys.readouterr().out
+        # Real training, gradient, replay, guard and handoff, synthetic labels.
+        # Keep enough independent synthetic pairs for the existing gate.
+        common += ["--trajectory-mode", "guided", "--trajectory-toys", str(rl.layout(1, 82517).toys)]
+        blocked = tmp_path / "blocked"
+        with monkeypatch.context() as guard:
+            guard.setattr(trajectory_guide, "ROLLOUTS", 1)
+            with pytest.raises(RuntimeError, match="failed before any RL update"):
+                rl.main([*common, "--out", str(blocked), str(source), "--iters", "1"])
+        assert not json.loads((blocked/"trajectory-validation-0.json").read_text())["passed"]
+        assert not (blocked/"latest.pt").exists()
+        monkeypatch.setattr(trajectory_guide, "ROLLOUTS", 3)
     common += ["--out", str(out)]
     rl.main([*common, *(flags if critic_mode else []), str(source), "--iters", "1"])
     latest = str(out/"latest.pt")
+    if "--trajectory-risk" in extra:
+        assert json.loads((out/"trajectory-validation-0.json").read_text())["passed"]
+        result = json.loads((out/"metrics.jsonl").read_text().splitlines()[-1])
+        assert result["trajectory_guided_samples"] == 1 and result["trajectory_preference_loss"] > 0.
+        assert result["rl_delta_path_risk_l2"] == result["rl_delta_risk_field_l2"] == 0.
+        assert result["action_risk_greedy_kl_after"] <= .02
+        assert result["rl_delta_actor_l2"] > 0.
+
     if critic_mode:
         assert "training_value" in torch.load(latest, map_location="cpu", weights_only=True)
         student = torch.load(out/"student.pt", map_location="cpu", weights_only=True)
@@ -162,7 +208,11 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
         assert row["rl_delta_odometry_l2"] > 0. and row["rl_delta_future_risk_l2"] > 0.
         assert row["rl_delta_depth_l2"] > 0. and row["rl_delta_transformer_l2"] > 0.
         assert row["rl_delta_aux_foothold_l2"] == 0.
-        assert row["rl_delta_risk_field_l2"] > 0. and row["rl_delta_motion_l2"] > 0.
+        if "--trajectory-risk" in extra:
+            assert row["rl_delta_risk_field_l2"] == row["rl_delta_path_risk_l2"] == 0.
+        else:
+            assert row["rl_delta_risk_field_l2"] > 0.
+        assert row["rl_delta_motion_l2"] > 0.
         assert row["ppo_exact_kl_after"] <= .02
         assert "joint_loss" not in row
         if critic_mode:

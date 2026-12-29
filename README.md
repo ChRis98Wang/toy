@@ -1,3 +1,9 @@
+# T1 · K-Trajectory-Risk
+
+[V3 蒸馏、同点双轨迹物理验证、独立 PPO 对照和 ONNX 导出](K_TRAJECTORY_RISK.md)
+
+一个共享预测器为每条腿的五个位置和两种摆法分别输出三项玩具风险。新入口默认 compact，保留六层 Transformer-XL、200 槽视觉记忆和八帧落足安全图。先做蒸馏。独立干预验证通过后才能启用离散动作偏好。已有入口与存档沿用原规格。
+
 # T1 · 前方方形布局与学生回放
 
 新增的学生训练、RL 微调和直接 RL 共用前方 2.20 m 见方的玩具区。X 从 0.70 到 2.90 m，Y 从 −1.10 到 1.10 m。标准起点为 −0.45 m，助跑起点为 −0.95 m。16 × 16 格无放回抽样，格内抖动，外缘留在格内。首排远离脚边，后排可能相互遮挡。终点、时限、玩具接触判定和随机域保持原设置。相同数量的玩具密度增加约 18.2%，请把新旧布局的成绩分开。
@@ -56,7 +62,7 @@ cmd=(bash distill.sh rl-finetune "${RL:?}/latest.pt" --resume --front-square
 
 ## 学生 ONNX 离线导出
 
-在原 Toy Python 环境及相同的 T1 XML 下执行。支持 K-Motion Concat、Full 和 K-Footholds V2。输出到新目录。原模型权重和训练进程不受影响。
+在原 Toy Python 环境及相同的 T1 XML 下执行。支持 K-Motion Concat、Full、K-Footholds V2 和 K-Trajectory-Risk V3。V3 默认两张图引用同一份 weights.bin，请保留完整导出目录。输出到新目录。原模型权重和训练进程不受影响。
 
 ```bash
 python -m pip install onnx onnxruntime

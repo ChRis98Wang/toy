@@ -42,6 +42,11 @@ def actor_config(profile):
                    txl_dim_feedforward=128, obs_encoding_dim=96)
         cfg["layer_config"]["hidden_dims"] = [128, 64]
         cfg["odometer"].update(hidden_dim=64, encoding_dim=64)
+    elif profile == "compact":
+        # Same six layers, 32 channels per head and 40 + 160 memory slots.
+        # Keep the full odometer, sensor encoders and motor interface.
+        cfg.update(txl_d_model=128, txl_nhead=4, txl_num_layers=6,
+                   txl_dim_feedforward=512, obs_encoding_dim=128)
     elif profile == "m":
         from .legacy_m import LONG, RECENT
         cfg.update(txl_d_model=192, txl_nhead=6, txl_num_layers=4,
@@ -49,7 +54,7 @@ def actor_config(profile):
                    txl_recent_entries=RECENT, txl_memory_length=RECENT + LONG, txl_retention_half_life=8)
         cfg["layer_config"]["hidden_dims"] = [256, 128]
     elif profile != "paper":
-        raise ValueError("profile should be small, m or paper")
+        raise ValueError("profile should be small, compact, m or paper")
     cfg["output_dim"] = [12]
     cfg["odometer"]["input_terms"] = ["proprio"]
     cfg["odometer"]["gyro_waist_dofs"] = []
@@ -271,6 +276,10 @@ class T1Policy(nn.Module):
                     sensors, step, field, mask_read(risk_read, mask), self.home, self.foot_memory.frequency)
                 if auxiliary is not None:
                     auxiliary["path_logits"] = logits
+                if self.risk_field.trajectory_footholds and sensors.ndim == 2:
+                    # Snapshot issued probabilities before the physics trial. Never
+                    # fill validation scores from a post-update training replay.
+                    self.risk_field._last_trajectory = tokens[..., -4:].detach()
                 risk_read = mask_tokens(tokens, mask)
             field = self.spatial_actor.landing_reader(head, sensors, risk_read)
             if self.spatial_actor.mask_input == "memory":

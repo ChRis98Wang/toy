@@ -36,7 +36,7 @@ TB_STATES = dict(field_rank=("swept_v1", "off"), task=(TASK,), curriculum=("fixe
                  motion_decision=("collect", "passed", "hold", "invalid", "handoff", "promote",
                                   "weak", "recover", "legacy_split"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
-                 profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
+                 profile=("small", "paper", "compact"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
                  toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"),
                  contact_cone=("pyramidal", "elliptic"))
 
@@ -107,6 +107,8 @@ def options(argv=None):
                         help="Initialize one direct joint student from scratch. Takes only a frozen teacher.")
     parser.add_argument("--motion-k", action="store_true",
                         help="Fresh K with fast motion fusion, waypoint progress and performance-gated training")
+    parser.add_argument("--trajectory-risk", action="store_true",
+                        help="Fresh K-Motion Full with ten distinct trajectory queries per leg")
     parser.add_argument("--parallel-footholds", action="store_true",
                         help="Train a fine sole bank and conditional path risks with matched MJWarp trials")
     parser.add_argument("--action-risk-multistep", action="store_true",
@@ -188,7 +190,7 @@ def options(argv=None):
     parser.add_argument("--swing-weight", type=float,
                         help="Relative swing/stance joint imitation weight, normalized per step (new runs: 2)")
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--profile", choices=("small", "paper"), default="paper")
+    parser.add_argument("--profile", choices=TB_STATES["profile"], default="paper")
     parser.add_argument("--vision-dr", choices=("v25", "off"), default="v25")
     parser.add_argument("--vision-seed-mode", choices=VISION_SEED_MODES,
                         help="ToF seeds per layout (new runs) or legacy shifted lanes. Student eval defaults to the checkpoint.")
@@ -233,6 +235,13 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.trajectory_risk:
+        if args.risk_grad_mode not in (None, "isolated"):
+            parser.error("--trajectory-risk isolates both spatial and temporal prediction gradients")
+        args.risk_grad_mode = "isolated"
+        if args.action_risk_multistep:
+            parser.error("--trajectory-risk already trains a conditional risk model")
+        args.parallel_footholds = True
     if args.parallel_footholds:
         if not args.motion_k or args.action_risk or args.fresh_k != "full" or args.resume:
             parser.error("--parallel-footholds requires fresh K-Motion Full without --action-risk")
@@ -1431,8 +1440,9 @@ def _objectives(args, saved):
         fresh = MULTI if getattr(args, "action_risk_multistep", False) else ACTION_RISK
         config["action_risk"] = saved.get("action_risk", fresh)
     if getattr(args, "parallel_footholds", False) or "parallel_footholds" in saved:
-        from .landing_bank import PATH_VERSION
-        config.update(parallel_footholds=saved.get("parallel_footholds", PATH_VERSION),
+        from .landing_bank import PATH_VERSION, TRAJECTORY_VERSION
+        version = TRAJECTORY_VERSION if getattr(args, "trajectory_risk", False) else PATH_VERSION
+        config.update(parallel_footholds=saved.get("parallel_footholds", version),
                       risk_field_detach_memory=True)
     if getattr(args, "action_risk_pairs", None) is not None and "action_risk" not in saved:
         raise ValueError("Paired guidance needs an existing K-Motion Action Risk checkpoint")
@@ -2119,6 +2129,9 @@ def train(args, root):
             if getattr(model.risk_field, "path_footholds", False):
                 record.update(parallel_footholds=config["parallel_footholds"], field_to_memory_scale=0.,
                               risk_field_target="sole_20mm_path_200ms", landing_memory="candidate_transformer_v2")
+                if model.risk_field.trajectory_footholds:
+                    record.update(risk_field_target="sole_20mm_trajectory_200ms",
+                                  landing_memory="trajectory_transformer_v3")
             if prev_start is not None:
                 # Start-to-start includes JSON/progress writes, checkpoint and cache trimming.
                 record["previous_iteration_s"] = round(wall_start - prev_start, 5)

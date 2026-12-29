@@ -345,20 +345,25 @@ class RiskFieldHead(nn.Module):
     def path_footholds(self):
         return self.out.out_channels == 4
 
+    @property
+    def trajectory_footholds(self):
+        return getattr(getattr(self, "paths", None), "trajectory", False)
+
     @torch.no_grad()
     def enable_parallel_footholds(self, version=None, *, restore=False):
         """V1 is retained for old checkpoints. V2 stores only fine sole evidence."""
-        from .landing_bank import PARALLEL_VERSION, PATH_VERSION
-        if version not in (None, PARALLEL_VERSION, PATH_VERSION):
+        from .landing_bank import PARALLEL_VERSION, PATH_VERSION, TRAJECTORY_VERSION
+        if version not in (None, PARALLEL_VERSION, PATH_VERSION, TRAJECTORY_VERSION):
             raise ValueError("Unknown parallel foothold version")
         if not self.sole or self.control_mode != "future":
             raise ValueError("Parallel footholds require the landing safety head")
         # Preserve the backbone's initialization across paired experiments.
         with torch.random.fork_rng(devices=[]):
-            if version == PATH_VERSION:
+            if version in (PATH_VERSION, TRAJECTORY_VERSION):
                 from .path_risk import PathRisk
                 self._extend_field(4)
-                self.paths = PathRisk(restore=restore).to(self.out.weight).train(self.training)
+                self.paths = PathRisk(restore=restore, trajectory=version == TRAJECTORY_VERSION)
+                self.paths.to(self.out.weight).train(self.training)
             else:
                 self._extend_field(5)
         self.detach_memory = True

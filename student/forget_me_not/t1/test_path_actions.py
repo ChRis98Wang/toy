@@ -84,9 +84,9 @@ def test_paired_t1_physics_cpu(leg, xy):
         tape = q.flatten(-2)
         ss[7:][list(robot.ACTUATED_INDICES)] = tape[0, 0]
         centres = xyz[6, :, leg, :2] - base[0, :, :2]
-        ctrl, feasible, goal = fork_actions.create(
+        ctrl, feasible, goal, first = fork_actions.create(
             tape, base, R, torch.tensor([leg]), *leg_ik.limits(base), torch.tensor([1]),
-            tape[0], touchdown=torch.tensor([6]), centres=centres)
+            tape[0], touchdown=torch.tensor([6]), centres=centres, return_first=True)
         assert feasible.all() and torch.equal(goal[:, 2::2], goal[:, 3::2])
         axis = torch.arange(-32, 33, 8) / 1000.
         shifts = torch.cartesian_prod(axis, axis)
@@ -122,6 +122,31 @@ def test_paired_t1_physics_cpu(leg, xy):
                missed_with_contact=int((missed & full).sum()),
                changed_through_support=int(((early[:, ::2] != early[:, 1::2]) & paired).sum())))
     assert (normal != high).any() and late.any()
+
+    # Feed measured T1 outcomes through the same sparse V3 packer and
+    # loss as training. All labels are from physics, never from geometry.
+    from .fork_supervision import pack
+    from .trajectory_risk import trajectory_sums
+    valid = torch.ones(11, n, dtype=torch.bool)
+    b = dict(valid=valid, done=~valid, fresh=valid, takeover=~valid, ppo_lane=~valid)
+    for key in ("sole_toy_peak_n", "leg_toy_peak_n", "sole_xy", "sole_surface_peak_n"):
+        b[key] = torch.cat((out[key][:1, :, 0], out[key][:, :, 0]))
+    pose = torch.zeros(11, n, 4)
+    pose[..., :2] = base[0, :, :2] + shifts
+    pose[..., 2] = 1.
+    labels, stats = pack(b, pose, 1, torch.arange(n), torch.full((n,), leg), valid[0],
+                         feasible.expand(n, -1), goal + shifts[:, None], out, torch.zeros_like(out["fault"]),
+                         forecast=torch.ones(n, 10, 4), first=first.expand(n, -1, -1))
+    assert stats["fork_groups"] == n
+    assert torch.equal(labels["traj_target"][..., 1].T, full)
+    assert torch.equal(labels["traj_target"][..., 2].T, torch.maximum(limb, sole).amax(0) > 60.)
+    logits = torch.zeros(11, n, 4, 10, 3, requires_grad=True)
+    loss, metrics = trajectory_sums(logits, labels)
+    assert metrics["traj_leg_height_pairs"] == (normal != high).sum()
+    loss.backward()
+    grad = logits.grad[1, :, leg, :, 1]
+    discordant = (normal != high)
+    assert (grad[:, ::2][paired][discordant] * grad[:, 1::2][paired][discordant] < 0).all()
 
     # Does the finer output actually separate contradictory first loads?
     # Quantify the trade-off against tracking error with perfect visibility.

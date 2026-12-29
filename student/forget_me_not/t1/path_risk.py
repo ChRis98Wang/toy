@@ -1,4 +1,4 @@
-"""One shared prediction per leg and queried point, marginal over trial profiles.
+"""V2 marginalizes over profiles. V3 explicitly queries each XY at both swing heights.
 
 All inputs exist before the command. No chosen intervention, teacher signal,
 future command, actual touchdown, or simulator pose is available here.
@@ -45,14 +45,15 @@ def mask_tokens(tokens, mask):
         for part in (out[..., :1], out[..., 4:6]):
             part.masked_fill_(part >= 0., .5)
     else:
-        out[..., -2:-1].masked_fill_(out[..., -1:] > 0., .5)
+        channels = 3 if out.shape[-1] == 16 else 1
+        out[..., -(channels + 1):-1].masked_fill_(out[..., -1:] > 0., .5)
     return out
 
 
 class PathRisk(nn.Module):
-    """One whole-leg logit per XY. Both valid profiles train this same Bernoulli."""
+    """Shared sensor context per leg. V3 predicts sole, limb and hard toy events per arc."""
 
-    def __init__(self, *, restore=False):
+    def __init__(self, *, restore=False, trajectory=False):
         super().__init__()
         # These are fixed link dimensions. Student inference requires neither
         # the training robot package nor the solver when loading an export.
@@ -66,8 +67,13 @@ class PathRisk(nn.Module):
                              persistent=False)
         # Shared context per leg, not repeated in a large per-pixel hidden layer.
         self.state = nn.Linear(9 + 2 + 2 + 6 + 3 + 3 + 5, 32)
-        self.point = nn.Linear(11, 32, bias=False)
-        self.decode = nn.Sequential(nn.ELU(), nn.Linear(32, 16), nn.ELU(), nn.Linear(16, 1))
+        self.trajectory = trajectory
+        if trajectory:
+            # Match PATH_ARMS[2:] (XY major, then base / +30 mm). This is
+            # an intervention query, never the realized outcome or future tape.
+            self.register_buffer("lift", torch.tensor([0., 1.]), persistent=False)
+        self.point = nn.Linear(12 if trajectory else 11, 32, bias=False)
+        self.decode = nn.Sequential(nn.ELU(), nn.Linear(32, 16), nn.ELU(), nn.Linear(16, 3 if trajectory else 1))
 
     def foot_xy(self, angles, gravity):
         """Forward kinematics of the four centres, in the estimated heading."""
@@ -107,6 +113,10 @@ class PathRisk(nn.Module):
         cycle = torch.atan2(phase[..., 0], phase[..., 1]) / math.tau
         shift = torch.where(self.leg.prod(-1) > 0, -.05, .45)
         early = (cycle[..., None] + frequency * DT + shift).remainder(1.) <= .20
+        if self.trajectory:
+            profiles = point.unsqueeze(-2).expand(*point.shape[:-1], 2, point.size(-1))
+            lift = self.lift[:, None].expand(*profiles.shape[:-1], 1)
+            point = torch.cat((profiles, lift), -1).flatten(-3, -2)
         return context, point, early
 
     def forward(self, sensors, step, relief, read, home, frequency):
@@ -115,4 +125,6 @@ class PathRisk(nn.Module):
         probability = logits.detach().float().sigmoid()
         active = early[..., None, None].expand_as(probability[..., :1])
         tokens = torch.cat((point, probability.masked_fill(~active, 0.), active.float()), -1)
+        if self.trajectory:
+            return logits, tokens
         return logits.squeeze(-1), tokens

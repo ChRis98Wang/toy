@@ -228,6 +228,16 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         if probe is not None:
             control = control + cost * ppo_scale * ppo_factor
         stats.update({k: v * ppo_scale for k, v in metrics.items()})
+    if "pref_gap" in batch:
+        from .k_guard import exact_sum
+        from .trajectory_guide import GUIDE_WEIGHT, preference_sum
+        pref = preference_sum(model.decode(out["mean"]), batch) * guide_scale
+        total = total + GUIDE_WEIGHT * pref
+        if probe is not None:
+            control = control + GUIDE_WEIGHT * pref
+        stats["trajectory_preference_loss"] = pref.detach()
+        stats["action_risk_greedy_kl_before"] = exact_sum(
+            out["mean"], batch["issued_mean"], batch["action_guide"], ppo.std) * guide_scale
     if action_risk is not None and fit_scale:
         # Independent head and Adam. The optional validated term alone can
         # touch the controller. Its update still passes the usual KL guard.
@@ -465,6 +475,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         batch = dict(batch, **tracking_masks(model, batch, complete & fit_role,
                                              student & ~batch["ppo_lane"], ceiling))
         flags.update(action_fit=batch["action_fit"], action_guide=batch["action_guide"])
+    preferences = "pref_gap" in batch
+    if preferences:
+        if (not rl_only or action_risk is not None or not motion_k or not model.risk_field.trajectory_footholds
+                or any(p.requires_grad for p in model.risk_field.parameters())):
+            raise ValueError("Preferences require a frozen trajectory predictor in standalone RL")
+        flags["action_guide"] = batch["action_guide"]
     if dagger_mse or rl_only:
         flags["takeover"] = batch["takeover"]
     host_flags = dict(zip(flags, torch.stack(list(flags.values())).cpu().numpy()))
@@ -518,7 +534,15 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     pairs = int(host_flags["pair"].sum()) if delta_weight else 0
     autonomous = int(host_flags["autonomous"].sum()) if ppo is not None else 0
     fit_count = int(host_flags["action_fit"].sum()) if action_risk is not None else 0
-    guide_count = int(host_flags["action_guide"].sum()) if fit_count and action_risk.active else 0
+    guide_count = int(host_flags["action_guide"].sum()) if preferences or (fit_count and action_risk.active) else 0
+    guide_scale = samples / guide_count if guide_count else 0.
+    guard_count = guide_count
+    if preferences and team is not None:
+        # Count sparse pairs across ranks. All workers must submit the same
+        # number of KL probes, even when one worker has no usable pairs.
+        global_count = team.summed(batch["action_guide"].sum()).item()
+        guide_scale = team.size * samples / max(global_count, 1)
+        guard_count = max(1, guide_count) if global_count else 0
     if fit_count:
         from .action_risk import tail_weights
         high, weights = tail_weights(batch["action_gap"], batch["action_fit"], fit_count)
@@ -527,8 +551,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("RL batch contains no on-policy student actions")
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo, team=team))
-    # Only the final bootstrap is lane-major. It has already been consumed.
-    data = {k: v.detach() for k, v in batch.items() if k not in ("bootstrap", "issued_lead80", "issued_alarms", "issued_onsets")}
+    # Validation and preference construction consume these before replay.
+    consumed = {"bootstrap", "issued_lead80", "issued_alarms", "issued_onsets",
+                "traj_forecast", "traj_first", "traj_other_peak"}
+    data = {k: v.detach() for k, v in batch.items() if k not in consumed}
     arrivals = fresh.sum(0)
     if "depth_frames" in batch and len(batch["depth_frames"]) < max(1, int(arrivals.max())):
         raise ValueError("ToF buffer does not contain every fresh frame")
@@ -592,7 +618,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
                 window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning,
                 probe=probe, action_risk=action_risk, fit_scale=samples / fit_count if fit_count else 0.,
-                guide_scale=samples / guide_count if guide_count else 0.)
+                guide_scale=guide_scale)
             (loss / samples).backward()
             names, values = _pack_metrics(metrics)
             if totals is None:
@@ -629,7 +655,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                         return max(first, second) if math.isfinite(second) else second
 
             def measure_proposal():
-                proposal = measure(model, initial, data, chunks, autonomous, ppo, _check_mean, guided=guide_count)
+                proposal = measure(model, initial, data, chunks, autonomous, ppo, _check_mean, guided=guard_count)
                 return team.maximum(*proposal) if team is not None else proposal
 
             if team is not None and audit is not None:
@@ -652,6 +678,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
 
     norm = result.pop("grad_norm")
     extra = dict(guard, **diagnostics)
+    if preferences:
+        extra.update(trajectory_guided_samples=guide_count,
+                     trajectory_global_guided_samples=global_count if team is not None else guide_count)
     if action_risk is not None:
         extra.update(action_risk_samples=fit_count, action_risk_guided_samples=guide_count)
         any_fit = fit_count
@@ -690,7 +719,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         from .lead_warning import report
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student
         extra.update(report(batch["issued_lead80"], batch["leg_toy_peak_n"], deterministic, batch["done"]))
-    for prefix in ("sole_field_", "fork_sole_", "fork_leg_"):
+    from .trajectory_risk import HEADS as TRAJECTORY_HEADS
+    trajectory_keys = ["traj_" + head + "_" for head in TRAJECTORY_HEADS]
+    for prefix in ("sole_field_", "fork_sole_", "fork_leg_", *trajectory_keys,
+                   *(k + "height_" for k in trajectory_keys)):
         if prefix + "pairs" in result:
             fork_pairs = extra[prefix + "pairs"] = int(result.pop(prefix + "pairs"))
             correct = result.pop(prefix + "correct")

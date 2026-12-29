@@ -13,7 +13,7 @@ from torch.onnx.symbolic_helper import parse_args
 
 from . import depth, distill, gait, k_motion, onnx_runner, tof_reduce
 from .distill_policy import JointController, student_observation
-from .landing_bank import PATH_VERSION
+from .landing_bank import PATH_VERSION, TRAJECTORY_VERSION
 
 OPSET = 18
 INPUTS = ["omega", "gravity", "q", "qd", "command", "depth_m", "age_s", "memory", "phase", "previous_rad"]
@@ -115,7 +115,7 @@ def verify(controller, directory, ticks):
     return dict(ticks=ticks + 10, resets=2, max_command_error_rad=command_max, max_state_error=state_max)
 
 
-def export(checkpoint, out, ticks=250):
+def export(checkpoint, out, ticks=250, *, inline=False):
     import onnx
     import onnxruntime
 
@@ -127,10 +127,10 @@ def export(checkpoint, out, ticks=250):
     cfg = ck["config"]
     if (cfg.get("motion_k") != k_motion.VERSION or cfg.get("mixed_variant") != "K"
             or cfg.get("k_inputs") not in ("concat", "full")
-            or cfg.get("parallel_footholds") not in (None, PATH_VERSION)
+            or cfg.get("parallel_footholds") not in (None, PATH_VERSION, TRAJECTORY_VERSION)
             or cfg.get("gait") != "trot-precision" or cfg.get("risk_map_mode") != "anchored"
             or not model.sync_read or model.camera != "tof_v25"):
-        raise ValueError("Expected K-Motion-Concat, K-Motion-Full or K-Footholds-V2")
+        raise ValueError("Expected K-Motion-Concat, K-Motion-Full, K-Footholds-V2 or K-Trajectory-Risk")
     if cfg.get("robot_sha256") != distill.digest(gait.MJCF):
         raise ValueError("Use the same assets/t1.xml as the source checkpoint")
     if any(not torch.isfinite(p).all() for p in model.parameters()):
@@ -146,6 +146,11 @@ def export(checkpoint, out, ticks=250):
             graphs = {name: _graph(c, stage, name) for name in ("fresh", "hold")}
         finally:
             torch.onnx.unregister_custom_op_symbolic("aten::scatter_reduce", OPSET)
+        before = sum(g["bytes"] for g in graphs.values())
+        weights = None
+        if not inline and cfg.get("parallel_footholds") == TRAJECTORY_VERSION:
+            from .onnx_storage import share
+            weights = share(stage, graphs)
         for module in (onnx_runner, tof_reduce):
             shutil.copyfile(module.__file__, stage / Path(module.__file__).name)
         meta = dict(format=onnx_runner.FORMAT, opset=OPSET, graphs=graphs,
@@ -158,6 +163,10 @@ def export(checkpoint, out, ticks=250):
                     command=["x_h_m", "y_h_m", "sin_dyaw", "cos_dyaw", "remaining_s"],
                     outputs=onnx_runner.OUTPUTS, max_age_s=c.max_age_s, timeout_s=c.timeout_s,
                     versions=dict(torch=str(torch.__version__), onnx=onnx.__version__, ort=onnxruntime.__version__))
+        if weights:
+            meta["weights"] = weights
+        meta["inline_bytes"] = before
+        meta["model_bytes"] = sum(g["bytes"] for g in graphs.values()) + (weights["bytes"] if weights else 0)
         manifest = stage / "manifest.json"
         manifest.write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
         meta["verification"] = verify(c, stage, ticks)
@@ -171,10 +180,14 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--ticks", type=int, default=250)
+    p.add_argument("--inline", action="store_true", help="Embed independent FP32 data in both V3 graphs")
     args = p.parse_args()
     torch.set_num_threads(1)
-    meta = export(args.checkpoint, args.out, args.ticks)
-    print(json.dumps(dict(out=str(args.out), graphs=meta["graphs"], **meta["verification"]), indent=2))
+    meta = export(args.checkpoint, args.out, args.ticks, inline=args.inline)
+    print(json.dumps(dict(out=str(args.out), graphs=meta["graphs"], weights=meta.get("weights"),
+                          inline_bytes=meta["inline_bytes"], model_bytes=meta["model_bytes"],
+                          bundle_bytes=sum(p.stat().st_size for p in args.out.iterdir() if p.is_file()),
+                          **meta["verification"]), indent=2))
 
 
 if __name__ == "__main__":
