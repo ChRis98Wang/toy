@@ -276,6 +276,11 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                                               batch["wide_valid"], window_scale)
             risk_terms.append(AUX_WEIGHT * extra_loss)
             stats.update(metrics)
+            if "anticipation_weights" in batch:
+                from .toy_anticipation import WEIGHT as ONSET_WEIGHT, loss_sum
+                onset = loss_sum(out["risk_windows"], batch["wide_y"], batch["anticipation_weights"])
+                risk_terms.append(ONSET_WEIGHT * onset)
+                stats["toy_anticipation_loss"] = onset.detach()
             if early_warning:
                 from .lead_warning import WEIGHT as LEAD_WEIGHT, timing_sum
                 timing = timing_sum(out["risk_windows"], batch["wide_y"], batch["wide_valid"], window_scale,
@@ -492,6 +497,16 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         if motion_k:
             from .k_motion_forecast import rank_weights
             batch["lead80_rank"] = rank_weights(batch["wide_y"], batch["lead80_clean"], samples, batch["done"])
+    anticipation = {}
+    if "issued_onsets" in batch:
+        if not (rl_only and early_warning and "ppo_lane" in batch):
+            raise ValueError("Extra toy forecasts require teacher-free K with deterministic lanes")
+        from . import toy_anticipation
+        # Exclude even a partial overlap with sampled control, including across a role change.
+        labels, completed = future_labels(batch["leg_toy_peak_n"], student & ~batch["ppo_lane"],
+                                          batch["done"], steps=STEPS)
+        batch = dict(batch, anticipation_weights=toy_anticipation.weights(labels, completed, samples, team))
+        anticipation = toy_anticipation.report(batch["issued_onsets"], labels, completed, batch["done"], team)
     if precision_distill:
         batch = _precision_batch(batch, samples)
     if adaptive:
@@ -513,7 +528,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo, team=team))
     # Only the final bootstrap is lane-major. It has already been consumed.
-    data = {k: v.detach() for k, v in batch.items() if k not in ("bootstrap", "issued_lead80", "issued_alarms")}
+    data = {k: v.detach() for k, v in batch.items() if k not in ("bootstrap", "issued_lead80", "issued_alarms", "issued_onsets")}
     arrivals = fresh.sum(0)
     if "depth_frames" in batch and len(batch["depth_frames"]) < max(1, int(arrivals.max())):
         raise ValueError("ToF buffer does not contain every fresh frame")
@@ -670,6 +685,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         extra["ppo_history_audited"] = "ppo_rebuilt_kl_after" in guard
         if "risk_head_grad_norm" in result:
             extra["risk_head_grad_norm"] = result.pop("risk_head_grad_norm")
+    extra.update(anticipation)
     if predict and "issued_lead80" in batch:
         from .lead_warning import report
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student

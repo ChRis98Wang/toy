@@ -94,6 +94,10 @@ class Team:
             dist.all_reduce(tensor, op=op)
         return tensor
 
+    def summed(self, tensor):
+        """Non-differentiable sufficient statistics, with identical shape on every worker."""
+        return self._reduce(tensor.detach().clone())
+
     def maximum(self, *values):
         # Use the worst shard for every decision, including every trial of
         # the KL line search. A local rejection must never fork Adam states.

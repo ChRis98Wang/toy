@@ -42,7 +42,7 @@ def make_optimizer(model, lr, *, exclude=()):
     for name, param in model.named_parameters():
         if param in excluded:
             continue
-        key = "critic" if name.startswith("critic.") else "odo" if name.startswith("actor.odo_") else "actor"
+        key = "critic" if name.startswith(("critic.", "training_value.")) else "odo" if name.startswith("actor.odo_") else "actor"
         groups[key].append(param)
     return torch.optim.Adam([{"params": params} for params in groups.values()], lr=lr)
 

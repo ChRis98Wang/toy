@@ -103,7 +103,7 @@ def _alerts(result, prefix, n, pos, tp, fp):
         result[prefix + "precision"] = tp / (tp + fp)
 
 
-def _cross_lane_budget(result, folds):
+def _cross_lane_budget(result, folds, *, prefix="lead80_cross01_"):
     """Choose a whole-bin cutoff on other lanes' negatives only, then swap.
 
     Each column is one bin, highest score first. Entire environment lanes stay
@@ -119,7 +119,6 @@ def _cross_lane_budget(result, folds):
     fp = F.pad(negatives.cumsum(-1), (1, 0))
     tp = F.pad(hits.cumsum(-1), (1, 0))
     bins = (fp[:, 1:] <= fp[:, -1:] // 100).sum(-1).flip(0).unsqueeze(-1)
-    prefix = "lead80_cross01_"
     n, pos = int(total.sum()), int(hits.sum())
     result[prefix + "samples"], result[prefix + "positives"] = n, pos
     _alerts(result, prefix, n, pos, int(tp.gather(1, bins).sum()), int(fp.gather(1, bins).sum()))

@@ -1,3 +1,22 @@
+# T1 · Toy 学生 RL 微调对照
+
+[单头与三头 Critic 技术报告、独立网络图和训练命令](docs/T1_Toy_Risk_Critics.html)
+
+建议从同一份冻结的 K-Motion-Full 蒸馏快照开始。A、B 都用相同的动作前特权状态和逐腿玩具碰撞预警监督。A 预测总价值，B 用共享主干分别预测导航、跌倒、玩具接触的折扣回报。每组四卡同步训练一个学生，5,000 轮，保留完整物理和视觉随机域。未指定选项的原有训练仍使用原 Critic。
+
+在同一提交的工作目录执行。将 SRC 设为原始蒸馏快照的绝对路径，SHA 设为两台机器共同核对的 SHA-256。若原模型需要网格，另设 MESH。按各自空闲卡号调整示例。默认只做预检，单独给每条启动命令追加 `--run` 才会开始训练。
+
+```bash
+bash tools/run_critic_ab.sh A "$SRC" "$SHA" 0,1,2,3 runs/critic-A
+bash tools/run_critic_ab.sh B "$SRC" "$SHA" 4,5,6,7 runs/critic-B
+# 在能同时读取两组主日志和 rl.json 的位置执行
+python tools/compare_rl_critics.py runs/critic-A runs/critic-B --last 600
+```
+
+按共同轮次和玩具密度配对的训练指标仅用于诊断。最终比较用两组相同的留出布局和确定性学生。新增特权价值权重只随训练存档保存，不输入部署策略。
+
+---
+
 # T1 · 同状态多落点物理监督 V2
 
 [技术报告、网络图与物理对照结果](docs/Toy_K_Parallel_Footholds.html) · [上一版本 89bd049](https://github.com/ChRis98Wang/toy/commit/89bd049afbbb1c67430e22635bb8930c1245edb4)。本次只更新本分支的一个训练入口。下方旧版记录仅供追溯。

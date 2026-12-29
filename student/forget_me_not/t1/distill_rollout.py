@@ -142,6 +142,7 @@ class Stream:
     wheel_risk = False
     rl_only = False
     gait_weight = None
+    anticipate_toys = False
 
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
                  heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
@@ -414,6 +415,9 @@ class Stream:
                 raise RuntimeError("RL requires student-only roles and zero takeover")
             row.update(takeover=self.takeover,
                        valid=~legs.external_block & torch.isfinite(command).all(-1))
+            if hasattr(self.model, "training_value"):
+                from .rl_critic import snapshot
+                row["critic_state"] = snapshot(legs, before)
         elif self.teacher is not None:
             if self.clock:
                 self.clock.end("other")
@@ -469,6 +473,8 @@ class Stream:
             if self.spatial_actor:
                 from .lead_warning import first_hard
                 row["issued_lead80"] = first_hard(forecasts)
+                if self.anticipate_toys:
+                    row["issued_onsets"] = forecasts[:, 1:].float().diff(dim=1)
         if self.measure_forecast:
             # Capture the issued prediction before any terminal reset.
             read = (self.model.window_probabilities if self.model.future_risk.windows is not None
@@ -505,6 +511,9 @@ class Stream:
             row["reward"] = traversal_reward(
                 legs.info, impact=not wheel_impact and getattr(self, "impact_penalty", False),
                 motion_k=getattr(self, "motion_k", False))
+            if "critic_state" in row and self.model.training_value[-1].out_features == 3:
+                from .rl_critic import reward_parts
+                row["critic_parts"] = reward_parts(legs.info)
             if self.gait_weight is not None:
                 row["gait_sample"] = legs.info["gait_sample"]
         if self.model is not None and (self.rl_only or self.teacher is not None):
@@ -699,7 +708,14 @@ class Stream:
             from .distill_ppo import value
             legs = self.env.legs
             # policy_state caches the sample used at the next control tick.
-            batch["bootstrap"] = value(self.model, **self._sensors(legs, legs.policy_state(), preview=True))
+            obs = self._sensors(legs, legs.policy_state(), preview=True)
+            if "critic_state" in batch:
+                from .rl_critic import encode, snapshot as capture_critic
+                last = capture_critic(legs, legs.state())
+                packed = torch.cat((batch.pop("critic_state"), last[None]))
+                features = encode(packed, legs.task.hm)
+                batch["privileged"], obs["privileged"] = features[:-1], features[-1]
+            batch["bootstrap"] = value(self.model, **obs)
         if self.fast:
             totals, counts = _terminal_totals(terminals, self.reset, getattr(self, "ppo_lanes", None))
         else:
@@ -862,6 +878,11 @@ class Stream:
                     from .lead_warning import first_hard, report
                     peaks, active, done, fault = actual
                     self.window_reports["lead80"] = report(first_hard(prob), peaks, active & ~fault, done)
+                    from . import toy_anticipation
+                    from .future_risk import future_labels
+                    y, complete = future_labels(peaks, active & ~fault, done, steps=STEPS)
+                    self.window_reports["toy_anticipation"] = toy_anticipation.report(
+                        prob[:, :, 1:].float().diff(dim=2), y, complete, done)
         if sole:
             self.field_report = landings.report()
         elif self.measure_field and field_obs:

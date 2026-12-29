@@ -2,6 +2,7 @@
 import pytest
 import torch
 
+from . import toy_anticipation
 from .distill_protocol import K_INPUTS
 from .future_risk import future_labels, risk_sums
 from .packed import packed_replay
@@ -18,6 +19,8 @@ def _losses(out, batch):
     labels, valid = future_labels(peaks, torch.ones_like(batch["done"]), batch["done"], steps=STEPS)
     temporal, _ = risk_sums(out["future_logits"], labels[:, :, 2], valid[:, :, 2], 1.)
     windows, _ = window_sums(out["risk_windows"], labels, valid, torch.ones(4))
+    weight = toy_anticipation.weights(labels, valid, 1)
+    windows = windows + toy_anticipation.loss_sum(out["risk_windows"], labels, weight)
     maps = out["field_logits"]
     observed = torch.ones(maps.shape[:2], dtype=torch.bool)
     field, _ = field_sums(maps, torch.zeros_like(maps), batch["field_grid_frames"], observed, 1.)

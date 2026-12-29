@@ -13,7 +13,7 @@ import time
 
 import torch
 
-from . import distill, rl_gait_course, rl_parallel
+from . import distill, rl_critic, rl_gait_course, rl_parallel
 from .action_risk import MULTI, VERSION as ACTION_RISK
 from .distill_mix import MixedLayout
 from .distill_policy import FORMAT
@@ -76,6 +76,7 @@ def options(argv=None):
     parser.add_argument("student", type=Path, nargs="?", help="Original student.pt or latest.pt")
     parser.add_argument("--toy-root", type=Path, required=True)
     parser.add_argument("--plan", action="store_true", help="Read-only CPU checkpoint inspection")
+    parser.add_argument("--source-sha256", help="Fail if the initial distilled checkpoint changed after preview")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true", help="Continue this RL directory's latest.pt")
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
@@ -87,6 +88,9 @@ def options(argv=None):
     parser.add_argument("--lr", type=float)
     parser.add_argument("--std", type=float)
     parser.add_argument("--target-kl", type=float)
+    parser.add_argument("--critic", choices=rl_critic.MODES, help="Training-only RL value function")
+    parser.add_argument("--anticipate-toys", action="store_true", default=None,
+                        help="Additional per-leg first-contact and hard-impact timing supervision")
     args = parser.parse_args(argv)
     if not args.plan and args.out is None:
         parser.error("Set --out to a new directory or use --plan")
@@ -113,6 +117,8 @@ def configure(args, model, ck):
     cfg = ck["config"]
     name = experiment(ck)
     previous = cfg.get("rl_finetune")
+    if args.source_sha256 is not None and (args.resume or args.direct_gait or args.source_sha256 != ck["sha256"]):
+        raise ValueError("--source-sha256 must match the original distilled student at RL initialization")
     if args.resume != ("rl_finetune" in cfg):
         raise ValueError("Use --resume only for an existing RL latest.pt")
     if args.resume:
@@ -144,6 +150,21 @@ def configure(args, model, ck):
                 risk_grad_mode=cfg.get("risk_grad_mode", "shared") if "motion_k" in cfg else None,
                 risk_field_detach_memory=cfg.get("risk_field_detach_memory", False),
                 **{key: getattr(args, key) for key in defaults})
+    args.critic = args.critic or old.get("critic", "standard")
+    if args.anticipate_toys is None:
+        args.anticipate_toys = old.get("anticipate_toys", False)
+    if args.critic not in rl_critic.MODES or (args.direct_gait and args.critic != "standard"):
+        raise ValueError("Privileged critic modes are for rl-finetune without gait shaping")
+    if args.critic != "standard":
+        spec.update(critic=args.critic, critic_features=rl_critic.VERSION, privileged_width=rl_critic.WIDTH,
+                    batch_envs=args.batch_envs,
+                    value_heads=3 if args.critic == "privileged-split" else 1)
+    if args.anticipate_toys:
+        from .toy_anticipation import VERSION as ANTICIPATION
+        if ("early_warning" not in cfg or model.future_risk is None or model.future_risk.windows is None
+                or model.spatial_actor is None):
+            raise ValueError("--anticipate-toys requires a K student with nested early warnings")
+        spec.update(anticipate_toys=True, anticipation_version=ANTICIPATION)
     nproc = max(len(args.gpus), 1)
     if nproc > 1:
         if args.seed + (nproc-1) * 1000003 + (args.iters-1)//LAYOUT_ITERS >= 2**31:
@@ -193,12 +214,17 @@ def modules(model, ck, args):
     from .train import make_optimizer
 
     cfg = ck["config"]
-    model.critic.requires_grad_(True)
+    if args.critic != "standard":
+        if args.resume and not isinstance(ck.get("training_value"), dict):
+            raise ValueError("Missing privileged critic in RL checkpoint")
+        rl_critic.attach(model, args.critic, ck["training_value"] if args.resume else None)
+    else:
+        model.critic.requires_grad_(True)
     # All action paths, including the legacy plan mapper, must be covered
     # by actor backtracking. Never add a shared parameter to Adam twice.
     if model.plan_action is not None:
         model.plan_action.predictor.requires_grad_(False)
-    optimizer = make_optimizer(model, args.lr)
+    optimizer = make_optimizer(model, args.lr, exclude=model.critic.parameters() if args.critic != "standard" else ())
     heads = None
     if args.terrain_weight or args.risk_weight:
         heads = MemoryHeads(model.actor.memory_dim, args.terrain_weight, args.risk_weight, 0.,
@@ -228,6 +254,8 @@ def modules(model, ck, args):
 
 
 def _module_name(name):
+    if name.startswith("training_value."):
+        return "critic"
     if name.startswith("risk_field.paths."):
         return "path_risk"
     if name.startswith("spatial_actor."):
@@ -270,11 +298,14 @@ def _audit(model, heads, risk):
 def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk, course=None):
     # Keep the original architecture switches for JointController, play and eval.
     payload = dict(format=FORMAT, profile=ck["profile"], frequency=ck["frequency"], iteration=iteration,
-                   config=dict(ck["config"], rl_finetune=spec), student=model.state_dict())
+                   config=dict(ck["config"], rl_finetune=spec),
+                   student={k: v for k, v in model.state_dict().items() if not k.startswith("training_value.")})
     if course is not None:
         payload["gait_course"] = course.dump()
     train = dict(payload, optimizer=optimizer.state_dict(),
                  steps_collected=iteration * spec["num_envs"] * spec.get("world_size", 1) * STEPS)
+    if hasattr(model, "training_value"):
+        train["training_value"] = model.training_value.state_dict()
     if heads is not None:
         train["auxiliary"] = heads.state_dict()
     if risk is not None:
@@ -333,7 +364,7 @@ def train(args, model, ck, spec, ppo, team=None):
         team.initialize(optimizer)
         if risk is not None:
             team.initialize(risk.optimizer)
-    for key in ("optimizer", "auxiliary", "action_risk"):
+    for key in ("optimizer", "auxiliary", "action_risk", "training_value"):
         ck.pop(key, None)
     motion = "motion_k" in cfg
     env = stream = None
@@ -363,6 +394,7 @@ def train(args, model, ck, spec, ppo, team=None):
                                     vision_seed_mode=cfg.get("vision_seed_mode", "legacy"),
                                     heavy_probability=active.heavy, ppo=ppo, fast_distill=True,
                                     fused_tof=args.lab_graph)
+                    stream.anticipate_toys = args.anticipate_toys
                 else:
                     stream.start_layout(seed, active.heavy)
                 stream.set_rl_roles(seed)
@@ -384,6 +416,8 @@ def train(args, model, ck, spec, ppo, team=None):
                 risk.begin(i, active.toys, 1., 1.)
             audit = i == start + 1 or i % 100 == 0
             deltas = _audit(model, heads, risk) if audit else None
+            if args.anticipate_toys and "issued_onsets" not in batch:
+                raise RuntimeError("Missing action-time toy forecasts")
             metrics = update_student(
                 model, optimizer, initial, batch, args.batch_envs, heads=heads, ppo=ppo, rl_only=True,
                 imitation_scale=0., motion_k=motion, stable_k="stable_k" in cfg,
@@ -427,6 +461,8 @@ def train(args, model, ck, spec, ppo, team=None):
                     "risk_field_mode", "risk_field", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
             record = dict(iteration=i, seed=seed, toys=active.toys, pid=os.getpid(), layout=active.layout,
                           task=distill.TASK, rl_finetune=VERSION, experiment=spec["experiment"],
+                          critic=args.critic, anticipate_toys=args.anticipate_toys,
+                          anticipation_scope="global" if args.anticipate_toys else None,
                           source_iteration=spec["source_iteration"], source_sha256=spec["source_sha256"],
                           student_phase="ppo", curriculum="mixed",
                           mixed_phase="late", num_envs=args.num_envs, rollout=STEPS, profile=ck["profile"],
