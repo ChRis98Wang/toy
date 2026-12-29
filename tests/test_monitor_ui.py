@@ -322,6 +322,7 @@ class DashboardTest(unittest.TestCase):
         row = dict(task="toys-distill", mixed_variant="K", k_inputs="concat", curriculum="mixed",
                    rl_finetune="student_ppo_v1", student_phase="ppo", motion_k="motion_v1",
                    ppo_reward=.01, ppo_samples=10, ppo_exact_kl_after=.008, critic="privileged-split",
+                   action_risk="action_risk_v1", k_scratch=True,
                    mix_i_ppo_target=.6, toys=48, student_only=dict(episodes=10, goals=8, gentle_goals=1))
         rows = [dict(row, iteration=i) for i in range(1, 102)]
         rows[99].update(action_probe_steps=32, action_history_mae_rad=.001)
@@ -344,6 +345,12 @@ class DashboardTest(unittest.TestCase):
         record, = self._download_csv()
         self.assertEqual(int(record["动作回放轮次"]), 100)
         self.assertEqual(int(record["近100轮学生局"]), 1000)
+        p.keyboard.press("Escape")
+        p.fill("#search", "Action-Risk")
+        p.click("#copyWindow")
+        expect(p.locator("#windowReport")).to_have_attribute("aria-pressed", "true")
+        self.assertIn("1000 局", p.input_value("#feedbackText"))
+        expect(p.locator("#feedbackStatus")).to_have_text(re.compile("已复制|已选中"))
 
     def test_k_memory_lead_window_focus_and_export(self):
         from playwright.sync_api import expect

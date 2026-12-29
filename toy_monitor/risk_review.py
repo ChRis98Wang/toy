@@ -14,7 +14,7 @@ CHANNELS = {
     "map_limb": "整腿图", "map_shuffle": "打乱地图", "wheel": "后轮总成", "writes": "本段风险写入",
 }
 CURVES = tuple("""
-ppo_exact_kl_before ppo_exact_kl_after ppo_guard_kl_after ppo_kl_proposed ppo_backtracks
+ppo_weighted_reward ppo_exact_kl_before ppo_exact_kl_after ppo_guard_kl_after ppo_kl_proposed ppo_backtracks
 ppo_step_scale actor_lr_effective risk_lr_effective risk_head_grad_norm
 action_risk_samples action_risk_guided_samples action_risk_rate action_risk_pred
 action_risk_brier action_risk_base_gain action_risk_mirror_gain multi_base_gain multi_mirror_gain
@@ -91,6 +91,9 @@ def scorecard(rows, aggregate, csv):
         lines.append("无碰到达 " + pct(result.get("clean_goal_rate")) + " · " + " · ".join(
             name + " " + (str(int(result[k])) if count(result.get(k)) else "—")
             for k, name in (("falls", "跌倒"), ("outside", "越界"), ("timeouts", "超时"), ("faults", "故障"))))
+    if len(groups) == 1:
+        toys, full, heavy = next(iter(groups))
+        lines.append(f"{show(toys)} 玩具 · 物理全强度 / 强视觉目标 {pct(full)} / {pct(heavy)}")
     if len(groups) > 1:
         lines.append("总计按局数加权。分档括号为物理全强度 / 强视觉目标，跨档不排名。")
         # Bound untrusted, continuously varying schedules in legacy logs.
@@ -108,6 +111,12 @@ def scorecard(rows, aggregate, csv):
         scores = aggregate(items, group)
         if scores.get("episodes"):
             lines.append(name + "另计 · " + stats(scores, "近100轮"+name))
+    if len(rows) == 100:
+        for region, half in (("前50", rows[:50]), ("后50", rows[50:])):
+            suffix = f"（{region}轮）"
+            csv["近100轮"+region+"玩具数"] = ",".join(str(t) for t in sorted({x["toys"] for x in half if num(x.get("toys"))}))
+            if len(groups) == 1:
+                lines.append(suffix + " " + stats(aggregate(half, "student_only"), region+"轮学生"))
     for key, name in (("elapsed_s", "耗时 s/轮"), ("teacher_fraction", "教师实控"), ("mix_i_ppo_fraction", "探索实控")):
         values = [r[key] for r in rows if num(r.get(key))]
         if values:
@@ -128,13 +137,14 @@ def learning(rows, csv):
                     "提前预警辅助": r.get("anticipate_toys"), "卡数": r.get("world_size")})
         extra = ("开启" if r["anticipate_toys"] else "关闭") if r.get("anticipate_toys") in (0, 1) else "未记录"
         lines.append(f"无教师 · Critic {critic} · 分窗辅助监督{extra}")
-        if r.get("critic") == "privileged-split":
+        if r.get("critic") in ("privileged", "privileged-split"):
             weights = [r.get(f"adv_{k}_weight") for k in ("navigation", "fall", "toy")]
             if all(num(v) for v in weights):
-                lines.append("GAE 合成权重 · 导航 / 跌倒 / 玩具 " + " / ".join(map(show, weights)))
+                label = "优势" if r.get("critic") == "privileged-split" else "回报"
+                lines.append(label + "合成权重 · 导航 / 跌倒 / 玩具 " + " / ".join(map(show, weights)))
                 csv.update({k+"优势权重": v for k, v in zip(("导航", "跌倒", "玩具"), weights)})
             else:
-                lines.append("三头优势权重未写入日志，请核对训练版本。")
+                lines.append("合成权重未写入日志，请核对训练版本。")
     if r.get("front_square") in (0, 1):
         csv["起点前方方阵"] = int(r["front_square"])
         lines.append("布局 · " + ("起点前方方阵" if r["front_square"] else "旧版布局"))
@@ -149,6 +159,10 @@ def learning(rows, csv):
     if n:
         csv.update({"近100轮PPO样本": n, "近100轮每探索步净奖励": reward})
         lines.append(f"{n} 探索步 · 每步净奖励 {show(reward)}")
+        m, objective = weighted(rows, "ppo_samples", ("ppo_weighted_reward",))
+        if m:
+            csv.update({"近100轮加权奖励样本": m, "近100轮每探索步加权奖励": objective})
+            lines.append(f"每步加权奖励 {show(objective)} · {m} 步，仅在相同权重下对比")
         m, hard, excess, rear = weighted(rows, "ppo_samples", COSTS)
         if m:
             costs = hard + excess + rear

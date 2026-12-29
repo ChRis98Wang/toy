@@ -96,6 +96,8 @@
     ppo_samples: 'PPO 自主样本',
     ppo_epochs: 'PPO 更新轮数',
     ppo_reward: 'PPO 奖励',
+    ppo_weighted_reward: 'PPO 加权奖励',
+    ppo_value_total_loss: '合计回报价值损失',
     ppo_exact_kl_before: '更新前精确 KL',
     ppo_exact_kl_after: '更新后精确 KL',
     ppo_guard_kl_after: '验收 KL',
@@ -1730,7 +1732,7 @@
               : filter === 'observed'
                 ? hasProcess(r)
                 : r.state === filter)) &&
-        [title(r), r.path, ...r.pids.map((p) => 'PID ' + p), ids(r.allocation.expected)]
+        [title(r), r.path, r.course, r.latest?.action_risk && 'Action-Risk', ...r.pids.map((p) => 'PID ' + p), ids(r.allocation.expected)]
           .join(' ')
           .toLowerCase()
           .includes(query),
@@ -1760,6 +1762,9 @@
     $('compareAll').disabled = !visible.length || selected.length === visible.length
     $('exportFeedback').disabled = !selected.length
     $('exportAll').disabled = !!exportRequest
+    const students = visible.filter(r => r.short_feedback)
+    $('copyWindow').hidden = $('copyWindow').disabled = !students.length
+    $('copyWindow').textContent = '复制近 100 轮 · ' + students.length
     $('exportBatch').disabled = !visible.length
     $('exportBatch').textContent = '批量导出筛选结果 · ' + visible.length
     $('addHistory').hidden = scope !== 'active'
@@ -2263,6 +2268,13 @@
   }
   $('exportAll').onclick = exportAll
   $('exportBatch').onclick = () => openReport(visible, undefined, '', '全部筛选结果')
+  $('copyWindow').onclick = () => {
+    const students = visible.filter(r => r.short_feedback)
+    if (!students.length) return
+    openReport(students, undefined, '', '筛选中的学生')
+    setReportFormat(true)
+    $('copyReport').click()
+  }
   $('exportFeedback').onclick = () => openReport(selected)
   $('copyReport').onclick = async () => {
     const field = $('feedbackText'),
