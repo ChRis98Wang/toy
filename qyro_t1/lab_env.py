@@ -125,7 +125,9 @@ class LabEnv:
             raise ValueError("Continuing through toy contacts requires a force threshold")
         self.episode_length_buf = torch.zeros(n, dtype=torch.long, device=device)
         toy_shapes = getattr(args, "toy_shapes", "classic")
-        toys = layout(seed, count, profile, half_width=course_half_width(args.waypoint_mode), toy_shapes=toy_shapes)
+        front_square = getattr(args, "front_square", False)
+        toys = layout(seed, count, profile, half_width=course_half_width(args.waypoint_mode),
+                      toy_shapes=toy_shapes, front_square=front_square)
         self.resident_mix = getattr(args, "resident_mix", False)
         self.resident_capacity = getattr(args, "resident_capacity", 80)
         physical = toys
@@ -158,7 +160,7 @@ class LabEnv:
             legs.cfg = SimpleNamespace(
                 layout_seed=seed,
                 paired=False,
-                toy_shapes=toy_shapes,
+                toy_shapes=toy_shapes, front_square=front_square,
                 adaptive_speed=getattr(args, "adaptive_speed", False),
                 finish_lead_m=getattr(args, "finish_lead_m", FINISH_LEAD_M),
                 fan_fov_deg=getattr(args, "fan_fov_deg", FAN_FOV_DEG),

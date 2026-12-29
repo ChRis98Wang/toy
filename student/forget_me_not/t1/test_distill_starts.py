@@ -65,11 +65,12 @@ def reset_controller(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["standard", "mixed", "approach"])
-def test_real_spawn_before_dr_sensor_cache_and_waypoint(reset_controller, mode):
+@pytest.mark.parametrize("front_square", [False, True])
+def test_real_spawn_before_dr_sensor_cache_and_waypoint(reset_controller, mode, front_square):
     legs = reset_controller
     pointer = legs.qpos.data_ptr()
     home = legs.initial
-    legs.configure_starts(mode, 23)
+    legs.configure_starts(mode, 23, front_square=front_square)
     ids = torch.arange(legs.n)
     intensity = torch.ones(legs.n)
     legs.feedback.reset(ids, intensity)
@@ -77,9 +78,10 @@ def test_real_spawn_before_dr_sensor_cache_and_waypoint(reset_controller, mode):
     legs.reset()
     phase = legs.phase.clone()
     first_x = legs.qpos[:, 0].clone()
-    assert first_x.unique(sorted=True).tolist() == {
+    expected = {
         "standard": [0.], "approach": [-.5], "mixed": [-.5, 0.],
     }[mode]
+    assert first_x.unique(sorted=True).tolist() == pytest.approx([x - (.45 if front_square else 0.) for x in expected])
     # Reset draws the same phase as a standard start.
     with torch.random.fork_rng(devices=[]):
         torch.set_rng_state(rng)
@@ -100,7 +102,7 @@ def test_real_spawn_before_dr_sensor_cache_and_waypoint(reset_controller, mode):
     assert (legs.feedback.intensity == 1.).all()
     torch.testing.assert_close(legs.qpos[:, 0] - legs.rear_limit, torch.full((legs.n,), .30))
     # Reinstalling a resident layout resets only the start RNG.
-    legs.configure_starts(mode, 23)
+    legs.configure_starts(mode, 23, front_square=front_square)
     legs.feedback.reset(ids, intensity)
     legs.reset()
     assert torch.equal(legs.qpos[:, 0], first_x)

@@ -25,6 +25,8 @@ COLORS = (
 )
 START, FINISH, HALF_WIDTH = 0.30, 2.90, 0.55
 FAN_HALF_WIDTH = 1.10
+# Same finish and fan width. The whole footprint fits in a 2.20 m square.
+SQUARE_START = FINISH - 2 * FAN_HALF_WIDTH
 
 
 def course_half_width(waypoint_mode):
@@ -98,8 +100,13 @@ def footprint_parts(toys):
             yield replace(toy, kind="cylinder", x=toy.x + sign * x, y=toy.y + sign * y, a=r, b=r)
 
 
-def layout(seed=7, count=112, dr_profile="off", half_width=HALF_WIDTH, toy_shapes="classic"):
+def layout(seed=7, count=112, dr_profile="off", half_width=HALF_WIDTH, toy_shapes="classic", *, front_square=False):
     """Stratified scatter. Keep the original cell size on the wider fan course."""
+    if front_square and (half_width != FAN_HALF_WIDTH or dr_profile != "deploy"):
+        raise ValueError("Front square requires the deploy fan course")
+    start = SQUARE_START if front_square else START
+    # 0.35 cell = 48.125 mm > largest longitudinal half extent (47 mm).
+    jitter = .15 if front_square else .17
     rng = random.Random(seed)
     columns = 16 if half_width == FAN_HALF_WIDTH else 8
     cells = [(i, j) for i in range(16) for j in range(columns)]
@@ -107,7 +114,7 @@ def layout(seed=7, count=112, dr_profile="off", half_width=HALF_WIDTH, toy_shape
         raise ValueError("toys must be between 0 and 128")
     toys = []
     for i, j in rng.sample(cells, count):
-        x = START + (i + 0.5 + rng.uniform(-0.17, 0.17)) * (FINISH - START) / 16
+        x = start + (i + 0.5 + rng.uniform(-jitter, jitter)) * (FINISH - start) / 16
         y = -half_width + (j + 0.5 + rng.uniform(-0.16, 0.16)) * 2 * half_width / columns
         kind = rng.choice(("box", "box", "cylinder", "sphere"))
         a, b, h = rng.uniform(0.023, 0.047), rng.uniform(0.019, 0.039), rng.uniform(0.025, 0.067)
@@ -176,9 +183,9 @@ def scene_xml(robot, toys, *, dr_profile="off", seed=7):
     return ET.tostring(root, encoding="unicode")
 
 
-def fields(toys, device, res=0.015, *, half_width=HALF_WIDTH):
+def fields(toys, device, res=0.015, *, half_width=HALF_WIDTH, front_square=False):
     margin_y = half_width + 0.70
-    origin = (-1.0, -margin_y)
+    origin = (-1.90 if front_square else -1.0, -margin_y)
     xs = np.arange(origin[0], FINISH + 1.1, res)[:, None]
     ys = np.arange(origin[1], margin_y + .01, res)[None, :]
     h = np.zeros((len(xs), ys.shape[1]), dtype=np.float32)

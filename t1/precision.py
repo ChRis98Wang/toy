@@ -21,10 +21,11 @@ class LandingClearance:
         # Keep the legacy 60 degree evaluation grid unchanged.
         wide = getattr(task, "waypoint_mode", None) == "fan" and getattr(task, "fan_fov_deg", 60) == 112
         half_cells = 180 if wide else 100
-        ox, oy, res = -0.5, -half_cells * 0.01, 0.01
-        x = torch.arange(451, device=device)[:, None] * res + ox
+        extra = 140 if getattr(task, "front_square", False) else 0
+        ox, oy, res = -0.5 - extra * .01, -half_cells * 0.01, 0.01
+        x = torch.arange(451 + extra, device=device)[:, None] * res + ox
         y = torch.arange(2 * half_cells + 1, device=device)[None, :] * res + oy
-        sdf = torch.full((451, y.shape[1]), 1., device=device)
+        sdf = torch.full((x.shape[0], y.shape[1]), 1., device=device)
         for toy in task.toys:
             dx, dy = (x - toy.x).abs(), (y - toy.y).abs()
             if toy.kind == "box":

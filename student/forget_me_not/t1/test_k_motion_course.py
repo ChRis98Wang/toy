@@ -208,3 +208,16 @@ def test_warmup_checkpoint_rejects_impossible_exit():
     for end in [False, -1, 300, 499, 500, 501, 900]:
         with pytest.raises(ValueError):
             MotionCourse(42, 25, 50000, dict(c.state_dict(), warmup_end=end))
+
+
+def test_new_geometry_retains_stage_but_forgets_legacy_evidence():
+    c = MotionCourse(31517, 25, 50000)
+    _run(c, 6437)
+    before = c.current(6438), c.stage, c.warmup_end, c.scale
+    c.reset_layout_evidence()
+    assert c.streak == 0 and c.counts is None and len(c.pack) == 5
+    assert not any(sum(row) for row in c.pack)
+    restored = MotionCourse(31517, 25, 50000, c.state_dict())
+    assert (restored.current(6438), restored.stage, restored.warmup_end, restored.scale) == before
+    _run(restored, 6450)
+    assert not any(sum(row) for row in restored.pack)

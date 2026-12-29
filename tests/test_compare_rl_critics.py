@@ -79,3 +79,18 @@ def test_refuse_mixed_source_and_seed(tmp_path):
         compare(a, _fixture(tmp_path / "b", 3, source="other"))
     with pytest.raises(ValueError, match="Unpaired"):
         compare(a, _fixture(tmp_path / "c", 3, seed=7))
+
+
+def test_migration_excludes_old_episodes(tmp_path):
+    a, b = _fixture(tmp_path / "single", 1), _fixture(tmp_path / "split", 3)
+    for root in a, b:
+        spec = root / "rl.json"
+        spec.write_text(json.dumps(dict(json.loads(spec.read_text()), front_square=True, front_square_from=3)))
+    with pytest.raises(ValueError, match="geometry"):
+        compare(a, b)
+    for root in a, b:
+        log = root / "metrics.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()[:3]]
+        rows[-1]["front_square"] = True
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert compare(a, b)["iterations"] == [3, 3]

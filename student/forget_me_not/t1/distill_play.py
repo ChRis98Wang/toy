@@ -23,7 +23,9 @@ def options(argv=None):
     p.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--toys", type=int, help="Default to the saved mixed layout, course level or config.toys")
-    p.add_argument("--seed", type=int)
+    layout = p.add_mutually_exclusive_group()
+    layout.add_argument("--seed", type=int)
+    layout.add_argument("--random-layout", action="store_true", help="Draw one new layout per launch and report its seed")
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
     p.add_argument("--full-dr", action="store_true", help="Require full deploy physics and strong V25 on every reset")
     _spatial_options(p, play=True)
@@ -41,6 +43,9 @@ def options(argv=None):
     p.add_argument("--paused", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--speed", type=float, default=1., help="Display speed only")
     a = p.parse_args(argv)
+    if a.random_layout:
+        import secrets
+        a.seed = secrets.randbelow(2**31)
     if a.headless and a.paused:
         p.error("Cannot pause a headless run")
     if a.full_dr and a.vision_dr == "off":
@@ -65,6 +70,8 @@ def configuration(opts, ck):
 
     cfg = ck["config"]
     a = argparse.Namespace(**vars(opts), num_envs=1, out=None, eval=True, eval_teacher=False)
+    if getattr(a, "front_square", None) is None:
+        a.front_square = cfg.get("front_square", False)
     a.mix_i = bool(cfg.get("mix_i"))
     a.packet_dr = packet_history(cfg)
     mixed = None
@@ -296,7 +303,7 @@ def show(window, model, data, env, step, title, camera, changed, paused, frame,
     import numpy as np
     from PIL import Image
     from tools.lab_play import mirror
-    from tools.overlay import draw_waypoint
+    from tools.overlay import draw_front_square, draw_waypoint
     from tools.sim_play import set_camera
 
     view = window.viewport
@@ -306,10 +313,13 @@ def show(window, model, data, env, step, title, camera, changed, paused, frame,
         mujoco.mj_forward(model, data)
         pos = data.qpos[:3]
         if changed:
-            set_camera(window.cam, camera, pos, panel=frame is not None, viewport=size, half_width=env.legs.task.half_width)
+            set_camera(window.cam, camera, pos, panel=frame is not None, viewport=size, half_width=env.legs.task.half_width,
+                       front_square=env.legs.task.front_square)
         elif camera == "follow":
             window.cam.lookat[:] = pos + [.2, 0., -.13]
         window.user_scn.ngeom = 0
+        if env.legs.task.front_square:
+            draw_front_square(window.user_scn)
         x, y, yaw = env.legs.route[0, :3].tolist()
         draw_waypoint(window.user_scn, pos, target=(x, y), yaw=yaw, half_width=env.legs.task.half_width - .14)
         if points is not None:
@@ -378,6 +388,7 @@ def play(env, model, a, title):
             raise RuntimeError("Student action count does not match playback")
         result = dict(controller="student", student_only=True, episode=episode, control_audit=audit,
                       iteration=a.iteration, sha256=a.sha256, seed=a.seed, toys=a.toys, start_mode=a.start_mode,
+                      front_square=a.front_square,
                       action_profile=action_profile, policy_mode=policy, policy_overrides=overrides,
                       ablate_candidate=a.ablate_candidate,
                       vision_dr=a.vision_dr, mix_i_dr=a.mix_i, full_dr=a.full_dr, actual_dr=dr,
@@ -534,6 +545,8 @@ def main(argv=None):
         stack.callback(env.close)
         _model_limits(model, env.legs)
         title = f"FMN   #{a.iteration}   {a.student_gait}   {a.toys} toys   seed {a.seed}   {a.vision_dr}   {a.start_mode}"
+        if a.front_square:
+            title += "   front square"
         return play(env, model, a, title)
 
 

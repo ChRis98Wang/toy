@@ -35,6 +35,11 @@ def test_play_spatial_overrides_and_old_checkpoint_guards():
     args = distill_play.configuration(distill_play.options(
         [*PLAY, "--start-mode", "approach", "--foot-read", "grid", "--ablate-candidate"]), cfg)
     assert args.start_mode == "approach"
+    assert args.front_square is False
+    assert distill_play.configuration(distill_play.options([*PLAY, "--front-square"]), cfg).front_square
+    cfg["config"]["front_square"] = True
+    assert distill_play.configuration(distill_play.options(PLAY), cfg).front_square
+    assert not distill_play.configuration(distill_play.options([*PLAY, "--no-front-square"]), cfg).front_square
     model = SimpleNamespace(foot_memory=SimpleNamespace(local_read=True, read_mode="all"),
                             candidates=SimpleNamespace(ablate=False))
     distill._apply_spatial_options(model, args)
@@ -108,3 +113,14 @@ def test_evaluation_records_landing_counts_and_respects_ablations(monkeypatch, t
     assert entry["summary"]["landing_observed_error_cm"] == 5.
     assert distill._landing_summary([entry["layouts"][1]]) == {"landing_observed_count": 0}
     assert distill._landing_summary([{}, {}]) == {}
+
+
+def test_random_play_layout_is_reproducible_by_seed(monkeypatch):
+    import secrets
+    monkeypatch.setattr(secrets, "randbelow", lambda n: 881)
+    cfg = dict(config=dict(seed=12, toys=80))
+    play = distill_play.configuration(distill_play.options([*PLAY, "--front-square", "--random-layout"]), cfg)
+    assert play.front_square and play.seed == 881 and play.toys == 80
+    assert distill.options([*STUDENT, "--front-square"]).front_square
+    with pytest.raises(SystemExit):
+        distill_play.options([*PLAY, "--random-layout", "--seed", "12"])

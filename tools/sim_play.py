@@ -191,7 +191,7 @@ def configuration(args):
     return ck, cfg
 
 
-def set_camera(cam, name, pos, panel=False, viewport=None, *, half_width=0.55):
+def set_camera(cam, name, pos, panel=False, viewport=None, *, half_width=0.55, front_square=False):
     cam.distance, cam.azimuth, cam.elevation = VIEWS[name]
     if name == "follow":
         cam.lookat[:] = pos + np.array([0.20, 0.0, -0.13])
@@ -202,6 +202,10 @@ def set_camera(cam, name, pos, panel=False, viewport=None, *, half_width=0.55):
         available = max(1, width - covered)
         cam.distance = max(3.1, 3.0 * half_width, 5.55 * height / available)
         cam.lookat[:] = (1.34 + 2.25 * covered / available, 0.0, 0.09)
+        if front_square:
+            # Frame the farthest start, rear wheels and finish, including the ToF panel.
+            cam.distance = max(4.25 if name == "top" else 5.30, 6.55 * height / available)
+            cam.lookat[:] = (.91 + 2.65 * covered / available, 0., .09)
 
 
 def dot(scene, pos, radius, color):

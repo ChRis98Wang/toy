@@ -79,6 +79,8 @@ def options(argv=None):
     parser.add_argument("--source-sha256", help="Fail if the initial distilled checkpoint changed after preview")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true", help="Continue this RL directory's latest.pt")
+    parser.add_argument("--front-square", action="store_true",
+                        help="Migrate a legacy run on resume. New runs already use the front square.")
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--batch-envs", type=int, default=32)
@@ -150,6 +152,19 @@ def configure(args, model, ck):
                 risk_grad_mode=cfg.get("risk_grad_mode", "shared") if "motion_k" in cfg else None,
                 risk_field_detach_memory=cfg.get("risk_field_detach_memory", False),
                 **{key: getattr(args, key) for key in defaults})
+    old_square = old.get("front_square", False)
+    if args.resume and old_square != cfg.get("front_square", False):
+        raise ValueError("Saved PPO layout and student metadata disagree")
+    args.migrate_square = bool(args.resume and getattr(args, "front_square", False) and not old_square)
+    args.front_square = not args.resume or old_square or args.migrate_square
+    if args.front_square or "front_square" in old:
+        spec["front_square"] = args.front_square
+    if "front_square_from" in old:
+        spec["front_square_from"] = old["front_square_from"]
+    if args.migrate_square:
+        # Preserve source identity, optimizer, KL schedule and team size.
+        spec["front_square_from"] = ck["iteration"] + 1
+        previous = dict(previous, front_square=True, front_square_from=spec["front_square_from"])
     args.critic = args.critic or old.get("critic", "standard")
     if args.anticipate_toys is None:
         args.anticipate_toys = old.get("anticipate_toys", False)
@@ -300,6 +315,8 @@ def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk, course=N
     payload = dict(format=FORMAT, profile=ck["profile"], frequency=ck["frequency"], iteration=iteration,
                    config=dict(ck["config"], rl_finetune=spec),
                    student={k: v for k, v in model.state_dict().items() if not k.startswith("training_value.")})
+    if "front_square" in spec:
+        payload["config"]["front_square"] = spec["front_square"]
     if course is not None:
         payload["gait_course"] = course.dump()
     train = dict(payload, optimizer=optimizer.state_dict(),
@@ -342,6 +359,9 @@ def train(args, model, ck, spec, ppo, team=None):
     course = None
     if args.direct_gait:
         course = rl_gait_course.Course.restore(ck) if args.resume else rl_gait_course.Course(args.seed)
+        if args.migrate_square:
+            course.passed = 0
+            course.pending = [[0] * 8 for _ in course.pending]
     if team:
         # All workers passed the empty-directory guard. Extra ranks own only
         # their local sensor/domain manifests, fault files and diagnostics.
@@ -352,8 +372,16 @@ def train(args, model, ck, spec, ppo, team=None):
     # A dashboard scanning for metrics.jsonl must count this policy only once.
     metrics_path = args.out / ("metrics.jsonl" if primary else "worker.jsonl")
     if args.resume:
-        if not (args.out / "rl.json").is_file() or json.loads((args.out / "rl.json").read_text()) != spec:
-            raise ValueError("This directory does not match the saved RL manifest")
+        manifest = args.out / "rl.json"
+        on_disk = json.loads(manifest.read_text()) if manifest.is_file() else None
+        if on_disk != spec:
+            if not args.migrate_square or on_disk != cfg["rl_finetune"]:
+                raise ValueError("This directory does not match the saved RL manifest")
+            # Atomic per-rank publication. A retry before the first new
+            # checkpoint accepts the same migration, never another recipe.
+            tmp = manifest.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(spec, indent=2, allow_nan=False) + "\n")
+            tmp.replace(manifest)
         _resume_metrics(metrics_path, start)
     else:
         (args.out / "rl.json").write_text(json.dumps(spec, indent=2, allow_nan=False) + "\n")
@@ -470,7 +498,8 @@ def train(args, model, ck, spec, ppo, team=None):
                           mix_i_greedy_target=SHARES["late"][1], mix_i_ppo_target=SHARES["late"][2],
                           dr_profile="deploy", vision_dr=args.vision_dr, contact_cone=args.contact_cone,
                           dr_physics_full_target=active.full, dr_vision_heavy_target=active.heavy,
-                          start_mode=args.start_mode, toy_shapes=args.toy_shapes, student_only=greedy, student_all=scores,
+                          start_mode=args.start_mode, toy_shapes=args.toy_shapes, front_square=args.front_square,
+                          student_only=greedy, student_all=scores,
                           steps=i * STEPS * perf["global_envs"], sample_s=t1 - t0, update_s=end - t1,
                           elapsed_s=end - t0, steps_per_second=round(STEPS * args.num_envs / (end - t0)),
                           learning_rate=metrics["actor_lr_effective"], base_learning_rate=args.lr,

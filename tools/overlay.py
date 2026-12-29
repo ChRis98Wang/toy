@@ -59,6 +59,15 @@ NAVY = (0.02, 0.10, 0.18, 1.0)
 WHITE = (0.96, 1.0, 1.0, 1.0)
 
 
+def draw_front_square(scene):
+    """Draw only on the viewer scene. The simulated world and ToF are untouched."""
+    from t1.course import FAN_HALF_WIDTH as y, SQUARE_START
+    corners = [(SQUARE_START, -y, .002), (FINISH, -y, .002),
+               (FINISH, y, .002), (SQUARE_START, y, .002)]
+    for a, b in zip(corners, corners[1:] + corners[:1]):
+        link(scene, G.mjGEOM_LINE, a, b, 2., CYAN)
+
+
 def waypoint_status(pos, reached=False, *, route=None, half_width=GOAL_HALF_WIDTH):
     """Keep the finish gate separate from a sampled target. Only physics awards a goal."""
     result = dict(

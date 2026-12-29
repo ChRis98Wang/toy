@@ -101,6 +101,7 @@ class Task:
         self, device="cpu", seed=7, toys=112, frequency=None, duty=None, speed=None, lift=None,
         *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, gait="trot",
         finish_lead_m=FINISH_LEAD_M, fan_fov_deg=FAN_FOV_DEG, toy_shapes="classic", adaptive_speed=False,
+        front_square=False,
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
@@ -118,7 +119,8 @@ class Task:
         self.fan_fov_deg = fan_fov_deg
         self.half_width = course_half_width(waypoint_mode)
         self.toy_shapes = toy_shapes
-        self.toys = layout(seed, toys, dr_profile, self.half_width, toy_shapes)
+        self.front_square = front_square
+        self.toys = layout(seed, toys, dr_profile, self.half_width, toy_shapes, front_square=front_square)
         self.adaptive_speed = adaptive_speed
         self.toy_footprint = ToyFootprint(self.toys, device)
         gaits = {"trot": Trot, "cat": Cat, "cat-smooth": SmoothCat, "trot-precision": PrecisionTrot}
@@ -126,7 +128,7 @@ class Task:
         if gait not in gaits:
             raise ValueError(f"Unknown gait: {gait}")
         self.gait = gaits[gait](device, frequency, duty, speed, lift)
-        self.hm, self.field = fields(self.toys, device, half_width=self.half_width)
+        self.hm, self.field = fields(self.toys, device, half_width=self.half_width, front_square=front_square)
         # Keep normal ground support out of the swing-path proximity cost.
         # Height samples are a proxy only. Strict termination still uses MuJoCo forces.
         self.toy_field = GeometryField(

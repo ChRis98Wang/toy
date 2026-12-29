@@ -19,6 +19,8 @@ from t1.sim import SUBSTEPS
 from .distill_course import domain_mix, episode_seconds, gait_name
 
 
+# Relative to BASELINK the near edge is 1.15 m or 1.65 m, respectively.
+SQUARE_SETBACK_M = .45
 APPROACH_M = .50
 APPROACH_SHARE = {"standard": 0., "mixed": .5, "approach": 1.}
 
@@ -50,8 +52,9 @@ class StudentLabEnv(LabEnv):
             # Update the frozen actor's 9x9 scans, landing tests and risk
             # labels at their existing addresses. No old terrain may survive.
             task = wired.task
-            task.toys = layout(seed, count, cfg.dr_profile, task.half_width, cfg.toy_shapes)
-            hm, _ = fields(task.toys, self.device, half_width=task.half_width)
+            task.toys = layout(seed, count, cfg.dr_profile, task.half_width, cfg.toy_shapes,
+                               front_square=task.front_square)
+            hm, _ = fields(task.toys, self.device, half_width=task.half_width, front_square=task.front_square)
             task.hm.h.copy_(hm.h)
             task.hm.support.copy_(hm.support)
             task.hm.toy_margin.copy_(hm.toy_margin)
@@ -101,6 +104,7 @@ class JointControl(LegControl):
     _sole_peaks = None
     _fork_capture = None
     start_mode = "standard"
+    setback_m = 0.
     rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
     foot_observer = None
@@ -126,17 +130,20 @@ class JointControl(LegControl):
     def __getattr__(self, name):
         return getattr(self._wired, name)
 
-    def configure_starts(self, mode, seed):
+    def configure_starts(self, mode, seed, *, front_square=False):
         """Set the layout's physical start distribution outside all graph captures."""
         from t1.domain import sub_seed
 
+        if front_square and self.spawns is not None:
+            raise ValueError("In-course spawns are incompatible with the Toy front square")
         self.start_mode = mode
-        self.rear_limit = -.30
+        self.setback_m = SQUARE_SETBACK_M if front_square else 0.
+        self.rear_limit = -.30 - self.setback_m
         if mode == "mixed":
             # An independent stream keeps phase, DR, navigation and teacher
             # assignment draws unchanged. Only reset lanes get a new draw.
             self.start_rng = torch.Generator(device=self.device).manual_seed(sub_seed(seed, "approach"))
-            self.rear_limit = self.phase.new_full((self.n,), -.30)
+            self.rear_limit = self.phase.new_full((self.n,), self.rear_limit)
         elif mode == "approach":
             self.rear_limit -= APPROACH_M
         elif mode != "standard":
@@ -151,12 +158,12 @@ class JointControl(LegControl):
         if self.sensor_history is not None:
             self.sensor_history.reset(env_ids, self.feedback)
         self.did_reset = True
-        if self.start_mode == "standard":
+        if self.start_mode == "standard" and not self.setback_m:
             return super().reset(env_ids)
-        offset = APPROACH_M
+        offset = self.setback_m + (APPROACH_M if self.start_mode == "approach" else 0.)
         if self.start_mode == "mixed":
             draw = torch.rand(len(env_ids), device=self.device, generator=self.start_rng)
-            offset = (draw < APPROACH_SHARE["mixed"]) * APPROACH_M
+            offset = self.setback_m + (draw < APPROACH_SHARE["mixed"]) * APPROACH_M
             self.rear_limit[env_ids] = -.30 - offset
         # Supply a per-reset batch of nominal poses *before* the normal DR
         # pose guard, feedback refresh and fan waypoint draw. The original
@@ -359,6 +366,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
         raise ValueError("Expected standard, mixed or approach start mode")
     cfg = SimpleNamespace(device=args.device, num_envs=args.num_envs, out=args.out, start_mode=start_mode,
                           dr_profile="deploy", waypoint_mode="fan", gait=gait,
+                          front_square=getattr(args, "front_square", False),
                           teacher_speed=speed, adaptive_speed=adaptive, episode_seconds=seconds,
                           toy_shapes=getattr(args, "toy_shapes", None) or getattr(teacher, "toy_shapes", "classic"),
                           finish_lead_m=getattr(args, "finish_lead_m", .15),
@@ -388,6 +396,8 @@ def scene(args, seed, toys, teacher, *, resident=None):
         raise ValueError("Only mixed students may reuse a Lab scene")
     env = StudentLabEnv(cfg, seed, toys, warming=False) if resident is None else resident
     try:
+        if getattr(env.legs.task, "front_square", False) != cfg.front_square:
+            raise ValueError("Cannot switch Toy geometry in a resident Lab scene")
         if cfg.resident_mix and getattr(env, "resident_capacity", 80) != cfg.resident_capacity:
             raise ValueError("Cannot change resident capacity after scene creation")
         if cfg.resident_mix:
@@ -420,7 +430,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
             if teacher is not None:
                 teacher.bind(env.legs)
         # Physical motion and new ToF frames consume the original episode budget.
-        env.legs.configure_starts(cfg.start_mode, seed)
+        env.legs.configure_starts(cfg.start_mode, seed, front_square=cfg.front_square)
         wheel_assembly = getattr(args, "wheel_assembly", False)
         if wheel_assembly and resident is None:
             env.legs._housing_peaks = env.legs.fast_contacts.enable_wheel_assembly(env.sim.mj_model)
@@ -468,6 +478,7 @@ def scene(args, seed, toys, teacher, *, resident=None):
                 vision["active"] = not args.eval_teacher
                 dr.update(task="toys-distill", vision=vision, eval_full_dr=getattr(args, "eval_full_dr", False),
                           start_mode=cfg.start_mode, approach_offset_m=APPROACH_M,
+                          front_square=cfg.front_square, start_setback_m=env.legs.setback_m,
                           approach_probability=APPROACH_SHARE[cfg.start_mode],
                           episode_seconds=seconds, finish_lead_m=cfg.finish_lead_m, contact_cone=cfg.contact_cone,
                           fan_fov_deg=cfg.fan_fov_deg, toy_shapes=cfg.toy_shapes, teacher_speed=speed, gait=cfg.gait,

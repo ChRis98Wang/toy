@@ -85,6 +85,11 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
                                   "--out", str(original), "--until", "1551", "--stop-after", "1"]), tmp_path)
     teacher.unlink()
     source = original/"latest.pt"
+    saved = torch.load(source, map_location="cpu", weights_only=True)
+    assert saved["config"].pop("front_square") is True
+    if mode == "concat":  # legacy source must migrate on a new RL handoff
+        torch.save(saved, source)
+    del saved
     digest = distill.digest(source)
     capsys.readouterr()
     if critic_mode:
@@ -118,12 +123,25 @@ def test_handoff_without_teacher(tmp_path, monkeypatch, capsys, mode, extra, nam
         rl.main([*common, latest, "--iters", "2"])
     with pytest.raises(ValueError, match="configuration"):
         rl.main([*common, latest, "--resume", "--lr", "1e-4", "--iters", "2"])
-    rl.main([*common, latest, "--resume", "--iters", "2"])
+    migrate = mode == "concat"
+    if migrate:
+        # Simulate updating a running legacy RL job in its original directory.
+        old = torch.load(latest, map_location="cpu", weights_only=True)
+        old["config"].pop("front_square")
+        old["config"]["rl_finetune"].pop("front_square")
+        (out/"rl.json").write_text(json.dumps(old["config"]["rl_finetune"]))
+        torch.save(old, latest)
+        del old
+    rl.main([*common, latest, "--resume", "--iters", "2", *(["--front-square"] if migrate else [])])
+    if migrate:
+        assert json.loads((out/"rl.json").read_text())["front_square_from"] == 2
+        rl.main([*common, latest, "--resume", "--iters", "3", "--plan"])
     assert distill.digest(source) == digest
     assert JointController.from_checkpoint(out/"student.pt").policy.spatial_actor is not None
     for path in (out/"student.pt", out/"latest.pt"):
         opts = distill_play.options(["--checkpoint", str(path), "--toy-root", str(tmp_path)])
         play = distill_play.configuration(opts, distill.read_student(path)[1])
+        assert play.front_square is True
         assert play.seed == 82517 and play.toys == rl.layout(2, play.seed).toys
         assert play.full_share == play.heavy_probability == 1.
     rows = [json.loads(row) for row in (out/"metrics.jsonl").read_text().splitlines()]

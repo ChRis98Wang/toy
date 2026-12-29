@@ -85,6 +85,8 @@ def _schedule(parser, args):
 
 
 def _spatial_options(parser, *, play=False):
+    parser.add_argument("--front-square", action=argparse.BooleanOptionalAction, default=None,
+                        help="Play/eval override. Use --front-square once to move a legacy K run onto the new layout.")
     parser.add_argument("--start-mode", choices=("standard", "mixed", "approach"),
                         default="standard" if play else None,
                         help="Original start, 50/50 mix or a physical 0.50 m approach. Eval defaults to standard.")
@@ -377,6 +379,8 @@ def options(argv=None):
             parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
         args.eval_teacher = True
     args.eval = args.eval_teacher or args.eval_student is not None
+    if not args.eval and args.front_square is False:
+        parser.error("--no-front-square is a play/evaluation override only")
     if args.eval and args.start_mode is None:
         args.start_mode = "standard"
     if args.precision_distill and (args.eval or args.ppo_from):
@@ -606,6 +610,8 @@ def _course(args, teacher_toys, checkpoint):
         if not args.curriculum:
             raise ValueError("Resume a curriculum without --toys")
         course = Course(**checkpoint["course"])
+        if course.front_square != args.front_square:
+            raise ValueError("Saved course and student Toy layouts disagree")
         if course.contact_cone != args.contact_cone:
             raise ValueError("Saved course and student contact cones disagree")
         if saved["curriculum"] == "student_v1":
@@ -621,7 +627,7 @@ def _course(args, teacher_toys, checkpoint):
                             adaptive=args.adaptive_course, progressive_dr=args.progressive_dr,
                             progressive_timeout=args.progressive_timeout, finish_lead_m=args.finish_lead_m,
                             fan_fov_deg=args.fan_fov_deg, toy_shapes=args.toy_shapes or "classic",
-                            contact_cone=args.contact_cone)
+                            contact_cone=args.contact_cone, front_square=args.front_square)
     return None
 
 
@@ -694,6 +700,8 @@ def read_student(path):
     ck["sha256"] = fingerprint
     config = ck.get("config", {})
     speed = config.get("teacher_speed", .2)
+    if type(config.get("front_square", False)) is not bool:
+        raise ValueError("Invalid front square setting")
     if config.get("toy_shapes", "classic") not in TOY_SHAPES:
         raise ValueError("Unknown student toy shapes")
     if type(config.get("adaptive_speed", False)) is not bool:
@@ -894,12 +902,15 @@ def evaluate(args):
     for path in paths:
         model, teacher = None, None
         if args.eval_teacher:
+            args.front_square = bool(getattr(args, "front_square", False))
             teacher = load_teacher(path)
             _check_teacher(args, teacher)
             iteration, sha = teacher.iteration, teacher.sha256
             trained_shapes = teacher.toy_shapes
         else:
             model, ck = read_student(path)
+            if getattr(args, "front_square", None) is None:
+                args.front_square = ck["config"].get("front_square", False)
             _apply_spatial_options(model, args)
             if getattr(args, "eval_risk_map", None):
                 _eval_risk_map(model, args.eval_risk_map)
@@ -946,7 +957,8 @@ def evaluate(args):
                           else stream.evaluate()).cpu()
                 _verify_graph(env, args.lab_graph)
                 total = totals if total is None else total + totals
-                row = dict(seed=seed, start_mode=args.start_mode, **report(totals), **env.fault_stats())
+                row = dict(seed=seed, start_mode=args.start_mode, front_square=args.front_square,
+                           **report(totals), **env.fault_stats())
                 if not args.eval_teacher:
                     row["control_audit"] = stream.control_audit()
                 add_first_traversals(row, [{**getattr(stream, "first_speed", {}),
@@ -984,7 +996,7 @@ def evaluate(args):
         return (s["faults"], -s["clean_goals"], -s["gentle_goals"], -s["goals"],
                 s["events_per_episode"], s["mean_peak_n"])
     results.sort(key=rank)
-    summary = dict(task=TASK, mode="teacher" if args.eval_teacher else "student",
+    summary = dict(task=TASK, front_square=args.front_square, mode="teacher" if args.eval_teacher else "student",
                    toys=args.toys, toy_shapes=args.toy_shapes, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
                    episode_seconds=episode_seconds(args.toys, args.progressive_timeout), start_mode=args.start_mode,
                    finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg,
@@ -1304,7 +1316,7 @@ def _mixed_resume(args, saved, ck, model):
     return spec
 
 
-def _resume_size(ck, config, resize_from, *, early_warning=False):
+def _resume_size(ck, config, resize_from, *, early_warning=False, migrate_square=False):
     """Check the entire saved configuration, except explicit compatible upgrades."""
     from .distill_mix import VERSION
 
@@ -1326,6 +1338,8 @@ def _resume_size(ck, config, resize_from, *, early_warning=False):
         expected = dict(expected, early_warning=LEAD_VERSION)
     if "motion_k" in saved and "risk_grad_mode" not in saved:
         expected = dict(expected, risk_grad_mode="shared")
+    if migrate_square and saved.get("mixed_variant") == "K":
+        expected = dict(expected, front_square=True)
     if config != expected:
         raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
     steps = ck.get("steps_collected", ck["iteration"] * previous * saved["steps"])
@@ -1606,6 +1620,17 @@ def train(args, root):
     _vision_geometry(args, ck.get("config"))
     args.contact_cone = _student_cone(sync_read)
     saved = ck.get("config", {}) if args.resume else {}
+    # Only an explicit one-way migration may change a live experiment.
+    old_square = saved.get("front_square", False)
+    migrate_square = bool(args.resume and args.front_square and not old_square)
+    if migrate_square:
+        if saved.get("mixed_variant") != "K" or not args.mix_i:
+            raise ValueError("Front square migration requires a mixed K student")
+        if args.action_risk_pairs is not None:
+            raise ValueError("Collect new physical pairs after the layout migration")
+        if "motion_k" in saved:
+            adaptive.reset_layout_evidence()
+    args.front_square = not args.resume or old_square or migrate_square
     if not adaptive:
         args.start_mode = _training_start_mode(args, saved)
         mix = _mixed_resume(args, saved, ck, model)
@@ -1662,6 +1687,8 @@ def train(args, root):
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
     config.update(auxiliary, **imitation, **objective, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
+    if args.front_square or "front_square" in saved:
+        config["front_square"] = args.front_square
     if not args.resume or "start_mode" in saved:
         config["start_mode"] = args.start_mode
     if sync_read:
@@ -1769,7 +1796,7 @@ def train(args, root):
             config["course_max_toys"] = course.levels[-1]
     if args.resume:
         mixed_initial_envs, previously_collected = _resume_size(
-            ck, config, args.resize_mixed_from, early_warning=args.early_warning)
+            ck, config, args.resize_mixed_from, early_warning=args.early_warning, migrate_square=migrate_square)
         start = ck["iteration"]
         if args.resize_mixed_from:
             print(f"Mixed resume #{start}: {args.resize_mixed_from} -> {args.num_envs} lanes, "
@@ -2049,7 +2076,7 @@ def train(args, root):
                           next_episode_seconds=episode_seconds(next_toys, args.progressive_timeout),
                           task=TASK, curriculum="mixed" if mix else ("progressive" if course else "fixed"), **window,
                           student_phase="joint" if args.mix_i else "ppo" if ppo is not None else "distill",
-                          start_mode=args.start_mode,
+                          start_mode=args.start_mode, front_square=args.front_square,
                           delta_weight=args.delta_weight, adaptive_course=args.adaptive_course,
                           precision_distill=args.precision_distill, plan_action=model.plan_action is not None,
                           progressive_dr=args.progressive_dr, dr_physics_full_target=full,

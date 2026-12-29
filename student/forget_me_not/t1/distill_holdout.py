@@ -41,6 +41,8 @@ def _check(summary, trial, fingerprint):
     if not trial.eval_teacher:
         expected.update(vision_heavy_probability=1., vision_dr="v25", vision_seed_mode="layout",
                         ablate_candidate=False, ablate_risk=False, ablate_plan=False)
+    if summary.get("front_square", False) != getattr(trial, "front_square", False):
+        raise ValueError("PPO holdout used a different Toy layout")
     if any(summary.get(k) != v for k, v in expected.items()):
         raise ValueError("PPO holdout used an unexpected task or DR configuration")
     entry, = summary["results"]

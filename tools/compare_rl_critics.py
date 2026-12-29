@@ -115,6 +115,10 @@ def compare(a, b, last=600):
             raise ValueError(
                 f"Unpaired layouts or budget at iteration {x['iteration']}"
             )
+        if x["iteration"] < plan.get("front_square_from", 1):
+            continue
+        if any(row.get("front_square", False) != plan.get("front_square", False) for row in (x, y)):
+            raise ValueError(f"Unpaired Toy geometry at iteration {x['iteration']}")
         counts = [_counts(x), _counts(y)]
         for w in WINDOWS:
             p = w + "cross01_"

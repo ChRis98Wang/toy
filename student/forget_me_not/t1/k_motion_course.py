@@ -41,6 +41,12 @@ class MotionCourse(MixI):
         if state is not None:
             self._restore(state)
 
+    def reset_layout_evidence(self):
+        """Do not carry a pass, failure or partial batch across scene geometries."""
+        self.streak = 0
+        self.pack = [_ZERO] * len(self.pack)
+        self.counts = None if self.iteration % self.layout_iters else _ZERO
+
     def state_dict(self):
         return dict(**super().state_dict(), motion_k=VERSION, stage=self.stage,
                     streak=self.streak, scale=self.scale, warmup_end=self.warmup_end, counts=self.counts,

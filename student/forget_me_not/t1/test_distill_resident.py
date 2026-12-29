@@ -8,7 +8,8 @@ import torch
 
 @pytest.mark.skipif(not (Path(__file__).resolve().parents[3] / "assets/t1.xml").exists(),
                     reason="private T1 asset required for integration")
-def test_resident_mixed_training():
+@pytest.mark.parametrize("front_square", [False, True])
+def test_resident_mixed_training(front_square):
     pytest.importorskip("isaaclab")
     import warp as wp
     from t1.gait import gait_settings
@@ -21,7 +22,7 @@ def test_resident_mixed_training():
     wp.init()
     teacher = SimpleNamespace(settings=gait_settings("trot-precision"), adaptive_speed=True,
                               toy_shapes="rich", bind=lambda legs: None)
-    args = SimpleNamespace(num_envs=2, lab_graph=False, progressive_dr=True, progressive_timeout=True,
+    args = SimpleNamespace(front_square=front_square, num_envs=2, lab_graph=False, progressive_dr=True, progressive_timeout=True,
                            out=None, device="cpu", eval=False, eval_teacher=False, vision_dr="v25",
                            contact_cone="elliptic", terrain_weight=.02, risk_weight=.05)
     env = None
@@ -54,7 +55,8 @@ def test_resident_mixed_training():
                 ids = legs.toy_indices
                 assert sorted(ids[ids >= 0].tolist()) == list(range(count))
                 expected = Task("cpu", **legs.settings, dr_profile="deploy", waypoint_mode="fan",
-                                toy_shapes="rich", adaptive_speed=True, finish_lead_m=.15, fan_fov_deg=112)
+                                toy_shapes="rich", adaptive_speed=True, finish_lead_m=.15, fan_fov_deg=112,
+                                front_square=front_square)
                 assert task.toys == expected.toys
                 for a, b in ((task.hm.h, expected.hm.h), (task.hm.support, expected.hm.support),
                              (task.hm.toy_margin, expected.hm.toy_margin),

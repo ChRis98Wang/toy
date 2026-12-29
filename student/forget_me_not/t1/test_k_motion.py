@@ -124,6 +124,7 @@ def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode, gradient):
         ck["optimizer"] = old.state_dict()
         ck["config"] = dict(cfg)
         del ck["config"]["risk_grad_mode"]
+        del ck["config"]["front_square"]
     # Advance only this synthetic fixture's schedule to the first exploratory layout.
     course = MotionCourse(cfg["seed"], 25, 601)
     stable = dict(episodes=20, goals=18, falls=1, outside=1, faults=0)
@@ -133,7 +134,8 @@ def test_motion_cold_start_resume_deploy(tmp_path, monkeypatch, mode, gradient):
     ck.update(iteration=600, mix_g=course.state_dict(), steps_collected=600*cfg["num_envs"]*cfg["steps"])
     torch.save(ck, latest)
     distill.train(distill.options([*base, "--preset", distill.SYNC_PRESET, "--fast-distill",
-                                   "--resume", str(latest)]), tmp_path)
+                                   "--resume", str(latest), *(["--front-square"] if legacy else [])]), tmp_path)
+    assert torch.load(latest, weights_only=True)["config"]["front_square"] is True
     rows = [json.loads(row) for row in (out / "metrics.jsonl").read_text().splitlines()]
     assert rows[0]["learning_rate"] == pytest.approx(1.e-4) and rows[0]["ppo_samples"] == 0
     row = rows[-1]

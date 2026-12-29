@@ -75,6 +75,7 @@ class Course:
     fan_fov_deg: int = 60
     toy_shapes: str = "classic"
     contact_cone: str = "pyramidal"
+    front_square: bool = False
 
     def __post_init__(self):
         self.levels = tuple(self.levels)
@@ -95,16 +96,18 @@ class Course:
     @classmethod
     def start(cls, max_toys, *, adaptive=False, progressive_dr=False,
               progressive_timeout=False, finish_lead_m=0., fan_fov_deg=60, toy_shapes="classic",
-              contact_cone="pyramidal"):
+              contact_cone="pyramidal", front_square=False):
         if max_toys not in (80, 96):
             raise ValueError("Expected a student course ending at 80 or 96")
         return cls(levels=LEVELS[:LEVELS.index(max_toys) + 1], adaptive=adaptive,
                    progressive_dr=progressive_dr, progressive_timeout=progressive_timeout,
                    finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg, toy_shapes=toy_shapes,
-                   contact_cone=contact_cone)
+                   contact_cone=contact_cone, front_square=front_square)
 
     def check_protocol(self, report):
         """Never combine legacy, strict and relaxed teacher reference budgets."""
+        if report.get("front_square", False) != self.front_square:
+            raise ValueError("Teacher reference must use the same Toy layout and setback")
         if report.get("contact_cone", "pyramidal") != self.contact_cone:
             raise ValueError("Teacher evaluation contact cone differs from this course")
         if (report.get("episode_seconds", 18) != episode_seconds(report["toys"], self.progressive_timeout)
