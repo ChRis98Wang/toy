@@ -270,12 +270,12 @@ class Stream:
             raise RuntimeError("No student control audit")
         return self._student_commands.audit()
 
-    def set_rl_roles(self, seed):
+    def set_rl_roles(self, seed, *, sampled=None):
         """Whole layouts of student control. Only sampled actions enter PPO."""
         from .mix_i import roles
         if not self.rl_only or self.teacher is not None or self.demo_count:
             raise RuntimeError("Unexpected teacher in standalone RL")
-        self.takeover, self.ppo_lanes = roles(self.env.num_envs, "late", seed, self.env.device)
+        self.takeover, self.ppo_lanes = roles(self.env.num_envs, "late", seed, self.env.device, sampled=sampled)
         self.wheel_impact = True
         self.stable_k = True  # record pre-noise means for the post-step trust check
         self.motion_k = self.env.legs.motion_k = True  # same fan progress across architectures

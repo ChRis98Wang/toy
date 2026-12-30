@@ -82,11 +82,15 @@ class Guard:
         self.rows, self.beta, self.stats = rows, beta, state["stats"]
         self.pending = None if partial is None else torch.tensor(partial, dtype=torch.double, device=device)
 
-    def observe(self, batch, end, team=None):
+    def observe(self, batch, end, team=None, *, sync_pending=False):
         v = scores(batch)
+        # V5 Direct also checkpoints partial layouts. Keep pending counts
+        # global there, without summing those counts twice at layout end.
+        if team and sync_pending:
+            v = team.summed(v)
         self.pending = v if self.pending is None else self.pending + v
         if end:
-            total = team.summed(self.pending) if team else self.pending
+            total = team.summed(self.pending) if team and not sync_pending else self.pending
             self.rows = (self.rows + [total.tolist()])[-WINDOW:]
             self.pending = None
 

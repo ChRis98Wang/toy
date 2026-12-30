@@ -499,29 +499,45 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     samples = int(valid.sum())
     windows = int(host_flags["windows"].sum()) if predict else 0
     normalizer = samples
-    if sync_distill:
+    frame_count = int((fresh & valid).sum())
+    frame_scale = samples / max(frame_count, 1)
+    sync_v5 = team is not None and rl_only and ("empty_course" in batch or "v5_allowed" in batch)
+    if sync_distill or sync_v5:
         # Local losses are means over each shard. Weight them by valid rows
         # before averaging gradients. PPO has its own exploration denominator.
-        counts = team.gather([samples, int(host_flags["autonomous"].sum())])
-        if any(n == 0 for n, _ in counts):
-            raise ValueError("A distillation worker has no valid data")
-        if len({p > 0 for _, p in counts}) != 1:
+        packet = [samples, int(host_flags["autonomous"].sum())]
+        if sync_v5:
+            packet.extend([frame_count, *(int(host_flags[f"windows_{tick}"].sum()) for tick in STEPS)])
+        workers = team.gather(packet)
+        if any(not row[0] for row in workers):
+            raise ValueError("A worker has no valid data")
+        if len({row[1] > 0 for row in workers}) != 1:
             raise ValueError("Workers disagree on PPO sample availability")
-        normalizer = sum(n for n, _ in counts) / team.size
+        total_valid = sum(row[0] for row in workers)
+        normalizer = total_valid / team.size
+        if sync_v5:
+            frame_scale = total_valid / max(1, sum(row[2] for row in workers))
     if team is not None and not samples:
         raise ValueError("An RL worker has no valid data")
     if not samples:
         return dict(valid_samples=0, student_updates=0)
-    if "v5_allowed" in batch and team is not None:
+    if "v5_allowed" in batch and team is not None and not sync_v5:
         from .foot_rank import rank_scales
         batch = dict(batch, traj_rank_scale=rank_scales(batch, normalizer, team))
+    future_scale = samples / windows if windows else 0.
     window_scale = None
     window_counts = {}
     if predict and model.future_risk.windows is not None:
         counts = [int(host_flags[f"windows_{tick}"].sum()) for tick in STEPS]
         window_counts = {f"future_{tick * 20}ms_samples": 4 * n for tick, n in zip(STEPS, counts)}
+        base = samples
+        if sync_v5:
+            base = total_valid
+            counts = [sum(col) for col in zip(*(row[3:] for row in workers))]
+            complete_count = counts[STEPS.index(6)]
+            future_scale = base / complete_count if complete_count else 0.
         if any(counts):
-            window_scale = initial.new_tensor([samples / n if n else 0. for n in counts], dtype=torch.float32)
+            window_scale = initial.new_tensor([base / n if n else 0. for n in counts], dtype=torch.float32)
     if motion_k and (not stable_k or not hasattr(model.spatial_actor, "motion")):
         raise ValueError("K-Motion update requires the motion actor and KL guard")
     if stable_k:
@@ -535,6 +551,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         if motion_k:
             from .k_motion_forecast import rank_weights
             batch["lead80_rank"] = rank_weights(batch["wide_y"], batch["lead80_clean"], samples, batch["done"])
+    if sync_v5 and "v5_allowed" in batch:
+        from .v5_parallel import risk_weights
+        batch.update(risk_weights(batch, normalizer, team))
     anticipation = {}
     if "issued_onsets" in batch:
         if not (rl_only and early_warning and "ppo_lane" in batch):
@@ -574,7 +593,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if autonomous:
         batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo, team=team))
     ppo_factor = team.ppo_factor if team is not None and autonomous else 1.
-    if sync_distill and autonomous:
+    if (sync_distill or sync_v5) and autonomous:
         ppo_factor = ppo_factor * (normalizer / samples)
     # Validation and preference construction consume these before replay.
     consumed = {"bootstrap", "issued_lead80", "issued_alarms", "issued_onsets",
@@ -585,8 +604,6 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("ToF buffer does not contain every fresh frame")
     # Normalize each loss over the whole rollout, independently of splits
     # and of asynchronous camera arrival counts.
-    frame_count = int((fresh & valid).sum())
-    frame_scale = samples / max(frame_count, 1)
     chunks = []
     usable = valid.any(axis=0)
     for start in range(0, len(initial), batch_envs):
@@ -640,7 +657,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
                 ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1),
                 ppo_factor=ppo_factor,
-                dagger_mse=dagger_mse, future_scale=samples / windows if windows else 0.,
+                dagger_mse=dagger_mse, future_scale=future_scale,
                 window_scale=window_scale, imitation_scale=imitation_scale, early_warning=early_warning,
                 probe=probe, action_risk=action_risk, fit_scale=samples / fit_count if fit_count else 0.,
                 guide_scale=guide_scale)
@@ -665,7 +682,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             # The rollout policy must reproduce itself *before* learning.
             before = max(result["ppo_exact_kl_before"], result.get("action_risk_greedy_kl_before", 0.)) / samples
             approx = result["ppo_approx_kl"] / samples
-            if sync_distill:
+            if sync_distill or sync_v5:
                 before, approx = team.maximum(before, approx)
             if before > min(1.e-4, .01 * ppo.target_kl) or approx > 1.e-4:
                 raise RuntimeError(f"K rollout/replay mismatch before Adam (exact KL {before:g})")
@@ -684,6 +701,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
 
             def measure_proposal():
                 proposal = measure(model, initial, data, chunks, autonomous, ppo, _check_mean, guided=guard_count)
+                if sync_v5:
+                    diagnostics["local_ppo_exact_kl_after"] = proposal[0]
+                    diagnostics["local_ppo_approx_kl"] = proposal[1]
                 return team.maximum(*proposal) if team is not None else proposal
 
             if team is not None and audit is not None:
@@ -706,6 +726,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
 
     norm = result.pop("grad_norm")
     extra = dict(guard, **diagnostics)
+    if sync_v5 and "v5_allowed" in batch:
+        from .v5_parallel import risk_report
+        extra["global_risk"] = risk_report(result, team, samples, total_valid, window_counts)
     if preferences:
         extra.update(trajectory_guided_samples=guide_count,
                      trajectory_global_guided_samples=global_count if team is not None else guide_count)

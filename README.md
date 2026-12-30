@@ -1,3 +1,34 @@
+# V5 Direct · 单机 1 / 2 / 4 / 8 卡 PPO
+
+这条路径从随机参数启动 compact K-Trajectory-V5。无教师、旧模型或模仿目标。使用已有的 `distill.sh v5-direct`、每卡独立 Isaac Lab 场景和同步 PPO。每台机器单独启动一次，两台机器应使用不同输出目录。无需再套 `torchrun`。
+
+[安装、单卡和分布式验收](AGENT_HANDOFF.md) · [V5 模型、风险和课程](V5_DIRECT.md)
+
+在仓库根目录使用已配置的 Isaac Lab 3.1 Python，并在本机提供有权使用的简化模型 `assets/t1.xml`。仓库不分发机器人资产、权重或日志。先用 `--plan` 核对分配。正式运行只选择已分配的空闲物理卡，每次指定新目录。
+
+```bash
+export PY="$(command -v python3)"
+bash distill.sh v5-direct --gpus 0,1,2,3,4,5,6,7 --num-envs 1024 --plan
+
+bash distill.sh v5-direct --gpus 0 --num-envs 1024 --iters 50000 --out runs/v5-direct-1
+bash distill.sh v5-direct --gpus 0,1 --num-envs 1024 --iters 50000 --out runs/v5-direct-2
+bash distill.sh v5-direct --gpus 0,1,2,3 --num-envs 1024 --iters 50000 --out runs/v5-direct-4
+bash distill.sh v5-direct --gpus 0,1,2,3,4,5,6,7 --num-envs 1024 --iters 50000 --out runs/v5-direct-8
+```
+
+以上训练命令任选一条。**仅 V5 Direct 把 `--num-envs` 解释为全机总数**，默认 1024。显式按卡指定时改用 `--envs-per-gpu 128`，两种参数互斥。其他历史入口保持原语义。每卡 `--batch-envs 32` 只切分回放，所有卡每轮合做一个 Adam 更新。
+
+| 卡数 | 每卡环境 | 全局环境 | 每轮采集步数 | 最多 PPO 样本 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1024 | 1024 | 131072 | 78592 |
+| 2 | 512 | 1024 | 131072 | 78592 |
+| 4 | 256 | 1024 | 131072 | 78592 |
+| 8 | 128 | 1024 | 131072 | 78592 |
+
+查看 `runs/v5-direct-8/metrics.jsonl` 和 `rank-XX/worker.jsonl`。到达率以确定性通道的完成回合为准。正式验收需检查零 IK、真实接触和独立评估。以下保留其他实验历史说明，V5 Direct 无需执行其中的教师训练、蒸馏或迁移步骤。
+
+---
+
 ## V4 · 单机两卡同步训练一个学生
 
 [Teacher V2 #5000 启动与验证](K_V4.md) · [整段摆腿风险引导与梯度](docs/T1_V4_Full_Swing.html)

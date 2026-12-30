@@ -13,7 +13,7 @@ import time
 
 import torch
 
-from . import distill, rl_clock, rl_critic, rl_gait_course, rl_parallel, v5_course
+from . import distill, rl_clock, rl_critic, rl_gait_course, rl_parallel, v5_course, v5_parallel
 from .action_risk import MULTI, VERSION as ACTION_RISK
 from .distill_mix import MixedLayout
 from .distill_policy import FORMAT
@@ -83,7 +83,10 @@ def options(argv=None):
     parser.add_argument("--gait-mode", choices=rl_clock.MODES, help="V5-Direct defaults to slow-ik. CPU control: slow")
     parser.add_argument("--direct-gait", action="store_true", help="Fresh V2 PPO with soft Trot guidance")
     parser.add_argument("--gpus", type=rl_parallel.devices, default=(),
-                        help="Physical GPU IDs, e.g. 1,3. --num-envs is per GPU.")
+                        help="Physical GPU IDs, e.g. 1,3. V5-Direct splits --num-envs across all cards.")
+    parser.add_argument("--envs-per-gpu", "--num-envs-per-gpu", type=int, help="V5 only, explicit per-rank size")
+    parser.add_argument("--cpu-workers", type=int, default=1, choices=(1, 2),
+                        help="V5 CPU validation only. Two processes use Gloo.")
     parser.add_argument("student", type=Path, nargs="?", help="Original student.pt or latest.pt")
     parser.add_argument("--toy-root", type=Path, required=True)
     parser.add_argument("--plan", action="store_true", help="Read-only CPU checkpoint inspection")
@@ -95,7 +98,7 @@ def options(argv=None):
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     parser.add_argument("--robot-mesh-dir", type=Path)
     parser.add_argument("--batch-envs", type=int, default=32)
-    parser.add_argument("--num-envs", type=int)
+    parser.add_argument("--num-envs", type=int, help="V5-Direct global total (default 1024), otherwise per GPU")
     parser.add_argument("--iters", type=int, help="Total RL iterations (50000 direct, 5000 finetune)")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--lr", type=float)
@@ -108,18 +111,19 @@ def options(argv=None):
                         help="Additional per-leg first-contact and hard-impact timing supervision")
     args = parser.parse_args(argv)
     if args.v5_direct:
-        if (args.direct_gait or len(args.gpus) > 1 or args.anticipate_toys or args.source_sha256
-                or args.trajectory_mode not in (None, "learn") or args.trajectory_toys):
-            parser.error("V5-Direct is single-device scratch PPO with the isolated V5 risk objective")
+        v5_parallel.configure_batch(parser, args)
+        if (args.direct_gait or args.anticipate_toys or args.source_sha256 is not None
+                or args.trajectory_mode not in (None, "learn") or args.trajectory_toys is not None):
+            parser.error("V5-Direct is scratch PPO with the isolated V5 risk objective")
         args.direct_gait = True
         if not args.resume:
             args.gait_mode = args.gait_mode or "slow-ik"
         if not args.plan and args.device != "cpu" and (
-                args.num_envs not in (None, 1024, 768, 512) or args.iters not in (None, 50000)
+                args.iters not in (None, 50000)
                 or args.gait_mode == "slow"):
-            parser.error("SW V5-Direct needs 1024 (OOM 768/512) environments, slow-ik and 50000 updates")
-    elif args.gait_mode:
-        parser.error("--gait-mode requires v5-direct")
+            parser.error("V5-Direct CUDA requires slow-ik and 50000 updates")
+    elif args.gait_mode or args.envs_per_gpu is not None or args.cpu_workers != 1:
+        parser.error("--gait-mode, --envs-per-gpu and --cpu-workers require v5-direct")
     if not args.plan and args.out is None:
         parser.error("Set --out to a new directory or use --plan")
     if args.direct_gait:
@@ -175,9 +179,8 @@ def configure(args, model, ck):
     for key, default in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, old.get(key, default))
-    if v5 and not args.plan and args.device != "cpu" and (
-            args.num_envs not in (1024, 768, 512) or (args.out / "FIXTURE_ONLY.txt").exists()):
-        raise ValueError("Cannot use a CPU probe or an unsupported batch for SW training")
+    if v5 and not args.plan and args.device != "cpu" and (args.out / "FIXTURE_ONLY.txt").exists():
+        raise ValueError("Cannot use a CPU probe for training")
     if not (args.num_envs >= 3 and 0 <= args.seed and args.seed + (args.iters - 1) // LAYOUT_ITERS < 2**31
             and 0 < args.lr <= .01
             and 0 < args.std <= .5 and 0 < args.target_kl <= .5):
@@ -225,11 +228,13 @@ def configure(args, model, ck):
                 or model.spatial_actor is None):
             raise ValueError("--anticipate-toys requires a K student with nested early warnings")
         spec.update(anticipate_toys=True, anticipation_version=ANTICIPATION)
-    nproc = max(len(args.gpus), 1)
+    nproc = args.world_size if v5 else max(len(args.gpus), 1)
     if nproc > 1:
         if args.seed + (nproc-1) * 1000003 + (args.iters-1)//LAYOUT_ITERS >= 2**31:
             raise ValueError("Multi-GPU seed out of range")
         spec["world_size"] = nproc
+        if v5:
+            spec.update(v5_parallel.plan(args, STEPS))
     if cfg.get("parallel_footholds") == TRAJECTORY_VERSION:
         args.trajectory_mode = args.trajectory_mode or old.get("trajectory_mode", "learn")
         if "v4_bias" in cfg and args.trajectory_mode == "guided":
@@ -440,6 +445,8 @@ def train(args, model, ck, spec, ppo, team=None):
     start = through = live = ck["iteration"] if args.resume else 0
     rank = team.rank if team else 0
     primary = rank == 0
+    distributed_v5 = team is not None and getattr(args, "v5_direct", False)
+    root_out = args.out
     course = None
     if args.direct_gait:
         course = _course(args, ck)
@@ -450,9 +457,11 @@ def train(args, model, ck, spec, ppo, team=None):
         # All workers passed the empty-directory guard. Extra ranks own only
         # their local sensor/domain manifests, fault files and diagnostics.
         team.verify(json.dumps([ck["sha256"], spec, cfg], sort_keys=True))
-        if not primary:
-            args.out = args.out / f"rank-{rank:02d}"
-            args.out.mkdir(exist_ok=args.resume)
+        if not primary or distributed_v5:
+            rank_out = root_out / f"rank-{rank:02d}"
+            rank_out.mkdir(exist_ok=args.resume)
+            if not primary:
+                args.out = rank_out
     # A dashboard scanning for metrics.jsonl must count this policy only once.
     metrics_path = args.out / ("metrics.jsonl" if primary else "worker.jsonl")
     if args.resume:
@@ -509,7 +518,10 @@ def train(args, model, ck, spec, ppo, team=None):
             stream.v5_direct = cfg.get("v5_direct", False)
         else:
             stream.start_layout(seed, active.heavy)
-        stream.set_rl_roles(seed)
+        if stream.v5_direct and team:
+            stream.set_rl_roles(seed, sampled=v5_parallel.sampled_lanes(args.num_envs, team.size, rank))
+        else:
+            stream.set_rl_roles(seed)
         if stream.v5_direct and (stream.takeover.any() or not stream.ppo_lanes.any()
                                  or stream.ppo_lanes.all()):
             raise RuntimeError("V5-Direct requires independent deterministic and sampled student lanes")
@@ -575,7 +587,8 @@ def train(args, model, ck, spec, ppo, team=None):
             before = env.sim.replays
             initial, batch, scores = stream.collect(STEPS, V25_RAMP_STEPS + (i - 1) * STEPS, 0.)
             if foot_guard is not None and active.toys:
-                foot_guard.observe(batch, active.layout_steps + 1 == LAYOUT_ITERS, team)
+                foot_guard.observe(batch, active.layout_steps + 1 == LAYOUT_ITERS, team,
+                                   sync_pending=distributed_v5)
             distill._verify_graph(env, args.lab_graph)
             t1 = time.monotonic()
             stage = "update"
@@ -615,7 +628,18 @@ def train(args, model, ck, spec, ppo, team=None):
                       if k.startswith("mix_i_greedy_")}
             if "episodes" not in greedy:
                 raise RuntimeError("Missing deterministic student diagnostics")
+            faults = env.fault_stats()
+            if distributed_v5:
+                risk_totals = metrics.pop("global_risk", {})
+                local = dict(domain, **metrics, student_only=greedy.copy(), student_all=scores.copy())
+                local.update({k: v for k, v in scores.items() if k.startswith("gait_")})
+                diagnostics = v5_parallel.diagnostics(team, metrics, domain, scores, seed, faults)
             perf = rl_parallel.performance(team, args, metrics, scores, greedy, t1 - t0, end - t1, domain)
+            if distributed_v5:
+                perf.update(diagnostics, global_batch=STEPS * perf["global_envs"], envs_per_rank=args.num_envs,
+                            global_sampled_lanes=spec["global_sampled_lanes"],
+                            global_deterministic_lanes=spec["global_deterministic_lanes"],
+                            global_peak_allocated_mib=sum(perf["gpu_peak_mib"]))
             # Includes earlier checkpoints, logging, graph captures and wall wait.
             perf["wall_steps_per_second"] = round(
                 (i - start) * STEPS * perf["global_envs"] / (time.monotonic() - run_start))
@@ -679,19 +703,38 @@ def train(args, model, ck, spec, ppo, team=None):
                           elapsed_s=end - t0, steps_per_second=round(STEPS * args.num_envs / (end - t0)),
                           learning_rate=metrics["actor_lr_effective"], base_learning_rate=args.lr,
                           physics_replays_this_iter=env.sim.replays - before,
-                          **tags, **domain, **metrics, **perf, **env.fault_stats())
-            line = json.dumps(record, allow_nan=False)
-            with metrics_path.open("a") as f:
-                print(line, file=f)
-            if primary:
-                print(line, flush=True)
+                          **tags, **domain, **metrics, **perf, **faults)
+            if distributed_v5:
+                # No rank may move to another course, actuator map, Adam schedule
+                # or risk gate while its peers expect the current protocol.
+                team.verify(json.dumps([course.dump(), model.ik_fade.dump() if model.ik_fade else None,
+                                        foot_guard.stats, ppo.std, metrics["ppo_backtracks"],
+                                        [(g["lr"], g.get("k_lr_factor")) for g in optimizer.param_groups]],
+                                       sort_keys=True, allow_nan=False))
+                worker = dict(record, **local)
+                worker.update(episode_scope="local", risk_scope="local", kl_scope="rank_max",
+                              peak_allocated_mib=perf["gpu_peak_mib"][rank])
+                with (rank_out / "worker.jsonl").open("a") as f:
+                    print(json.dumps(worker, allow_nan=False), file=f)
+                record.update(risk_totals)
+                record.update(risk_scope="global", numeric_reset=perf["global_numeric_reset"],
+                              ppo_samples=perf["global_ppo_samples"], valid_samples=perf["global_valid_samples"],
+                              steps_per_second=perf["global_steps_per_second"],
+                              sampled_lanes=spec["global_sampled_lanes"],
+                              deterministic_lanes=spec["global_deterministic_lanes"])
+            if primary or not distributed_v5:
+                line = json.dumps(record, allow_nan=False)
+                with metrics_path.open("a") as f:
+                    print(line, file=f)
+                if primary:
+                    print(line, flush=True)
             live = i
             if i % LAYOUT_ITERS == 0 or i == args.iters or i == 1:
                 stage = "save"
                 if primary:
                     checkpoint(args.out, model, ck, spec, i, optimizer, heads, risk, course, foot_guard)
                 if team:
-                    torch.distributed.barrier()
+                    team.barrier()
                 through = i
             distill._progress(args.out, start, through, "running", live_iteration=i, phase="train",
                               layout=active.layout, toys=active.toys)
@@ -729,8 +772,12 @@ def _execute(args, team):
                           imitation_scale=0., control_hz=1./DT, physics_hz=SUBSTEPS/DT,
                           risk_queries=model.spatial_actor.landing_reader.points,
                           parameters=sum(p.numel() for p in model.parameters()))
+        if args.v5_direct:
+            spec.update(v5_parallel.plan(args, STEPS))
+        else:
+            spec["global_envs"] = args.num_envs * max(len(args.gpus), 1)
         print(json.dumps(dict(**spec, **timing, resume=args.resume, until=args.iters,
-                              requested_gpus=args.gpus, global_envs=args.num_envs * max(len(args.gpus), 1),
+                              requested_gpus=args.gpus,
                               initial_gait_weight=gate.weight if gate else None,
                               next_std=gate.std(args.std) if gate else args.std,
                               robot_checked=(args.toy_root / "assets/t1.xml").exists(),
@@ -746,6 +793,8 @@ def _execute(args, team):
 
 def main(argv=None):
     args = options(argv)
+    if args.v5_direct and int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        raise ValueError("Use one distill.sh v5-direct launcher per node, without an outer torchrun")
     if args.gpus and args.device != "cuda:0":
         raise ValueError("--gpus requires CUDA")
     if args.plan:

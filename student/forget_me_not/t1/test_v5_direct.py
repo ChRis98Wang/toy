@@ -35,7 +35,7 @@ def test_scratch_has_no_source_and_both_student_roles(monkeypatch):
 
 
 @pytest.mark.parametrize("illegal", [["old.pt"], ["--source-sha256", "old"], ["--direct-gait"],
-                                      ["--trajectory-mode", "guided"], ["--gpus", "0,1"]])
+                                      ["--trajectory-mode", "guided"], ["--gpus", "0,1", "--resume", "--out", "existing"]])
 def test_reject_other_training_protocols(illegal):
     with pytest.raises(SystemExit):
         _args(*illegal)

@@ -3,6 +3,7 @@ from contextlib import contextmanager, ExitStack
 from datetime import timedelta
 import math
 import os
+import signal
 from pathlib import Path
 import tempfile
 import time
@@ -20,20 +21,63 @@ def devices(text):
     return ids
 
 
-def _worker(rank, ids, url, fn, args):
-    # Mask the device before any call into CUDA, Warp or Lab. These libraries
-    # then all see the same single device, locally numbered zero.
-    os.environ["CUDA_VISIBLE_DEVICES"] = ids[rank]
-    torch.cuda.set_device(0)
-    dist.init_process_group("nccl", init_method=url, rank=rank, world_size=len(ids),
+def _worker(rank, ids, url, fn, args, parent):
+    # torch.spawn arms Linux parent-death SIGINT. Do not let a worker swallow
+    # that signal as a successful update, including during process startup.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if os.getppid() != parent:
+        raise RuntimeError("RL launcher exited during spawn")
+    if ids:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ids[rank]
+        torch.cuda.set_device(0)
+        backend, size = "nccl", len(ids)
+    else:
+        torch.set_num_threads(1)
+        backend, size = "gloo", args.cpu_workers
+    dist.init_process_group(backend, init_method=url, rank=rank, world_size=size,
                             timeout=timedelta(minutes=10))
     try:
-        fn(args, Team("cuda:0"))
+        fn(args, Team(args.device))
     finally:
         dist.destroy_process_group()
 
 
+def _spawn(fn, args, ids):
+    # Use one file store per job. Only terminate processes created here.
+    with tempfile.TemporaryDirectory(prefix="toy-rl-") as tmp:
+        url = (Path(tmp).resolve() / "store").as_uri()
+        size = len(ids) or args.cpu_workers
+        ctx = torch.multiprocessing.spawn(_worker, args=(ids, url, fn, args, os.getpid()),
+                                          nprocs=size, join=False)
+
+        def terminate(signum, frame):
+            raise SystemExit(128 + signum)
+
+        old = signal.signal(signal.SIGTERM, terminate)
+        try:
+            while not ctx.join(timeout=1):
+                pass
+        finally:
+            signal.signal(signal.SIGTERM, old)
+            for child in ctx.processes:
+                if child.is_alive():
+                    child.terminate()
+            deadline = time.monotonic() + 5
+            for child in ctx.processes:
+                child.join(max(0., deadline - time.monotonic()))
+                if child.is_alive():
+                    child.kill()
+                    child.join()
+
+
 def launch(fn, args):
+    if not args.plan and getattr(args, "cpu_workers", 1) > 1:
+        if args.device != "cpu" or args.gpus or not dist.is_gloo_available():
+            raise ValueError("CPU validation requires Gloo without GPUs")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["NVIDIA_VISIBLE_DEVICES"] = "void"
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+        return _spawn(fn, args, ())
     if args.plan or not args.gpus:
         return fn(args, None)
     # Share reservations with the independent experiment queue. Pass UUIDs to
@@ -59,11 +103,7 @@ def _launch(fn, args, ids):
         return fn(args, None)
     if not dist.is_nccl_available():
         raise RuntimeError("Multi-GPU training requires a CUDA PyTorch build with NCCL")
-    # Local file rendezvous avoids port collisions across concurrent experiments.
-    # spawn propagates the first worker failure and stops its siblings.
-    with tempfile.TemporaryDirectory(prefix="toy-rl-") as tmp:
-        url = (Path(tmp).resolve() / "store").as_uri()
-        torch.multiprocessing.spawn(_worker, args=(ids, url, fn, args), nprocs=len(ids))
+    return _spawn(fn, args, ids)
 
 
 class Team:

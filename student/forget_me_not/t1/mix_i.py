@@ -83,13 +83,17 @@ def scratch_lr(iteration, base_lr):
     return base_lr * (1. + 9. * (K_WARMUP - iteration) / (K_WARMUP - 1))
 
 
-def roles(n, phase, seed, device):
+def roles(n, phase, seed, device, *, sampled=None):
     if n < 3:
         raise ValueError("Mix I needs at least three lanes")
     teacher, _, explore = SHARES[phase]
     order = torch.randperm(n, device=device, generator=torch.Generator(device=device).manual_seed(seed))
     demos = min(n - 1, max(int(teacher > 0.), round(teacher * n)))
     samples = min(n - demos - 1, max(int(explore > 0.), round(explore * n)))
+    if sampled is not None:
+        if phase != "late" or not 0 < sampled < n:
+            raise ValueError("Expected both on-policy and deterministic student lanes")
+        samples = sampled
     return order < demos, order >= n - samples
 
 

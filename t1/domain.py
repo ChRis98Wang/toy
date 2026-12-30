@@ -72,6 +72,10 @@ def check_checkpoint(checkpoint, name):
 
 
 def manifest(env, name, seed, toys, *, evaluation=False, stage=None):
+    # Isaac Lab source installs may provide mujoco-core without a "mujoco"
+    # distribution record. Report the library the simulator actually loaded.
+    import mujoco
+    backend = "isaaclab" if getattr(env, "lab_backend", False) else "mjlab"
     legs = env.action_manager.get_term("legs")
     native = env.sim.mj_model
     tangential = env.sim.model.geom_friction[:4, :, 0].detach().cpu()
@@ -88,7 +92,7 @@ def manifest(env, name, seed, toys, *, evaluation=False, stage=None):
         "asset_sha256": hashlib.sha256(
             (Path(__file__).resolve().parents[1] / "assets/t1.xml").read_bytes()
         ).hexdigest(),
-        "backend": {p: version(p) for p in (("isaaclab" if getattr(env, "lab_backend", False) else "mjlab"), "mujoco", "mujoco-warp")},
+        "backend": {backend: version(backend), "mujoco": mujoco.mj_versionString(), "mujoco-warp": version("mujoco-warp")},
         "stage": stage,
         "seed": seed,
         "toys": toys,

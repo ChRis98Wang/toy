@@ -63,7 +63,7 @@ def apply_guidance(task, batch, weight):
     swing = greedy[..., None] & (expected <= .25)
     swings = swing.sum().clamp_min(1)
     return dict(
-        gait_leg_ticks=4 * n,
+        gait_leg_ticks=4 * n, gait_stance_ticks=stance.sum(), gait_swing_ticks=swing.sum(),
         gait_consistency=torch.where(greedy, match, 0.).sum() / n.clamp_min(1),
         gait_stance_support=(stance & loaded & clean).sum() / stance.sum().clamp_min(1),
         gait_swing_unloaded=(swing & ~loaded & clean).sum() / swings,

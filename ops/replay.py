@@ -12,7 +12,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from observe import CODE, LEGS, OUTPUT, WORK, run_dir, snapshot, source, stamp, store
+from observe import CODE, LEGS, OUTPUT, run_dir, snapshot, source, stamp, store
 
 VIEW = (640, 480)
 VIDEO = (960, 550)
@@ -22,8 +22,7 @@ DT = .02
 
 
 def encoder():
-    fallback = WORK.parent / "local/video/ffmpeg"
-    return os.environ.get("FFMPEG") or shutil.which("ffmpeg") or str(fallback)
+    return os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
 
 
 def encode(video):

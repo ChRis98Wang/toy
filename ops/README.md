@@ -1,6 +1,6 @@
 # V5-Direct 启动、监控与回放
 
-在 `candidate/` 目录执行。训练输出在相邻的 `../runs/`。复用本机 Isaac Lab 3.1.0 Python、已授权的 T1 XML、渲染网格和本机依赖。
+以下脚本用于原单卡工作流，在仓库根目录执行，训练输出在相邻的 `../runs/`。先激活 Isaac Lab 3.1.0 环境或导出 `PY` 指向其 Python，准备已授权的 T1 XML、渲染网格和本机依赖。多卡请用 [distill.sh 入口](../AGENT_HANDOFF.md)。
 
 ```bash
 bash ops/run.sh plan

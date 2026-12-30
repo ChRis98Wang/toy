@@ -6,11 +6,11 @@ cd "$(dirname "$0")/.."
 code="$(pwd -P)"
 work="$(dirname "$code")"
 action="${1:-plan}"
-export PY=/home/sw/robotics_envs_20261226/IsaacLab-3.1.0/.venv/bin/python
+export PY="${PY:-$(command -v python3)}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 export TORCHINDUCTOR_COMPILE_THREADS=1 MAX_JOBS=1 PYTHONUNBUFFERED=1
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 WANDB_MODE=disabled HF_HUB_OFFLINE=1
-export PYTHONPATH="$work/../local/meta" T1_MESHDIR="$code/robot_source/meshes"
+export T1_MESHDIR="${T1_MESHDIR:-$code/robot_source/meshes}"
 unset LD_LIBRARY_PATH VIRTUAL_ENV PYTHONHOME
 if [[ "$action" == plan && $# -le 1 ]]; then
     export CUDA_VISIBLE_DEVICES="" NVIDIA_VISIBLE_DEVICES=void
@@ -44,7 +44,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$gpu"
 export XDG_CACHE_HOME="$work/.gpu-cache/$name"
 export WARP_CACHE_PATH="$XDG_CACHE_HOME/warp" TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/inductor"
 export CUDA_CACHE_PATH="$XDG_CACHE_HOME/cuda"
-export PATH="$(dirname "$PY"):/usr/local/bin:/usr/bin:/bin"
+export PATH="$(dirname "$PY"):$PATH"
 mkdir -p "$work/runs" "$XDG_CACHE_HOME"
 exec bash distill.sh v5-direct --gpus "$gpu" --num-envs "$envs" --iters 50000 --seed 31517 \
     --out "$out" "${extra[@]}"
