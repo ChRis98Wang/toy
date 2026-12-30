@@ -114,7 +114,7 @@ def options(argv=None):
                         help="Four-foot balanced toy contact ranking on the compact V4 student")
     parser.add_argument("--trajectory-risk", action="store_true",
                         help="Fresh K-Motion Full with ten distinct trajectory queries per leg")
-    parser.add_argument("--gpus", help="Synchronize one fresh trajectory student, e.g. 0,1,2,3. Envs are per GPU.")
+    parser.add_argument("--gpus", help="Synchronize one trajectory student, e.g. 0,1,2,3. Resume with the original GPU count. Envs are per GPU.")
     parser.add_argument("--parallel-footholds", action="store_true",
                         help="Train a fine sole bank and conditional path risks with matched MJWarp trials")
     parser.add_argument("--action-risk-multistep", action="store_true",
@@ -244,8 +244,8 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if args.gpus is not None:
         from .rl_parallel import devices
-        if not args.trajectory_risk or args.device != "cuda:0":
-            parser.error("--gpus requires a fresh --trajectory-risk run with CUDA")
+        if not (args.trajectory_risk or args.resume) or args.device != "cuda:0":
+            parser.error("--gpus requires a CUDA trajectory run or its --resume checkpoint")
         try:
             args.gpus = devices(args.gpus)
         except ValueError as exc:
@@ -1370,6 +1370,35 @@ def _mixed_resume(args, saved, ck, model):
     return spec
 
 
+def _trajectory_resume(args, ck, team):
+    """Restore a synchronized trajectory run only from its full, rank-zero checkpoint."""
+    from .landing_bank import TRAJECTORY_VERSION
+
+    saved = ck["config"]
+    if team:
+        team.verify(ck["sha256"])
+    size = team.size if team else 1
+    if saved.get("distill_world_size", 1) != size:
+        raise ValueError("Resume distillation with the original GPU count")
+    if saved.get("parallel_footholds") != TRAJECTORY_VERSION:
+        if team or args.gpus or "v4_bias" in saved or "v5_foot_rank" in saved:
+            raise ValueError("Expected a trajectory distillation checkpoint")
+        return
+    if (args.resize_mixed_from is not None or args.num_envs != saved["num_envs"]
+            or args.steps != saved["steps"]):
+        raise ValueError("Trajectory resume requires the same per-GPU lanes and rollout length")
+    if ck.get("steps_collected") != ck["iteration"] * size * args.num_envs * args.steps:
+        raise ValueError("Invalid global step count in trajectory checkpoint")
+    if "optimizer" not in ck or "auxiliary" not in ck:
+        raise ValueError("Restore latest.pt with optimizer and auxiliary state, not student.pt")
+    if "v4_bias" in saved:
+        # Guard history is not in old checkpoints. Start a complete window with
+        # beta=0 at the next layout, preserving the saved mode and curriculum.
+        if ck["iteration"] % saved["layout_iters"]:
+            raise ValueError("V4/V5 resume needs a checkpoint at a layout boundary")
+        args.v4_bias = saved["v4_bias"]  # recheck Teacher V2 provenance
+
+
 def _resume_size(ck, config, resize_from, *, early_warning=False, migrate_square=False):
     """Check the entire saved configuration, except explicit compatible upgrades."""
     from .distill_mix import VERSION
@@ -1683,26 +1712,28 @@ def train(args, root, team=None):
     rank = team.rank if team else 0
     primary = rank == 0
     if team:
-        if not args.trajectory_risk or args.resume or len(args.gpus) != team.size:
-            raise ValueError("Synchronized distillation requires a new trajectory student")
+        if not (args.trajectory_risk or args.resume) or len(args.gpus) != team.size:
+            raise ValueError("Synchronized distillation requires a trajectory student")
         # Every worker must pass _launch's empty-directory guard before any
         # worker creates a file. Only rank zero pins the teacher snapshot.
         team.verify(str(args.out.resolve()))
         if not primary:
             args.out = args.out / f"rank-{rank:02d}"
-            args.out.mkdir()
+            args.out.mkdir(exist_ok=bool(args.resume))
     metrics_path = args.out / ("metrics.jsonl" if primary else "worker.jsonl")
     parent = args.init_student or args.ppo_from
     if parent and args.adaptive_mix:
         # Seed newly introduced residuals and auxiliary heads before any upgrade.
         torch.manual_seed(args.seed)
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
-    if "v4_bias" in ck.get("config", {}):
-        raise ValueError("V4 distillation requires a fresh run, without resume or transfer.")
+    if not args.resume and "v4_bias" in ck.get("config", {}):
+        raise ValueError("V4 distillation does not allow student transfer.")
     if "rl_finetune" in ck.get("config", {}):
         if "gait_schedule" in ck["config"]["rl_finetune"]:
             raise ValueError("Resume gait RL via distill.sh rl-gait --out DIR --resume")
         raise ValueError("Resume autonomous RL via distill.sh rl-finetune latest.pt --resume")
+    if args.resume:
+        _trajectory_resume(args, ck, team)
     adaptive = None
     args.spatial_v2 = False
     if args.adaptive_mix or (args.resume and ck["config"].get("adaptive_distill")):
@@ -1754,11 +1785,15 @@ def train(args, root, team=None):
     vision_seed_mode = _vision_seed_mode(args, saved)
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
-    if primary:
+    if primary or args.resume:
+        # Resume may use an explicit matching teacher outside the copied run.
+        # All ranks must load that same source, not a stale run-local snapshot.
         teacher = _training_teacher(args)
+        if args.resume and teacher.sha256 != saved["teacher_sha256"]:
+            raise ValueError("Frozen teacher SHA256 differs from the resumed checkpoint")
     if team:
         team.barrier()
-        if not primary:
+        if not primary and not args.resume:
             from .distill_teacher import load_teacher
             teacher = load_teacher(args.out.parent / "frozen_teacher.pt", risk=args.risk_weight > 0)
             _check_teacher(args, teacher)
@@ -1901,6 +1936,8 @@ def train(args, root, team=None):
         config["toys"] = course.levels[0]
         if config["curriculum"] == "student_v2":
             config["course_max_toys"] = course.levels[-1]
+    if team:
+        config["distill_world_size"] = team.size
     if args.resume:
         mixed_initial_envs, previously_collected = _resume_size(
             ck, config, args.resize_mixed_from, early_warning=args.early_warning, migrate_square=migrate_square)
@@ -1921,6 +1958,8 @@ def train(args, root, team=None):
             raise ValueError("Set --until above the saved iteration")
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher, ck)
+        if team:
+            team.initialize(optimizer)
         if "action_risk" in config:
             from .action_risk import ActionRiskTrainer
             action_risk = ActionRiskTrainer(model, ck, pairs=args.action_risk_pairs, path=args.resume,
@@ -1944,9 +1983,8 @@ def train(args, root, team=None):
     for path in args.teacher_reference:
         course.add_reference(path, teacher.sha256)
     if args.resume:
-        _resume_tail(args.out / "metrics.jsonl")
+        _resume_tail(metrics_path)
     if team:
-        config["distill_world_size"] = team.size
         team.verify(json.dumps(config, sort_keys=True))
     if primary and args.tensorboard:
         from torch.utils.tensorboard import SummaryWriter
@@ -1971,6 +2009,8 @@ def train(args, root, team=None):
         prev_start = None
         run_start = time.perf_counter()
         packed_odometry, probe = False, {}
+        from .kl_recovery import record_rejection
+        rejections = 0
         for iteration in range(start + 1, last + 1):
             stage = "schedule"
             wall_start = time.perf_counter()
@@ -2129,14 +2169,15 @@ def train(args, root, team=None):
                                      early_warning="early_warning" in config, stable_k=stable, motion_k=motion_k,
                                      # 101 is coprime with 25, so probes rotate through the layout.
                                      audit_history=config.get("mixed_variant") == "K" and
-                                     (iteration == start + 1 or (iteration - 501) % 101 == 0
+                                     (rejections > 0 or iteration == start + 1 or (iteration - 501) % 101 == 0
                                       or (motion_k and adaptive.warmup_end == iteration - 1)),
                                      imitation_scale=scale, packed_odometry=packed_odometry,
                                      heads=heads, swing_weight=args.swing_weight,
                                      delta_weight=args.delta_weight, ppo=ppo,
                                      precision_distill=args.precision_distill, dagger_mse=dagger_mse)
             del batch, initial
-            if not metrics["student_updates"]:
+            rejections = record_rejection(metrics, rejections, iteration)
+            if not metrics["student_updates"] and not rejections:
                 raise RuntimeError("PPO replay KL exceeded before update" if metrics.get("ppo_kl_stop")
                                    else "No valid teacher samples in rollout")
             if args.device.startswith("cuda"):

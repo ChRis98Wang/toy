@@ -491,6 +491,8 @@ def train(args, model, ck, spec, ppo, team=None):
             if trajectory == "guided" and not report["passed"]:
                 raise RuntimeError(f"Trajectory validation failed before any RL update. See {path}")
             run_start = time.monotonic()
+        from .kl_recovery import record_rejection
+        rejections = 0
         for i in range(start + 1, args.iters + 1):
             t0 = time.monotonic()
             if team:
@@ -531,7 +533,7 @@ def train(args, model, ck, spec, ppo, team=None):
                 group["lr"] = args.lr * group.get("k_lr_factor", 1.)
             if risk is not None:
                 risk.begin(i, active.toys, 1., 1.)
-            audit = i == start + 1 or i % 100 == 0
+            audit = rejections > 0 or i == start + 1 or i % 100 == 0
             deltas = _audit(model, heads, risk) if audit else None
             if args.anticipate_toys and "issued_onsets" not in batch:
                 raise RuntimeError("Missing action-time toy forecasts")
@@ -544,7 +546,8 @@ def train(args, model, ck, spec, ppo, team=None):
                 metrics.update(deltas())
                 del deltas
             del batch, initial
-            if not metrics["student_updates"]:
+            rejections = record_rejection(metrics, rejections, i)
+            if not metrics["student_updates"] and not rejections:
                 raise RuntimeError("No valid PPO actions in rollout")
             if args.lab_graph:
                 torch.cuda.current_stream().synchronize()

@@ -296,6 +296,14 @@ def report(rows, gate):
         print(f"  Actor 学习率中位 实际/提议 {mid('learning_rate')}/{mid('actor_lr_proposed')}  "
               f"回退轮占比 {ratio(sum(v > 0 for v in backs), len(backs))}  近似 KL 中位 {mid('ppo_approx_kl')}")
         print(f"  提议 KL 中位 {mid('ppo_kl_proposed')}  KL 早停占比 {ratio(sum(stops), len(stops))}")
+        if any("ppo_update_rejected" in x for x in ppo):
+            rejected = [x for x in ppo if x.get("ppo_update_rejected")]
+            escalated = sum(bool(x.get("ppo_history_full_width")) for x in ppo)
+            print(f"  KL 整步撤销 {len(rejected)} 轮  原批宽复核 {escalated} 轮")
+            if rejected:
+                last = rejected[-1]
+                print(f"  最近撤销 #{last['iteration']}  {last['ppo_reject_reason']}  "
+                      f"KL {last['ppo_rejected_kl']:.6g}  连续 {last.get('ppo_reject_streak', 1)} 轮")
         probes = [x for x in ppo if x.get("ppo_actor_probe_restored") is not None]
         if probes:
             print(f"  恢复提议步长的轮数  Actor {sum(x['ppo_actor_probe_restored'] for x in probes)}  "

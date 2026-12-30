@@ -1,5 +1,7 @@
 # K-Trajectory V4 · 双卡同步蒸馏
 
+[中断恢复与 KL 检查](docs/T1_KL_Recovery.html) · 从完整存档续训使用 `python tools/resume_k_trajectory.py --help`。下方新建命令保留原行为。
+
 [网络、相位衰减与梯度报告](docs/T1_V4_Full_Swing.html) · [V3 基线](K_TRAJECTORY_RISK.md)
 
 单机两张空卡同步训练一个 compact 学生。固定 Teacher V2 #5000 的快照和 SHA256。训练教师来自 Trot Precision #24361 的 96 玩具迁移，保留 V2 的轮轴壳避碰和摆腿规划。原教师仍是历史参照，两者尚未完成同场鲁棒性比较。教师存档来自 mixed-v2，学生沿用单几何 rich 前方方阵、4 至 80 玩具、deploy 与 ToF V25。没有把复合玩具当成单几何复制进训练。

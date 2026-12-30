@@ -4,6 +4,7 @@ import math
 import torch
 
 from .distill_ppo import _log_prob
+from .kl_recovery import KLRejected
 
 
 def separate_risk_group(optimizer, model):
@@ -130,8 +131,11 @@ def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=N
     controlled = (groups[0], groups[2]) if risk is None else (groups[0], groups[2], risk)
     if audit is not None:
         baseline = audit()
-        if not math.isfinite(baseline) or not 0. <= baseline <= min(1.e-4, .01 * target):
-            raise RuntimeError(f"K-Motion rebuilt history mismatch before Adam (KL {baseline:g})")
+        if not math.isfinite(baseline) or baseline < 0.:
+            raise FloatingPointError("Invalid K-Motion history KL before Adam")
+        if baseline > min(1.e-4, .01 * target):
+            raise KLRejected(f"K-Motion rebuilt history mismatch before Adam (KL {baseline:g})",
+                             "history_before", ppo_rejected_kl=baseline, ppo_rebuilt_kl_before=baseline)
     params = [p for group in groups for p in group["params"] if p.grad is not None]
     policy = [p for group in controlled for p in group["params"] if p.grad is not None]
     before = {p: p.detach().clone() for p in params}
@@ -200,11 +204,24 @@ def guarded_step(optimizer, check, target, *, retries=3, motion_k=False, audit=N
                     # Nonlinear / interacting groups: shrink the entire current
                     # displacement and verify the resulting combined policy.
                     ratio = math.sqrt(.5 * target / kl)
+                    # Crossing a discrete memory-selection boundary can keep
+                    # KL nearly flat. Reserve the last two joint probes for
+                    # progressively smaller steps, still checked end to end.
+                    if motion_k and attempt > len(controlled):
+                        ratio = min(ratio, .1 if attempt == retries - 1 else .25)
                     _shrink(policy, before, ratio)
                     odo_scale *= ratio
                     risk_scale *= ratio
                     scale *= ratio
-        raise RuntimeError(f"K policy KL {kl:g} still exceeds {target:g} after {retries} retries")
+        details = dict(ppo_rejected_kl=kl, ppo_rejected_cached_kl=cached,
+                       ppo_kl_proposed=proposed, ppo_backtracks=retries)
+        if audit is not None:
+            details.update(ppo_rebuilt_kl_before=baseline, ppo_rebuilt_kl_proposed=first_rebuilt,
+                           ppo_rejected_rebuilt_kl=rebuilt)
+        if guided:
+            details["ppo_rejected_guided_kl"] = max(guided)
+        raise KLRejected(f"K policy KL {kl:g} still exceeds {target:g} after {retries} retries",
+                         "post_update", **details)
     except BaseException:
         for p in params:
             p.copy_(before[p])

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T1 Toy · V3–V5 蒸馏中断与恢复</title>
+<style>
+:root{--ink:#152e40;--dim:#4e6878;--sea:#006862;--tint:#e6f4f0;--line:#d8e4e5;--hot:#ad4825;--paper:#f1f5f5}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.75 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1030px;margin:28px auto;padding:0 24px}header,section{padding:28px 38px;border-radius:18px;background:white;margin-bottom:18px}header{color:#fff;background:#103449;border-top:5px solid #43cfaf}header p{max-width:740px;color:#dcebed}header b{color:#8ef3d4}.meta,.num{font-size:13px;font-weight:750;letter-spacing:.08em;color:var(--sea)}.meta{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;color:#a7e8d6}h1,h2,h3{line-height:1.4}h1{font-size:clamp(26px,4vw,39px);margin:20px 0 12px}h2{font-size:clamp(21px,3vw,26px);margin:6px 0 12px}h3{font-size:17px;margin:0 0 5px}p{margin:7px 0}.sub,small,footer{color:var(--dim);font-size:14px}strong{font-weight:700}code{background:#edf3f6;padding:2px 5px;border-radius:4px;color:#183e56;font: .93em ui-monospace,monospace}.tbl{overflow-x:auto}table{width:100%;white-space:nowrap;border-collapse:collapse;text-align:right;font-size:15px;margin:15px 0}td,th{border-bottom:1px solid var(--line);padding:12px 9px}th{font-size:13px;background:#f0f6f6;color:#415d6c}th:first-child,td:first-child{text-align:left}td:first-child{font-weight:700}td:nth-child(5){font-weight:700;color:var(--hot)}.graph{min-width:125px;width:20%}.bar{position:relative;display:block;height:10px;background:#e8eff1;border-radius:4px}.bar:before,.bar:after{content:"";position:absolute}.bar:before{inset:0 auto 0 0;width:var(--v);background:linear-gradient(90deg,#4ba49a 0 var(--p),#da7547 var(--p) 100%);border-radius:4px}.bar:after{height:20px;bottom:-5px;left:40%;width:2px;background:var(--ink)}aside{background:var(--tint);border-left:3px solid #2f9482;border-radius:0 9px 9px 0;margin-top:16px;padding:13px 17px}aside b{color:var(--sea)}.two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:18px 0}.two>div{border:1px solid var(--line);padding:16px 18px;border-radius:10px}.two p{font-size:15px;margin:0}.stop{color:var(--hot)}.ok{color:var(--sea)}ol{list-style:none;padding:0;margin:0;counter-reset:i}li{position:relative;padding:10px 0 10px 44px;counter-increment:i}li:before{content:counter(i);position:absolute;left:0;top:11px;width:28px;height:28px;line-height:28px;text-align:center;border-radius:50%;background:var(--tint);color:var(--sea);font-weight:700}footer{text-align:center;padding:3px 0 15px}
+@media(max-width:680px){main{padding:0 10px;margin:10px auto}header,section{padding:20px 17px;border-radius:12px}.two{grid-template-columns:1fr}.graph{display:none}td,th{padding:9px 8px}}
+@media print{@page{size:A4;margin:14mm}*{print-color-adjust:exact}body{background:white;font-size:13px}main{margin:0;padding:0}header,section{padding:14px 18px;margin:0 0 10px;break-inside:avoid}section{border:1px solid var(--line)}h1{font-size:25px}h2{font-size:20px}table{font-size:12px}td,th{padding:8px 5px}.tbl{overflow:visible}.two p{font-size:13px}.graph{min-width:100px}footer{font-size:12px}}
+</style>
+</head>
+<body><main>
+<header>
+<div class="meta"><span>T1 TOY　 /　 K-TRAJECTORY　 ·　 V3 – V5</span><span>2026.12.30　恢复前快照</span></div>
+<h1>KL 超限时，保留上一次通过检查的参数</h1>
+<p>三组蒸馏都在第六次回退后超过 <b>0.02</b>。修复保留原上限。回退后 KL 仍为有限值且超限时，训练器撤销该批更新，并在下一轮重新审计。连续三次拒绝则停止训练并报错。</p>
+</header>
+<section>
+<div class="num">01　 /　 中断位置</div>
+<h2>三个中断都与历史重建审计轮次重合</h2>
+<p>KL 衡量更新前后动作分布的变化。表中数值来自报错行。最后一轮完整日志记录的是此前已完成的更新，所以其 KL 仍可能低于阈值。</p>
+<div class="tbl"><table>
+<thead><tr><th>版本 / 原训练拓扑</th><th>已保存</th><th>末条日志</th><th>推定中断轮</th><th>报错 KL</th><th class="graph">上限 0.02</th></tr></thead>
+<tbody>
+<tr><td>V3　4004 · 4 × 1,024</td><td>#2000</td><td>#2015</td><td>#2016</td><td>0.0217455</td><td class="graph"><span class="bar" style="--v:43.491%;--p:91.973%"></span></td></tr>
+<tr><td>V4　4004 · 2 × 1,024</td><td>#4025</td><td>#4035</td><td>#4036</td><td>0.0441553</td><td class="graph"><span class="bar" style="--v:88.3106%;--p:45.295%"></span></td></tr>
+<tr><td>V5　本机 · 1 × 768</td><td>#5325</td><td>#5348</td><td>#5349</td><td>0.0243589</td><td class="graph"><span class="bar" style="--v:48.7178%;--p:82.106%"></span></td></tr>
+</tbody></table></div>
+<p class="sub">拓扑按 GPU 数 × 每卡环境数列出。横条共用 0 至 0.05 的刻度，橙色表示超出上限的部分。推定中断轮按末条完整日志加一计算。</p>
+<aside><b>能确定到哪一步</b><br>三轮都满足 <code>(i − 501) % 101 = 0</code>，应优先检查历史重建。原报错只有最终 KL 值，无法区分常规回放与历史重建哪个分量超限，也无法据此认定学生权重损坏。</aside>
+</section>
+<section>
+<div class="num">02　 /　 更新保护</div>
+<h2>保留六次回退预算，后几次缩小更多</h2>
+<p>多卡同步时，以所有卡里最大的 KL 作决定。即使平均值合格，只要一张卡超限，所有卡都必须同步回退。</p>
+<div class="two">
+<div><h3 class="ok">先排除回放误差</h3><p>审计轮更新前先用最多 8 个环境重建历史。只有窄批基线为有限值且超限时，才按原采样宽度复核，检查旧策略能否复现采样动作。</p></div>
+<div><h3 class="ok">再检查策略变化</h3><p>每次缩小候选更新后重算 KL。只有通过检查的候选更新才能写入，仍执行原 0.02 上限。</p></div>
+<div><h3 class="stop">有限数值仍超限</h3><p>六次回退用尽时，整步恢复模型参数和 Adam 状态，跳过该批。下一轮强制重审，连续三次拒绝则报错。</p></div>
+<div><h3 class="stop">出现非有限值或无效输入</h3><p>发现 NaN、Inf 或无效输入立即报错。遇到此类错误，应检查输入、采样和重建日志，不能用跳批绕开。</p></div>
+</div>
+<p class="sub">本次改动只调整训练器的更新与恢复流程。学生网络、主 ToF 深度输入、ONNX 架构、物理和视觉随机域保持原样。</p>
+</section>
+<section>
+<div class="num">03　 /　 恢复顺序</div>
+<h2>从各自的完整存档恢复，保留旧实验</h2>
+<ol>
+<li><strong>核对文件。</strong>用原实验的 <code>latest.pt</code> 与匹配的冻结教师副本，核验版本、轮次及摘要。<code>student.pt</code> 留作回放，缺少恢复优化器所需的完整状态。</li>
+<li><strong>按原拓扑写入新目录。</strong>每组保留原卡数与每卡环境数。以完整存档内轮次为准，存档与末条日志之间的更新会重新计算。旧权重、日志及报告留在原目录。</li>
+<li><strong>检查布局边界。</strong>V4 和 V5 仅在布局边界恢复。额外风险引导从关闭状态重新积累 12 个布局的历史证据，满足原门槛后再逐步启用。</li>
+<li><strong>在 GPU 上复核。</strong>跨过各自原中断轮时，分别检查常规回放 KL、历史重建 KL、回退与拒绝记录。若发生拒绝，还需确认下一轮确实执行了复审。</li>
+</ol>
+<aside><b>仍待实机训练环境验证</b>　需要在原 GPU 拓扑下验证恢复和跨卡一致性。即使恢复成功，也应另用相同布局和随机域检查闭环避碰表现。</aside>
+</section>
+<section>
+<div class="num">04　 /　 训练机执行</div>
+<h2>核对存档后，在新目录续训</h2>
+<p>使用 <code>experiment/toy-k-trajectory-v5</code> 分支的独立工作区，复制原 <code>assets/t1.xml</code>。在原训练 Python 环境中运行。LATEST 指向本组完整存档，TEACHER 指向原教师，OUT 必须是尚未创建的目录。若原训练启用机器人网格，补上 <code>--robot-mesh-dir</code> 和原 STL 目录。</p>
+<div class="tbl"><table><thead><tr><th>组别</th><th>原 GPU 编号</th><th>教师</th><th>下个布局边界</th></tr></thead>
+<tbody><tr><td>V3</td><td>4004　2,4,5,6</td><td>Trot Precision #24361</td><td>#2025</td></tr>
+<tr><td>V4</td><td>4004　1,3</td><td>Teacher V2 #5000</td><td>#4050</td></tr>
+<tr><td>V5</td><td>本机　0</td><td>Teacher V2 #5000</td><td>#5350</td></tr></tbody></table></div>
+<p>确认指定卡空闲。卡数与每卡环境数保持原设置。每组单独运行以下命令，预检不启动训练，执行时先复制两份存档并核对摘要。</p>
+<pre style="padding:18px;background:#122f40;color:#fff;border-radius:12px;overflow:auto;font-size:14px">cmd=(python tools/resume_k_trajectory.py
+  --latest "$LATEST" --teacher "$TEACHER"
+  --gpus "$GPUS" --out "$OUT")
+if [[ -n "${MESH:-}" ]]; then cmd+=(--robot-mesh-dir "$MESH"); fi
+"${cmd[@]}" --plan &amp;&amp; "${cmd[@]}" --run</pre>
+<p>另开终端运行 <code>python tools/k_training_check.py "$OUT" --last 100</code>。检查撤销次数、最近原因、原批宽复核次数和更新后的最大 KL。原训练日志仅保留在原目录。</p>
+<p class="sub">撤销轮记录 ppo_update_rejected、ppo_reject_reason、ppo_rejected_kl。更新后失败时，分别保留 ppo_rejected_cached_kl 及有历史审计时的 ppo_rejected_rebuilt_kl。撤销轮计入采样进度，student_updates 为 0，不将拒绝值并入已接受的 KL。使用新存档继续训练时，仿真状态重新初始化。</p>
+</section>
+<footer>依据 2026 年 12 月 30 日 V3、V4、V5 恢复前日志及报错整理</footer>
+</main></body></html>

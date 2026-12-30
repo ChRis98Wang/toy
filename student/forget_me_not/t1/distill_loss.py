@@ -656,40 +656,48 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
         if (stable_k or rl_only) and autonomous:
             from .k_guard import guarded_step, measure
-            # The rollout policy must reproduce itself *before* learning.
-            before = max(result["ppo_exact_kl_before"], result.get("action_risk_greedy_kl_before", 0.)) / samples
-            approx = result["ppo_approx_kl"] / samples
-            if sync_distill:
-                before, approx = team.maximum(before, approx)
-            if before > min(1.e-4, .01 * ppo.target_kl) or approx > 1.e-4:
-                raise RuntimeError(f"K rollout/replay mismatch before Adam (exact KL {before:g})")
-            audit = None
-            if motion_k and audit_history:
-                from .k_motion_replay import prepare_audit
-                audit = prepare_audit(model, initial, data, ppo.std)
-                if guide_count:
-                    greedy = batch["action_guide"]
-                    rebuilt = prepare_audit(model, initial, dict(data, ppo_mask=greedy), ppo.std)
-                    ppo_audit = audit
-
-                    def audit():
-                        first, second = ppo_audit(), rebuilt()
-                        return max(first, second) if math.isfinite(second) else second
+            from .kl_recovery import KLRejected, history_probe
 
             def measure_proposal():
                 proposal = measure(model, initial, data, chunks, autonomous, ppo, _check_mean, guided=guard_count)
                 return team.maximum(*proposal) if team is not None else proposal
 
-            if team is not None and audit is not None:
-                local_audit = audit
-
-                def audit():
-                    return team.maximum(local_audit())[0]
-
-            guard = guarded_step(optimizer, measure_proposal, ppo.target_kl, retries=6 if motion_k else 3,
-                                 motion_k=motion_k, audit=audit)
+            # The rollout policy must reproduce itself *before* learning.
+            before = max(result["ppo_exact_kl_before"], result.get("action_risk_greedy_kl_before", 0.)) / samples
+            approx = result["ppo_approx_kl"] / samples
+            if team is not None:
+                before, approx = team.maximum(before, approx)
+            if not math.isfinite(before) or not math.isfinite(approx) or before < 0.:
+                raise FloatingPointError("Invalid K rollout/replay KL before Adam")
+            try:
+                if before > min(1.e-4, .01 * ppo.target_kl) or approx > 1.e-4:
+                    raise KLRejected(f"K rollout/replay mismatch before Adam (exact KL {before:g})",
+                                     "cached_before", ppo_rejected_kl=max(before, approx),
+                                     ppo_rejected_cached_kl=before)
+                audit = None
+                if motion_k and audit_history:
+                    audit = history_probe(model, initial, data, ppo.std,
+                                          batch["action_guide"] if guide_count else None,
+                                          team, ppo.target_kl, diagnostics)
+                guard = guarded_step(optimizer, measure_proposal, ppo.target_kl, retries=6 if motion_k else 3,
+                                     motion_k=motion_k, audit=audit)
+                guard["ppo_update_rejected"] = False
+            except KLRejected as exc:
+                if not (motion_k or rl_only):
+                    raise
+                # guarded_step has restored all groups, including lazy Adam
+                # states. Discard auxiliary gradients from this rollout too.
+                optimizer.zero_grad(set_to_none=True)
+                if action_risk is not None:
+                    action_risk.optimizer.zero_grad(set_to_none=True)
+                guard = dict(ppo_update_rejected=True, ppo_reject_reason=exc.reason,
+                             actor_lr_effective=0., risk_lr_effective=0., odo_lr_effective=0.,
+                             **exc.details)
+                stopped = True
             result["ppo_approx_kl_before"] = result.pop("ppo_approx_kl")
             result["ppo_clip_fraction_before"] = result.pop("ppo_clip_fraction")
+            if stopped:
+                break
         elif autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
             optimizer.zero_grad(set_to_none=True)
             stopped = True
@@ -701,12 +709,15 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     norm = result.pop("grad_norm")
     extra = dict(guard, **diagnostics)
     if preferences:
-        extra.update(trajectory_guided_samples=guide_count,
-                     trajectory_global_guided_samples=global_count if team is not None else guide_count)
+        extra.update(trajectory_guided_samples=guide_count if applied else 0,
+                     trajectory_global_guided_samples=(global_count if team is not None else guide_count) if applied else 0)
     if action_risk is not None:
         extra.update(action_risk_samples=fit_count, action_risk_guided_samples=guide_count)
         any_fit = fit_count
-        if team is not None:
+        if guard.get("ppo_update_rejected"):
+            extra.update(action_risk_samples=0, action_risk_guided_samples=0)
+            any_fit = 0
+        elif team is not None:
             any_fit = team.maximum(fit_count)[0]
             if any_fit:
                 team.gradients(action_risk.optimizer)
@@ -719,7 +730,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
                 if n:
                     extra["action_risk_high_gap_" + metric] = value / n
         if action_risk.multistep:
-            extra["multi_pretrain_samples"] = fit_count if action_risk.pretrain else 0
+            extra["multi_pretrain_samples"] = fit_count if action_risk.pretrain and applied else 0
             if action_risk.pretrain:
                 extra["action_risk_samples"] = 0
             elif fit_count:
@@ -733,7 +744,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     if motion_k:
         from .lead_warning import MOTION_QUIET_WEIGHT
         extra.update(lead80_quiet_weight=MOTION_QUIET_WEIGHT, lead80_rank_version=2)
-        extra["ppo_history_audited"] = "ppo_rebuilt_kl_after" in guard
+        extra["ppo_history_audited"] = "ppo_rebuilt_kl_before" in guard
         if "risk_head_grad_norm" in result:
             extra["risk_head_grad_norm"] = result.pop("risk_head_grad_norm")
     extra.update(anticipation)

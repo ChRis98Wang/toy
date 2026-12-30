@@ -1,5 +1,7 @@
 # T1 · V5 四足玩具碰撞排序
 
+[中断恢复与 KL 检查](docs/T1_KL_Recovery.html) · 从完整存档续训使用 `python tools/resume_k_trajectory.py --help`。下方新建命令保留原行为。
+
 [网络与梯度图](docs/T1_V5_Foot_Rank.html) · [V4 基线](K_V4.md)
 
 从 V4 的 compact 学生结构开始，保留主 ToF 光轴深度 288×190、机体反馈、航点、视觉与落足记忆、摆腿引导缓存。学生以 50 Hz 直接输出十二个关节目标。足端力、地面反力、玩具真值和并行试验都是仿真端数据。无需给学生或导出图提供足底传感器。
