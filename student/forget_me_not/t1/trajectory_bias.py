@@ -90,7 +90,7 @@ def _latch(delta, gate, phase, swing, eligible, initial, done, frequency, first)
 
 
 def biased_read(logits, values, features, valid, weights, sensors, initial, done, beta, *,
-                mode="normal", frequency=3.2):
+                mode="normal", frequency):
     """Return additive [T*B*4,32] context and [B,4,CACHE] FP32 rollout state.
 
     The incoming state is a truncation boundary. Within packed replay, gradients

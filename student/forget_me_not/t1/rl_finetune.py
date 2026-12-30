@@ -13,7 +13,7 @@ import time
 
 import torch
 
-from . import distill, rl_critic, rl_gait_course, rl_parallel
+from . import distill, rl_clock, rl_critic, rl_gait_course, rl_parallel, v5_course
 from .action_risk import MULTI, VERSION as ACTION_RISK
 from .distill_mix import MixedLayout
 from .distill_policy import FORMAT
@@ -79,6 +79,8 @@ def options(argv=None):
                         help="Trajectory V3 only. Default learns predictions without a preference term.")
     parser.add_argument("--trajectory-toys", type=int, choices=LEVELS,
                         help="Validate and guide only this density (default 48)")
+    parser.add_argument("--v5-direct", action="store_true", help="Fresh compact V5 PPO, no teacher")
+    parser.add_argument("--gait-mode", choices=rl_clock.MODES, help="V5-Direct defaults to slow-ik. CPU control: slow")
     parser.add_argument("--direct-gait", action="store_true", help="Fresh V2 PPO with soft Trot guidance")
     parser.add_argument("--gpus", type=rl_parallel.devices, default=(),
                         help="Physical GPU IDs, e.g. 1,3. --num-envs is per GPU.")
@@ -105,6 +107,19 @@ def options(argv=None):
     parser.add_argument("--anticipate-toys", action="store_true", default=None,
                         help="Additional per-leg first-contact and hard-impact timing supervision")
     args = parser.parse_args(argv)
+    if args.v5_direct:
+        if (args.direct_gait or len(args.gpus) > 1 or args.anticipate_toys or args.source_sha256
+                or args.trajectory_mode not in (None, "learn") or args.trajectory_toys):
+            parser.error("V5-Direct is single-device scratch PPO with the isolated V5 risk objective")
+        args.direct_gait = True
+        if not args.resume:
+            args.gait_mode = args.gait_mode or "slow-ik"
+        if not args.plan and args.device != "cpu" and (
+                args.num_envs not in (None, 1024, 768, 512) or args.iters not in (None, 50000)
+                or args.gait_mode == "slow"):
+            parser.error("SW V5-Direct needs 1024 (OOM 768/512) environments, slow-ik and 50000 updates")
+    elif args.gait_mode:
+        parser.error("--gait-mode requires v5-direct")
     if not args.plan and args.out is None:
         parser.error("Set --out to a new directory or use --plan")
     if args.direct_gait:
@@ -144,13 +159,25 @@ def configure(args, model, ck):
     old = previous or {}
     if args.resume and args.direct_gait != ("gait_schedule" in old):
         raise ValueError("Use the original rl-gait or rl-finetune entry to resume")
-    if args.direct_gait and name != "K-Footholds-V2":
+    v5 = getattr(args, "v5_direct", False)
+    if v5 != bool(cfg.get("v5_direct")):
+        raise ValueError("V5-Direct requires its own entry and checkpoint")
+    if v5:
+        if name != "K-Trajectory-V5-Foot-Rank" or ck["profile"] != "compact":
+            raise ValueError("Expected compact V5-Direct")
+        args.gait_mode = args.gait_mode or cfg["student_clock"]["mode"]
+        if not args.plan and args.device != "cpu" and args.gait_mode != "slow-ik":
+            raise ValueError("The unassisted control is CPU only")
+    elif args.direct_gait and name != "K-Footholds-V2":
         raise ValueError("Direct Trot training requires K-Footholds-V2")
     defaults = dict(num_envs=cfg["num_envs"], seed=82517, lr=1e-4 if args.direct_gait else 3e-5,
                     std=cfg.get("ppo", {}).get("std", .02), target_kl=.02)
     for key, default in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, old.get(key, default))
+    if v5 and not args.plan and args.device != "cpu" and (
+            args.num_envs not in (1024, 768, 512) or (args.out / "FIXTURE_ONLY.txt").exists()):
+        raise ValueError("Cannot use a CPU probe or an unsupported batch for SW training")
     if not (args.num_envs >= 3 and 0 <= args.seed and args.seed + (args.iters - 1) // LAYOUT_ITERS < 2**31
             and 0 < args.lr <= .01
             and 0 < args.std <= .5 and 0 < args.target_kl <= .5):
@@ -207,7 +234,7 @@ def configure(args, model, ck):
         args.trajectory_mode = args.trajectory_mode or old.get("trajectory_mode", "learn")
         if "v4_bias" in cfg and args.trajectory_mode == "guided":
             raise ValueError("V4 attention isolation excludes additional V3 action-preference guidance")
-        args.trajectory_toys = args.trajectory_toys or old.get("trajectory_toys", 48)
+        args.trajectory_toys = None if v5 else args.trajectory_toys or old.get("trajectory_toys", 48)
         spec.update(trajectory_mode=args.trajectory_mode, trajectory_toys=args.trajectory_toys)
         if args.trajectory_mode != "learn":
             from .trajectory_guide import holdout_seeds
@@ -217,9 +244,17 @@ def configure(args, model, ck):
     args.gait_guidance = args.direct_gait
     if args.direct_gait:
         spec.update(gait_schedule=rl_gait_course.VERSION, initialization="random", experiment=name + "-RL-Gait")
-        args.resident_capacity = 96
+        if v5:
+            clock = rl_clock.contract(args.gait_mode)
+            if (clock != cfg.get("student_clock") or model.foot_memory.frequency != ck["frequency"]
+                    or ck["frequency"] != clock["frequency"]):
+                raise ValueError("Cannot change the V5-Direct clock on resume")
+            spec.update(gait_schedule=v5_course.VERSION, student_clock=clock, experiment="V5-Direct",
+                        profile=ck["profile"], v5_foot_rank=cfg["v5_foot_rank"], v4_bias=cfg["v4_bias"],
+                        densities=list(v5_course.DENSITIES), v5_direct=True)
+        args.resident_capacity = 80 if v5 else 96
         if args.resume:
-            rl_gait_course.Course.restore(ck)
+            (v5_course if v5 else rl_gait_course).Course.restore(ck)
     if args.resume and previous != spec:
         raise ValueError("Cannot change the RL configuration on resume")
     args.eval = args.eval_teacher = False
@@ -344,7 +379,7 @@ def _audit(model, heads, risk):
     return report
 
 
-def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk, course=None):
+def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk, course=None, foot_guard=None):
     # Keep the original architecture switches for JointController, play and eval.
     payload = dict(format=FORMAT, profile=ck["profile"], frequency=ck["frequency"], iteration=iteration,
                    config=dict(ck["config"], rl_finetune=spec),
@@ -353,8 +388,18 @@ def checkpoint(out, model, ck, spec, iteration, optimizer, heads, risk, course=N
         payload["config"]["front_square"] = spec["front_square"]
     if course is not None:
         payload["gait_course"] = course.dump()
+        if model.ik_fade is not None:
+            if model.ik_fade.iteration != iteration:
+                raise ValueError("Refusing out-of-sync IK checkpoint")
+            payload["ik_fade"] = model.ik_fade.dump()
+    if foot_guard is not None and spec.get("v5_direct") and foot_guard.beta:
+        from .trajectory_guard import validate_active
+        validate_active(foot_guard.beta, foot_guard.stats)
+        payload["risk_gate"] = dict(foot_guard.stats)
     train = dict(payload, optimizer=optimizer.state_dict(),
                  steps_collected=iteration * spec["num_envs"] * spec.get("world_size", 1) * STEPS)
+    if foot_guard is not None and spec.get("v5_direct"):
+        train["risk_guard"] = foot_guard.dump()
     if hasattr(model, "training_value"):
         train["training_value"] = model.training_value.state_dict()
     if heads is not None:
@@ -381,6 +426,11 @@ def _resume_metrics(path, start):
                 break
 
 
+def _course(args, ck):
+    module = v5_course if getattr(args, "v5_direct", False) else rl_gait_course
+    return module.Course.restore(ck) if args.resume else module.Course(args.seed)
+
+
 def train(args, model, ck, spec, ppo, team=None):
     from .distill_env import scene
     from .distill_loss import update_student
@@ -392,7 +442,7 @@ def train(args, model, ck, spec, ppo, team=None):
     primary = rank == 0
     course = None
     if args.direct_gait:
-        course = rl_gait_course.Course.restore(ck) if args.resume else rl_gait_course.Course(args.seed)
+        course = _course(args, ck)
         if args.migrate_square:
             course.passed = 0
             course.pending = [[0] * 8 for _ in course.pending]
@@ -440,6 +490,8 @@ def train(args, model, ck, spec, ppo, team=None):
     if "v5_foot_rank" in cfg and trajectory == "learn":
         from .trajectory_guard import Guard
         foot_guard = Guard(cfg["v4_bias"])
+        if args.resume and cfg.get("v5_direct"):
+            foot_guard.restore(ck["risk_guard"], model.spatial_actor.landing_reader, args.device)
 
     def start_layout(active, seed):
         nonlocal env, stream
@@ -454,9 +506,13 @@ def train(args, model, ck, spec, ppo, team=None):
                             fused_tof=args.lab_graph)
             stream.anticipate_toys = args.anticipate_toys
             stream.v5_foot_rank = "v5_foot_rank" in cfg
+            stream.v5_direct = cfg.get("v5_direct", False)
         else:
             stream.start_layout(seed, active.heavy)
         stream.set_rl_roles(seed)
+        if stream.v5_direct and (stream.takeover.any() or not stream.ppo_lanes.any()
+                                 or stream.ppo_lanes.all()):
+            raise RuntimeError("V5-Direct requires independent deterministic and sampled student lanes")
 
     def holdout(seed, step):
         # Reuse the resident scene, but reset the episode, all memory and
@@ -506,8 +562,10 @@ def train(args, model, ck, spec, ppo, team=None):
                 distill._progress(args.out, start, through, "running", live_iteration=live, phase=stage,
                                   layout=active.layout, toys=active.toys, active_iteration=i)
                 start_layout(active, seed)
-                if foot_guard is not None:
-                    foot_guard.activate(model.spatial_actor.landing_reader, False)
+                if foot_guard is not None and (active.layout_steps == 0 or not cfg.get("v5_direct")):
+                    if not active.toys:
+                        foot_guard.rows.clear()
+                    foot_guard.activate(model.spatial_actor.landing_reader, not active.toys)
             if course:
                 stream.gait_weight = course.weight
                 stream.ppo = ppo
@@ -516,7 +574,7 @@ def train(args, model, ck, spec, ppo, team=None):
             model.eval()
             before = env.sim.replays
             initial, batch, scores = stream.collect(STEPS, V25_RAMP_STEPS + (i - 1) * STEPS, 0.)
-            if foot_guard is not None:
+            if foot_guard is not None and active.toys:
                 foot_guard.observe(batch, active.layout_steps + 1 == LAYOUT_ITERS, team)
             distill._verify_graph(env, args.lab_graph)
             t1 = time.monotonic()
@@ -571,19 +629,36 @@ def train(args, model, ck, spec, ppo, team=None):
                 perf.update(rank=rank, diagnostic_scope="local",
                             episode_scope="global", kl_scope="rank_max")
             if course:
+                # Only change the deterministic actuator map after replay,
+                # auxiliary gradients and the full KL guard have completed.
+                if getattr(args, "gait_mode", None):
+                    perf.update(gait_mode=args.gait_mode, gait_hz=ck["frequency"],
+                                nominal_speed_mps=cfg["teacher_speed"], stance_duty=rl_clock.SLOW["duty"])
+                    if model.ik_fade is not None:
+                        perf.update(model.ik_fade.advance(i, course.fading))
+                        perf["ik_schedule"] = spec["student_clock"]["ik"]
+                    else:
+                        perf.update(ik_alpha=0., ik_next_alpha=0., ik_pure_updates=i)
                 perf.update(course.advance(i, greedy, scores["gait_leg_ticks"], scores["gait_consistency"]))
                 perf.update(ppo_std=ppo.std, **{k: v for k, v in scores.items() if k.startswith("gait_")})
             tags = {key: cfg[key] for key in ("mixed_variant", "action_profile", "k_inputs", "motion_k",
                     "risk_grad_mode", "action_risk", "parallel_footholds", "risk_map_mode", "field_rank",
                     "risk_field_mode", "risk_field", "v5_foot_rank", "gait", "teacher_iteration", "teacher_toys") if key in cfg}
             if trajectory:
-                tags.update(trajectory_mode=trajectory, trajectory_toys=args.trajectory_toys,
+                tags.update(trajectory_mode=trajectory, trajectory_toys=active.toys if cfg.get("v5_direct") else args.trajectory_toys,
                             landing_memory="trajectory_transformer_v3")
                 if "v4_bias" in cfg:
                     tags.update(landing_memory="trajectory_transformer_v4", v4_bias=cfg["v4_bias"],
                                 v4_beta=model.spatial_actor.landing_reader.v4_beta.item())
                 if foot_guard is not None:
                     tags.update(foot_guard.stats, risk_field_target="sole_20mm_foot_leg_hard_200ms")
+                if cfg.get("v5_direct"):
+                    physics_dt = env.sim.mj_model.opt.timestep
+                    tags.update(v5_direct=True, device=args.device, risk_beta=tags["v4_beta"],
+                                assisted=perf["ik_alpha"] > 0., risk_supervision=bool(active.toys),
+                                physics_dt_s=physics_dt, physics_hz=1. / physics_dt, control_hz=1. / env.step_dt,
+                                deterministic_lanes=int((~stream.ppo_lanes).sum()),
+                                sampled_lanes=int(stream.ppo_lanes.sum()))
                 metrics.setdefault("trajectory_guided_samples", 0)
             if args.critic != "standard":
                 tags.update({f"adv_{k}_weight": w for k, w in zip(rl_critic.HEADS, args.adv_weights, strict=True)})
@@ -614,7 +689,7 @@ def train(args, model, ck, spec, ppo, team=None):
             if i % LAYOUT_ITERS == 0 or i == args.iters or i == 1:
                 stage = "save"
                 if primary:
-                    checkpoint(args.out, model, ck, spec, i, optimizer, heads, risk, course)
+                    checkpoint(args.out, model, ck, spec, i, optimizer, heads, risk, course, foot_guard)
                 if team:
                     torch.distributed.barrier()
                 through = i
@@ -643,9 +718,18 @@ def _execute(args, team):
         modules(model, ck, args)
         gate = None
         if args.direct_gait:
-            gate = rl_gait_course.Course.restore(ck) if args.resume else rl_gait_course.Course(args.seed)
+            gate = _course(args, ck)
         first = gate.layout() if gate else layout(ck["iteration"] + 1 if args.resume else 1, args.seed)
-        print(json.dumps(dict(**spec, resume=args.resume, until=args.iters,
+        timing = {}
+        if getattr(args, "v5_direct", False):
+            from .tof_reduce import RAW_SHAPE, POLICY_SHAPE
+            from t1.sim import DT, SUBSTEPS
+            timing.update(ik_alpha=model.ik_alpha, risk_beta=model.spatial_actor.landing_reader.v4_beta.item(),
+                          raw_shape=RAW_SHAPE, policy_shape=POLICY_SHAPE, teacher_fraction=0.,
+                          imitation_scale=0., control_hz=1./DT, physics_hz=SUBSTEPS/DT,
+                          risk_queries=model.spatial_actor.landing_reader.points,
+                          parameters=sum(p.numel() for p in model.parameters()))
+        print(json.dumps(dict(**spec, **timing, resume=args.resume, until=args.iters,
                               requested_gpus=args.gpus, global_envs=args.num_envs * max(len(args.gpus), 1),
                               initial_gait_weight=gate.weight if gate else None,
                               next_std=gate.std(args.std) if gate else args.std,

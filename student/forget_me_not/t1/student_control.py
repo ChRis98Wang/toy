@@ -44,8 +44,19 @@ class StudentCommands:
         # Play can pause here. Keep an independent reference computed from
         # the same fixed home, scale and limits as the deployment controller.
         expected = raw.clamp(self.model.lo, self.model.hi)
-        self.pending = expected, (raw != expected).sum()
-        return self.model.decode(mean), obs
+        sensors = dict(proprio=obs["proprio"], command=obs["command"])
+        if self.model.ik_alpha:
+            from .nominal_gait import RESIDUAL_SCALE, nominal_action
+            m = self.model
+            nominal = nominal_action(**sensors, home=m.home, joint_scale=m.joint_scale, lo=m.lo, hi=m.hi)
+            assisted = m.home + m.joint_scale * (nominal + RESIDUAL_SCALE * mean.tanh())
+            limited = assisted.clamp(m.lo, m.hi)
+            clipped = ((raw != expected) & (m.ik_alpha < 1.)) | (assisted != limited)
+            expected = torch.lerp(expected, limited, m.ik_alpha)
+        else:
+            clipped = raw != expected
+        self.pending = expected, clipped.sum()
+        return self.model.decode(mean, **sensors), obs
 
     def consume(self, target):
         """Check the final target immediately before actuator delay, once per tick."""

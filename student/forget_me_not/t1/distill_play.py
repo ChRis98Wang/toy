@@ -28,6 +28,7 @@ def options(argv=None):
     layout.add_argument("--seed", type=int)
     layout.add_argument("--random-layout", action="store_true", help="Draw one new layout per launch and report its seed")
     p.add_argument("--vision-dr", choices=("off", "v25"), help="Default to the student's saved camera profile")
+    p.add_argument("--require-zero-ik", action="store_true", help="Refuse an assisted checkpoint")
     p.add_argument("--full-dr", action="store_true", help="Require full deploy physics and strong V25 on every reset")
     _spatial_options(p, play=True)
     p.add_argument("--tof", action=argparse.BooleanOptionalAction, default=True,
@@ -93,7 +94,10 @@ def configuration(opts, ck):
                 or ck["iteration"] < 1):
             raise ValueError("Incompatible standalone RL playback schedule")
         if "gait_schedule" in spec:
-            from .rl_gait_course import Course
+            if cfg.get("v5_direct"):
+                from .v5_course import Course
+            else:
+                from .rl_gait_course import Course
             mixed = Course.restore(ck).previous()
         else:
             mixed = layout(ck["iteration"], spec["seed"])
@@ -136,6 +140,7 @@ def configuration(opts, ck):
     if not 0 <= a.seed < 2**31 or not 0 <= a.toys <= 128:
         raise ValueError("Expected seed in [0, 2^31) and 0..128 toys")
     a.vision_dr = a.vision_dr or cfg.get("vision_dr", "v25")
+    a.gait_hz = ck.get("frequency")
     a.teacher_speed = cfg.get("teacher_speed", .2)
     a.student_gait = gait_name(a.teacher_speed, cfg.get("gait"))
     for key, default in (("sync_read", False), ("vision_seed_mode", "legacy"),
@@ -447,6 +452,9 @@ def play(env, model, a, title):
     overrides = {name: getattr(a, name) for name in ("ablate_candidate", "foot_read") if getattr(a, name)}
     policy = "override" if overrides else "checkpoint"
     title = f"STUDENT ONLY   {title}   {a.sha256[:12]}"
+    alpha = getattr(model, "ik_alpha", 0.)
+    if hasattr(model, "_slow_trot_v1"):
+        title += f"   {a.gait_hz:g} Hz   IK {alpha:g}" + (" ASSISTED" if alpha else "")
     action_profile = getattr(model, "action_profile", None)
     if action_profile:
         title += f"   Actions {action_profile}"
@@ -476,11 +484,16 @@ def play(env, model, a, title):
                       steps=step, seconds=step * env.step_dt, reason=reason, toy_events=events, peak_force_n=peak,
                       truncated=reason in ("manual_reset", "closed", "truncated"),
                       goal=reason == "goal", gentle_goal=reason == "goal" and events <= 2 and peak <= 60.)
+        if hasattr(model, "_slow_trot_v1"):
+            result.update(ik_alpha=alpha, gait_hz=a.gait_hz, nominal_speed_mps=a.teacher_speed,
+                          ik_pure_updates=model.ik_fade.pure_updates if model.ik_fade else a.iteration,
+                          teacher_fraction=0., assisted=alpha > 0.,
+                          risk_beta=model.spatial_actor.landing_reader.v4_beta.item())
         field = getattr(model, "risk_field", None)
         if field is not None:
             result.update(map_mode=field.map_mode, field_rank=field.sweep is not None,
                           field_target="sole_toy_touchdown" if sole else "toy_proximity")
-        if check is not None:
+        if check is not None and a.toys:
             result["landing_check"] = check.report()
         if has_memory:
             result["foot_read"] = model.foot_memory.read_mode
@@ -619,6 +632,8 @@ def main(argv=None):
             stack.enter_context(wp.ScopedStream(wp.stream_from_torch(stream)))
         stack.enter_context(wp.ScopedDevice(opts.device))
         model, ck = read_student(opts.checkpoint.expanduser())
+        if opts.require_zero_ik and model.ik_alpha != 0.:
+            raise ValueError("This checkpoint still uses IK assistance")
         a = configuration(opts, ck)
         _apply_spatial_options(model, a)
         if a.require_safety_map and not a.collect_sole:

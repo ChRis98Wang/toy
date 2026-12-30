@@ -393,7 +393,15 @@ class Stream:
             if lanes is not None:
                 obs["ppo_lane"] = lanes
                 obs["action"] = torch.where(lanes[:, None], obs["action"], mean)
-            return self.model.decode(obs["action"]), obs
+                if hasattr(self.model, "_slow_trot_v1"):
+                    # Deterministic rows are excluded from PPO. Keep their stored
+                    # density aligned with the actual latent for action audits.
+                    from .distill_ppo import _log_prob
+                    obs["logp"] = _log_prob(mean, obs["action"], self.ppo.std)
+            # Never replace the PPO draw with the saturated physical target.
+            mean = obs["action"]
+        if getattr(self.model, "ik_alpha", 0.):
+            return self.model.decode(mean, proprio=obs["proprio"], command=obs["command"]), obs
         return self.model.decode(mean), obs
 
     @torch.no_grad()
@@ -583,13 +591,18 @@ class Stream:
         summaries, demos, full = [], [], []
         physical = _physical_dr(self.env.legs)
         forks = None
-        if field_grids is not None and getattr(self.model.risk_field, "parallel_footholds", False):
+        empty = getattr(self, "v5_direct", False) and not self.env.legs.task.toys
+        if not empty and field_grids is not None and getattr(self.model.risk_field, "parallel_footholds", False):
             from .fork_supervision import Collector
             if getattr(self, "_forks", None) is None:
                 self._forks = Collector(self.env, path=self.model.risk_field.path_footholds,
-                                        foot_rank=getattr(self, "v5_foot_rank", False))
+                                        foot_rank=getattr(self, "v5_foot_rank", False),
+                                        v5_direct=getattr(self, "v5_direct", False))
             forks = self._forks
-            forks.schedule(steps, control_steps)
+            if getattr(self, "v5_direct", False):
+                forks.schedule(steps, control_steps, phase=self.env.legs.phase, sampled=self.ppo_lanes)
+            else:
+                forks.schedule(steps, control_steps)
         if self.adaptive:
             self.extra_demos = torch.zeros((), device=self.env.device, dtype=torch.long)
             physical["mix_g_extra_demo_episodes"] = self.extra_demos
@@ -645,7 +658,13 @@ class Stream:
             pose_src = batch["query_pose"] if "query_pose" in batch else batch.pop("field_pose")
             if "sole_toy_peak_n" in batch:
                 from .sole_field import pack_sole_labels
-                batch.update(pack_sole_labels(batch, pose_src, fine=self.model.risk_field.path_footholds))
+                if empty:
+                    # Keep the exact same predictor reads and replay inputs. No physical trials or
+                    # negative-only training of the toy estimators during locomotion warmup.
+                    batch["empty_course"] = torch.ones_like(batch["valid"])
+                    del batch["foot_toy_peak_n"]
+                else:
+                    batch.update(pack_sole_labels(batch, pose_src, fine=self.model.risk_field.path_footholds))
                 if forks is not None:
                     forks.finish(self.env, batch, pose_src, physical)
                     if getattr(self, "v5_foot_rank", False):
@@ -742,7 +761,10 @@ class Stream:
         speeds = {}
         if "step_dx_m" in batch:
             dx = batch.pop("step_dx_m")
-            for name, controlled in (("student", ~batch["takeover"]), ("teacher", batch["takeover"])):
+            roles = dict(student=~batch["takeover"], teacher=batch["takeover"])
+            if getattr(self, "v5_direct", False):
+                roles.update(deterministic=~batch["ppo_lane"], sampled=batch["ppo_lane"])
+            for name, controlled in roles.items():
                 good = controlled & batch["valid"] & torch.isfinite(dx)
                 speeds[name + "_forward_mps"] = (torch.where(good, dx, 0.).sum(), good.sum())
         if "depth_age_s" in batch:
@@ -781,7 +803,10 @@ class Stream:
         if self.model is not None and self.teacher is not None:
             raise RuntimeError("Cannot evaluate a student and teacher in the same stream")
         self.landing = None
-        if self.teacher is not None or not getattr(self.model, "adaptive_distill", False):
+        # The legacy landing observer constructs a privileged world-IK plan.
+        # Direct V5 evaluation uses actual sole and leg outcomes only.
+        if (self.teacher is not None or not getattr(self.model, "adaptive_distill", False)
+                or hasattr(self.model, "_slow_trot_v1")):
             return self._evaluate(check_camera, None)
         from .distill_fk import LandingObserver
 
@@ -807,6 +832,8 @@ class Stream:
         motion = []
         self.measure_forecast = getattr(self.model, "future_risk", None) is not None
         self.measure_field = getattr(self.model, "risk_field", None) is not None
+        if hasattr(self.model, "_slow_trot_v1") and not self.env.legs.task.toys:
+            self.measure_forecast = self.measure_field = False
         self.forecast = None
         self.field_report = None
         field_obs = []

@@ -121,9 +121,14 @@ def action_effects(model, initial, inputs, deterministic, peaks, issued, *, lane
     score_maps = (field_targets is not None and not model.spatial_actor.landing_bank
                   and (model.spatial_actor.map_history or K_MODES[model.spatial_actor.inputs].spatial))
     out = packed_replay(model, initial, inputs, action_only=not score_maps, motor_trace=trace)
-    base = model.decode(out["mean"])
+    def decode(action):
+        if getattr(model, "ik_alpha", 0.):
+            return model.decode(action, proprio=inputs["proprio"], command=inputs["command"])
+        return model.decode(action)
+
+    base = decode(out["mean"])
     valid = deterministic.index_select(1, rows)
-    error = (base - model.decode(issued.index_select(1, rows))).abs()
+    error = (base - decode(issued.index_select(1, rows))).abs()
     stats = {"action_probe_steps": valid.sum(),
              "action_probe_replay_max_rad": error.masked_fill(~valid[..., None], 0.).max()}
     groups = {}
@@ -133,7 +138,7 @@ def action_effects(model, initial, inputs, deterministic, peaks, issued, *, lane
     for key, mask in groups.items():
         stats[f"action_probe_{key}_legs"] = mask.sum()
     for name, mean in _counterfactuals(model, initial, inputs, trace):
-        delta = (model.decode(mean) - base).abs().unflatten(-1, (4, 3)).mean(-1)
+        delta = (decode(mean) - base).abs().unflatten(-1, (4, 3)).mean(-1)
         stats[f"action_{name}_mae_rad"] = delta.mean(-1).masked_fill(~valid, 0.).sum() / valid.sum()
         for key, mask in groups.items():
             total = delta[:-4].masked_fill(~mask, 0.).sum()

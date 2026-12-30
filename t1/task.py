@@ -101,7 +101,7 @@ class Task:
         self, device="cpu", seed=7, toys=112, frequency=None, duty=None, speed=None, lift=None,
         *, dr_profile="off", waypoint_mode="straight", reward_profile=DEFAULT_REWARD, gait="trot",
         finish_lead_m=FINISH_LEAD_M, fan_fov_deg=FAN_FOV_DEG, toy_shapes="classic", adaptive_speed=False,
-        front_square=False, teacher_v2=False,
+        front_square=False, teacher_v2=False, direct_stride=None,
     ):
         if reward_profile not in REWARD_PROFILES:
             raise ValueError(f"Unknown reward profile: {reward_profile}")
@@ -129,6 +129,10 @@ class Task:
         if gait not in gaits:
             raise ValueError(f"Unknown gait: {gait}")
         self.gait = gaits[gait](device, frequency, duty, speed, lift)
+        if direct_stride is not None:
+            if gait != "trot" or direct_stride != 2. * self.gait.speed * self.gait.duty / self.gait.hz:
+                raise ValueError("Inconsistent direct Trot stride")
+            self.gait.stride = direct_stride
         self.hm, self.field = fields(self.toys, device, half_width=self.half_width, front_square=front_square)
         # Keep normal ground support out of the swing-path proximity cost.
         # Height samples are a proxy only. Strict termination still uses MuJoCo forces.

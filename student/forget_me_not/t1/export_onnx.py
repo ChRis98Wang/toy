@@ -33,7 +33,7 @@ class Tick(nn.Module):
         mean, updated, _ = self.net.act(
             obs, command, depth_m, torch.tensor([self.fresh]), memory,
             fresh_ids=[0] if self.fresh else [], depth_age_s=age_s)
-        return self.net.decode(mean), updated, (phase + self.increment) % 1., mean
+        return self.net.decode(mean, proprio=obs, command=command), updated, (phase + self.increment) % 1., mean
 
 
 @parse_args("v", "i", "v", "v", "s", "b")
@@ -96,9 +96,9 @@ def _samples(n):
         yield packet
 
 
-def verify(controller, directory, ticks):
+def verify(controller, directory, ticks, *, reference=False):
     """Both runners close their own state and previous-target loops."""
-    runtime = onnx_runner.OnnxStudent(directory)
+    runtime = onnx_runner.OnnxStudent(directory, reference=reference)
     command_max = state_max = 0.
     for phase, length in ((0., ticks), (.5, 10)):
         runtime.reset(phase)
@@ -112,23 +112,30 @@ def verify(controller, directory, ticks):
                     np.allclose(runtime.phase, controller.phase.numpy(), atol=1e-6, rtol=0.)):
                 raise RuntimeError(f"Tick {i}, reset phase {phase}, target error {err} rad, state error {diff}")
             command_max, state_max = max(command_max, err), max(state_max, diff)
-    return dict(ticks=ticks + 10, resets=2, max_command_error_rad=command_max, max_state_error=state_max)
+    fresh = (ticks + 4) // 5 + 2
+    return dict(ticks=ticks + 10, resets=2, fresh_ticks=fresh, hold_ticks=ticks + 10 - fresh,
+                engine="onnx.reference" if reference else "onnxruntime.cpu",
+                max_command_error_rad=command_max, max_state_error=state_max)
 
 
-def export(checkpoint, out, ticks=250, *, inline=False):
+def export(checkpoint, out, ticks=250, *, inline=False, reference=False, require_zero_ik=False):
     import onnx
-    import onnxruntime
+    if not reference:
+        import onnxruntime
 
     if out.exists() or out.is_symlink():
         raise FileExistsError(f"Choose a new output directory: {out}")
     if ticks < 25:
         raise ValueError("At least 25 verification ticks required")
     model, ck = distill.read_student(checkpoint)
+    if require_zero_ik and model.ik_alpha:
+        raise ValueError("This checkpoint still uses IK assistance")
     cfg = ck["config"]
     if (cfg.get("motion_k") != k_motion.VERSION or cfg.get("mixed_variant") != "K"
             or cfg.get("k_inputs") not in ("concat", "full")
             or cfg.get("parallel_footholds") not in (None, PATH_VERSION, TRAJECTORY_VERSION)
-            or cfg.get("gait") != "trot-precision" or cfg.get("risk_map_mode") != "anchored"
+            or cfg.get("gait") != ("trot" if cfg.get("v5_direct") else "trot-precision")
+            or cfg.get("risk_map_mode") != "anchored"
             or not model.sync_read or model.camera != "tof_v25"):
         raise ValueError("Expected K-Motion-Concat, K-Motion-Full, K-Footholds-V2 or K-Trajectory-Risk")
     if cfg.get("robot_sha256") != distill.digest(gait.MJCF):
@@ -162,7 +169,12 @@ def export(checkpoint, out, ticks=250, *, inline=False):
                     memory_width=c.memory.shape[1], depth="V25 optical Z metres 190x288 to 42x72",
                     command=["x_h_m", "y_h_m", "sin_dyaw", "cos_dyaw", "remaining_s"],
                     outputs=onnx_runner.OUTPUTS, max_age_s=c.max_age_s, timeout_s=c.timeout_s,
-                    versions=dict(torch=str(torch.__version__), onnx=onnx.__version__, ort=onnxruntime.__version__))
+                    versions=dict(torch=str(torch.__version__), onnx=onnx.__version__, ort=None if reference else onnxruntime.__version__))
+        if cfg.get("v5_direct"):
+            meta.update(v5_direct=True, student_clock=cfg["student_clock"], ik_alpha=model.ik_alpha,
+                        teacher_fraction=0., risk_beta=model.spatial_actor.landing_reader.v4_beta.item(),
+                        assisted=model.ik_alpha > 0., ik_pure_updates=model.ik_fade.pure_updates
+                        if model.ik_fade is not None else ck["iteration"])
         if "v4_bias" in cfg:
             meta.update(v4_bias=cfg["v4_bias"], v4_beta=model.spatial_actor.landing_reader.v4_beta.item())
         if "v5_foot_rank" in cfg:
@@ -173,7 +185,7 @@ def export(checkpoint, out, ticks=250, *, inline=False):
         meta["model_bytes"] = sum(g["bytes"] for g in graphs.values()) + (weights["bytes"] if weights else 0)
         manifest = stage / "manifest.json"
         manifest.write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
-        meta["verification"] = verify(c, stage, ticks)
+        meta["verification"] = verify(c, stage, ticks, reference=reference)
         manifest.write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
         # Account for every shipped file, including the two standalone Python helpers.
         total = sum(f.stat().st_size for f in stage.iterdir() if f.is_file())
@@ -188,10 +200,14 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--ticks", type=int, default=250)
+    p.add_argument("--require-zero-ik", action="store_true", help="Reject a checkpoint with IK assistance")
     p.add_argument("--inline", action="store_true", help="Embed independent FP32 data in both V3 graphs")
+    p.add_argument("--reference", action="store_true",
+                   help="Check with the ONNX reference evaluator instead of ONNX Runtime")
     args = p.parse_args()
     torch.set_num_threads(1)
-    meta = export(args.checkpoint, args.out, args.ticks, inline=args.inline)
+    meta = export(args.checkpoint, args.out, args.ticks, inline=args.inline, reference=args.reference,
+                  require_zero_ik=args.require_zero_ik)
     print(json.dumps(dict(out=str(args.out), graphs=meta["graphs"], weights=meta.get("weights"),
                           inline_bytes=meta["inline_bytes"], model_bytes=meta["model_bytes"],
                           bundle_bytes=sum(p.stat().st_size for p in args.out.iterdir() if p.is_file()),

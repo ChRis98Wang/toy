@@ -15,9 +15,11 @@ SUBSTEPS = 5
 
 
 def capture_wrench(legs):
-    """Read the applied wrench only after the live actuator callback."""
-    lane, tape = legs._fork_capture
+    """Read the solver inputs only after the live actuator callback."""
+    lane, tape, *control = legs._fork_capture
     tape.append(legs.sim.data.xfrc_applied.index_select(0, lane))
+    if control:
+        control[0].append(legs.sim.data.ctrl.index_select(0, lane))
 
 
 @torch.no_grad()
@@ -25,6 +27,14 @@ def early_swing(legs, prior_surface):
     """[N,4] rising half of the upcoming precision swing, already unloaded."""
     phase = legs.task.advance(legs.phase)
     gait = legs.task.gait
+    if getattr(gait, "name", None) == "trot":
+        from .rl_clock import FORK_TICKS, HZ, SLOW, path_phase
+        if gait.hz != HZ or gait.duty != SLOW["duty"]:
+            raise ValueError("Trot path timing differs from the actor contract")
+        progress = gait._leg_phase(phase)
+        can_land = touchdown_tick(legs, FORK_TICKS) < FORK_TICKS
+        return (path_phase(progress) & can_land
+                & (prior_surface >= 0.) & (prior_surface <= CONTACT_N))
     stance, _, _ = gait.clock(phase)
     _, swing, _ = gait.swing(phase)
     return (~stance & (swing <= .5) & (prior_surface >= 0.)
@@ -44,6 +54,22 @@ def touchdown_tick(legs, steps=10):
     stance, _, _ = legs.task.gait.clock(torch.stack(phases))
     tick = torch.arange(steps, device=phase.device)[:, None, None]
     return torch.where(stance, tick, steps).amin(0)
+
+
+@torch.no_grad()
+def live_controls(ctrl, applied, keep):
+    """Use the two observed controls and verify the fork's shared delay line."""
+    ticks, _, groups, _, _ = ctrl.shape
+    if applied.shape != ctrl.shape[:3] + ctrl.shape[-1:] or keep.shape != (ticks, groups):
+        raise ValueError("Expected observed controls [ticks,substeps,groups,actuators] and valid prefix")
+    ref = ctrl[:, :, :, :2]
+    measured = applied.unsqueeze(-2)
+    active = keep[:, None, :, None, None]
+    error = (ref - measured).abs().nan_to_num(nan=torch.inf, posinf=torch.inf, neginf=torch.inf)
+    error = torch.where(active, error, 0.)
+    ok = error.eq(0.).all((0, 1, 3, 4))
+    ref.copy_(torch.where(active & ok[None, None, :, None, None], measured, ref))
+    return ok, error.amax((0, 1, 4))
 
 
 @torch.no_grad()

@@ -108,6 +108,7 @@ def install(model, frequency, inputs="full", *, motion_k=False):
     preserve the original *base* motor command, not the removed corrections.
     """
     from .distill_protocol import SPATIAL_ACTOR
+    from .rl_clock import HZ
 
     if inputs not in K_MODES:
         raise ValueError("Unknown K actor inputs")
@@ -115,7 +116,8 @@ def install(model, frequency, inputs="full", *, motion_k=False):
     if (model.spatial_actor is not None or not model.adaptive_distill or not model.sync_read
             or model.plan_action is not None or bank is None or risk is None or risk.windows is None
             or field is None or field.control_mode != "future" or risk.field_predict is None
-            or frequency not in (1.92, 2.56, 3.2)):
+            or (frequency not in (1.92, 2.56, 3.2) and not (
+                frequency == HZ and inputs == "full" and motion_k and field.path_footholds))):
         raise ValueError("K requires synchronized Trot, a ToF bank, a future field and four forecasts")
     old = a.module[0]
     shared = a.residual_encoder[0].out_features + a.memory_dim

@@ -10,6 +10,7 @@ from torch import nn
 
 from .footprint_tof import ToFFootprints
 from .gait import DT
+from .rl_clock import HZ, SLOW
 from .sync_read import HISTORY, exposure_offset
 
 VERSION = "tof_support_v1"
@@ -33,8 +34,8 @@ def touchdown_centres(proprio, step, frequency):
     For all three PrecisionTrot gears the stride saturates at 190 mm.
     Nominal X is the neutral X (+/-180 mm) -55 mm + half that stride.
     """
-    if frequency not in (1.92, 2.56, 3.20):
-        raise ValueError("Local ToF reads require a PrecisionTrot frequency")
+    if frequency not in (HZ, 1.92, 2.56, 3.20):
+        raise ValueError("Local ToF reads require a registered Trot frequency")
     if (proprio is None or step is None or proprio.shape[-1] != 44
             or step.shape != (*proprio.shape[:-1], 3)):
         raise ValueError("Expected aligned 44D proprioception and 3D odometer increments")
@@ -45,10 +46,16 @@ def touchdown_centres(proprio, step, frequency):
     u = torch.stack((phase - .05, phase + .45), -1).remainder(1.)
     upcoming = (u + frequency * DT).remainder(1.)
     remaining = torch.where(upcoming < u, .40, (.40 - upcoming).clamp_min(0.))
-    cap = frequency / 3.20
+    cap = SLOW["speed"] if frequency == HZ else frequency / 3.20
     speed = (step[..., 0] / DT).clamp(.5 * cap, cap)
     a, b = (remaining * (speed / frequency)[..., None]).unbind(-1)
-    x = torch.stack((a + .220, b + .220, b - .140, a - .140), -1)
+    if frequency == HZ:
+        # Native Trot does not saturate its stride at this pace.
+        bias = -.055 + cap * SLOW["duty"] / frequency
+        front, rear = .18 + bias, -.18 + bias
+    else:
+        front, rear = .220, -.140
+    x = torch.stack((a + front, b + front, b + rear, a + rear), -1)
     y = torch.stack(tuple(torch.full_like(a, v) for v in
                           (.16615, -.16615, .134065, -.134365)), -1)
     return torch.stack((x, y), -1)

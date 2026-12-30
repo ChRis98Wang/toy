@@ -18,6 +18,10 @@ def gait_name(speed, recorded=None):
     if type(speed) not in (float, int) or not 0 < speed <= 1.:
         raise ValueError("Expected a numeric teacher speed")
     if recorded is not None:
+        if recorded == "trot":
+            from .rl_clock import SLOW
+            if speed == SLOW["speed"]:
+                return recorded
         if recorded not in ("cat-smooth", "trot-precision"):
             raise ValueError("Expected Cat or precision Trot")
         return recorded

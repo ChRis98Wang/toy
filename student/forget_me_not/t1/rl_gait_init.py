@@ -1,4 +1,4 @@
-"""Fresh paper-size K-Footholds V2 for direct PPO. No teacher or policy files."""
+"""Fresh V5 compact or legacy V2 for direct PPO. No teacher or policy files."""
 
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -10,11 +10,13 @@ from t1.gait import gait_settings
 
 from . import (distill, distill_fade, distill_navigation, foot_memory, future_risk,
                gait, k_motion, lead_warning, mix_i, risk_field, risk_windows, spatial_actor)
+from . import rl_clock
 from .distill_aux import SUPPORT_WEIGHT
 from .distill_policy import ADAPTIVE_V2, FORMAT, JointStudent
 from .distill_ppo import PPOConfig
 from .distill_protocol import SPATIAL_ACTOR
-from .landing_bank import PATH_VERSION
+from .landing_bank import PATH_VERSION, TRAJECTORY_VERSION
+from .foot_rank import VERSION as FOOT_RANK
 
 
 def fresh(args):
@@ -24,7 +26,11 @@ def fresh(args):
         raise ValueError("The launch and student T1 robot XML must match")
     geometry = distill._vision_geometry(SimpleNamespace(
         sync_read=True, robot_mesh_dir=getattr(args, "robot_mesh_dir", None)))
-    clock = gait_settings("trot-precision")
+    v5 = getattr(args, "v5_direct", False)
+    mode = getattr(args, "gait_mode", None)
+    if v5 and mode not in rl_clock.MODES:
+        raise ValueError("V5-Direct requires an explicit student clock")
+    clock = rl_clock.SLOW if v5 else gait_settings("trot-precision")
     std = getattr(args, "std", None)
     kl = getattr(args, "target_kl", None)
     ppo = PPOConfig(weight=1., epochs=1, std=.18 if std is None else std,
@@ -36,7 +42,7 @@ def fresh(args):
     cfg = dict(
         profile="paper", task=distill.TASK, preset=distill.SYNC_PRESET, robot_sha256=robot,
         seed=args.seed, num_envs=args.num_envs, steps=128, layout_iters=25,
-        gait=clock["gait"], teacher_speed=clock["speed"], adaptive_speed=True,
+        gait=clock["gait"], teacher_speed=clock["speed"], adaptive_speed=not mode,
         fan_fov_deg=112, finish_lead_m=.15, start_mode="mixed", toy_shapes="rich",
         progressive_timeout=False, contact_cone=distill._student_cone(True),
         sync_read=True, vision_geometry=geometry, vision_seed_mode="layout",
@@ -54,6 +60,11 @@ def fresh(args):
         parallel_footholds=PATH_VERSION, risk_field_detach_memory=True, risk_grad_mode="shared",
         risk_weight=0., terrain_weight=.02, support_weight=SUPPORT_WEIGHT, foothold_weight=.01,
     )
+    if v5:
+        cfg.update(profile="compact", parallel_footholds=TRAJECTORY_VERSION, v4_bias="normal",
+                   v5_foot_rank=FOOT_RANK, v5_direct=True, front_square=True, risk_grad_mode="isolated")
+    if mode:
+        cfg["student_clock"] = rl_clock.contract(mode)
     distill_fade.validate(cfg)
     # The same joint/control limit intersection as JointControl in Lab.
     lo, hi = leg_ik.limits(torch.empty((), dtype=torch.float32, device="cpu"))
@@ -65,9 +76,14 @@ def fresh(args):
         model.enable_risk_windows()
         model.enable_risk_field(cfg["risk_field_mode"], detach_memory=True)
         model.risk_field.sole = True
-        model.risk_field.enable_parallel_footholds(PATH_VERSION)
+        model.risk_field.enable_parallel_footholds(cfg["parallel_footholds"])
+        model.risk_field.v5_foot_rank = v5
         spatial_actor.install(model, clock["frequency"], inputs=cfg["k_inputs"], motion_k=True)
         model.spatial_actor.motion.risk_grad_mode = cfg["risk_grad_mode"]
+        if v5:
+            model.spatial_actor.landing_reader.enable_bias(cfg["v4_bias"], clock["frequency"])
+        if mode:
+            rl_clock.install(model, mode)
         model.critic.requires_grad_(True)
     return model, dict(format=FORMAT, profile=cfg["profile"], frequency=clock["frequency"],
                        config=cfg, iteration=0, sha256=None)

@@ -114,3 +114,37 @@ def test_support_pose_does_not_gate_a_feasible_swing():
     observed = fork_actions.create(**inp)
     for result, reference in zip(observed, expected):
         torch.testing.assert_close(result, reference, atol=0, rtol=0)
+
+
+def test_live_references_certify_both_applied_tapes_and_exclude_reset_tail():
+    inp = _tape()
+    inp["cmd_ticks"] = torch.tensor([0, 2, 4, 5])
+    ctrl, _, _ = fork_actions.create(**inp)
+    applied = ctrl[:, :, :, 0].clone()
+    keep = torch.ones(10, 4, dtype=torch.bool)
+    keep[7:, 3] = False
+    applied[7:, :, 3] = torch.nan
+    unchanged = ctrl.clone()
+    ok, error = fork_actions.live_controls(ctrl, applied, keep)
+    assert ok.all() and not error.any()
+    assert torch.equal(ctrl, unchanged)
+    ctrl[2, 1, 2, 1, 3] += .1
+    ok, error = fork_actions.live_controls(ctrl, applied, keep)
+    assert ok.tolist() == [True, True, False, True]
+    assert not error[:, 0].any() and error[2, 1] > .09
+    assert torch.equal(ctrl[:, :, :, 2:], unchanged[:, :, :, 2:])
+
+
+def test_slow_trot_source_has_touchdown_in_the_live_control_window():
+    from t1.gait import Trot
+    from .rl_clock import FORK_TICKS, SLOW
+
+    task = object.__new__(Task)
+    task.gait = Trot("cpu", **{key: val for key, val in SLOW.items() if key != "gait"})
+    legs = SimpleNamespace(task=task, phase=torch.arange(50) / 50)
+    eligible = fork_actions.early_swing(legs, torch.zeros(50, 4))
+    touchdown = fork_actions.touchdown_tick(legs, FORK_TICKS)
+    assert eligible.any(0).all()
+    assert (touchdown[eligible] < FORK_TICKS).all()
+    assert (touchdown[eligible] >= 2).all()
+    assert not (eligible & task.gait.clock(task.advance(legs.phase))[0]).any()

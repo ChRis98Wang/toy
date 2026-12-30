@@ -305,7 +305,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                     stats["lead80_rank_loss"] = rank.detach()
         stats["risk_correction_abs_rad"] = torch.where(valid, out["risk_delta"], 0.).abs().mean(-1).sum()
     field_term = None
-    if "field_logits" in out:
+    if "field_logits" in out and "empty_course" not in batch:
         from .risk_field import FIELD_WEIGHT, field_sums
         if model.risk_field.sole:
             from .sole_field import sole_sums
@@ -444,6 +444,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         student = batch["valid"] & ~batch["takeover"]
         if ppo is not None:
             flags["autonomous"] = distill_ppo.policy_mask(batch)
+    if "empty_course" in batch:
+        if not rl_only or "v5_allowed" in batch or "traj_target" in batch:
+            raise ValueError("Conflicting empty-course risk supervision")
+        student_risk = torch.zeros_like(student)
+    else:
+        student_risk = student if predict else None
     if predict:
         from .future_risk import future_labels
         if "leg_toy_peak_n" not in batch:
@@ -452,7 +458,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         # touching one, even if the student already struck a toy earlier.
         if model.future_risk.windows is not None:
             from .risk_windows import STEPS
-            targets, masks = future_labels(batch["leg_toy_peak_n"], student, batch["done"], steps=STEPS)
+            targets, masks = future_labels(batch["leg_toy_peak_n"], student_risk, batch["done"], steps=STEPS)
             batch = dict(batch, wide_y=targets, wide_valid=masks)
             for tick, mask in zip(STEPS, masks.unbind(-1)):
                 flags[f"windows_{tick}"] = mask
@@ -737,7 +743,7 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         if "risk_head_grad_norm" in result:
             extra["risk_head_grad_norm"] = result.pop("risk_head_grad_norm")
     extra.update(anticipation)
-    if predict and "issued_lead80" in batch:
+    if predict and "issued_lead80" in batch and "empty_course" not in batch:
         from .lead_warning import report
         deterministic = student & ~batch["ppo_lane"] if "ppo_lane" in batch else student
         extra.update(report(batch["issued_lead80"], batch["leg_toy_peak_n"], deterministic, batch["done"]))
@@ -846,6 +852,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         extra.update(terrain_frames=frame_count, terrain_raised_cells=cells)
         if cells:
             extra["terrain_raised_mae_cm"] = error / cells
+    if "empty_course" in batch:
+        extra.update(traj_sole_count=0, traj_leg_count=0, traj_hard_count=0, sole_field_count=0,
+                     v5_veto_pairs=0, **{f"v5_{foot}_pairs": 0 for foot in ("fl", "fr", "rl", "rr")})
     if predict:
         extra["future_risk_samples"] = 4 * windows
         extra.update(window_counts)

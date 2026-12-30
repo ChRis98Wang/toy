@@ -1,14 +1,15 @@
 """Training-only matched trials. No gradients, actor inputs, or PPO returns from the solver."""
+import math
+
 import torch
 from torch.nn import functional as F
 
-from .fork_actions import ARMS, SUBSTEPS, create, early_swing, touchdown_tick
+from .fork_actions import ARMS, SUBSTEPS, create, early_swing, live_controls, touchdown_tick
 from .landing_bank import FINE_H, FINE_W, PARALLEL_VERSION as VERSION
 from .landing_geometry import PATH_ARMS, POINTS
+from .rl_clock import FORK_TICKS as TICKS
 from .sole_field import CELLS, CONTACT_N, H, MAX_FRAME_TICKS, W, _landing_cell
 
-
-TICKS = 10
 MAX_GROUPS = 128
 FORK_WEIGHT = .01  # independently normalized sole and limb likelihoods
 CHANNELS = 5
@@ -72,7 +73,8 @@ def _path_stats(stats, leg, valid, hit, late, intended, actual, read_address, pa
 
 @torch.no_grad()
 def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop, *,
-         read_address=None, patch_address=None, forecast=None, first=None, foot_rank=False):
+         read_address=None, patch_address=None, forecast=None, first=None, foot_rank=False,
+         direct=False):
     """Use only the last pre-intervention frame. No post-intervention depth or map.
 
     lane is unique even for inactive padding. Positives observed before a fall
@@ -85,7 +87,7 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
     anchor = slice(start, start + TICKS)
     dynamic = feasible.shape == (len(lane), len(PATH_ARMS))
     trajectory = forecast is not None
-    if foot_rank and not trajectory:
+    if (foot_rank and not trajectory) or (direct and not foot_rank):
         raise ValueError("Four-foot ranking needs matched trajectory trials")
     if trajectory != (first is not None) or (trajectory and not dynamic):
         raise ValueError("Trajectory trials need issued predictions and matching commands")
@@ -137,6 +139,13 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
         foot = torch.maximum(foot, toy)
         limb = torch.maximum(limb, foot)
         hard = limb > HARD_N
+    if direct:
+        refs = trial["sole_xy"][:, :, :2]
+        measured = batch["sole_xy"][anchor, lane, None]
+        error = (refs - measured).norm(dim=-1)
+        aa_error = (refs[:, :, 0] - refs[:, :, 1]).norm(dim=-1)
+        same &= (aa_error <= 1e-4).all(-1)
+        live &= (error <= .002).all((-2, -1))
     live &= ~stop[:, :, 0] | done[anchor, lane]
     same &= stop[:, :, 0] == stop[:, :, 1]
     same = ((same & ~fault[:, :, :2].any(2)) | ~prefix).all(0)
@@ -243,6 +252,34 @@ def pack(batch, pose, start, lane, leg, active, feasible, intended, trial, stop,
         late = known & leg_hit & reached & ~(swing & contact).any(0)
         _path_stats(stats, leg, known, leg_hit, late, (leg_cell, useful, leg_inside),
                     (sole_cell, useful & reached, sole_inside), read_address, patch_address)
+    if direct:
+        from .foot_rank import FEET
+        from .trajectory_risk import HEADS
+
+        labelled = labels["traj_weight"][:, lane] > 0.
+        target = labels["traj_target"][:, lane]
+        interventions = complete[:, 2:]
+        provisioned = eligible[:, None] & feasible[:, 2:]
+        paired = interventions[:, ::2] & interventions[:, 1::2]
+        for i, error_by_arm in enumerate(error.unbind(2)):
+            measured_error = torch.where(
+                (eligible[None, :, None] & prefix[..., None]) & torch.isfinite(error_by_arm),
+                error_by_arm, 0.)
+            stats[f"fork_ref{i}_max_sole_xy_error_m"] = measured_error.amax()
+        sources = useful.any(-1)
+        stats.update(fork_valid_sources=sources.sum(), fork_reference_ticks=(accepted & prefix).sum(),
+                     fork_feasible_arms=provisioned.sum(), fork_complete_arms=interventions.sum(),
+                     fork_complete_path_pairs=paired.sum(),
+                     fork_complete_5x2_sources=interventions.all(-1).sum())
+        for i, foot_name in enumerate(FEET):
+            selected = (leg == i)[None, :, None]
+            stats[f"fork_{foot_name}_valid_sources"] = (sources & (leg == i)).sum()
+            stats[f"fork_{foot_name}_path_pairs"] = (paired & selected[0]).sum()
+            for j, head in enumerate(HEADS):
+                by_foot = (labelled & selected)[..., j]
+                hit = target[..., j]
+                stats[f"fork_{foot_name}_{head}_positive"] = (by_foot & hit).sum()
+                stats[f"fork_{foot_name}_{head}_negative"] = (by_foot & ~hit).sum()
     return labels, stats
 
 
@@ -293,8 +330,11 @@ def fork_sums(logits, batch, path_logits=None):
 class Collector:
     """One rotating anchor per rollout. The solver lives as long as the resident scene."""
 
-    def __init__(self, env, *, path=False, foot_rank=False):
+    def __init__(self, env, *, path=False, foot_rank=False, v5_direct=False):
+        if v5_direct and not (path and foot_rank):
+            raise ValueError("Direct V5 requires the four-foot trajectory collector")
         self.foot_rank = foot_rank
+        self.v5_direct = v5_direct
         from .fork_physics import ParallelPhysics
         self.path = path
         self.forecast = None
@@ -303,12 +343,29 @@ class Collector:
         self.groups = min(env.num_envs, MAX_GROUPS * len(ARMS) // arms)
         self.physics = ParallelPhysics(env, self.groups, arms)
 
-    def schedule(self, steps, control_steps):
+    def schedule(self, steps, control_steps, *, phase=None, sampled=None):
         if steps < TICKS + 6:
             raise ValueError("Parallel landing trials require at least 16 control steps")
         self.iteration = control_steps // steps
-        self.start = 6 + (17*self.iteration) % (steps - TICKS - 5)
+        span = steps - TICKS - 5
+        rotation = (17*self.iteration) % span
+        self.start = 6 + rotation
+        if getattr(self, "v5_direct", False):
+            from .rl_clock import DT, HZ, SLOW, path_phase
+            if phase is None or sampled is None or phase.ndim != 1 or phase.shape != sampled.shape:
+                raise ValueError("V5-Direct forks need the current student clocks and roles")
+            # A clock-blind anchor misses most slow-swing trials, especially
+            # after synchronized resets. Rotate the tie-break, keep ONE tape,
+            # and use only clocks known before this rollout. The two diagonal
+            # pairs differ by half a cycle. Resets/unloading are rechecked live.
+            slots = 6 + (torch.arange(span, device=phase.device) + rotation) % span
+            upcoming = phase.detach()[None] + (slots[:, None] + 1) * (HZ * DT)
+            progress = (upcoming - .5 * (SLOW["duty"] - .5)).remainder(.5)
+            usable = path_phase(progress) & ~sampled[None]
+            self.start = int(slots[usable.sum(1).argmax()])
         self.tape = []
+        self.applied = []
+        self.clock_error = []
 
     @torch.no_grad()
     def _snapshot(self, env, previous):
@@ -360,8 +417,13 @@ class Collector:
         legs = env.legs
         p, R = legs.state()[:2]
         base, rot = p[self.lane], R[self.lane]
-        forces = []
-        legs._fork_capture = self.lane, forces
+        forces, applied = [], []
+        if self.v5_direct:
+            phase = legs.phase[self.lane] * math.tau
+            expected_clock = torch.stack((phase.sin(), phase.cos()), dim=-1)
+            legs._fork_capture = self.lane, forces, applied
+        else:
+            legs._fork_capture = self.lane, forces
         try:
             row = stream._step(control_steps + tick, beta)
         finally:
@@ -370,6 +432,11 @@ class Collector:
             self._capture_queries(stream.model.risk_field)
         if len(forces) != SUBSTEPS:
             raise RuntimeError("Missing applied wrench samples in T1 landing trial")
+        if self.v5_direct:
+            if len(applied) != SUBSTEPS:
+                raise RuntimeError("Missing applied motor samples in V5 landing trial")
+            self.applied.append(torch.stack(applied))
+            self.clock_error.append((row["proprio"][self.lane, -2:] - expected_clock).abs().amax(-1))
         self.tape.append((legs.target[self.lane], base, rot, torch.stack(forces)))
         return row
 
@@ -390,6 +457,21 @@ class Collector:
             env.legs.hi, self.delay, self.previous, touchdown=self.td, centres=self.centres,
             return_first=self.forecast is not None)
         ctrl, feasible, intended = commands[:3]
+        if self.v5_direct:
+            delay_ok, error = live_controls(ctrl, torch.stack(self.applied), keep)
+            clock_error = torch.stack(self.clock_error)
+            clock_ok = (~keep | (clock_error <= 1e-6)).all(0)
+            checked = self.active & keep.any(0)
+            physical.update(fork_ref_delay_mismatch=(checked & ~delay_ok).sum(),
+                            fork_anchor_tick=targets.new_tensor(self.start),
+                            fork_ref_clock_mismatch=(checked & ~clock_ok).sum(),
+                            fork_ref_nonzero_delay=(checked & delay_ok & (self.delay > 0)).sum())
+            for arm, arm_error in enumerate(error.unbind(-1)):
+                physical[f"fork_ref{arm}_max_applied_error_rad"] = torch.where(
+                    checked & torch.isfinite(arm_error), arm_error, 0.).amax()
+            self.applied.clear()
+            self.clock_error.clear()
+            feasible &= (delay_ok & clock_ok)[:, None]
         xfrc = torch.where(keep[:, None, :, None, None], xfrc, 0.)
         feasible &= torch.isfinite(xfrc).all((0, 1, 3, 4))[:, None]
         trial = self.physics.run(ctrl, xfrc.nan_to_num(nan=0., posinf=0., neginf=0.))
@@ -401,7 +483,7 @@ class Collector:
                              feasible, intended, trial, stop, read_address=self.read_address,
                              patch_address=self.patch_address, forecast=self.forecast,
                              first=commands[3] if self.forecast is not None else None,
-                             foot_rank=self.foot_rank)
+                             foot_rank=self.foot_rank, direct=self.v5_direct)
         batch.update(labels)
         if self.path:
             stats.update(fork_query_known=self.query_known, fork_query_total=self.query_total)

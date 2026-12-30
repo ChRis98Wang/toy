@@ -114,7 +114,9 @@ class LabEnv:
             if seconds not in (18, 20, 22):
                 raise ValueError("Expected an 18, 20 or 22 second simulated episode")
             self.max_episode_length = round(seconds / DT)
-        gait = gait_settings(args.gait, teacher_speed=getattr(args, "teacher_speed", None))
+        gait = getattr(args, "direct_clock", None)
+        if gait is None:
+            gait = gait_settings(args.gait, teacher_speed=getattr(args, "teacher_speed", None))
         self.cfg = SimpleNamespace(decimation=SUBSTEPS)
         self.fault_path = args.out / "numeric_faults.jsonl" if getattr(args, "out", None) else None
         self.begin_rollout(0)

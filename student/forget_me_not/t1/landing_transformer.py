@@ -49,9 +49,11 @@ class LandingTransformer(nn.Module):
 
     def enable_bias(self, mode, frequency):
         """V4 changes two read heads only. Keep the issued strength in the checkpoint."""
+        from .rl_clock import HZ
         if (mode not in ("normal", "off") or not self.path or self.points != 10
-                or self.token_width != 16 or frequency != 3.2):
+                or self.token_width != 16 or frequency not in (HZ, 3.2)):
             raise ValueError("V4 requires the ten-query Trot Precision reader")
+        self.frequency = frequency
         self.bias_mode = mode
         self.register_buffer("v4_beta", self.query.weight.new_zeros(()))
 
@@ -93,7 +95,8 @@ class LandingTransformer(nn.Module):
         if hasattr(self, "bias_mode"):
             from .trajectory_bias import biased_read
             extra, updated = biased_read(logits, values, features, valid, w, sensors, cache, done,
-                                         self.v4_beta, mode=bias_mode or self.bias_mode)
+                                         self.v4_beta, mode=bias_mode or self.bias_mode,
+                                         frequency=self.frequency)
             ctx = ctx + extra.to(ctx)
         x = self.norm(query + self.mix(ctx))
         result = self.output(x + self.ff(x))

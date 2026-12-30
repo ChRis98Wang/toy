@@ -105,7 +105,7 @@ def test_gradients_reach_original_read_within_segment_and_stop_at_boundary():
         assert not u.grad[1:].any() and not u.grad[0, 2:].any()
 
 
-@pytest.mark.parametrize("hz", [1.92, 2.56, 3.2])
+@pytest.mark.parametrize("hz", [1.65, 1.92, 2.56, 3.2])
 def test_packed_and_repeated_tick_reads_agree_with_interleaved_resets(hz):
     t, b = 72, 6
     torch.manual_seed(8712)
@@ -143,7 +143,7 @@ def test_onnx_tick_with_live_latch_and_dynamic_phase():
     class Tick(torch.nn.Module):
         def forward(self, z, v, f, valid, sensors, cache):
             weights = z.masked_fill(~valid, -1.e9).softmax(1).masked_fill(~valid, 0.)
-            return biased_read(z, v, f, valid, weights, sensors, cache, None, 2.)
+            return biased_read(z, v, f, valid, weights, sensors, cache, None, 2., frequency=3.2)
 
     x = _sample(19)
     state = torch.zeros(1, 4, CACHE)

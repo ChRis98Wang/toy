@@ -1,7 +1,7 @@
 """Forget-Me-Not student for Toy, with direct joint positions at 50 Hz.
 
-The 12 outputs are normalized about ONE constant stance. They never use
-a per-phase reference, IK, wheel command, simulator state or teacher code.
+The 12 PPO outputs are normalized about a constant stance. A versioned
+slow-clock experiment can apply a temporary, sensor-only actuator prior.
 """
 from functools import lru_cache
 import math
@@ -230,6 +230,8 @@ class JointStudent(T1Policy):
         """Use the same strict architecture selection in play, robot and training."""
         if ck.get("format") != FORMAT:
             raise ValueError(f"Expected a distilled {FORMAT} checkpoint")
+        from . import rl_clock
+        clock_mode = rl_clock.validate(ck)
         cfg = ck.get("config", {})
         variant = cfg.get("mixed_variant")
         adaptive = cfg.get("adaptive_distill") is not None
@@ -271,7 +273,7 @@ class JointStudent(T1Policy):
             raise ValueError("Unknown or inconsistent future risk contract")
         explicit = adaptive or variant in ("D", "F")
         if (cfg.get("foot_memory") != (VERSION if explicit else None)
-                or (explicit and (cfg.get("gait") != "trot-precision"
+                or (explicit and (cfg.get("gait") != ("trot" if clock_mode else "trot-precision")
                                   or not (adaptive or cfg.get("dagger_mse"))))):
             raise ValueError("Unknown or inconsistent ToF memory contract")
         model = cls(ck["profile"], sync_read=cfg.get("sync_read", False), foot_memory=explicit, future_risk=future,
@@ -344,11 +346,21 @@ class JointStudent(T1Policy):
                         or marker.item() != 1):
                     label = "spatial actor" if spatial else "single-lock"
                     raise ValueError(f"Invalid {label} checkpoint marker")
+        if clock_mode:
+            rl_clock.install(model, clock_mode, ck)
+            for key in ("lo", "hi", "scale"):
+                if not torch.equal(getattr(model, key), ck["student"][key]):
+                    raise ValueError("Invalid T1 limits or sensor normalization")
         model.load_state_dict(ck["student"], strict=True)
         if "v4_bias" in cfg:
             beta = model.spatial_actor.landing_reader.v4_beta.item()
             if not 0. <= beta <= 2. or (cfg["v4_bias"] == "off" and beta != 0.):
                 raise ValueError("Invalid V4 attention bias strength")
+            if clock_mode and beta:
+                from .trajectory_guard import validate_active
+                validate_active(beta, ck.get("risk_gate", {}))
+                if not ck["gait_course"]["last_stage"]:
+                    raise ValueError("Empty course cannot enable risk guidance")
         if plan and "auxiliary" in ck:
             for name, tensor in model.plan_action.predictor.state_dict().items():
                 other = ck["auxiliary"].get("foothold." + name)
@@ -363,10 +375,32 @@ class JointStudent(T1Policy):
         if not ok.all():
             raise ValueError("Expected finite leg command limits containing the home pose")
 
-    def decode(self, mean, *, clamp=True):
-        """12 absolute joint angles in radians. Use clamp=False only for regression."""
+    ik_fade = None
+
+    @property
+    def ik_alpha(self):
+        return self.ik_fade.alpha if self.ik_fade is not None else 0.
+
+    def decode(self, mean, *, clamp=True, proprio=None, command=None):
+        """Translate the exact latent PPO draw (or its deterministic mean).
+
+        The fixed actuator map is outside the Gaussian. Blend two feasible
+        targets, so a fade step is bounded even for arbitrarily large draws.
+        The unassisted branch never reads the optional inputs or imports IK.
+        """
         angles = self.home + self.joint_scale * mean
-        return angles.clamp(self.lo, self.hi) if clamp else angles
+        direct = angles.clamp(self.lo, self.hi) if clamp else angles
+        alpha = self.ik_alpha
+        if alpha == 0.:
+            return direct
+        if not 0. < alpha <= 1. or proprio is None or command is None:
+            raise ValueError("Assisted control requires a valid alpha, proprioception and waypoint")
+        from .nominal_gait import RESIDUAL_SCALE, nominal_action
+        nominal = nominal_action(proprio, command, self.home, self.joint_scale, self.lo, self.hi)
+        assisted = self.home + self.joint_scale * (nominal + RESIDUAL_SCALE * mean.tanh())
+        if clamp:
+            assisted = assisted.clamp(self.lo, self.hi)
+        return torch.lerp(direct, assisted, alpha)
 
     def _sample_odometer(self, encoded, odo):
         """Evaluate both reflected views in a single GRU gate, as in packed replay."""
@@ -410,6 +444,8 @@ class JointController(T1Controller):
     def __init__(self, policy, *, frequency, device="cpu", max_age_s=.15, timeout_s=.50, initial_phase=0.):
         if getattr(policy, "sync_read", False) and max_age_s > (HISTORY + 1) * gait.DT:
             raise ValueError("Fresh frame age exceeds available odometry history")
+        if hasattr(policy, "_slow_trot_v1") and frequency != policy.foot_memory.frequency:
+            raise ValueError("Deployment and policy clocks disagree")
         self.initial_phase = initial_phase
         super().__init__(policy, device=device, frequency=frequency, enhanced_tof=True,
                          max_age_s=max_age_s, timeout_s=timeout_s)
@@ -530,7 +566,7 @@ class JointController(T1Controller):
         mean, memory, _ = self.policy.act(x, cmd, depth, torch.tensor([fresh], device=self.device), self.memory, **timing)
         if not torch.isfinite(mean).all():
             raise FloatingPointError("Non-finite student command before joint limits")
-        angles = self.policy.decode(mean)
+        angles = self.policy.decode(mean, proprio=x, command=cmd)
         result = angles[0].cpu().numpy().copy()
         if not np.isfinite(result).all():
             raise FloatingPointError("Non-finite student command")

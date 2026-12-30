@@ -12,6 +12,23 @@ WINDOW = 12
 MIN_GROUPS = 64
 
 
+def validate_active(beta, stats):
+    """Require the prior evidence used at activation, never a partial current map."""
+    import math
+    from .foot_rank import FEET
+    if not beta:
+        return
+    maps = stats.get("v4_prior_layouts", 0)
+    if (not 0. < beta <= BETA_MAX or not stats.get("v4_ready") or stats.get("v4_bias") != "normal"
+            or not math.isclose(stats.get("v4_beta", 0.), beta, abs_tol=1.e-6)
+            or stats.get("v4_prior_window") != WINDOW or not 8 <= maps <= WINDOW
+            or stats.get("v4_prior_groups", 0) < MIN_GROUPS or not .55 <= (stats.get("v4_prior_order") or 0.) <= 1.
+            or not .75 * maps <= stats.get("v4_prior_wins", 0) <= maps
+            or any(stats.get(f"v5_{foot}_prior_groups", 0) < 8
+                   or not .5 < (stats.get(f"v5_{foot}_prior_order") or 0.) <= 1. for foot in FEET)):
+        raise ValueError("V5 attention lacks independent per-foot evidence")
+
+
 @torch.no_grad()
 def scores(batch):
     """One vote per source state, irrespective of the number of discordant pairs."""
@@ -49,6 +66,22 @@ class Guard:
         self.beta = 0.
         self.stats = {}
 
+    def dump(self):
+        return dict(rows=self.rows, pending=None if self.pending is None else self.pending.tolist(),
+                    beta=self.beta, stats=self.stats)
+
+    def restore(self, state, reader, device):
+        import math
+        rows, partial, beta = state["rows"], state["pending"], state["beta"]
+        if (len(rows) > WINDOW or any(len(r) != 10 or any(not math.isfinite(x) or x < 0 for x in r)
+                                       for r in rows + ([] if partial is None else [partial]))
+                or not math.isclose(beta, reader.v4_beta.item(), abs_tol=1.e-6)
+                or (beta and (len(rows) != WINDOW or not state["stats"].get("v4_ready")))):
+            raise ValueError("Inconsistent V5 risk guard")
+        validate_active(beta, state["stats"])
+        self.rows, self.beta, self.stats = rows, beta, state["stats"]
+        self.pending = None if partial is None else torch.tensor(partial, dtype=torch.double, device=device)
+
     def observe(self, batch, end, team=None):
         v = scores(batch)
         self.pending = v if self.pending is None else self.pending + v
@@ -62,8 +95,9 @@ class Guard:
         rates = [wins/n for n, wins, *_ in self.rows if n]
         n = int(sum(x[0] for x in self.rows))
         mean = sum(rates)/max(1, len(rates))
+        wins = sum(r > .5 for r in rates)
         ready = (not warmup and len(self.rows) == WINDOW and len(rates) >= 8
-                 and n >= MIN_GROUPS and mean >= .55 and sum(r > .5 for r in rates) >= .75*len(rates))
+                 and n >= MIN_GROUPS and mean >= .55 and wins >= .75*len(rates))
         per_foot = {}
         if self.rows and len(self.rows[-1]) > 2:
             from .foot_rank import FEET
@@ -76,5 +110,6 @@ class Guard:
         self.beta = min(BETA_MAX, self.beta + BETA_MAX/WINDOW) if ready and self.mode == "normal" else 0.
         reader.v4_beta.fill_(self.beta)
         self.stats = dict(v4_bias=self.mode, v4_beta=self.beta, v4_ready=ready,
-                          v4_prior_layouts=len(rates), v4_prior_groups=n,
+                          v4_prior_layouts=len(rates), v4_prior_groups=n, v4_prior_wins=wins,
+                          v4_prior_window=len(self.rows),
                           v4_prior_order=mean if rates else None, **per_foot)

@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from .foot_memory import TTL, touchdown_centres
 from .gait import DT
 from .landing_geometry import OFFSET_M, candidate_xy
+from .rl_clock import HZ, path_phase
 
 
 def mask_read(read, mask):
@@ -118,7 +119,8 @@ class PathRisk(nn.Module):
         # physical trials. An unavailable prediction must not mean "safe".
         cycle = torch.atan2(phase[..., 0], phase[..., 1]) / math.tau
         shift = torch.where(self.leg.prod(-1) > 0, -.05, .45)
-        early = (cycle[..., None] + frequency * DT + shift).remainder(1.) <= .20
+        upcoming = (cycle[..., None] + frequency * DT + shift).remainder(1.)
+        early = path_phase(upcoming) if frequency == HZ else upcoming <= .20
         if self.trajectory:
             profiles = point.unsqueeze(-2).expand(*point.shape[:-1], 2, point.size(-1))
             lift = self.lift[:, None].expand(*profiles.shape[:-1], 1)

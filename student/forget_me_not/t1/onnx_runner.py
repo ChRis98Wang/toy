@@ -26,8 +26,34 @@ def _vec(values, length, name):
 class OnnxStudent:
     """One independent instance per robot. Use exposure timestamps in the tick clock."""
 
-    def __init__(self, directory):
-        import onnxruntime as ort
+    def __init__(self, directory, *, reference=False):
+        if reference:
+            import onnx
+            from onnx.reference import ReferenceEvaluator
+            from onnx.reference.op_run import OpRun
+            from onnx.reference.ops.op_grid_sample import GridSample as ReferenceGrid
+
+            class GridSample(ReferenceGrid):
+                # The opset 16-19 spelling in this 2D graph is "bilinear".
+                # ONNX 1.22's evaluator uses the equivalent opset 20 name.
+                op_domain = ""
+
+                def _run(self, X, grid, mode=None, padding_mode=None, align_corners=None):
+                    return super()._run(X, grid, "linear" if mode == "bilinear" else mode,
+                                        padding_mode, align_corners)
+
+            class GatherElements(OpRun):
+                # ONNX 1.22 uses numpy.choose, which is limited to 64 arrays.
+                # The memory bank gathers from hundreds of slots.
+                op_domain = ""
+
+                def _run(self, data, indices, axis=0):
+                    axis %= data.ndim
+                    region = tuple(slice(None) if d == axis else slice(0, n)
+                                   for d, n in enumerate(indices.shape))
+                    return (np.take_along_axis(data[region], indices, axis=axis),)
+        else:
+            import onnxruntime as ort
 
         root = Path(directory)
         meta = json.loads((root / "manifest.json").read_text())
@@ -35,8 +61,9 @@ class OnnxStudent:
             raise ValueError("Incompatible Toy bundle")
         self.meta = meta
         self.sessions = {}
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
+        if not reference:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
         if "weights" in meta:
             weights = meta["weights"]
             if weights["file"] != "weights.bin":
@@ -51,9 +78,14 @@ class OnnxStudent:
             with path.open("rb") as src:
                 if hashlib.file_digest(src, "sha256").hexdigest() != meta["graphs"][name]["sha256"]:
                     raise ValueError(f"{name} graph does not match manifest")
-            session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-            if ([x.name for x in session.get_outputs()] != OUTPUTS or
-                    [x.name for x in session.get_inputs()] != meta["graphs"][name]["inputs"]):
+            if reference:
+                session = ReferenceEvaluator(onnx.load(path), new_ops=[GatherElements, GridSample])
+                inputs, outputs = session.input_names, session.output_names
+            else:
+                session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+                inputs = [x.name for x in session.get_inputs()]
+                outputs = [x.name for x in session.get_outputs()]
+            if outputs != OUTPUTS or inputs != meta["graphs"][name]["inputs"]:
                 raise ValueError("Inconsistent graph contract")
             self.sessions[name] = session
         self.lo, self.hi = (np.array(meta[key], np.float32) for key in ("lo_rad", "hi_rad"))

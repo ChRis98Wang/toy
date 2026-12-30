@@ -177,6 +177,8 @@ def options(argv=None):
                         help="Evaluate the same swept-field student under a specified map propagation mode")
     parser.add_argument("--eval-mix-i-dr", action="store_true",
                         help="Apply the same Mix I sensors and dynamics to a pre-transfer student baseline")
+    parser.add_argument("--require-zero-ik", action="store_true",
+                        help="Student evaluation only. Refuse an assisted checkpoint.")
     parser.add_argument("--eval-full-dr", action="store_true",
                         help="Stress-test --eval-student using full deploy physics and heavy V25 on every lane")
     mode.add_argument("--eval-teacher", action="store_true", help="Score teachers on equal first-episode budgets")
@@ -436,6 +438,8 @@ def options(argv=None):
     if args.eval_risk_map and (not args.eval_student or not args.eval_mix_i_dr or args.foot_read
                                 or args.ablate_candidate or args.ablate_risk or args.ablate_plan):
         parser.error("--eval-risk-map needs --eval-student --eval-mix-i-dr --eval-full-dr without other ablations")
+    if args.require_zero_ik and not args.eval_student:
+        parser.error("--require-zero-ik requires student evaluation")
     if args.eval_mix_i_dr and not (args.eval_student and args.eval_full_dr):
         parser.error("--eval-mix-i-dr requires --eval-student and --eval-full-dr")
     if args.eval_full_dr:
@@ -524,7 +528,7 @@ def options(argv=None):
             parser.error("--stop-after needs a mixed run and a positive iteration")
         if not (args.resume and args.default_until) and args.stop_after > args.until:
             parser.error("--stop-after exceeds the run horizon")
-    if (not 1 <= args.toys <= 128 or args.seed < 0 or args.teacher_only_iters < 0 or
+    if (not (0 if args.eval_student else 1) <= args.toys <= 128 or args.seed < 0 or args.teacher_only_iters < 0 or
             min(args.num_envs, args.steps, args.batch_envs, args.until, args.save_every,
                 args.anneal_iters, args.layout_iters, args.layouts) < 1 or not math.isfinite(args.lr)
             or args.lr <= 0 or (args.steps < 2 and args.lab_graph)):
@@ -744,8 +748,11 @@ def read_student(path):
     if type(config.get("adaptive_speed", False)) is not bool:
         raise ValueError("Invalid student adaptive speed metadata")
     gait = gait_name(speed, config.get("gait"))
-    if (ck.get("format") != FORMAT or config.get("gait", gait) != gait
-            or ck["frequency"] != gait_settings(gait, teacher_speed=speed)["frequency"]):
+    if gait == "trot":
+        from .rl_clock import HZ as frequency
+    else:
+        frequency = gait_settings(gait, teacher_speed=speed)["frequency"]
+    if ck.get("format") != FORMAT or config.get("gait", gait) != gait or ck["frequency"] != frequency:
         raise ValueError("Expected matching gait and clock in the joint student checkpoint")
     sync_read = config.get("sync_read", False)
     if config.get("preset") and sync_read != (config["preset"] == SYNC_PRESET):
@@ -957,6 +964,8 @@ def evaluate(args):
             trained_shapes = teacher.toy_shapes
         else:
             model, ck = read_student(path)
+            if getattr(args, "require_zero_ik", False) and model.ik_alpha != 0.:
+                raise ValueError("This checkpoint still uses IK assistance")
             if getattr(args, "front_square", None) is None:
                 args.front_square = ck["config"].get("front_square", False)
             _apply_spatial_options(model, args)
@@ -1033,6 +1042,12 @@ def evaluate(args):
                             frequency=teacher.frequency if teacher else ck["frequency"],
                             teacher_toys=teacher.toys if teacher else ck["config"].get("teacher_toys"),
                             summary=aggregate, layouts=rows))
+        if hasattr(model, "_slow_trot_v1"):
+            results[-1].update(ik_alpha=model.ik_alpha, gait_mode=ck["config"]["student_clock"]["mode"],
+                               teacher_fraction=0., assisted=model.ik_alpha > 0.,
+                               risk_beta=model.spatial_actor.landing_reader.v4_beta.item(),
+                               risk_evaluated=bool(args.toys),
+                               ik_pure_updates=model.ik_fade.pure_updates if model.ik_fade else iteration)
         if getattr(model, "spatial_actor", None) is not None:
             results[-1]["k_inputs"] = model.spatial_actor.inputs
             if "v4_bias" in ck["config"]:
@@ -2410,7 +2425,8 @@ def _launch(args, root, *, runner=None):
         raise RuntimeError("Expose one assigned CUDA GPU before running the Lab task")
     if not args.resume and any(args.out.iterdir()):
         raise FileExistsError("Choose an empty output directory, or --resume its latest.pt")
-    print(f"{TASK} | {args.out}", flush=True)
+    label = "V5-Direct" if getattr(args, "v5_direct", False) else TASK
+    print(f"{label} | {args.out}", flush=True)
     wp.init()
 
     def run():

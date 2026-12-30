@@ -213,3 +213,18 @@ def test_ordering_within_same_leg_ignores_unknown_and_identical_cells():
         labels[prefix+"index"].zero_()
         _, after = fs.fork_sums(z, labels)
         assert after[prefix+"pairs"] == 0 and after[prefix+"count"] > 0
+
+
+def test_direct_reference_parity_checks_unperturbed_feet():
+    from .test_foot_rank import _case as four_feet
+
+    data = four_feet()
+    lane0, lane1 = data["lane"][:2]
+    other0, other1 = (data["leg"][:2] + 1) % 4
+    data["batch"]["sole_xy"][data["start"], lane0, other0, 0] += .003
+    data["trial"]["sole_xy"][0, 1, 1, other1, 0] += .0005
+    labels, stats = fs.pack(**data, direct=True)
+    assert stats["fork_aa_mismatch"] == 1
+    assert stats["fork_live_mismatch"] == 1
+    assert stats["fork_valid_sources"] == 2
+    assert not labels["traj_weight"][:, [lane0, lane1]].any()

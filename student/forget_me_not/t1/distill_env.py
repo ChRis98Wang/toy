@@ -57,8 +57,12 @@ class StudentLabEnv(LabEnv):
             task.hm.h.copy_(hm.h)
             task.hm.support.copy_(hm.support)
             task.hm.toy_margin.copy_(hm.toy_margin)
-            task.toy_field.h.copy_(hm.h.masked_fill(hm.h == 0, -1.))
-            same_fields = task.landing_clearance.refresh(task)
+            if task.toy_field is None:
+                from t1.eth.field import GeometryField
+                task.toy_field = GeometryField(hm.h.masked_fill(hm.h == 0, -1.), (hm.ox, hm.oy), hm.res, window=5)
+            else:
+                task.toy_field.h.copy_(hm.h.masked_fill(hm.h == 0, -1.))
+            same_fields = task.landing_clearance is None or task.landing_clearance.refresh(task)
             task.toy_footprint = ToyFootprint(task.toys, self.device)
             task.wheel_geometry = WheelGeometry(task.toys, self.device)
             self.reuse_planner = refresh_index(task, self.device) and same_fields
@@ -103,6 +107,7 @@ class JointControl(LegControl):
     _sole_peaks = None
     _fork_capture = None
     start_mode = "standard"
+    direct_fan = False
     setback_m = 0.
     rear_limit = -.30
     # Optional Toy evaluator instrumentation. Never enable for training.
@@ -135,6 +140,7 @@ class JointControl(LegControl):
 
         if front_square and self.spawns is not None:
             raise ValueError("In-course spawns are incompatible with the Toy front square")
+        self.direct_fan = front_square and getattr(self.task.gait, "name", None) == "trot"
         self.start_mode = mode
         self.setback_m = SQUARE_SETBACK_M if front_square else 0.
         self.rear_limit = -.30 - self.setback_m
@@ -174,6 +180,8 @@ class JointControl(LegControl):
             super().reset(env_ids)
         finally:
             del self.initial
+        if self.direct_fan:
+            self.route[env_ids] = clear_waypoint(self.route[env_ids])
 
     def sync_target(self, ids=None):
         # Start the physical delay line from the same fixed stance on both
@@ -340,7 +348,27 @@ class JointControl(LegControl):
         self.phase = next_phase
         self.route = waypoints.advance(self.route, after, finish_lead_m=self.task.finish_lead_m,
                                        fan_fov_deg=self.task.fan_fov_deg)
+        if self.direct_fan:
+            self.route = clear_waypoint(self.route)
         return done
+
+
+def clear_waypoint(route):
+    """Keep the fan ray but shorten interior targets to a clear grid line.
+
+    Front-square toys are contained *strictly* inside their individual cells.
+    This fixed lattice is independent of the layout, active density and contacts.
+    Preserve the route key, origin and final guide. Locked targets are idempotent.
+    """
+    from t1.course import SQUARE_START
+    pitch = (FINISH - SQUARE_START) / 16
+    x, y, yaw, ox, oy, key = route.unbind(-1)
+    cell = ((x - SQUARE_START) / pitch + 1.e-5).floor()
+    edge = SQUARE_START + pitch * cell
+    interior = (x >= SQUARE_START) & (x <= FINISH)
+    gx = torch.where(interior, edge, x)
+    gy = torch.where(interior, oy + (y - oy) * ((gx - ox) / (x - ox).clamp_min(1.e-5)), y)
+    return torch.stack((gx, gy, yaw, ox, oy, key), -1)
 
 
 def scene(args, seed, toys, teacher, *, resident=None):
@@ -358,6 +386,8 @@ def scene(args, seed, toys, teacher, *, resident=None):
     settings = getattr(teacher, "settings", {})
     speed = settings.get("speed", getattr(args, "teacher_speed", .2))
     gait = gait_name(speed, settings.get("gait", getattr(args, "student_gait", None)))
+    if gait == "trot" and (teacher is not None or not (rl_only or args.eval)):
+        raise ValueError("Slow Trot is a student-only clock")
     adaptive = getattr(args, "adaptive_speed", None)
     if adaptive is None:
         adaptive = getattr(teacher, "adaptive_speed", False)
@@ -368,12 +398,18 @@ def scene(args, seed, toys, teacher, *, resident=None):
                           dr_profile="deploy", waypoint_mode="fan", gait=gait,
                           front_square=getattr(args, "front_square", False),
                           teacher_v2=getattr(teacher, "teacher_v2", False),
-                          teacher_speed=speed, adaptive_speed=adaptive, episode_seconds=seconds,
+                          teacher_speed=None if gait == "trot" else speed,
+                          adaptive_speed=adaptive, episode_seconds=seconds,
                           toy_shapes=getattr(args, "toy_shapes", None) or getattr(teacher, "toy_shapes", "classic"),
                           finish_lead_m=getattr(args, "finish_lead_m", .15),
                           fan_fov_deg=getattr(args, "fan_fov_deg", 112),
                           contact_cone=getattr(args, "contact_cone", "pyramidal"),
                           limit_n=.5, continue_on_contact=True, lab_graph=args.lab_graph)
+    if gait == "trot":
+        from .rl_clock import SLOW, STRIDE
+        if not cfg.front_square:
+            raise ValueError("Direct Trot requires the front square")
+        cfg.direct_clock = dict(SLOW, direct_stride=STRIDE)
     progressive = getattr(args, "progressive_dr", False)
     full, heavy = domain_mix(toys, progressive)
     mixed = getattr(args, "mixed_layout", None)
@@ -412,9 +448,15 @@ def scene(args, seed, toys, teacher, *, resident=None):
                 or getattr(env.legs.task, "fan_fov_deg", None) != cfg.fan_fov_deg
                 or getattr(env.legs.task, "toy_shapes", "classic") != cfg.toy_shapes
                 or getattr(env.legs.task, "adaptive_speed", False) != adaptive
-                or env.legs.settings["gait"] != cfg.gait
+                or env.legs.settings.get("gait", "trot") != cfg.gait
                 or env.legs.settings["speed"] != speed):
             raise ValueError("Update the Toy C-DR checkout for matching deadline, waypoint, toy shapes and gait")
+        if gait == "trot":
+            actual = env.legs.task.gait
+            if (adaptive or env.step_dt != .02 or actual.stride != STRIDE or
+                    dict(gait=actual.name, frequency=actual.hz, duty=actual.duty,
+                         speed=actual.speed, lift=actual.lift) != SLOW):
+                raise ValueError("Lab and fixed student clocks disagree")
         env.full_probability = full
         # The camera meshes are read-only and independent of the Toy layout.
         # Keep them on the training stream across map rebuilds, outside the policy.
@@ -441,8 +483,8 @@ def scene(args, seed, toys, teacher, *, resident=None):
             raise ValueError("Cannot change wheel assembly collection on a resident Lab graph")
         sole = getattr(args, "collect_sole", getattr(args, "action_risk_multistep", False))
         guide = getattr(args, "gait_guidance", False)
-        if guide and (not rl_only or not sole or gait != "trot-precision"):
-            raise ValueError("Gait guidance requires standalone Trot Precision RL with sole measurements")
+        if guide and (not rl_only or not sole or gait not in ("trot", "trot-precision")):
+            raise ValueError("Gait guidance requires standalone Trot RL with sole measurements")
         if guide:
             env.legs.motion_k = True  # step_closing_m is needed even on the first direct Lab step
         if sole and resident is None:
@@ -486,6 +528,12 @@ def scene(args, seed, toys, teacher, *, resident=None):
                           episode_seconds=seconds, finish_lead_m=cfg.finish_lead_m, contact_cone=cfg.contact_cone,
                           fan_fov_deg=cfg.fan_fov_deg, toy_shapes=cfg.toy_shapes, teacher_speed=speed, gait=cfg.gait,
                           adaptive_speed=adaptive, teacher_only=args.eval_teacher, continue_on_contact=True)
+                if gait == "trot":
+                    dr.update(experiment="V5-Direct", gait_hz=actual.hz, stance_duty=actual.duty,
+                              stride_m=actual.stride, lift_m=actual.lift, control_dt_s=env.step_dt,
+                              physics_dt_s=float(env.sim.mj_model.opt.timestep),
+                              substeps=SUBSTEPS, student_only=True, teacher_fraction=0.,
+                              waypoint_rule="front_square_gridline_v1")
                 if cfg.teacher_v2:
                     dr.update(teacher_v2=True, teacher_trained_toy_shapes=teacher.trained_toy_shapes,
                               teacher_contact_cone=teacher.contact_cone, teacher_init_iteration=teacher.init_iteration)
